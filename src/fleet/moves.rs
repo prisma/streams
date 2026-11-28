@@ -41,6 +41,51 @@ fn counted_home(active: &[String], overrides: &Overrides, count: u64, prefix: &s
 /// The outbox bound every writer of the overrides document keeps (§12.4).
 const MAX_PENDING_EVENTS: usize = 64;
 
+/// Why return-home last held back each shard an entry names this instance for
+/// (GATE-DECISION-s22-join-2026-11-20 Addendum 77 §1), by prefix: a diagnosis line, `return held
+/// shard=.. home=.. why=home_lag|over_share|skips|shield|not_returnable`, logged once per change
+/// of reason and not every pass. No stable-key promise beyond that (RUNBOOK §3.5b).
+#[derive(Debug, Default)]
+pub(crate) struct Held(
+    // mt-lint: allow(name-keyed-map): keys are shard prefixes (layout-4 leaves), never stream or tenant names.
+    std::sync::Mutex<HashMap<String, &'static str>>,
+);
+
+impl Held {
+    /// `prefix` held back from its ring home `home` for `why`, or no longer held (`None`): one
+    /// INFO line when its reason changes.
+    pub(super) fn note(&self, prefix: &str, home: &str, why: Option<&'static str>) {
+        let Ok(mut held) = self.0.lock() else {
+            return;
+        };
+        let Some(why) = why else {
+            held.remove(prefix);
+            return;
+        };
+        let changed = held.insert(prefix.to_string(), why) != Some(why);
+        drop(held);
+        if changed {
+            tracing::info!(shard = %prefix, %home, why, "return held");
+        }
+    }
+}
+
+/// Why return-home skips an entry this pass: `skips` within the return window or while a live
+/// topology intent names it, else `shield` while it is shielded; `None` when it is not skipped.
+fn skipped((skips, shielded): (bool, bool)) -> Option<&'static str> {
+    if skips {
+        Some("skips")
+    } else {
+        shielded.then_some("shield")
+    }
+}
+
+/// The hold to note for an entry naming `named` whose ring home is `home`, held for `why`: only
+/// one naming this instance `me` whose home is another; `None` otherwise.
+fn held_for(me: &str, named: &str, home: &str, why: Option<&'static str>) -> Option<&'static str> {
+    why.filter(|_| named == me && home != me)
+}
+
 /// What one fleet tick read, as its moves plan over it.
 pub(super) struct Tick<'a> {
     state: &'a AppState,
@@ -103,11 +148,21 @@ impl Tick<'_> {
         // A live topology intent's sources keep their override (S4-DESIGN §4.4).
         for (prefix, entry) in &overrides.entries {
             let standing = self.state.fleet.standing();
-            let skips = standing.return_home_skips(prefix, now_ms() - entry.ms, return_secs);
-            if skips || standing.shielded(prefix) {
+            if self.active.is_empty() {
                 continue;
             }
-            if self.active.is_empty() {
+            let home = self.active[crate::ownership::ring_pick(prefix, &self.active)].clone();
+            let held = |why| {
+                standing.returns_held().note(
+                    prefix,
+                    &home,
+                    held_for(self.me, &entry.to, &home, why),
+                )
+            };
+            let skips = standing.return_home_skips(prefix, now_ms() - entry.ms, return_secs);
+            let skipped = skipped((skips, standing.shielded(prefix)));
+            if skipped.is_some() {
+                held(skipped);
                 continue;
             }
             if void(overrides.members.as_deref(), &self.active, &entry.to) {
@@ -121,9 +176,13 @@ impl Tick<'_> {
                 drop_keys.push(prefix.clone()); // C6(b): a no-op over the counted ordinals
                 continue;
             }
-            let home = self.active[crate::ownership::ring_pick(prefix, &self.active)].clone();
-            if !returnable(&home, self.me, self.count) || !self.takes_back(&home, &pending_returns)
-            {
+            let why = if returnable(&home, self.me, self.count) {
+                self.holds_back(&home, &pending_returns)
+            } else {
+                Some("not_returnable")
+            };
+            held(why);
+            if why.is_some() {
                 continue;
             }
             *pending_returns.entry(home).or_insert(0) += 1;
@@ -132,12 +191,17 @@ impl Tick<'_> {
         drop_keys
     }
 
-    /// Whether `home` is healthy and may take one more shard back on top of `pending_returns`.
-    fn takes_back(&self, home: &str, pending_returns: &HashMap<String, usize>) -> bool {
+    /// Why `home` may not take one more shard back on top of `pending_returns`: `home_lag` unless
+    /// it is healthy, `over_share` past its fair share; `None` when it may.
+    fn holds_back(
+        &self,
+        home: &str,
+        pending_returns: &HashMap<String, usize>,
+    ) -> Option<&'static str> {
         let shards = &self.state.shards;
         let peer_lag = self.peer_load.get(home).map(|(_, lag)| *lag);
         if !home_healthy(peer_lag, home, self.me, shards.stall_max_secs()) {
-            return false;
+            return Some("home_lag");
         }
         // Load-aware return: giving the shard back must not push the home above its fair
         // share, or the rebalancer moves it right out again and the pair flap on a
@@ -152,13 +216,8 @@ impl Tick<'_> {
         let gain = pending_returns.get(home).copied().unwrap_or(0)
             + 1
             + self.candidacies.reserved_of(home);
-        within_share(
-            owned,
-            gain,
-            shards.prefixes().len(),
-            &self.active,
-            self.count,
-        )
+        let leaves = shards.prefixes().len();
+        (!within_share(owned, gain, leaves, &self.active, self.count)).then_some("over_share")
     }
 
     /// The lag move's plan: this instance's laggiest shard (`AppState::lag_victim`, over the
@@ -346,7 +405,10 @@ fn returnable(home: &str, me: &str, count: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{counted_home, home_healthy, returnable, returned, void, within_share};
+    use super::{
+        Held, counted_home, held_for, home_healthy, returnable, returned, skipped, void,
+        within_share,
+    };
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| (*name).to_string()).collect()
@@ -484,5 +546,64 @@ mod tests {
             "within a count of three: two"
         );
         assert!(!within_share(0, 1, 6, &[], 2), "no ring");
+    }
+
+    /// A hold is noted only for an entry naming this instance whose ring home is another
+    /// (Addendum 77 §1): not for another member's entry, nor for one whose home is this instance.
+    #[test]
+    fn a_hold_is_noted_only_for_this_instances_entry_with_another_home() {
+        let got = [
+            held_for("streams-1", "streams-1", "streams-2", Some("home_lag")),
+            held_for("streams-1", "streams-2", "streams-3", Some("home_lag")),
+            held_for(
+                "streams-1",
+                "streams-1",
+                "streams-1",
+                Some("not_returnable"),
+            ),
+            held_for("streams-1", "streams-1", "streams-2", None),
+        ];
+        assert_eq!(got, [Some("home_lag"), None, None, None]);
+        let skips = [
+            skipped((true, true)),
+            skipped((true, false)),
+            skipped((false, true)),
+            skipped((false, false)),
+        ];
+        assert_eq!(
+            skips,
+            [Some("skips"), Some("skips"), Some("shield"), None],
+            "(skips, shielded)"
+        );
+    }
+
+    /// `return held` is logged once per change of a shard's reason, never every pass (Addendum 77
+    /// §1): a reason repeated logs nothing, a new reason logs, and a hold that ended and came
+    /// back logs again; each shard has its own reason.
+    #[test]
+    fn a_return_hold_is_logged_once_per_change_of_its_reason() {
+        let log = crate::sse::test_log::ErrorLog::capture_field("why");
+        let held = Held::default();
+        for why in [
+            Some("home_lag"),
+            Some("home_lag"),
+            Some("over_share"),
+            None,
+            Some("over_share"),
+        ] {
+            held.note("01", "streams-2", why);
+        }
+        held.note("10", "streams-2", Some("over_share"));
+        held.note("10", "streams-2", Some("over_share"));
+        // The capture records the field as its Debug form: each reason in quotes.
+        assert_eq!(
+            log.causes(),
+            [
+                "\"home_lag\"",
+                "\"over_share\"",
+                "\"over_share\"",
+                "\"over_share\""
+            ]
+        );
     }
 }

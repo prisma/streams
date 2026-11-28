@@ -287,7 +287,14 @@ as long as the fair share keeps its leaf on its holder; it is a placement,
 not a pending move; an operator should not wait for it to clear. A fleet
 store slower than about 0.9 s an operation commits no planned move: every
 placement, a join's pin among them, stands until it recovers, and a giver
-closes a shard for a try at most about once a minute.
+closes a shard for a try at most about once a minute. An entry naming an
+instance whose ring home is another member, and that the instance does not
+return yet, logs `return held shard=.. home=.. why=..` at INFO once per
+change of reason: `home_lag` (the home reports absorb lag or has no fresh
+beat), `over_share` (the home is at its fair share), `skips` (within the
+return window, or a live topology intent names it), `shield`, or
+`not_returnable` (the home is beyond the count). It is a diagnosis line
+with no stable-key promise.
 
 The same document's `members` is the ring of record (§22): a list of
 `{"name": "streams-N", "boot_id": "..."}` entries. An instance is in its

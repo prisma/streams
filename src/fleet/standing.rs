@@ -104,6 +104,7 @@ pub(crate) struct Standing {
     joins_unpinned: AtomicU64,
     /// The leave (§22 step 6, `fleet::leave`): whether this boot is leaving, and its phase.
     leave: super::leave::Leave,
+    returns_held: super::moves::Held,
     /// C14's evidence watch (`fleet::dead`).
     dead: super::dead::Dead,
     /// Addendum 46's watch of beats that do not qualify, by name: the boot and own time last read,
@@ -261,6 +262,7 @@ impl Default for Standing {
             join: Mutex::new(JoinState::default()),
             joins_unpinned: AtomicU64::new(0),
             leave: super::leave::Leave::default(),
+            returns_held: super::moves::Held::default(),
             dead: super::dead::Dead::default(),
             beat_watch: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -937,6 +939,9 @@ impl Standing {
     /// This boot's leave (`fleet::leave`).
     pub(crate) fn leave(&self) -> &super::leave::Leave {
         &self.leave
+    }
+    pub(super) fn returns_held(&self) -> &super::moves::Held {
+        &self.returns_held
     }
 
     /// Whether this runtime is departing, by a planned drain or a leave: it starts no topology
