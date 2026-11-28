@@ -357,7 +357,7 @@ A drainer:
 
 1. pages the dirty set (256 segments per shard per round);
 2. batches observations across local shards;
-3. appends them to `_usage` with an idempotent producer sequence;
+3. appends them to `_usage` as envelopes with deterministic event ids (no producer sequence: a re-emitted snapshot or final is a second, identical record, which the rollup deduplicates);
 4. after durable acknowledgement, marks the exact emitted version complete;
 5. leaves a newer version dirty if another append raced the drain.
 
@@ -1077,7 +1077,7 @@ Invoices are generated only after reconciliation passes or a correction is recor
 | failure | expected behavior |
 |---|---|
 | shard process crashes after append commit before usage emit | durable outbox is drained by restart/new owner; no ingest/storage loss |
-| `_usage` append response lost | retry same producer sequence/event IDs; no duplicate billing |
+| `_usage` append response lost | the next round emits the same event IDs again; `_usage` may hold the copy twice, and the rollup bills it once |
 | usage append succeeds, outbox clear fails | snapshot is re-emitted; rollup deduplicates by version |
 | rollup crashes after row updates before cursor commit | one atomic rollup batch prevents split state; page replays safely |
 | rollup writer split-brain | SlateDB fencing leaves one writer; loser retries as reader/candidate |

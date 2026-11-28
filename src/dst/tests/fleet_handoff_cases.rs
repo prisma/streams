@@ -664,8 +664,11 @@ impl Drop for ClockReset {
 /// stream in `00` closes September with an append in October, so the giver stores September's
 /// final; a planned move closes the giver's engine before any drain round. A final read there now
 /// fails on the closed engine and is logged at DEBUG (on an open engine it stays ERROR).
-/// `streams-2`, the shard's next owner, drains the row: the ledger holds September's snapshot of
-/// the stream once, equal to the final the giver stored, and no final is left.
+/// `streams-2`, the shard's next owner, drains the row: the ledger holds September's final, every
+/// September record of the stream a byte-identical copy of the final the giver stored under its
+/// one event id (the drain is at-least-once into `_usage`: a round that runs before an earlier
+/// round's acknowledgement applies emits it again; the rollup bills it once,
+/// `billing_final_dedupe`), and no final is left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_month_final_the_giver_left_is_written_by_the_next_owner() {
     let _clock = crate::billing::billing_clock_lock().write().await;
@@ -736,10 +739,14 @@ async fn a_month_final_the_giver_left_is_written_by_the_next_owner() {
     );
     drained(&target, &engine).await;
     let ledger = september_rows(&target, &name).await;
-    assert_eq!(
-        ledger,
-        vec![serde_json::to_value(september).unwrap()],
-        "September's final, once"
+    let stored = (
+        september.deterministic_event_id(),
+        serde_json::to_value(september).unwrap(),
+    );
+    assert!(!ledger.is_empty(), "September's final reaches `_usage`");
+    assert!(
+        ledger.iter().all(|row| *row == stored),
+        "every September record is the stored final under its one event id: {ledger:?}"
     );
     stop(target).await;
 }
@@ -762,8 +769,8 @@ async fn drained(rig: &HttpRig, engine: &crate::shard::ShardEngine) {
     }
 }
 
-/// The `_usage` ledger's September snapshots of `stream`, as stored.
-async fn september_rows(rig: &HttpRig, stream: &str) -> Vec<serde_json::Value> {
+/// The `_usage` ledger's September snapshots of `stream`, as stored, each with its event id.
+async fn september_rows(rig: &HttpRig, stream: &str) -> Vec<(String, serde_json::Value)> {
     let key = rig.state.billing.usage_key().expect("the rig meters usage");
     let read = crate::billing::system_read(&rig.state, crate::billing::USAGE_STREAM, &key, None);
     let (body, _) = read.await.unwrap().expect("the ledger exists");
@@ -772,7 +779,7 @@ async fn september_rows(rig: &HttpRig, stream: &str) -> Vec<serde_json::Value> {
         crate::billing::UsagePayload::SegmentSnapshot(s)
             if s.identity.stream_name == stream && s.month == "2026-09" =>
         {
-            Some(serde_json::to_value(s).unwrap())
+            Some((e.event_id.clone(), serde_json::to_value(s).unwrap()))
         }
         _ => None,
     };

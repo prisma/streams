@@ -2880,7 +2880,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "3fe8d11c393039381b6e54275fbfc078612781c061cfd27195f21c5482b37280",
+    "function_sha256": "9e9a5bb78b33150cce32ff55e745fba53bf6bf3f30481ccadabea0a1cddeef57",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_handoff_cases.rs",
