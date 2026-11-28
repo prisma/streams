@@ -143,8 +143,6 @@ impl Tick<'_> {
     pub(super) fn returns(&self, overrides: &Overrides) -> Vec<String> {
         let return_secs: i64 = self.state.config.fleet.rebalance_return_secs as i64;
         let mut drop_keys: Vec<String> = Vec::new();
-        // mt-lint: allow(name-keyed-map): fleet instance -> shards this tick returns to it
-        let mut pending_returns: HashMap<String, usize> = HashMap::new();
         // A live topology intent's sources keep their override (S4-DESIGN §4.4).
         for (prefix, entry) in &overrides.entries {
             let standing = self.state.fleet.standing();
@@ -177,7 +175,8 @@ impl Tick<'_> {
                 continue;
             }
             let why = if returnable(&home, self.me, self.count) {
-                self.holds_back(&home, &pending_returns)
+                let rank = return_rank(overrides, &self.active, self.count, &home, prefix);
+                self.holds_back(&home, overrides, rank)
             } else {
                 Some("not_returnable")
             };
@@ -185,19 +184,15 @@ impl Tick<'_> {
             if why.is_some() {
                 continue;
             }
-            *pending_returns.entry(home).or_insert(0) += 1;
             drop_keys.push(prefix.clone());
         }
         drop_keys
     }
 
-    /// Why `home` may not take one more shard back on top of `pending_returns`: `home_lag` unless
-    /// it is healthy, `over_share` past its fair share; `None` when it may.
-    fn holds_back(
-        &self,
-        home: &str,
-        pending_returns: &HashMap<String, usize>,
-    ) -> Option<&'static str> {
+    /// Why `home` may not take back the shard at `rank` in its return order (`return_rank`):
+    /// `home_lag` unless it is healthy, `over_share` when its holdings and the `rank` candidates
+    /// before it reach its fair share; `None` when it may.
+    fn holds_back(&self, home: &str, overrides: &Overrides, rank: usize) -> Option<&'static str> {
         let shards = &self.state.shards;
         let peer_lag = self.peer_load.get(home).map(|(_, lag)| *lag);
         if !home_healthy(peer_lag, home, self.me, shards.stall_max_secs()) {
@@ -208,14 +203,10 @@ impl Tick<'_> {
         // ~return_secs period (FLEET-CAMPAIGN.md: 4 shards over 4 instances). A drained home
         // (the ladder-p3 case this block exists for) is below the mean and still gets its
         // shards back.
-        let owned = shards
-            .prefixes()
-            .iter()
-            .filter(|p| self.state.ownership.effective_owner(p).as_deref() == Some(home))
-            .count();
-        let gain = pending_returns.get(home).copied().unwrap_or(0)
-            + 1
-            + self.candidacies.reserved_of(home);
+        // Read from the document and the ring, as every giver reads them, not from this giver's
+        // own queue (GATE-DECISION-s22-join-2026-11-20 Addendum 83 §1).
+        let owned = owned_by(overrides, &self.active, &shards.prefixes(), home);
+        let gain = rank + 1 + self.candidacies.reserved_of(home);
         let leaves = shards.prefixes().len();
         (!within_share(owned, gain, leaves, &self.active, self.count)).then_some("over_share")
     }
@@ -353,6 +344,47 @@ fn within_share(owned: usize, gain: usize, leaves: usize, ring: &[String], count
     )
 }
 
+/// The return order to `home` (GATE-DECISION-s22-join-2026-11-20 Addendum 83 §1): `prefix`'s
+/// place among the entries of `overrides` whose leaf the ring `active` gives `home` and that name
+/// another holder, by leaf. Every giver reads the same document and ring, so every giver computes
+/// the same order and the returns to one home stop at its fair share however many givers hold its
+/// leaves. A void entry or a C6(b) no-op moves no leaf to `home` and takes no place; one held this
+/// pass keeps its place, so no later leaf jumps it, and the order is judged again each pass.
+fn return_rank(
+    overrides: &Overrides,
+    active: &[String],
+    count: u64,
+    home: &str,
+    prefix: &str,
+) -> usize {
+    let mut candidates: Vec<&String> = overrides
+        .entries
+        .iter()
+        .filter(|(leaf, entry)| {
+            active[crate::ownership::ring_pick(leaf, active)] == home
+                && entry.to != home
+                && !void(overrides.members.as_deref(), active, &entry.to)
+                && counted_home(active, overrides, count, leaf) != entry.to
+        })
+        .map(|(leaf, _)| leaf)
+        .collect();
+    candidates.sort();
+    candidates
+        .iter()
+        .position(|leaf| *leaf == prefix)
+        .unwrap_or(candidates.len())
+}
+
+/// The leaves of `leaves` that `home` serves over `overrides` and the ring `active`: an entry's
+/// holder while it is active, else the ring's pick (`OwnershipService::effective_owner`).
+fn owned_by(overrides: &Overrides, active: &[String], leaves: &[String], home: &str) -> usize {
+    let owner = |leaf: &String| match overrides.entries.get(leaf) {
+        Some(entry) if active.contains(&entry.to) => entry.to.as_str(),
+        _ => active[crate::ownership::ring_pick(leaf, active)].as_str(),
+    };
+    leaves.iter().filter(|leaf| owner(leaf) == home).count()
+}
+
 /// Whether return-home may give a shard back to `home`: a home with a fresh heartbeat
 /// (`peer_lag`) when it reports no absorb lag; one without, only when it is this instance (`me`)
 /// and none of its shards stalls (`my_stall_secs`). Another member without a fresh heartbeat is
@@ -406,8 +438,8 @@ fn returnable(home: &str, me: &str, count: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Held, counted_home, held_for, home_healthy, returnable, returned, skipped, void,
-        within_share,
+        Held, counted_home, held_for, home_healthy, owned_by, return_rank, returnable, returned,
+        skipped, void, within_share,
     };
 
     fn names(list: &[&str]) -> Vec<String> {
@@ -604,6 +636,68 @@ mod tests {
                 "\"over_share\"",
                 "\"over_share\""
             ]
+        );
+    }
+
+    /// The two leaves of `leaves` the ring `active` gives `home`, in leaf order.
+    fn won_by(home: &str, active: &[String]) -> Vec<String> {
+        let leaves = [
+            "00", "01", "10", "11", "000", "001", "010", "011", "100", "101", "110", "111",
+        ];
+        let mut won: Vec<String> = leaves
+            .iter()
+            .filter(|leaf| active[crate::ownership::ring_pick(leaf, active)] == home)
+            .map(|leaf| (*leaf).to_string())
+            .collect();
+        won.truncate(2);
+        assert_eq!(won.len(), 2, "two leaves the ring gives {home}");
+        won
+    }
+
+    /// The return order (Addendum 83 §1): the returns to one home are one order over the document
+    /// that every giver computes alike, by leaf, so of two leaves two givers hold for a joiner whose
+    /// share is one, only the first returns; a held first keeps its place and the second still
+    /// waits; a home already at its share takes neither; a void entry or a C6(b) no-op takes no place.
+    #[test]
+    fn the_returns_to_one_home_are_one_order_every_giver_computes_alike() {
+        let active = names(&["streams-1", "streams-2", "streams-3", "streams-4"]);
+        let home = "streams-4";
+        let [first, second] = <[String; 2]>::try_from(won_by(home, &active)).unwrap();
+        let mut doc = listing(&["streams-1", "streams-2", "streams-3", "streams-4"]);
+        let entry = |to: &str| crate::fleet::OverrideEntry {
+            to: to.to_string(),
+            ms: 0,
+        };
+        doc.entries.insert(second.clone(), entry("streams-3"));
+        doc.entries.insert(first.clone(), entry("streams-1"));
+        let ranks = [
+            return_rank(&doc, &active, 4, home, &first),
+            return_rank(&doc, &active, 4, home, &second),
+        ];
+        assert_eq!(ranks, [0, 1], "by leaf, whichever giver asks");
+        let leaves: Vec<String> = (0..4).map(|n| format!("{:02b}", n)).collect();
+        let owned = owned_by(&doc, &active, &leaves, home);
+        let returns = [0, 1].map(|rank| within_share(owned, rank + 1, 4, &active, 4));
+        assert_eq!(
+            returns,
+            [true, false],
+            "four leaves over four members: one returns, one stands"
+        );
+        doc.entries.insert(first.clone(), entry("streams-4"));
+        assert_eq!(
+            owned_by(&doc, &active, &leaves, home),
+            owned + 1,
+            "an entry naming the home is its own"
+        );
+        assert!(
+            !within_share(owned + 1, 1, 4, &active, 4),
+            "a home at its share takes none back"
+        );
+        doc.entries.insert(first, entry("streams-9"));
+        assert_eq!(
+            return_rank(&doc, &active, 4, home, &second),
+            0,
+            "a void entry takes no place"
         );
     }
 }

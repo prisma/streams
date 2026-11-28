@@ -517,3 +517,123 @@ async fn a_join_pin_is_dropped_when_its_holder_becomes_the_rings_home() {
         stop(rig).await;
     }
 }
+
+/// Member `name` of a four-leaf cell (`00`, `01`, `10`, `11`) over `data` and `fleet`, its fleet started.
+async fn member_of_four(
+    data: &Arc<dyn ObjectStore>,
+    fleet: Arc<dyn ObjectStore>,
+    name: &str,
+    runtime: RigRuntime,
+) -> HttpRig {
+    let rig = http_rig_build(
+        data.clone(),
+        runtime,
+        HttpRigOptions {
+            fleet_store: Some(fleet),
+            instance: Some(name.to_string()),
+            cli: held_count,
+            prefixes: super::fixture_http::two_bit(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(crate::fleet::start_configured(
+        rig.state.clone(),
+        &rig.tasks
+    ));
+    rig
+}
+
+/// **One scale event moves each leaf at most once: the returns to a joiner stop at its share**
+/// (GATE-DECISION-s22-join-2026-11-20 Addendum 83 §1, the return order). Three members over four
+/// leaves; the count rises to four and `streams-4` would win `00` (held by `streams-1`) and `10`
+/// (held by `streams-3`). Once it is listed every member's read of the overrides document is held,
+/// so both givers' next passes read one document, and released together. Four leaves over four
+/// members is one each: one of the two returns, the other stands as a placement, count balance
+/// moves nothing, and no leaf moves twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn the_returns_to_a_joiner_stop_at_its_share_whoever_holds_its_leaves() {
+    let data = mem();
+    let held = FaultStore::uniform(mem(), 0x83, crate::dst::fault_store::FaultPlan::CLEAN);
+    let fleet: Arc<dyn ObjectStore> = held.clone();
+    desired(&fleet, 3, 1).await;
+    let mut rigs = Vec::new();
+    for (n, name) in ["streams-1", "streams-2", "streams-3"].iter().enumerate() {
+        rigs.push(
+            member_of_four(
+                &data,
+                fleet.clone(),
+                name,
+                RigRuntime::incarnation(n as u64),
+            )
+            .await,
+        );
+    }
+    let three: Vec<&HttpRig> = rigs.iter().collect();
+    super::fixture_members::settled(&fleet, &three, BOUND * 2).await;
+    desired(&fleet, 4, 2).await;
+    let joiner = member_of_four(
+        &data,
+        fleet.clone(),
+        "streams-4",
+        RigRuntime::incarnation(3),
+    )
+    .await;
+    let t0 = tokio::time::Instant::now();
+    while !stored(&fleet)
+        .await
+        .0
+        .unwrap_or_default()
+        .iter()
+        .any(|n| n == "streams-4")
+    {
+        assert!(t0.elapsed() < BOUND * 2, "streams-4 is listed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let reads = held.hold_class_under(
+        StoreOp::Get,
+        ObjClass::Fleet,
+        "fleet/overrides.json",
+        u64::MAX,
+    );
+    while reads.load(std::sync::atomic::Ordering::Relaxed) < 4 {
+        assert!(
+            t0.elapsed() < BOUND * 2,
+            "every member's pass reads the document"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    held.release_hold();
+    let leaves = ["00", "01", "10", "11"];
+    let owner = |leaf: &str| joiner.state.ownership.effective_owner(leaf);
+    let mut seen: Vec<Vec<Option<String>>> = vec![leaves.iter().map(|l| owner(l)).collect()];
+    let watch = tokio::time::Instant::now();
+    while watch.elapsed() < Duration::from_secs(25) {
+        let now: Vec<Option<String>> = leaves.iter().map(|l| owner(l)).collect();
+        if seen.last() != Some(&now) {
+            seen.push(now);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let moves: Vec<usize> = (0..leaves.len())
+        .map(|at| seen.windows(2).filter(|w| w[0][at] != w[1][at]).count())
+        .collect();
+    let to_joiner = leaves
+        .iter()
+        .filter(|l| owner(l).as_deref() == Some("streams-4"))
+        .count();
+    assert!(
+        moves.iter().all(|&m| m <= 1) && to_joiner == 1,
+        "one return to streams-4, no leaf moved twice: moves per leaf {moves:?} over {seen:?}"
+    );
+    let pins = super::fixture_members::pins(&fleet).await;
+    assert_eq!(
+        pins.len(),
+        1,
+        "the other leaf's pin stands as a placement: {pins:?}"
+    );
+    rigs.push(joiner);
+    for rig in rigs {
+        stop(rig).await;
+    }
+}
