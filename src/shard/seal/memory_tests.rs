@@ -260,6 +260,10 @@ fn a75_sealers(engines: &[Arc<ShardEngine>], at: u64) {
         if unabsorbed == 0 {
             continue;
         }
+        let held = engine.layout.unsealed();
+        let pending = held.iter().filter(|h| !h.state.lock().unwrap().pending.is_empty()).count();
+        let handle_bytes: u64 = held.iter().map(|h| h.state.lock().unwrap().durable.unabsorbed_bytes).sum();
+        eprintln!("A82_HELD at={at}s engine={i} held={} pending={pending} handle_unabsorbed={handle_bytes}", held.len());
         let settings = engine.layout.seal.settings();
         let counters = &engine.layout.seal.counters;
         eprintln!(
