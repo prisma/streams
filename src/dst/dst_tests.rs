@@ -133,6 +133,9 @@ mod billing_walk_custody;
 #[path = "tests/billing_ledger_shard.rs"]
 mod billing_ledger_shard;
 
+#[path = "tests/spill_scope.rs"]
+mod spill_scope;
+
 #[path = "tests/billing_final_dedupe.rs"]
 mod billing_final_dedupe;
 

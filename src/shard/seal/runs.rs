@@ -47,6 +47,12 @@ fn footer_heap(entries: &[FooterEntry]) -> u64 {
 }
 
 impl ShardEngine {
+    /// Take the store's sealed-read cache scope, as the directory's opener gives it before the
+    /// engine is published (`sharddir::LogOpener`, GATE-DECISION-s22-join-2026-11-20 Addenda 79, 80).
+    pub(crate) fn adopt_cache_scope(&self, scope: crate::spill::cache::Scope) {
+        self.layout.seal.fold.cache_scope.adopt(scope);
+    }
+
     /// One ranged GET of a run-index object, retried on a transient error.
     async fn get_index_range(
         &self,

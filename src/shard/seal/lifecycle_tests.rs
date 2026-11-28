@@ -885,3 +885,73 @@ async fn a_seal_its_stream_moved_away_from_is_refused() {
     );
     rig.engine.begin_close();
 }
+
+/// **One opening names each object once, and a failed PUT burns its sequence** (the write-once
+/// obligation, GATE-DECISION-s22-join-2026-11-20 Addenda 79, 80). Every object writer takes its id
+/// from `claim_object`: the home, this opening's writer epoch and the next sequence. A seal whose
+/// PUT fails has used the sequence after a claim's, so the seal that lands names the one after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn one_opening_names_each_object_once_and_a_failed_put_burns_its_sequence() {
+    let rig = rig("named-once", manual(), Duration::from_millis(2)).await;
+    let mut rng = StdRng::seed_from_u64(0x0B1E);
+    let hash = hashes(&mut rng, 1)[0];
+    let first = rig.engine.claim_object().id;
+    append(&rig.engine, hash, vec![random_bytes(&mut rng, 300)]).await;
+    settle(&rig.engine).await;
+    let seal = &rig.engine.layout.seal;
+    seal.hooks.fail_puts.store(true, Ordering::Relaxed);
+    let failed = rig.engine.seal_once(Trigger::Requested).await;
+    assert!(failed.is_err(), "the PUT fails: {failed:?}");
+    seal.hooks.fail_puts.store(false, Ordering::Relaxed);
+    let landed = rig
+        .engine
+        .seal_once(Trigger::Requested)
+        .await
+        .unwrap()
+        .object;
+    let landed = landed.expect("the retry seals an object");
+    let after = rig.engine.claim_object().id;
+    let seqs = (first.seq, landed.seq, after.seq);
+    assert_eq!(
+        seqs,
+        (first.seq, first.seq + 2, first.seq + 3),
+        "(a claim, the seal after a failed one, a claim)"
+    );
+    assert!(
+        [first, landed, after]
+            .iter()
+            .all(|id| (id.home, id.epoch) == (first.home, first.epoch))
+    );
+    rig.engine.begin_close();
+}
+
+/// **Two openings of one home's log never name one path** (Addenda 79, 80): the reopened engine's
+/// writer epoch is past the first's, so its objects' paths are new while the first's keep their bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn two_openings_of_one_homes_log_never_name_one_path() {
+    let mut rig = rig("named-apart", manual(), Duration::from_millis(2)).await;
+    let mut rng = StdRng::seed_from_u64(0x0B1F);
+    let hash = hashes(&mut rng, 1)[0];
+    let mut named = Vec::new();
+    for _ in 0..2 {
+        append(&rig.engine, hash, vec![random_bytes(&mut rng, 300)]).await;
+        settle(&rig.engine).await;
+        let report = rig.engine.seal_once(Trigger::Requested).await.unwrap();
+        named.push(report.object.expect("an object"));
+        rig = reopen(rig).await;
+    }
+    let paths: Vec<String> = named
+        .iter()
+        .map(|id| {
+            rig.engine
+                .object_path_of(crate::spill::gc::ObjectKind::Segment, *id)
+        })
+        .collect();
+    assert_eq!(named[0].home, named[1].home, "one home's log");
+    assert!(
+        named[1].epoch > named[0].epoch,
+        "the reopened epoch is past the first: {named:?}"
+    );
+    assert_ne!(paths[0], paths[1]);
+    rig.engine.begin_close();
+}

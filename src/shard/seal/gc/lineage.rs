@@ -63,9 +63,14 @@ impl ShardEngine {
             let unheld = self.unheld(root, kind, &held, &mut report).await?;
             for location in unheld {
                 match self.data_store.delete(&location).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => report.deleted += 1,
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => (),
                     Err(e) => return Err(store(&e)),
                 }
+                crate::spill::cache::evict_object(
+                    &self.layout.seal.fold.cache_scope,
+                    location.as_ref(),
+                );
+                report.deleted += 1;
             }
         }
         Ok(report)

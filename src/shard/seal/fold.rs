@@ -137,7 +137,7 @@ pub(crate) struct FoldState {
     /// period applies at once rather than after the old tick.
     wake: tokio::sync::Notify,
     /// This engine's scope in the process's index and chunk caches.
-    pub(crate) cache_scope: crate::spill::cache::Scope,
+    pub(crate) cache_scope: crate::spill::cache::EngineScope,
     /// The keys of rows the open or a fold skipped, each counted once.
     corrupt: Mutex<std::collections::BTreeSet<Vec<u8>>>,
     pub(crate) counters: FoldCounters,

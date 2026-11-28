@@ -2832,6 +2832,17 @@
     "scenarios": []
   },
   {
+    "name": "a_merges_product_reads_its_sources_objects_without_a_get",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "8f846a57e60921920d4270cb05e3aa6e10fc998ecdce4faca35bc0df93dcd49f",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/spill_scope.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_message_whose_envelope_will_not_open_fails_alone_and_never_holds_the_queue",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -4555,6 +4566,17 @@
     "scenarios": []
   },
   {
+    "name": "a_rolled_back_splits_homes_are_not_allocated_again",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "56a9c47fcaaa781ea4039b4c62cadc062b2b44a2e40b268fad5dd7d76fe1bab8",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/spill_scope.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_room_move_holds_override_recent_only_when_it_moved",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -4810,6 +4832,17 @@
     "scenarios": []
   },
   {
+    "name": "a_shard_reopened_in_the_same_process_reads_its_objects_without_a_get",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "62a9b9d04ff0d578c5db051c308e36325091b688aea45f0a59f33fcb3c32ab97",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/spill_scope.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_shard_the_walk_opened_for_nothing_to_close_is_handed_back_before_the_next_segment",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -4972,6 +5005,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_purged.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_split_childs_first_reads_find_the_parents_cached_objects",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "e614936a9a381a025c169ddf78562f32ed54910220da9cf7691bc5bb1539fef9",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/spill_scope.rs",
     "scenarios": []
   },
   {
@@ -13638,6 +13682,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_record.rs",
+    "scenarios": []
+  },
+  {
+    "name": "two_members_on_one_store_do_not_share_a_scope",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "8fae547fc2fe5a8e18d457eab87b32c230b253d1af22501eece87fefbe963d26",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/spill_scope.rs",
     "scenarios": []
   },
   {

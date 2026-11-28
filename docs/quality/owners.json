@@ -1739,6 +1739,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::spill_scope",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "The sealed-read caches' scope is the process's data store (GATE-DECISION-s22-join-2026-11-20 Addenda 79, 80): a split's children, a merge's product and a reopened shard read the objects the process holds without a GET, two members on one store keep apart, and a rolled-back split's homes are never allocated again; compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/spill_scope.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::billing_final_dedupe",
       "path": "src/dst/dst_tests.rs",
       "reason": "A closed month's final the drain emits twice before its acknowledgement lands (at-least-once into _usage) freezes the rollup's month row exactly as one copy does, the bill the customer sees; compiler and the full DST suite exercise the module.",

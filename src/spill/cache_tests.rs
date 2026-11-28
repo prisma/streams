@@ -132,3 +132,57 @@ fn the_consolidation_semaphore_admits_at_most_its_byte_budget() {
     assert_eq!(budget, 8192);
     assert!(consolidation_permits().available_permits() <= budget);
 }
+
+/// A deleted object's keys leave the cache (GATE-DECISION-s22-join-2026-11-20 Addendum 79): every
+/// offset of that object, and nothing of another object, even one whose path it prefixes.
+#[test]
+fn a_deleted_objects_keys_leave_the_cache_and_no_other() {
+    let lru: ByteLru<u32> = ByteLru::new(1 << 20);
+    for offset in [0, 7, u64::MAX] {
+        lru.insert("1:shards/00/hseg/a", offset, 1, 10);
+    }
+    lru.insert("1:shards/00/hseg/ab", 0, 2, 10);
+    lru.insert("2:shards/00/hseg/a", 0, 3, 10);
+    let before = lru.bytes();
+    lru.evict_object("1:shards/00/hseg/a");
+    let got = [
+        lru.get("1:shards/00/hseg/a", 0),
+        lru.get("1:shards/00/hseg/a", 7),
+        lru.get("1:shards/00/hseg/a", u64::MAX),
+        lru.get("1:shards/00/hseg/ab", 0),
+        lru.get("2:shards/00/hseg/a", 0),
+    ];
+    assert_eq!(got, [None, None, None, Some(2), Some(3)]);
+    let charged = 10 + 2 * "1:shards/00/hseg/a".len() as u64 + super::cache::ENTRY_OVERHEAD;
+    assert_eq!(
+        lru.bytes(),
+        before - 3 * charged,
+        "the evicted entries' charge is returned"
+    );
+}
+
+/// A fill that meets different bytes under a key it holds is counted and the fresh bytes win
+/// (Addendum 80); the same bytes again count nothing.
+#[test]
+fn a_fill_that_meets_different_bytes_is_counted_and_replaces_them() {
+    let lru: ByteLru<u32> = ByteLru::new(1 << 20);
+    lru.insert("1:p", 0, 5, 10);
+    lru.insert("1:p", 0, 5, 10);
+    assert_eq!(lru.conflicts(), 0, "the same bytes");
+    lru.insert("1:p", 0, 6, 10);
+    assert_eq!((lru.conflicts(), lru.get("1:p", 0)), (1, Some(6)));
+    assert_eq!(lru.json()["conflicts"], 1);
+}
+
+/// An engine's scope is its own until it adopts its directory's: the adopted scope's keys are the
+/// directory's, and two scopes never give one path the same key.
+#[test]
+fn an_engine_reads_under_its_own_scope_until_it_adopts_the_stores() {
+    let (store, engine) = (
+        super::cache::Scope::default(),
+        super::cache::EngineScope::default(),
+    );
+    assert_ne!(engine.key("p"), store.key("p"));
+    engine.adopt(store);
+    assert_eq!(engine.key("p"), store.key("p"));
+}

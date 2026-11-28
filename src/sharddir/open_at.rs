@@ -4,20 +4,30 @@
 use super::{OpenAt, OpenFn, prefix_of_db_path};
 
 /// The directory's opener: one that takes the log's path ([`OpenAt`], production's), or one that
-/// derives its own from the prefix ([`OpenFn`], the tests' rigs).
+/// derives its own from the prefix ([`OpenFn`], the tests' rigs). It mints the directory's sealed-read
+/// cache scope (`spill::cache`, GATE-DECISION-s22-join-2026-11-20 Addenda 79, 80): one per process
+/// and data store, as one directory serves one store; every engine it opens adopts it before the
+/// engine is published, so engines over one store share the immutable objects' cached reads.
 pub(crate) struct LogOpener(pub(crate) OpenAt);
 
 impl From<OpenAt> for LogOpener {
     fn from(open: OpenAt) -> Self {
-        Self(open)
+        let scope = crate::spill::cache::Scope::default();
+        Self(Box::new(move |prefix, path, incarnation| {
+            let opening = open(prefix, path, incarnation);
+            Box::pin(async move {
+                let engine = opening.await?;
+                engine.adopt_cache_scope(scope);
+                Ok(engine)
+            })
+        }))
     }
 }
 
 impl From<OpenFn> for LogOpener {
     fn from(open: OpenFn) -> Self {
-        Self(Box::new(move |prefix, _path, incarnation| {
-            open(prefix, incarnation)
-        }))
+        let open: OpenAt = Box::new(move |prefix, _path, incarnation| open(prefix, incarnation));
+        Self::from(open)
     }
 }
 

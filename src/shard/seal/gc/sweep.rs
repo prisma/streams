@@ -152,7 +152,10 @@ impl ShardEngine {
     /// DELETE an orphan (a 404 is one already gone).
     async fn delete_orphan(&self, at: &object_store::path::Path) -> Result<(), GcError> {
         match self.data_store.delete(at).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+                crate::spill::cache::evict_object(&self.layout.seal.fold.cache_scope, at.as_ref());
+                Ok(())
+            }
             Err(e) => Err(GcError::Store(e.to_string())),
         }
     }

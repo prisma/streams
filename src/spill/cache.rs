@@ -13,8 +13,18 @@
 //! budget, half of the index cache's, whose footers every sealed read
 //! consults. Every value is immutable (objects are written once,
 //! `PutMode::Create`), so a cached value is never stale.
+//!
+//! The scope is the process's data store, not the engine
+//! (GATE-DECISION-s22-join-2026-11-20 Addenda 79, 80): every engine one shard
+//! directory opens reads under its directory's scope, so a split's children, a
+//! merge's product and a shard reopened or moved back within one process find
+//! what the process already holds; within one process a reopened engine trusts
+//! cached sealed bytes, and a restart reads everything again. A delete of an
+//! object evicts its keys from both caches (`evict_object`), and a fill that
+//! meets different bytes under a key already held is logged at ERROR, counted
+//! (`conflicts`) and replaced: an object path is written at most once per store.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -40,8 +50,8 @@ struct Slot<V> {
 }
 
 struct Inner<V> {
-    // mt-lint: allow(name-keyed-map): keys are an engine's cache scope and an immutable object's store path with a byte offset, never stream or tenant names.
-    map: HashMap<(String, u64), Slot<V>>,
+    // mt-lint: allow(name-keyed-map): keys are a store's cache scope and an immutable object's store path with a byte offset, never stream or tenant names.
+    map: BTreeMap<(String, u64), Slot<V>>,
     order: BTreeMap<u64, (String, u64)>,
     tick: u64,
     bytes: u64,
@@ -55,9 +65,10 @@ pub(crate) struct ByteLru<V> {
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
+    conflicts: AtomicU64,
 }
 
-impl<V: Clone> ByteLru<V> {
+impl<V: Clone + PartialEq> ByteLru<V> {
     /// A cache whose largest item is an eighth of its budget.
     pub(crate) fn new(budget: u64) -> Self {
         Self::with_max_item(budget, budget / 8)
@@ -66,7 +77,7 @@ impl<V: Clone> ByteLru<V> {
     pub(crate) fn with_max_item(budget: u64, max_item: u64) -> Self {
         Self {
             inner: Mutex::new(Inner {
-                map: HashMap::new(),
+                map: BTreeMap::new(),
                 order: BTreeMap::new(),
                 tick: 0,
                 bytes: 0,
@@ -76,6 +87,7 @@ impl<V: Clone> ByteLru<V> {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+            conflicts: AtomicU64::new(0),
         }
     }
 
@@ -114,9 +126,14 @@ impl<V: Clone> ByteLru<V> {
         inner.tick += 1;
         let tick = inner.tick;
         let key = (path.to_string(), offset);
+        let fresh = value.clone();
         if let Some(old) = inner.map.insert(key.clone(), Slot { value, size, tick }) {
             inner.order.remove(&old.tick);
             inner.bytes -= old.size;
+            if old.value != fresh {
+                self.conflicts.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(%path, offset, "sealed-read cache: a fill met different bytes under a key it held; the fresh bytes replace them");
+            }
         }
         inner.order.insert(tick, key);
         inner.bytes += size;
@@ -133,6 +150,27 @@ impl<V: Clone> ByteLru<V> {
 
     pub(crate) fn bytes(&self) -> u64 {
         self.lock().bytes
+    }
+
+    /// Drop every entry of the object at `path` (each of its offsets): its object was deleted.
+    pub(crate) fn evict_object(&self, path: &str) {
+        let mut g = self.lock();
+        let inner = &mut *g;
+        let range = (path.to_string(), 0)..=(path.to_string(), u64::MAX);
+        let gone: Vec<(String, u64)> = inner.map.range(range).map(|(k, _)| k.clone()).collect();
+        for key in gone {
+            if let Some(slot) = inner.map.remove(&key) {
+                inner.order.remove(&slot.tick);
+                inner.bytes -= slot.size;
+            }
+        }
+    }
+
+    /// Fills that met different bytes under a key already held: zero while every object path is
+    /// written at most once per store (`json`'s `conflicts` reports it).
+    #[cfg(test)]
+    pub(crate) fn conflicts(&self) -> u64 {
+        self.conflicts.load(Ordering::Relaxed)
     }
 
     /// The largest value this cache keeps.
@@ -156,14 +194,15 @@ impl<V: Clone> ByteLru<V> {
             "hits": n(&self.hits),
             "misses": n(&self.misses),
             "evictions": n(&self.evictions),
+            "conflicts": n(&self.conflicts),
         })
     }
 }
 
-/// One engine's share of the process caches: its keys carry this scope, so
-/// two engines never meet each other's entries, even for one object path on
-/// two stores (tests open many in-memory stores under the same shard paths;
-/// a reopened engine starts cold, which costs one GET per object).
+/// One data store's share of the process caches: its keys carry this scope, so
+/// readers of two stores never meet each other's entries for one object path
+/// (tests open many in-memory stores under the same shard paths). A shard
+/// directory mints one and every engine it opens adopts it (`EngineScope`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Scope(u64);
 
@@ -181,8 +220,39 @@ impl Scope {
     }
 }
 
+/// An engine's scope: one of its own from construction until its directory's opener gives it the
+/// store's (`adopt`), before the engine is published. A read made before the adoption (none
+/// should, but an open's own reads could) fills under the first scope and is not found again.
+#[derive(Debug)]
+pub(crate) struct EngineScope(AtomicU64);
+
+impl Default for EngineScope {
+    fn default() -> Self {
+        Self(AtomicU64::new(Scope::default().0))
+    }
+}
+
+impl EngineScope {
+    /// The cache key of `path` within the engine's scope now.
+    pub(crate) fn key(&self, path: &str) -> String {
+        Scope(self.0.load(Ordering::Relaxed)).key(path)
+    }
+
+    /// Take `scope`, the store's, for every later read.
+    pub(crate) fn adopt(&self, scope: Scope) {
+        self.0.store(scope.0, Ordering::Relaxed);
+    }
+}
+
+/// The object at `path` was deleted: its keys under `scope` leave both caches.
+pub(crate) fn evict_object(scope: &EngineScope, path: &str) {
+    let key = scope.key(path);
+    index_cache().evict_object(&key);
+    chunk_cache().evict_object(&key);
+}
+
 /// A cached run-index footer or run (decoded).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum IndexValue {
     Footer(std::sync::Arc<Vec<super::runindex::format::FooterEntry>>),
     Run(std::sync::Arc<Vec<super::directory::DirEntry>>),

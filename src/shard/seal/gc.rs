@@ -740,6 +740,10 @@ impl ShardEngine {
             let path = object_store::path::Path::from(self.object_path_of(g.kind, id));
             match object_store::ObjectStoreExt::delete(&*self.data_store, &path).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+                    crate::spill::cache::evict_object(
+                        &self.layout.seal.fold.cache_scope,
+                        path.as_ref(),
+                    );
                     gc.counters.deleted.fetch_add(1, Ordering::Relaxed);
                     gc.counters
                         .deleted_bytes
