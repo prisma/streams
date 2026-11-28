@@ -280,7 +280,7 @@ OWNERS = (
     owner('spill_pending', 'src/spill/pending.rs', 'spill::pending_tests:: shard::seal::'),
     owner('shard_seal_fold', 'src/shard/seal/fold.rs', 'shard::seal::fold_tests:: shard::seal::memory_tests:: shard::seal::consolidate_tests:: shard::seal::gc_tests:: shard::seal::gc:: shard::native_queue_tests::trim::'),
     owner('shard_seal_fold_merge', 'src/shard/seal/fold/merge.rs', 'shard::seal::fold::merge_tests:: shard::seal::fold_tests::merges shard::seal::fold_tests::tiling shard::seal::gc_tests:: shard::seal::gc:: dst_tests::reads_merged:: shard::native_queue_tests::trim::'),
-    owner('shard_seal_runs', 'src/shard/seal/runs.rs', 'shard::seal::runs::runs_tests:: shard::seal::fold_tests:: shard::seal::consolidate_tests::'),
+    owner('shard_seal_runs', 'src/shard/seal/runs.rs', 'shard::seal::runs::runs_tests:: shard::seal::fold_tests:: shard::seal::consolidate_tests:: dst_tests::spill_scope::'),
     owner('shard_seal_consolidate', 'src/shard/seal/consolidate.rs', 'shard::seal::consolidate_tests:: shard::seal::consolidate:: shard::seal::gc_tests:: shard::native_queue_tests::trim::'),
     owner('shard_seal_gc_lineage', 'src/shard/seal/gc/lineage.rs', 'shard::seal::gc::lineage_tests::'),
     owner('shard_seal_gc_release', 'src/shard/seal/gc/release.rs', 'shard::seal::gc::release_tests:: shard::seal::gc_tests:: shard::seal::gc::sweep_tests::'),
@@ -511,7 +511,7 @@ OWNERS = (
     # Overrides that name no stored leaf, dropped by the writers that rewrite the document.
     owner('fleet_stale', 'src/fleet/stale.rs',
           'fleet::stale:: dst_tests::fleet_controller::count_balance::a_count_move_prunes'),
-    owner('fleet_standing', 'src/fleet/standing.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'fleet:: dst_tests::fleet_topology:: dst_tests::fleet_handoff_drain:: dst_tests::fleet_leave::'),
+    owner('fleet_standing', 'src/fleet/standing.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'fleet:: dst_tests::fleet_topology:: dst_tests::fleet_handoff_drain:: dst_tests::fleet_leave:: ' 'dst_tests::fleet_record::the_returns_to_a_joiner_stop_at_its_share_whoever_holds_its_leaves'),
     # The beat loop and the tick's pressure reading are proven by the rigs.
     # The beat's open of a live intent's unopened sources is pinned by the fleet_topology DSTs that
     # call it directly. fleet_topology::the_fleet_tick_opens_no_override_whose_prefix_is_no_leaf

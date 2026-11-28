@@ -41,6 +41,8 @@ pub(crate) use dead::DEAD_MS;
 mod leave;
 // The tick's return-home and lag move.
 mod moves;
+#[cfg(test)]
+pub(crate) use moves::return_held;
 mod outbox;
 mod planning;
 // The membership of record and its ring (§22 C1-C4, C17; R1).

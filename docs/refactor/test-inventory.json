@@ -13388,7 +13388,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "2848f098408121d617c5f8434fea2762df43c9a28203c0751864adeddfcafa15",
+    "function_sha256": "dbb43368d6dc4df78fc9604c59b66181258457bf58dd1e51ffcefb2239e9508e",
     "mechanisms": [],
     "configuration": [
       "let held = FaultStore::uniform(mem(), 0x83, crate::dst::fault_store::FaultPlan::CLEAN);"

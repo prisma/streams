@@ -68,6 +68,11 @@ impl Held {
             tracing::info!(shard = %prefix, %home, why, "return held");
         }
     }
+    /// Tests: why `prefix` is held, if it is.
+    #[cfg(test)]
+    pub(super) fn reason(&self, prefix: &str) -> Option<&'static str> {
+        self.0.lock().ok()?.get(prefix).copied()
+    }
 }
 
 /// Why return-home skips an entry this pass: `skips` within the return window or while a live
@@ -391,6 +396,12 @@ fn owned_by(overrides: &Overrides, active: &[String], leaves: &[String], home: &
 /// never healthy.
 fn home_healthy(peer_lag: Option<u64>, home: &str, me: &str, my_stall_secs: u64) -> bool {
     peer_lag.map_or(home == me && my_stall_secs == 0, |lag| lag == 0)
+}
+
+/// Tests: why return-home last held back `prefix` on this instance, if it is held.
+#[cfg(test)]
+pub(crate) fn return_held(state: &AppState, prefix: &str) -> Option<&'static str> {
+    state.fleet.standing().returns_held().reason(prefix)
 }
 
 /// CAS-replace the overrides document with `next`; whether it committed.

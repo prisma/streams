@@ -632,6 +632,17 @@ async fn the_returns_to_a_joiner_stop_at_its_share_whoever_holds_its_leaves() {
         1,
         "the other leaf's pin stands as a placement: {pins:?}"
     );
+    // Its holder holds its return back as over the joiner's share, and says so once (300a4013e).
+    let (leaf, holder) = &pins[0];
+    let rig = rigs
+        .iter()
+        .find(|rig| rig.state.ownership.instance() == holder)
+        .unwrap_or_else(|| panic!("the pin's holder {holder} is a giver"));
+    assert_eq!(
+        crate::fleet::return_held(&rig.state, leaf),
+        Some("over_share"),
+        "{holder}'s return of {leaf} is held as over the share"
+    );
     rigs.push(joiner);
     for rig in rigs {
         stop(rig).await;
