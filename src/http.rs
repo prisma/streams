@@ -1110,7 +1110,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
 fn debug_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/timings", get(debug_timings))
-        .route("/load", get(debug_load))
+        .route("/load", get(debug::load_by_kind))
         .route("/store", get(debug_store))
         .route("/usage", get(debug_usage))
         .route("/auth", get(debug_auth))

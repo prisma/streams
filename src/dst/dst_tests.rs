@@ -136,6 +136,9 @@ mod billing_ledger_shard;
 #[path = "tests/spill_scope.rs"]
 mod spill_scope;
 
+#[path = "tests/load_in_flight.rs"]
+mod load_in_flight;
+
 #[path = "tests/billing_final_dedupe.rs"]
 mod billing_final_dedupe;
 

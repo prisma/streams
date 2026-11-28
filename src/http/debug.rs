@@ -44,3 +44,27 @@ async fn require_deployment_bearer(
     }
     next.run(request).await
 }
+
+/// `/v1/debug/load`, with the requests in flight by kind (`in_flight`, GATE-DECISION-s22-join-2026-11-20
+/// Addendum 81): `{append|read|create|other: {now, started, finished}}`. Added to the report the
+/// load handler builds rather than inside it, whose exception contract does not grow.
+pub(super) async fn load_by_kind(State(state): State<Arc<AppState>>) -> Response {
+    use axum::response::IntoResponse;
+    let report = super::debug_load(State(state.clone())).await;
+    let Ok(body) = axum::body::to_bytes(report.into_body(), usize::MAX).await else {
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "load report unreadable",
+        );
+    };
+    let Ok(serde_json::Value::Object(mut doc)) = serde_json::from_slice(&body) else {
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "load report unreadable",
+        );
+    };
+    doc.insert("in_flight".to_string(), state.admission.in_flight_json());
+    axum::Json(serde_json::Value::Object(doc)).into_response()
+}

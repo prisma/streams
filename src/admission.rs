@@ -26,6 +26,7 @@ use crate::backpressure::GlobalLatch;
 pub(crate) mod body;
 pub(crate) mod fair_shed;
 pub(crate) mod forwards;
+pub(crate) mod in_flight_kinds;
 pub(crate) mod live_units;
 pub(crate) mod park;
 pub(crate) mod read_memory;
@@ -127,6 +128,8 @@ pub(crate) struct AdmissionController {
 
 struct Inner {
     inflight: AtomicI64,
+    /// `inflight` by kind (`in_flight_kinds`, Addendum 81).
+    kinds: in_flight_kinds::Kinds,
     inflight_peak: AtomicI64,
     /// Requests in flight that are parked in a wait (a subset of
     /// `inflight`, each held by a `ParkedTicket`).
@@ -202,6 +205,7 @@ impl Inner {
 pub(crate) struct InflightTicket {
     ctl: AdmissionController,
     current: i64,
+    kind: Option<in_flight_kinds::Kind>,
 }
 
 impl InflightTicket {
@@ -213,6 +217,9 @@ impl InflightTicket {
 
 impl Drop for InflightTicket {
     fn drop(&mut self) {
+        if let Some(kind) = self.kind {
+            self.ctl.inner.kinds.finish(kind);
+        }
         self.ctl.inner.inflight.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -276,6 +283,7 @@ impl AdmissionController {
         Self {
             inner: Arc::new(Inner {
                 inflight: AtomicI64::new(0),
+                kinds: in_flight_kinds::Kinds::default(),
                 inflight_peak: AtomicI64::new(0),
                 parked: AtomicI64::new(0),
                 forwards: forwards::Places::default(),
@@ -332,6 +340,7 @@ impl AdmissionController {
         InflightTicket {
             ctl: self.clone(),
             current,
+            kind: None,
         }
     }
 

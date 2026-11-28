@@ -164,20 +164,52 @@ pub(crate) fn meets_write_gate(method: &Method, path: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && !rest.starts_with("__ds/"))
 }
 
-/// Count `request` in at the transport (`AdmissionController::enter`, a data-plane route as an
-/// arrival), and whether it will meet the write gate (`meets_write_gate`): its ticket and that.
+/// What a request in flight is (Addendum 81): `append` when it meets the write gate
+/// (`meets_write_gate`, edge #272); `create` for a product collection PUT or a raw stream PUT;
+/// `read` for a product read, scan or subscription, or a raw GET or HEAD; else `other`.
+pub(crate) fn kind_of(method: &Method, path: &str) -> crate::admission::in_flight_kinds::Kind {
+    use crate::admission::in_flight_kinds::Kind;
+    use ProductOperation as Op;
+    if meets_write_gate(method, path) {
+        return Kind::Append;
+    }
+    if let Some(rest) = path.strip_prefix("/v1/streams/") {
+        let verb = super::strip_verb(rest).1;
+        let op = super::classify_route(rest)
+            .ok()
+            .and_then(|route| Op::resolve(&route, verb, method));
+        return match op {
+            Some(Op::Create) => Kind::Create,
+            Some(Op::Read | Op::Scan | Op::Subscribe) => Kind::Read,
+            _ => Kind::Other,
+        };
+    }
+    match path.strip_prefix("/v1/stream/") {
+        Some(rest) if !rest.is_empty() && !rest.starts_with("__ds/") => match *method {
+            Method::PUT => Kind::Create,
+            Method::GET | Method::HEAD => Kind::Read,
+            _ => Kind::Other,
+        },
+        _ => Kind::Other,
+    }
+}
+
+/// Count `request` in at the transport (`AdmissionController::enter_as`, a data-plane route as an
+/// arrival, by its kind), and whether it will meet the write gate (`meets_write_gate`): its ticket
+/// and that.
 pub(crate) fn count_in<B>(
     admission: &crate::admission::AdmissionController,
     request: &axum::http::Request<B>,
 ) -> (crate::admission::InflightTicket, bool) {
     let path = request.uri().path();
-    let ticket = admission.enter(super::live_wait::data_plane(path));
+    let kind = kind_of(request.method(), path);
+    let ticket = admission.enter_as(super::live_wait::data_plane(path), kind);
     (ticket, meets_write_gate(request.method(), path))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::meets_write_gate;
+    use super::{kind_of, meets_write_gate};
     use axum::http::Method;
 
     /// The routes that meet the write gate on their ordinary path enter at 0, by method and path:
@@ -218,6 +250,34 @@ mod tests {
                 !meets_write_gate(&method, path),
                 "{method} {path} counts from its arrival"
             );
+        }
+    }
+
+    /// A request's kind in flight (Addendum 81): an append is what meets the write gate; a create
+    /// a product collection PUT or a raw PUT; a read a product read, scan or subscription or a raw
+    /// GET or HEAD; everything else, the debug and control routes included, is `other`.
+    #[test]
+    fn a_requests_kind_in_flight_is_its_route_and_method() {
+        use crate::admission::in_flight_kinds::Kind;
+        let cases = [
+            (Method::POST, "/v1/streams/orders/records", Kind::Append),
+            (Method::POST, "/v1/stream/orders", Kind::Append),
+            (Method::POST, "/v1/queues/jobs/messages", Kind::Append),
+            (Method::PUT, "/v1/streams/orders", Kind::Create),
+            (Method::PUT, "/v1/stream/orders", Kind::Create),
+            (Method::GET, "/v1/streams/orders/records", Kind::Read),
+            (Method::GET, "/v1/streams/orders:scan", Kind::Read),
+            (Method::GET, "/v1/streams/orders/records:sse", Kind::Read),
+            (Method::GET, "/v1/stream/orders", Kind::Read),
+            (Method::HEAD, "/v1/stream/orders", Kind::Read),
+            (Method::GET, "/v1/streams/orders", Kind::Other),
+            (Method::DELETE, "/v1/stream/orders", Kind::Other),
+            (Method::GET, "/v1/stream/", Kind::Other),
+            (Method::GET, "/v1/debug/load", Kind::Other),
+            (Method::GET, "/healthz", Kind::Other),
+        ];
+        for (method, path, want) in cases {
+            assert_eq!(kind_of(&method, path), want, "{method} {path}");
         }
     }
 }

@@ -13072,6 +13072,19 @@
     "scenarios": []
   },
   {
+    "name": "the_load_report_counts_requests_in_flight_by_kind",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "a3757c06d14a453dd23f1fe1d3f7f3c38dbaa2db00df78c7ef51828f222b93c3",
+    "mechanisms": [],
+    "configuration": [
+      "let store = FaultStore::uniform(mem(), 0x81, FaultPlan::CLEAN);"
+    ],
+    "file": "src/dst/tests/load_in_flight.rs",
+    "scenarios": []
+  },
+  {
     "name": "the_longest_idle_window_is_admitted_and_reported",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

@@ -1747,6 +1747,30 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::load_in_flight",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "GET /v1/debug/load's requests in flight by kind (GATE-DECISION-s22-join-2026-11-20 Addendum 81): held appends, reads and creates reported exactly, a request whose client goes away leaving its kind at once, every kind back to zero with started equal to finished, and the kinds summing to the controller's in-flight count; compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/load_in_flight.rs\""
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::Kinds::json",
+      "path": "src/admission/in_flight_kinds.rs",
+      "reason": "/v1/debug/load's in_flight member: one kind's now, started and finished as the debug answer's JSON object (edge change #273); serde macro output is compiled and read by the rig's sampler and the DST.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::the_load_report_counts_requests_in_flight_by_kind",
+      "path": "src/dst/tests/load_in_flight.rs",
+      "reason": "The held requests and the test's control steps run at once: every held append, read and create must be in flight while the control reads the report, drops one client and releases the holds; the compiler checks expansion.",
+      "syntax": "tokio::join"
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::billing_final_dedupe",
       "path": "src/dst/dst_tests.rs",
       "reason": "A closed month's final the drain emits twice before its acknowledgement lands (at-least-once into _usage) freezes the rollup's month row exactly as one copy does, the bill the customer sees; compiler and the full DST suite exercise the module.",

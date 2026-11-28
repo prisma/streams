@@ -3896,6 +3896,28 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Risk reason:** medium: which writes a burst refuses changes on every write surface; the line and the survival bound do not; the steady-state count drops only the writes not yet at the gate. The risk is a write route the classifier misses (it keeps today's behaviour) or one it names that does not meet the gate (it would be counted nowhere); the classifier is pinned both ways.
 - **Check against commit:** written with the change, `c4cc89c79`, and checked against it as landed on slate `c80ad470a` (2026-11-22): no later commit on slate touches its files (`src/admission.rs`, `src/admission/`, `src/product/operation.rs`, `src/http/forward.rs`, `src/dst/tests/write_gate_burst.rs`), and each pinning test above is there under its name.
 
+### #273 (this record's commit) — GET /v1/debug/load reports the requests in flight by kind: append, read, create and other, each with those in flight now and the monotonic counts started and finished
+
+- **Program item:** prisma/streams#149, GATE-DECISION-s22-join-2026-11-20 Addendum 81 (Fable 5.2 under the owner's delegation): a come-back under Addendum 79 §3 needs to see who was in flight when a split's catch-up shed; the gauge is by kind only, and the stage totals the rig samples already bound what each waits on.
+- **Surface:** operator-debug
+- **Endpoint:** `GET /v1/debug/load` (behind the one `/v1/debug` gate, #39; the 401 path is unchanged). No product, raw or fleet-internal route.
+- **Condition:** Every answer.
+- **Before:** The answer carried the in-flight count (`inflight_now`) and its peak (`inflight_peak`), with no split by what the requests are.
+- **After:**
+  - The answer gains `in_flight`: `{"append": {"now": <n>, "started": <n>, "finished": <n>}, "read": {..}, "create": {..}, "other": {..}}`. A request's kind is decided at the transport, by method and path: `append` is what meets the write gate (`product::operation::meets_write_gate`, edge change #272); `create` a product collection PUT or a raw `PUT /v1/stream/{name}`; `read` a product read, scan or subscription, or a raw GET or HEAD; everything else (the debug, control, queue-read and metadata routes) is `other`.
+  - `now` is the requests of that kind in flight; `started` and `finished` only grow, so a sampler reads rates and peaks with no reset on read. The kind is held by the request's in-flight ticket and finished when the ticket drops, on every exit, a request whose client went away included; the kinds' `now` sum to `inflight_now` at every read (the report's own request is one of `other`).
+  - Every existing member keeps its name, value and type. serde_json's map is sorted, so `in_flight` sorts among the old members.
+- **Retry semantics:** None.
+- **Who is affected:** Operators and the scouting rigs (package 6's reader, `rig/a78c-lifecycle-info` 6a6436fa9, samples it each second). A reader that rejects unknown members fails; in the repository the bench scripts save the answer whole and the DSTs read their members by name.
+- **Given up:** Nothing on a request path but three atomics at entry and three at exit. The handler's report is extended by a wrapper (`http::debug::load_by_kind`) that reads the load report and adds the member, so `debug_load`'s exception contract does not grow.
+- **Deployment comparison:** Not applicable: no setting changes.
+- **Pinning tests:**
+  - src/dst/tests/load_in_flight.rs::the_load_report_counts_requests_in_flight_by_kind (new: three appends held at their shard's commit, two long-poll reads and two creates held at their registry PUTs are reported exactly; an append whose client goes away mid-flight leaves its kind at once with the commit still held; once the rest are released every kind is back to zero with `started` equal to `finished`; at every read the kinds' `now` sum to `inflight_now`. Red without the member: the report does not decode (`missing field \`in_flight\``); red with the decrement placed on the success path only: the dropped append never leaves its kind).
+  - src/product/operation.rs::tests::a_requests_kind_in_flight_is_its_route_and_method (new: the classifier's table).
+- **Risk reason:** low: one member is added to an operator-debug answer and every existing member keeps its value; the request path adds an increment and a decrement per request. The risk is a tool outside the repository that requires the exact member set. WIRE-MATRIX: the `/v1/debug/load` line names the member.
+- **Status:** to be ratified (Addendum 81 rules it a low edge, ratified from this text).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).
