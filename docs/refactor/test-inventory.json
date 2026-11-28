@@ -1516,6 +1516,17 @@
     ]
   },
   {
+    "name": "a_final_emitted_twice_before_its_acknowledgement_bills_once",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "54c3c5a073d86651731f98d9260f6d93069859bcdd32a47176e3597b07472291",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_final_dedupe.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_final_key_the_append_header_cannot_carry_is_refused_before_the_intent",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

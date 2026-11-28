@@ -133,6 +133,9 @@ mod billing_walk_custody;
 #[path = "tests/billing_ledger_shard.rs"]
 mod billing_ledger_shard;
 
+#[path = "tests/billing_final_dedupe.rs"]
+mod billing_final_dedupe;
+
 #[path = "tests/billing_controller.rs"]
 mod billing_controller;
 
