@@ -19,7 +19,7 @@ fn ring(v: &[&str]) -> Vec<String> {
 fn target_is_the_coolest_healthy_peer() {
     let p = peers(&[("a", 90.0, 0), ("b", 10.0, 0), ("c", 50.0, 0)]);
     assert_eq!(
-        pick_move_target(&p, &ring(&["a", "b", "c"]), "a", 60).as_deref(),
+        pick_move_target(&p, &ring(&["a", "b", "c"]), "a").as_deref(),
         Some("b")
     );
 }
@@ -28,7 +28,7 @@ fn target_is_the_coolest_healthy_peer() {
 fn target_excludes_self() {
     let p = peers(&[("a", 1.0, 0), ("b", 80.0, 0)]);
     assert_eq!(
-        pick_move_target(&p, &ring(&["a", "b"]), "a", 60).as_deref(),
+        pick_move_target(&p, &ring(&["a", "b"]), "a").as_deref(),
         Some("b")
     );
 }
@@ -37,7 +37,7 @@ fn target_excludes_self() {
 fn no_target_when_every_peer_is_also_lagging() {
     // fleet-wide backlog: hold shards rather than pass them around
     let p = peers(&[("a", 5.0, 90), ("b", 5.0, 80), ("c", 5.0, 70)]);
-    assert_eq!(pick_move_target(&p, &ring(&["a", "b", "c"]), "a", 60), None);
+    assert_eq!(pick_move_target(&p, &ring(&["a", "b", "c"]), "a"), None);
 }
 
 // Regression: FLEET-CAMPAIGN.md — 4 shards over 4 instances drew
@@ -120,13 +120,24 @@ fn empty_active_set_never_returns() {
 }
 
 #[test]
-fn target_must_be_well_under_the_threshold_not_merely_under_it() {
-    // threshold/2 gate: a peer at 40s with a 60s threshold is not healthy
-    let p = peers(&[("a", 5.0, 0), ("b", 5.0, 40)]);
-    assert_eq!(pick_move_target(&p, &ring(&["a", "b"]), "a", 60), None);
-    // Exactly half the threshold is not under it.
-    let p = peers(&[("a", 5.0, 0), ("b", 5.0, 30)]);
-    assert_eq!(pick_move_target(&p, &ring(&["a", "b"]), "a", 60), None);
+fn target_must_be_under_the_receive_line() {
+    // GATE-DECISION-s22-join-2026-11-20 Addendum 94 §3: the seal's 45 s time trigger, one tick and
+    // one beat, strictly under the default 60 s threshold.
+    let age_seal = crate::shard::seal::SealSettings::default()
+        .age_seal
+        .as_secs();
+    assert_eq!((age_seal, receive_line_secs()), (45, 49));
+    let threshold = crate::config::FleetConfig::default().rebalance_lag_secs;
+    assert!(age_seal < receive_line_secs() && receive_line_secs() < threshold);
+    // A peer anywhere up its seal's sawtooth receives, one at 44 s included.
+    let p = peers(&[("a", 5.0, 0), ("b", 5.0, 44)]);
+    assert_eq!(
+        pick_move_target(&p, &ring(&["a", "b"]), "a").as_deref(),
+        Some("b")
+    );
+    // One a tick and a beat past its seal does not.
+    let p = peers(&[("a", 5.0, 0), ("b", 5.0, 49)]);
+    assert_eq!(pick_move_target(&p, &ring(&["a", "b"]), "a"), None);
 }
 
 // Item 34: the ring ignores an override to a non-member, so the idlest
@@ -135,10 +146,10 @@ fn target_must_be_well_under_the_threshold_not_merely_under_it() {
 fn target_must_be_a_member_of_the_active_ring() {
     let p = peers(&[("a", 90.0, 120), ("b", 40.0, 0), ("streams-9", 1.0, 0)]);
     assert_eq!(
-        pick_move_target(&p, &ring(&["a", "b"]), "a", 60).as_deref(),
+        pick_move_target(&p, &ring(&["a", "b"]), "a").as_deref(),
         Some("b")
     );
-    assert_eq!(pick_move_target(&p, &ring(&["a"]), "a", 60), None);
+    assert_eq!(pick_move_target(&p, &ring(&["a"]), "a"), None);
 }
 
 // Regression: victim was derived via shard_for_hash(lag_map_key), but

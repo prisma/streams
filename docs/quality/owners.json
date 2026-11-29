@@ -179,9 +179,9 @@
     {
       "category": "macro-dsl",
       "count": 1,
-      "owner": "crate::a_home_with_a_small_lag_takes_its_shard_back",
+      "owner": "crate::returned_up_the_sawtooth",
       "path": "src/dst/tests/fleet_record.rs",
-      "reason": "The home's held stall and the return scenario run concurrently in one test task so the stall stays published while the giver judges the return (primitive spawning is owner-only); the compiler checks the join's expansion and both futures borrow the test's engine and rigs.",
+      "reason": "The home's stall on the seal's sawtooth and the return scenario run concurrently in one test task so the sawtooth stays published while the giver judges the return (primitive spawning is owner-only); the compiler checks the join's expansion and both futures borrow the test's engine and rigs.",
       "syntax": "tokio::join"
     },
     {

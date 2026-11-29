@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::planning::{self, Candidacy};
-use super::{AppState, Heartbeat, OverrideEntry, Overrides, well_under};
+use super::{AppState, Heartbeat, OverrideEntry, Overrides, may_receive};
 use crate::runtime::MonotonicNow;
 use crate::shard::now_ms;
 use crate::tasks::{Cancellation, Policy, TaskResult, TaskSupervisor};
@@ -319,12 +319,7 @@ impl FleetRead {
     /// The move `me` would make over `prefixes` (see [`pick`]). A member's reserved shards count as
     /// shards it holds, and neither they nor what `Standing::unmovable` names (a source of the live
     /// topology intent, a shielded half) ever move (S4-DESIGN §4.4; Addendum 13 (2)).
-    fn plan(
-        &self,
-        prefixes: &[String],
-        me: &str,
-        lag_threshold_secs: u64,
-    ) -> Option<(String, String)> {
+    fn plan(&self, prefixes: &[String], me: &str) -> Option<(String, String)> {
         let mut owners = document_owners(prefixes, &self.active, &self.overrides);
         let held = owners.len();
         for (member, reserved) in &self.reserved {
@@ -339,11 +334,7 @@ impl FleetRead {
             &owners,
             &super::record::sharing(&self.active, self.count),
             me,
-            |member| {
-                self.lags
-                    .get(member)
-                    .is_some_and(|lag| well_under(*lag, lag_threshold_secs))
-            },
+            |member| self.lags.get(member).is_some_and(|lag| may_receive(*lag)),
             // An override to a non-member is void (every reader ignores it),
             // so its shard moves as one with none; so does one past the return window.
             |prefix| {
@@ -404,7 +395,7 @@ async fn pass(state: &AppState, me: &str, pacing: &mut Pacing) {
         tracing::info!(why = "join_pending", "count balance held");
         return pacing.nothing_to_move(now);
     }
-    let Some((prefix, to)) = read.plan(&state.shards.prefixes(), me, threshold) else {
+    let Some((prefix, to)) = read.plan(&state.shards.prefixes(), me) else {
         return pacing.nothing_to_move(now);
     };
     if !pacing.due(now, read.newest_override_age_ms()) {
@@ -459,7 +450,7 @@ mod share_tests;
 mod tests {
     use super::{
         FleetRead, Heartbeat, OverrideEntry, Overrides, Pacing, document_owners, fair_share, fold,
-        may_shed, moved_document, past_share, pick, reserved_by_member, well_under,
+        may_receive, may_shed, moved_document, past_share, pick, reserved_by_member,
     };
     use crate::runtime::{Clock, ManualClock};
     use std::time::Duration;
@@ -693,7 +684,7 @@ mod tests {
         };
         let prefixes: Vec<String> = ["00", "01", "10", "11"].map(str::to_owned).to_vec();
         assert_eq!(
-            read.plan(&prefixes, "streams-1", 60),
+            read.plan(&prefixes, "streams-1"),
             Some(("00".to_owned(), "streams-2".to_owned()))
         );
     }
@@ -724,8 +715,8 @@ mod tests {
             join_pending: false,
         };
         let prefixes: Vec<String> = ["00", "01", "10", "11"].map(str::to_owned).to_vec();
-        assert_eq!(read(1_000).plan(&prefixes, "streams-1", 60), None, "young");
-        let moved = read(999).plan(&prefixes, "streams-1", 60);
+        assert_eq!(read(1_000).plan(&prefixes, "streams-1"), None, "young");
+        let moved = read(999).plan(&prefixes, "streams-1");
         assert_eq!(moved, Some(("00".to_owned(), "streams-2".to_owned())));
     }
 
@@ -764,16 +755,16 @@ mod tests {
         };
         let mut prefixes: Vec<String> = ones.iter().chain(&twos).cloned().collect();
         prefixes.sort();
-        assert_eq!(read(0).plan(&prefixes, "streams-2", 60), None, "balanced");
+        assert_eq!(read(0).plan(&prefixes, "streams-2"), None, "balanced");
         assert_eq!(
-            read(2).plan(&prefixes, "streams-2", 60),
+            read(2).plan(&prefixes, "streams-2"),
             Some((twos[1].clone(), "streams-1".to_owned()))
         );
-        assert_eq!(read(2).plan(&prefixes, "streams-1", 60), None);
+        assert_eq!(read(2).plan(&prefixes, "streams-1"), None);
         // Holding only the source and three reserved, streams-2 is past the share with nothing
         // it may shed: a reserved shard is no shard to move.
         let held: Vec<String> = ones.iter().chain([&source]).cloned().collect();
-        assert_eq!(read(3).plan(&held, "streams-2", 60), None, "only reserved");
+        assert_eq!(read(3).plan(&held, "streams-2"), None, "only reserved");
     }
 
     /// Every member's reservation is read from its beat, none for one that reserves none.
@@ -799,10 +790,12 @@ mod tests {
     }
 
     #[test]
-    fn a_target_must_be_well_under_half_the_threshold() {
-        assert!(well_under(29, 60));
-        assert!(!well_under(30, 60));
-        assert!(!well_under(0, 1), "a threshold of 1 s leaves no target");
+    fn a_target_must_be_under_the_receive_line() {
+        assert!(may_receive(48), "a home up its seal's sawtooth receives");
+        assert!(
+            !may_receive(49),
+            "one a tick and a beat past its seal does not"
+        );
     }
 
     #[test]

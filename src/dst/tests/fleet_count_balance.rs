@@ -335,19 +335,19 @@ async fn a_member_within_the_share_reads_nothing_for_the_count_balance() {
     stop(rig).await;
 }
 
-/// The target rule is the lag move's: a lag under half the threshold. At
-/// half of the default 60 s nothing moves; a second under it, 00 does.
+/// The target rule is the lag move's: a lag under the receive line (Addendum 94 §3: the seal's
+/// 45 s trigger, a tick and a beat). At the 49 s line nothing moves; a second under it, 00 does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_member_at_half_the_lag_threshold_receives_no_count_move() {
+async fn a_member_at_the_receive_line_receives_no_count_move() {
     let fleet = mem();
     seed_count(&fleet, 2, 1).await;
     seed_overrides(&fleet, [AGED_MS, AGED_MS]).await;
-    beat(&fleet, "streams-2", 30).await;
+    beat(&fleet, "streams-2", 49).await;
     let rig = started(fleet.clone(), 2, held_at_two).await;
     let seeded = entries(&rig).await;
     rig.clock.advance_monotonic(Duration::from_secs(61));
-    holds(&rig, &seeded, "a target at half the threshold").await;
-    beat(&fleet, "streams-2", 29).await;
+    holds(&rig, &seeded, "a target at the receive line").await;
+    beat(&fleet, "streams-2", 48).await;
     // The read that found no target held the next for a cooldown.
     rig.clock.advance_monotonic(Duration::from_secs(61));
     moves_00(&rig, &seeded).await;

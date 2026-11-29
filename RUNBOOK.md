@@ -276,7 +276,7 @@ routing key and are routed server-side to internal child streams
 | `SCALE_HOT_PCT` | 75 | split above this % of the per-segment service limits; a segment is cold below 5% of it (3.75% of the limits at the default) |
 | `SCALE_HOT_EVALS` | 2 | consecutive hot evaluations before a split; a stream merges after every segment stayed cold for four times as many (8) |
 | `SCALE_COOLDOWN_SECS` | 600 | min segment age before it may re-scale |
-| `REBALANCE_LAG_SECS` | 60 | maintenance lag (s) beyond which the laggard moves a shard to a peer: the longer of its longest sealer stall (seconds since a shard's sealer last retired unsealed bytes while some are held) and its worst commit wedge |
+| `REBALANCE_LAG_SECS` | 60 | maintenance lag (s) beyond which the laggard moves a shard to a peer: the longer of its longest sealer stall (seconds since a shard's sealer last retired unsealed bytes while some are held) and its worst commit wedge; in fleet mode it must stand above the 49 s receive line, or the server refuses to boot |
 | `REBALANCE_MOVE_COOLDOWN_SECS` | 60 | min gap between moves per host |
 
 Shard moves are published to `fleet/overrides.json` (CAS) and win over
@@ -290,15 +290,17 @@ placement, a join's pin among them, stands until it recovers, and a giver
 closes a shard for a try at most about once a minute. An entry naming an
 instance whose ring home is another member, and that the instance does not
 return yet, logs `return held shard=.. home=.. why=..` at INFO once per
-change of reason: `home_lag` (the home's lag is not under half of
-REBALANCE_LAG_SECS, the line every placement uses, or it has no fresh beat), `over_share` (the home is at its fair share), `skips` (within the
-return window, or a live topology intent names it), `join_pending` (the
-desired count names a member not yet listed and the join will change the
-leaf's home: the join moves it, once; held at most `JOIN_PHASE`, 139 s, from
-the rise), `shield`, or `not_returnable` (the home is beyond the count). While
-a join is pending the home's share is judged over the members the join will
-make, and count balance makes no move (`count balance held
-why=join_pending`). It is a diagnosis line with no stable-key promise.
+change of reason: `home_lag` (the home's lag is not under the 49 s receive
+line, the seal's 45 s time trigger plus a fleet tick and a heartbeat, the line
+every placement uses, or it has no fresh beat), `over_share` (the home is at
+its fair share), `join_pending` (the desired count names a member not yet
+listed and the join will change the leaf's home: the join moves it, once;
+held at most `JOIN_PHASE`, 139 s, from the rise), `skips` (within the
+return window, or a live topology intent names it), `shield`, or
+`not_returnable` (the home is beyond the count). While a join is pending
+the home's share is judged over the members the join will make, and count
+balance makes no move (`count balance held why=join_pending`). It is a
+diagnosis line with no stable-key promise.
 
 The same document's `members` is the ring of record (§22): a list of
 `{"name": "streams-N", "boot_id": "..."}` entries. An instance is in its

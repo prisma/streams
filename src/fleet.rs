@@ -98,23 +98,41 @@ pub(crate) fn pick_move_target(
     peers: &std::collections::HashMap<String, (f64, u64)>,
     active: &[String],
     me: &str,
-    lag_threshold_secs: u64,
 ) -> Option<String> {
     peers
         .iter()
-        .filter(|(n, (_, lag))| n.as_str() != me && well_under(*lag, lag_threshold_secs))
+        .filter(|(n, (_, lag))| n.as_str() != me && may_receive(*lag))
         .filter(|(n, _)| active.contains(n))
         .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
         .map(|(n, _)| n.clone())
 }
 
-/// Whether a member may receive a shard: its lag is well under the threshold, half of it. The lag
-/// move gives a shard away above the threshold, so the gap between the two lines is what keeps a
-/// receiver from being handed straight back what it lags on. The one rule of the lag move's
-/// target ([`pick_move_target`]), count balance's targets and return-home's home
-/// (GATE-DECISION-s22-join-2026-11-20 Addendum 88).
-fn well_under(lag_secs: u64, lag_threshold_secs: u64) -> bool {
-    lag_secs < lag_threshold_secs / 2
+/// The lag under which a member may receive a shard (GATE-DECISION-s22-join-2026-11-20 Addendum
+/// 94 §3): the seal's time trigger, which a healthy engine's lag (seconds since its last seal)
+/// climbs to before every seal, busy or quiet, plus one fleet tick and one heartbeat, the most a
+/// beat read by a tick trails the seal it reports. 49 s: 45 s, 2 s and 2 s. The lag move gives a
+/// shard away above `REBALANCE_LAG_SECS`, which the configuration keeps strictly above this line
+/// (`config::receive_line`), so a receiver is never handed straight back what it lags on.
+pub(crate) fn receive_line_secs() -> u64 {
+    RECEIVE_LINE.as_secs()
+}
+
+/// [`receive_line_secs`] as a duration, of constants, so the order of the three lines at the
+/// defaults is checked when the crate compiles (Addendum 95): the seal's trigger, under the
+/// receive line, strictly under the lag move's threshold.
+const RECEIVE_LINE: Duration = crate::shard::seal::AGE_SEAL
+    .saturating_add(planning::TICK_PERIOD)
+    .saturating_add(heartbeat::PERIOD);
+const _: () = assert!(
+    crate::shard::seal::AGE_SEAL.as_secs() < RECEIVE_LINE.as_secs()
+        && RECEIVE_LINE.as_secs() < crate::config::FleetConfig::DEFAULT_REBALANCE_LAG_SECS
+);
+
+/// Whether a member whose lag is `lag_secs` may receive a shard: under [`receive_line_secs`]. The
+/// one rule of the lag move's target ([`pick_move_target`]), count balance's targets and
+/// return-home's home.
+fn may_receive(lag_secs: u64) -> bool {
+    lag_secs < receive_line_secs()
 }
 
 /// Validate a peer base URL before it can receive the fleet-internal

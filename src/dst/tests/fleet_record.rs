@@ -698,15 +698,24 @@ async fn park_10_on_streams_1(rig: &HttpRig) {
     );
 }
 
-/// The home's lag the scenario holds: what a home sealing under appenders reports between seals.
-const HOME_LAG_SECS: i64 = 4;
+/// The seal's sawtooth: a home's lag climbs from 0 to 44 s between its seals and drops to 0 at
+/// each (the seal's 45 s time trigger, `shard::seal::AGE_SEAL`).
+const SAWTOOTH_SECS: i64 = 45;
 
-/// Hold `engine`'s stall at `HOME_LAG_SECS` until `done`: one byte outstanding (under every seal
-/// trigger and bound) with its last progress that long ago, renewed every 200 ms, so every beat of
-/// the home carries a small lag that is never 0.
-async fn hold_stall(engine: &crate::shard::ShardEngine, done: &std::sync::atomic::AtomicBool) {
+/// Hold `engine`'s stall on the seal's sawtooth from `phase` s until `done`: one byte outstanding
+/// (under every seal trigger and bound) with its last progress `(phase + elapsed) mod 45` s ago,
+/// renewed every 200 ms, so every beat of the home carries the lag a home sealing every 45 s
+/// reports, busy or quiet.
+async fn hold_sawtooth(
+    engine: &crate::shard::ShardEngine,
+    done: &std::sync::atomic::AtomicBool,
+    phase: i64,
+) {
+    let t0 = tokio::time::Instant::now();
     while !done.load(std::sync::atomic::Ordering::Relaxed) {
-        let since = crate::shard::now_ms() - HOME_LAG_SECS * 1_000 - 500;
+        let elapsed = i64::try_from(t0.elapsed().as_secs()).unwrap();
+        let lag = (phase + elapsed) % SAWTOOTH_SECS;
+        let since = crate::shard::now_ms() - lag * 1_000 - 500;
         engine.publish_maintenance(crate::shard::ShardMaintenance {
             version: 2,
             unabsorbed_frame_bytes: 1,
@@ -718,15 +727,30 @@ async fn hold_stall(engine: &crate::shard::ShardEngine, done: &std::sync::atomic
 }
 
 /// **A home whose beats carry a small lag takes its shard back** (GATE-DECISION-s22-join-2026-11-20
-/// Addendum 88). Two members over four leaves: `streams-2` is the ring home of `10` and `11`, and
-/// `10` is parked on `streams-1` by an entry long past the return window, which leaves both members
-/// within the share once it returns. `streams-2`'s shard `11` reports a stall of 4 s on every beat,
-/// as a home sealing under appenders does between its seals (its sealer is off, so nothing else moves
-/// it), well under half the 60 s threshold. `streams-1` returns `10` within three passes of the
-/// entry's write (the stored document drops it), and nothing moves `10` off `streams-2` in the
-/// minute after.
+/// Addendum 88, its line Addendum 94 §3's). Two members over four leaves: `streams-2` is the ring
+/// home of `10` and `11`, and `10` is parked on `streams-1` by an entry long past the return
+/// window, which leaves both members within the share once it returns. `streams-2`'s shard `11`
+/// climbs the seal's 45 s sawtooth on every beat (its sealer is off, so nothing else moves it), and
+/// `10` is parked a few seconds up it. `streams-1` returns `10` within three passes of the entry's
+/// write (the stored document drops it), and nothing moves `10` off `streams-2` in the minute
+/// after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_home_with_a_small_lag_takes_its_shard_back() {
+    returned_up_the_sawtooth(0, Duration::from_secs(60)).await;
+}
+
+/// **A home anywhere up its seal's sawtooth takes its shard back** (Addendum 94 §3). As above with
+/// `10` parked 34 s up the sawtooth: Addendum 88's line (half the 60 s threshold) refused a home
+/// at 30-44 s for a third of every cycle, though nothing was wrong with it; under the receive line
+/// (49 s) it is returned within three passes, before the seal's drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_home_up_its_seals_sawtooth_takes_its_shard_back() {
+    returned_up_the_sawtooth(30, Duration::from_secs(20)).await;
+}
+
+/// The scenario of both: the home on the sawtooth from `phase` s, `10` parked 4 s after its lag
+/// reads `phase`, returned within three passes and left home for `stay`.
+async fn returned_up_the_sawtooth(phase: i64, stay: Duration) {
     let (data, fleet) = (mem(), mem());
     desired(&fleet, 2, 1).await;
     let giver = member_sealing(
@@ -761,8 +785,12 @@ async fn a_home_with_a_small_lag_takes_its_shard_back() {
     let scenario = async {
         let lag = || home.state.shards.stall_max_secs();
         let t0 = tokio::time::Instant::now();
-        while lag() != HOME_LAG_SECS as u64 {
-            assert!(t0.elapsed() < BOUND, "the home's lag is held: {}", lag());
+        while lag() != phase.unsigned_abs() {
+            assert!(
+                t0.elapsed() < BOUND,
+                "the home's lag reaches {phase}: {}",
+                lag()
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         // A beat or two later every peer has read it.
@@ -779,7 +807,7 @@ async fn a_home_with_a_small_lag_takes_its_shard_back() {
             passes.push((crate::fleet::return_held(&giver.state, "10"), lag()));
             assert!(
                 passes.len() <= 3,
-                "10 not returned within three passes, the home's lag under 30: return held why and the home's lag per pass {passes:?}"
+                "10 not returned within three passes, the home up its sawtooth from {phase}: return held why and the home's lag per pass {passes:?}"
             );
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -791,13 +819,13 @@ async fn a_home_with_a_small_lag_takes_its_shard_back() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let returned = tokio::time::Instant::now();
-        while returned.elapsed() < Duration::from_secs(60) {
+        while returned.elapsed() < stay {
             assert_eq!(owner("10").as_deref(), Some("streams-2"), "10 stays home");
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         done.store(true, std::sync::atomic::Ordering::Relaxed);
     };
-    tokio::join!(hold_stall(&engine, &done), scenario);
+    tokio::join!(hold_sawtooth(&engine, &done, phase), scenario);
     drop(engine);
     stop(giver).await;
     stop(home).await;

@@ -680,6 +680,11 @@ impl crate::config::ServerConfig {
             .extend(super::shards_per_instance::validate_shards_per_instance(
                 &self.cli,
             ));
+        let fleet_mode = self.fleet_mode();
+        f.errors.extend(super::receive_line::validate_receive_line(
+            &self.fleet,
+            fleet_mode,
+        ));
         self.validate_billing_prerequisites(&mut f);
         let (auth_mode, catalog_cursor_key) = self.validate_auth_and_keys(&mut f);
         let configured_capacity = self.validate_posture(&mut f);

@@ -3939,6 +3939,27 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** to be ratified (Addendum 90 rules the edge low and the defect high, from this text).
 - **Check against commit:** written with the change.
 
+### #275 (this record's commit) — A fleet-mode server whose `REBALANCE_LAG_SECS` is not above the 49 s receive line refuses to boot, and a member may receive a shard anywhere up its seal's 45 s sawtooth
+
+- **Program item:** prisma/streams#149, GATE-DECISION-s22-join-2026-11-20 Addenda 94 §3 and 95 (Fable 5.2 under the owner's delegation). Graded low.
+- **Surface:** operator configuration (the boot refusal); fleet-internal placement (the receive line).
+- **Endpoint:** server boot (`ServerConfig::validate`); every placement's target test: the lag move's target, count balance's targets and return-home's home.
+- **Condition:** fleet mode with `REBALANCE_LAG_SECS` at or under 49 s (the refusal); any member whose beat carries a lag of 30-48 s (the line).
+- **Before:** Any `REBALANCE_LAG_SECS` loaded. A member received a shard only while its lag was under half the threshold (30 s at the default 60 s, Addendum 88), which refused a healthy home for a third of every 45 s seal cycle (six of seven `home_lag` holds on scout-036c124).
+- **After:** A member receives while its lag is under the receive line: the seal's 45 s time trigger plus one fleet tick and one heartbeat, 49 s, whatever the threshold. A fleet-mode configuration with `REBALANCE_LAG_SECS` not strictly above the line fails validation at boot with `REBALANCE_LAG_SECS=<n> is not above the 49 s receive line (...)`. The defaults' order (45 < 49 < 60) is asserted at compile time.
+- **Retry semantics:** Not applicable: a refused configuration does not boot; raising the threshold above 49 s boots.
+- **Who is affected:** An operator who set `REBALANCE_LAG_SECS` at or under 49 s in fleet mode (no deployment, rig or test in the tree does: every family sets 60, the canaries 1,000,000). Every fleet cell's placements, which now return a shard to a home 30-48 s up its sawtooth.
+- **Given up:** Thresholds of 49 s and under in fleet mode.
+- **Deployment comparison:** Every effective-config family stands above the line; no change needed.
+- **Pinning tests:**
+  - src/config/receive_line.rs::a_threshold_not_above_the_receive_line_is_refused_in_fleet_mode (new: 60 and 50 load, 49 is refused naming both lines, nothing is refused outside fleet mode).
+  - src/fleet/tests.rs::target_must_be_under_the_receive_line, src/fleet/moves.rs::a_home_under_the_receive_line_takes_a_shard_back and ::a_home_receives_up_its_seals_sawtooth_and_never_at_the_lag_moves_line (units at the default configuration).
+  - src/dst/tests/fleet_record.rs::a_home_up_its_seals_sawtooth_takes_its_shard_back (new: the home on a 45 s sawtooth, `10` parked 34 s up it, returned within three passes; red on 036c124a3 by `return held ... why=home_lag` with the home's lag between 30 and 45).
+  - src/dst/tests/fleet_count_balance.rs::a_member_at_the_receive_line_receives_no_count_move (was the half-threshold case).
+- **Risk reason:** low: the refusal only stops a configuration no deployment uses, and the line it protects keeps a receiver from being handed straight back what it lags on. A home at 44-48 s that then misses its seal reaches the lag move's threshold eleven or more seconds later, two ticks after which it gives the shard away as before.
+- **Status:** to be ratified (Addendum 95 accepts the record low as proposed).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

@@ -1933,11 +1933,22 @@
     "scenarios": []
   },
   {
+    "name": "a_home_up_its_seals_sawtooth_takes_its_shard_back",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "d1e6246bf5c9e9a93bb085904523bdc795988dc4dd48e4bb25ac5b02b2c8da1a",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_record.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_home_with_a_small_lag_takes_its_shard_back",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "ca690ab12125b2ef187944d535d199e87c8a0d5f23c3ddb58eba5021a440b330",
+    "function_sha256": "1d7dc6ed47281886b2b6023c0ceb7529d5e291d35a0683c92a8fd0467cfc4eb2",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_record.rs",
@@ -2438,11 +2449,11 @@
     "scenarios": []
   },
   {
-    "name": "a_member_at_half_the_lag_threshold_receives_no_count_move",
+    "name": "a_member_at_the_receive_line_receives_no_count_move",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b93390f7e0c31ce713c2a59d77ce70b1884049deda35a56d14a15bef0155c6e9",
+    "function_sha256": "8661013282bc9cc0fe5432466840b88d97676e4531bb5e512cdfc752a6a523cc",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_count_balance.rs",

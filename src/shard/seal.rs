@@ -151,6 +151,11 @@ pub(crate) struct SealSettings {
     pub(crate) dispatch_stall: Duration,
 }
 
+/// The seal's time trigger: a page this old is sealed. A healthy engine's lag (seconds since its
+/// last seal) climbs to it before every seal, which is what the fleet's receive line is built on
+/// (`fleet::receive_line_secs`).
+pub(crate) const AGE_SEAL: Duration = Duration::from_secs(45);
+
 /// The production dispatch watchdog: warn after 10 s, retire after 60 s
 /// without any dispatch. A false retire on a shared cell is a whole-cell
 /// outage, and a loaded small instance can starve the acker for seconds.
@@ -172,7 +177,7 @@ impl Default for SealSettings {
             wal_objects_seal: 42,
             seals_per_flush: 3,
             wal_objects_deadline: 128,
-            age_seal: Duration::from_secs(45),
+            age_seal: AGE_SEAL,
             age_deadline: Duration::from_secs(60),
             tick: Duration::from_millis(250),
             max_pages_per_chunk: 8192,

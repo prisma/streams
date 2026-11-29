@@ -503,8 +503,8 @@ OWNERS = (
           # C6(a)'s gate and C6(b)'s no-op (§22's join, Addendum 6).
           'dst_tests::fleet_join::a_leaf_named_by_an_entry_is_returned_only_by_its_holder '
           'dst_tests::fleet_join::a_split_childs_no_op_entry_then_a_scale_out_moves_nothing '
-          # The pending join's holds (Addenda 94 §2, 95).
-          'dst_tests::fleet_pending_join::'),
+          # The pending join's holds and the receive line (Addenda 94, 95).
+          'dst_tests::fleet_pending_join:: dst_tests::fleet_record::a_home_'),
     owner('fleet_count_balance', 'src/fleet/count_balance.rs',
           'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'fleet::count_balance:: dst_tests::fleet_controller::count_balance::'),
     # A pending join's prospective ring and its hold's two clocks (Addenda 94 §2, 95).

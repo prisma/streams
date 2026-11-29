@@ -490,6 +490,8 @@ impl BillingConfig {
 impl FleetConfig {
     /// Bounds runtime ring allocation and every persisted membership document.
     pub const MAX_MEMBERS: u64 = 4096;
+    /// `REBALANCE_LAG_SECS`'s default.
+    pub const DEFAULT_REBALANCE_LAG_SECS: u64 = 60;
 }
 
 impl HttpConfig {
@@ -505,7 +507,7 @@ impl Default for FleetConfig {
         Self {
             allow_http_peers: false,
             peer_domains_raw: None,
-            rebalance_lag_secs: 60,
+            rebalance_lag_secs: Self::DEFAULT_REBALANCE_LAG_SECS,
             rebalance_move_cooldown_secs: 60,
             self_url: String::new(),
             fleet_min: 1,
