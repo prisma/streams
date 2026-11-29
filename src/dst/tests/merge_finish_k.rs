@@ -502,7 +502,8 @@ async fn pair(instance: Option<&str>) -> Pair {
 
 /// **A merge pauses both its sources as a split pauses its parent** (S6 §7.2, edge #249 B3;
 /// Fable's points 1, 2 and 4). At the merge's park both sources' committers are parked: an
-/// append to a stream of each source, sent together, is answered no sooner than 2 s after, exactly
+/// append to a stream of each source, sent together, is answered no sooner than 2 s after the merge
+/// was called (the hold's clock starts at the park, before the sends; Addendum 105), exactly
 /// `503 shard_splitting` with `Retry-After: 1` and no `outcome_unknown`, and a later one to each at
 /// once; a read of each stream is 200 meanwhile. Released, the merge publishes at the next
 /// version, `00` its one leaf for the range, its intent `Reclaimed` (`published`); neither stream
@@ -523,14 +524,14 @@ async fn a_merge_pauses_both_sources_with_503_shard_splitting_and_serves_after_i
     );
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (answers, held_names) = (seen.clone(), names.clone());
+    let called = Instant::now();
     let paused = move || async move {
-        let sent_at = Instant::now();
         let held = futures_util::future::join(
             append_answer(addr, &held_names[0], 10),
             append_answer(addr, &held_names[1], 11),
         )
         .await;
-        let waited = sent_at.elapsed();
+        let waited = called.elapsed();
         for (name, held, n) in [(&held_names[0], held.0, 20), (&held_names[1], held.1, 21)] {
             let sent_at = Instant::now();
             let later = append_answer(addr, name, n).await;

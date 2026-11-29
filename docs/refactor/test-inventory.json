@@ -2689,7 +2689,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "9e6036f3bab313797ba2d54d878d9cb63dbe11bfe55876c0b7a7a9e3e4476f88",
+    "function_sha256": "3787631f81031a3dab27a1ea3847e23fc3ef709c01c40e66fa79e0c35ae81181",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/merge_finish_k.rs",
