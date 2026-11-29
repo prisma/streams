@@ -1933,6 +1933,17 @@
     "scenarios": []
   },
   {
+    "name": "a_home_with_a_small_lag_takes_its_shard_back",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "ca690ab12125b2ef187944d535d199e87c8a0d5f23c3ddb58eba5021a440b330",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_record.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_hot_stream_on_a_one_server_ring_never_splits_so_a_grown_ring_keeps_it_on_its_owner",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

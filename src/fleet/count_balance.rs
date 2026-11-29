@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::planning::{self, Candidacy};
-use super::{AppState, Heartbeat, OverrideEntry, Overrides};
+use super::{AppState, Heartbeat, OverrideEntry, Overrides, well_under};
 use crate::runtime::MonotonicNow;
 use crate::shard::now_ms;
 use crate::tasks::{Cancellation, Policy, TaskResult, TaskSupervisor};
@@ -102,13 +102,6 @@ pub(crate) fn pick(
 /// tick counts a lag over the threshold towards a lag move instead.
 fn may_shed(my_lag_secs: u64, lag_threshold_secs: u64) -> bool {
     my_lag_secs <= lag_threshold_secs
-}
-
-/// Whether a member may receive a shard: its lag is well under the
-/// threshold, the lag move's own rule ([`super::pick_move_target`]). A
-/// member near the threshold would only be handed more of what it lags on.
-fn well_under(lag_secs: u64, lag_threshold_secs: u64) -> bool {
-    lag_secs < lag_threshold_secs / 2
 }
 
 /// Every shard's owner as the overrides document assigns it: an override

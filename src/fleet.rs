@@ -100,10 +100,19 @@ pub(crate) fn pick_move_target(
 ) -> Option<String> {
     peers
         .iter()
-        .filter(|(n, (_, lag))| n.as_str() != me && *lag < lag_threshold_secs / 2)
+        .filter(|(n, (_, lag))| n.as_str() != me && well_under(*lag, lag_threshold_secs))
         .filter(|(n, _)| active.contains(n))
         .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
         .map(|(n, _)| n.clone())
+}
+
+/// Whether a member may receive a shard: its lag is well under the threshold, half of it. The lag
+/// move gives a shard away above the threshold, so the gap between the two lines is what keeps a
+/// receiver from being handed straight back what it lags on. The one rule of the lag move's
+/// target ([`pick_move_target`]), count balance's targets and return-home's home
+/// (GATE-DECISION-s22-join-2026-11-20 Addendum 88).
+fn well_under(lag_secs: u64, lag_threshold_secs: u64) -> bool {
+    lag_secs < lag_threshold_secs / 2
 }
 
 /// Validate a peer base URL before it can receive the fleet-internal

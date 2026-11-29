@@ -525,18 +525,23 @@ async fn member_of_four(
     name: &str,
     runtime: RigRuntime,
 ) -> HttpRig {
-    let rig = http_rig_build(
-        data.clone(),
-        runtime,
-        HttpRigOptions {
-            fleet_store: Some(fleet),
-            instance: Some(name.to_string()),
-            cli: held_count,
-            prefixes: super::fixture_http::two_bit(),
-            ..Default::default()
-        },
-    )
-    .await;
+    let options = HttpRigOptions {
+        fleet_store: Some(fleet),
+        instance: Some(name.to_string()),
+        cli: held_count,
+        prefixes: super::fixture_http::two_bit(),
+        ..Default::default()
+    };
+    started(data, runtime, options).await
+}
+
+/// A rig over `data` with `options`, its fleet started.
+async fn started(
+    data: &Arc<dyn ObjectStore>,
+    runtime: RigRuntime,
+    options: HttpRigOptions,
+) -> HttpRig {
+    let rig = http_rig_build(data.clone(), runtime, options).await;
     assert!(crate::fleet::start_configured(
         rig.state.clone(),
         &rig.tasks
@@ -647,4 +652,153 @@ async fn the_returns_to_a_joiner_stop_at_its_share_whoever_holds_its_leaves() {
     for rig in rigs {
         stop(rig).await;
     }
+}
+
+/// Count balance stays out of the scenario: a booted instance waits a whole cooldown before it reads.
+fn no_count_balance(fleet: &mut crate::config::FleetConfig) {
+    fleet.rebalance_move_cooldown_secs = 3_600;
+}
+
+/// Member `name` of the four-leaf cell, count balance out, its sealer `seal`.
+async fn member_sealing(
+    data: &Arc<dyn ObjectStore>,
+    fleet: Arc<dyn ObjectStore>,
+    name: &str,
+    runtime: RigRuntime,
+    seal: Option<fn(&mut crate::shard::seal::SealSettings)>,
+) -> HttpRig {
+    let options = HttpRigOptions {
+        fleet_store: Some(fleet),
+        instance: Some(name.to_string()),
+        cli: held_count,
+        fleet: no_count_balance,
+        seal,
+        prefixes: super::fixture_http::two_bit(),
+        ..Default::default()
+    };
+    started(data, runtime, options).await
+}
+
+/// Write `10`'s override to `streams-1` (its ring home is `streams-2`), long past the return window,
+/// over the stored document.
+async fn park_10_on_streams_1(rig: &HttpRig) {
+    let (mut doc, version) = rig.state.fleet.read_overrides().await.unwrap();
+    let entry = crate::fleet::OverrideEntry {
+        to: "streams-1".to_string(),
+        ms: 1,
+    };
+    doc.entries.insert("10".to_string(), entry);
+    let body = serde_json::to_vec(&doc).unwrap();
+    let document = crate::fleet::FleetDocument::Overrides;
+    assert!(
+        rig.state
+            .fleet
+            .replace_document(document, body, version)
+            .await
+    );
+}
+
+/// The home's lag the scenario holds: what a home sealing under appenders reports between seals.
+const HOME_LAG_SECS: i64 = 4;
+
+/// Hold `engine`'s stall at `HOME_LAG_SECS` until `done`: one byte outstanding (under every seal
+/// trigger and bound) with its last progress that long ago, renewed every 200 ms, so every beat of
+/// the home carries a small lag that is never 0.
+async fn hold_stall(engine: &crate::shard::ShardEngine, done: &std::sync::atomic::AtomicBool) {
+    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+        let since = crate::shard::now_ms() - HOME_LAG_SECS * 1_000 - 500;
+        engine.publish_maintenance(crate::shard::ShardMaintenance {
+            version: 2,
+            unabsorbed_frame_bytes: 1,
+            backlog_started_ms: since,
+            last_progress_ms: since,
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// **A home whose beats carry a small lag takes its shard back** (GATE-DECISION-s22-join-2026-11-20
+/// Addendum 88). Two members over four leaves: `streams-2` is the ring home of `10` and `11`, and
+/// `10` is parked on `streams-1` by an entry long past the return window, which leaves both members
+/// within the share once it returns. `streams-2`'s shard `11` reports a stall of 4 s on every beat,
+/// as a home sealing under appenders does between its seals (its sealer is off, so nothing else moves
+/// it), well under half the 60 s threshold. `streams-1` returns `10` within three passes of the
+/// entry's write (the stored document drops it), and nothing moves `10` off `streams-2` in the
+/// minute after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_home_with_a_small_lag_takes_its_shard_back() {
+    let (data, fleet) = (mem(), mem());
+    desired(&fleet, 2, 1).await;
+    let giver = member_sealing(
+        &data,
+        fleet.clone(),
+        "streams-1",
+        RigRuntime::incarnation(0),
+        None,
+    )
+    .await;
+    let cold = Some(super::fixture_http::cold_sealer as fn(&mut crate::shard::seal::SealSettings));
+    let home = member_sealing(
+        &data,
+        fleet.clone(),
+        "streams-2",
+        RigRuntime::incarnation(1),
+        cold,
+    )
+    .await;
+    super::fixture_members::settled(&fleet, &[&giver, &home], BOUND * 2).await;
+    let owner = |leaf: &str| giver.state.ownership.effective_owner(leaf);
+    assert_eq!(owner("10").as_deref(), Some("streams-2"), "10's ring home");
+    let crate::sharddir::OpenOutcome::Ready(engine) = home
+        .state
+        .shards
+        .open_or_wait("11", Duration::from_secs(5))
+        .await
+    else {
+        panic!("11 opens on its home");
+    };
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let scenario = async {
+        let lag = || home.state.shards.stall_max_secs();
+        let t0 = tokio::time::Instant::now();
+        while lag() != HOME_LAG_SECS as u64 {
+            assert!(t0.elapsed() < BOUND, "the home's lag is held: {}", lag());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // A beat or two later every peer has read it.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        park_10_on_streams_1(&giver).await;
+        // Passes from the write: a return removes the entry from the stored document, perhaps
+        // before `streams-1`'s own view ever names it for `10`.
+        let parked = || async {
+            let (doc, _) = giver.state.fleet.read_overrides().await.unwrap();
+            doc.entries.contains_key("10")
+        };
+        let mut passes = Vec::new();
+        while parked().await {
+            passes.push((crate::fleet::return_held(&giver.state, "10"), lag()));
+            assert!(
+                passes.len() <= 3,
+                "10 not returned within three passes, the home's lag under 30: return held why and the home's lag per pass {passes:?}"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        while owner("10").as_deref() != Some("streams-2") {
+            assert!(
+                t0.elapsed() < BOUND * 3,
+                "streams-1's view takes the return"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let returned = tokio::time::Instant::now();
+        while returned.elapsed() < Duration::from_secs(60) {
+            assert_eq!(owner("10").as_deref(), Some("streams-2"), "10 stays home");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    };
+    tokio::join!(hold_stall(&engine, &done), scenario);
+    drop(engine);
+    stop(giver).await;
+    stop(home).await;
 }

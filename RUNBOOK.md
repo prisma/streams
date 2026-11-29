@@ -290,8 +290,8 @@ placement, a join's pin among them, stands until it recovers, and a giver
 closes a shard for a try at most about once a minute. An entry naming an
 instance whose ring home is another member, and that the instance does not
 return yet, logs `return held shard=.. home=.. why=..` at INFO once per
-change of reason: `home_lag` (the home reports absorb lag or has no fresh
-beat), `over_share` (the home is at its fair share), `skips` (within the
+change of reason: `home_lag` (the home's lag is not under half of
+REBALANCE_LAG_SECS, the line every placement uses, or it has no fresh beat), `over_share` (the home is at its fair share), `skips` (within the
 return window, or a live topology intent names it), `shield`, or
 `not_returnable` (the home is beyond the count). It is a diagnosis line
 with no stable-key promise.

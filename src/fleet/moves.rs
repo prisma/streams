@@ -200,7 +200,8 @@ impl Tick<'_> {
     fn holds_back(&self, home: &str, overrides: &Overrides, rank: usize) -> Option<&'static str> {
         let shards = &self.state.shards;
         let peer_lag = self.peer_load.get(home).map(|(_, lag)| *lag);
-        if !home_healthy(peer_lag, home, self.me, shards.stall_max_secs()) {
+        let threshold = self.state.config.fleet.rebalance_lag_secs;
+        if !home_healthy(peer_lag, home, self.me, shards.stall_max_secs(), threshold) {
             return Some("home_lag");
         }
         // Load-aware return: giving the shard back must not push the home above its fair
@@ -390,12 +391,20 @@ fn owned_by(overrides: &Overrides, active: &[String], leaves: &[String], home: &
     leaves.iter().filter(|leaf| owner(leaf) == home).count()
 }
 
-/// Whether return-home may give a shard back to `home`: a home with a fresh heartbeat
-/// (`peer_lag`) when it reports no absorb lag; one without, only when it is this instance (`me`)
-/// and none of its shards stalls (`my_stall_secs`). Another member without a fresh heartbeat is
-/// never healthy.
-fn home_healthy(peer_lag: Option<u64>, home: &str, me: &str, my_stall_secs: u64) -> bool {
-    peer_lag.map_or(home == me && my_stall_secs == 0, |lag| lag == 0)
+/// Whether return-home may give a shard back to `home`, by the rule every placement uses
+/// (`well_under` the lag threshold, GATE-DECISION-s22-join-2026-11-20 Addendum 88): a home with a
+/// fresh heartbeat (`peer_lag`) when its lag is well under the threshold; one without, only when it
+/// is this instance (`me`) and its worst shard stall (`my_stall_secs`) is well under it. Another
+/// member without a fresh heartbeat is never healthy, at any lag.
+fn home_healthy(
+    peer_lag: Option<u64>,
+    home: &str,
+    me: &str,
+    my_stall_secs: u64,
+    threshold_secs: u64,
+) -> bool {
+    let lag = peer_lag.or((home == me).then_some(my_stall_secs));
+    lag.is_some_and(|lag| super::well_under(lag, threshold_secs))
 }
 
 /// Tests: why return-home last held back `prefix` on this instance, if it is held.
@@ -501,17 +510,59 @@ mod tests {
         assert_eq!(homes, [low, low, low]);
     }
 
+    /// A home takes a shard back while its lag is well under the threshold (Addendum 88): 29 of
+    /// 60 does and 30 does not, by its fresh beat or, as this instance without one, by its own
+    /// worst stall; the fresh beat is the one read when both are known.
     #[test]
-    fn a_home_is_healthy_by_its_fresh_lag_or_as_this_unstalled_instance() {
+    fn a_home_well_under_the_threshold_takes_a_shard_back() {
         let cases = [
-            (Some(0), "s2", 9),
-            (Some(3), "s1", 0),
-            (None, "s1", 0),
-            (None, "s1", 4),
-            (None, "s2", 0),
+            (Some(29), "s2", 0),
+            (Some(30), "s2", 0),
+            (None, "s1", 29),
+            (None, "s1", 30),
+            (Some(29), "s1", 30),
+            (Some(30), "s1", 0),
         ];
-        let healthy = cases.map(|(lag, home, stall)| home_healthy(lag, home, "s1", stall));
-        assert_eq!(healthy, [true, false, true, false, false]);
+        let healthy = cases.map(|(lag, home, stall)| home_healthy(lag, home, "s1", stall, 60));
+        assert_eq!(healthy, [true, false, true, false, true, false]);
+    }
+
+    /// Another member without a fresh beat is never healthy, at any lag or threshold.
+    #[test]
+    fn a_member_with_no_fresh_beat_is_never_healthy() {
+        for threshold in [1, 2, 60, 3_600, u64::MAX] {
+            for stall in [0, 1, 29, threshold / 2, threshold, u64::MAX] {
+                assert!(
+                    !home_healthy(None, "s2", "s1", stall, threshold),
+                    "threshold {threshold}, stall {stall}"
+                );
+            }
+        }
+    }
+
+    /// The line a home may receive under is strictly under the line the lag move gives a shard
+    /// away over (`lag > threshold`, `fleet::start`), for every threshold: a home handed a shard
+    /// back is never one the next tick drains. A threshold of 1 s leaves a home that receives
+    /// nothing.
+    #[test]
+    fn a_home_receives_only_strictly_under_the_lag_moves_line() {
+        for threshold in (0..=600).chain([3_599, 3_600, u64::MAX - 1, u64::MAX]) {
+            let receives = |lag: u64| home_healthy(Some(lag), "s2", "s1", 0, threshold);
+            let highest = (threshold / 2).checked_sub(1);
+            if let Some(highest) = highest {
+                assert!(
+                    receives(highest),
+                    "threshold {threshold}: {highest} receives"
+                );
+                assert!(highest < threshold, "threshold {threshold}");
+            }
+            assert!(!receives(threshold / 2), "threshold {threshold}");
+            assert!(
+                !receives(threshold),
+                "threshold {threshold}: the lag move's line"
+            );
+        }
+        assert!(!home_healthy(Some(0), "s2", "s1", 0, 1));
     }
     use crate::fleet::{OverrideEntry, Overrides};
 
