@@ -359,8 +359,12 @@ async fn a_member_at_the_receive_line_receives_no_count_move() {
 /// lists a joiner), the count rises to three at once, stamped now, and `streams-3` never beats:
 /// `streams-1`, past the share of two by the seeded entries, moves nothing past its
 /// boot cooldown, since a share about to become a third's would move leaves the join then moves
-/// again. At `JOIN_PHASE` on its own clock from its first sight of the join pending the hold
-/// lapses and 00 moves, as with no rise.
+/// again, and still a second short of `JOIN_PHASE` after boot. At `JOIN_PHASE` on its own clock
+/// from its first sight of the join pending the hold lapses and 00 moves, as with no rise. That
+/// first sight is the first tick to reach return-home or the first count-balance read, any time up
+/// to the boot cooldown's end (a tick's eager opens can pass its deadline before return-home), so
+/// 00 is awaited `JOIN_PHASE` after that end; `fleet::pending`'s unit tests pin the exact lapse
+/// (Addendum 106).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_pending_join_holds_the_count_move_for_at_most_join_phase() {
     let fleet = mem();
@@ -375,8 +379,12 @@ async fn a_pending_join_holds_the_count_move_for_at_most_join_phase() {
     let seeded = entries(&rig).await;
     rig.clock.advance_monotonic(Duration::from_secs(61));
     holds(&rig, &seeded, "a pending join holds the count move").await;
-    let phase = crate::fleet::JOIN_PHASE;
-    rig.clock.advance_monotonic(phase - Duration::from_secs(61));
+    let (phase, cooldown) = (crate::fleet::JOIN_PHASE, Duration::from_secs(61));
+    rig.clock
+        .advance_monotonic(phase - cooldown - Duration::from_secs(1));
+    holds(&rig, &seeded, "a second short of JOIN_PHASE").await;
+    rig.clock
+        .advance_monotonic(cooldown + Duration::from_secs(1));
     moves_00(&rig, &seeded).await;
     stop(rig).await;
 }
