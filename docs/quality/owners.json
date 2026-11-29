@@ -179,6 +179,14 @@
     {
       "category": "macro-dsl",
       "count": 1,
+      "owner": "crate::a_home_with_a_small_lag_takes_its_shard_back",
+      "path": "src/dst/tests/fleet_record.rs",
+      "reason": "The home's held stall and the return scenario run concurrently in one test task so the stall stays published while the giver judges the return (primitive spawning is owner-only); the compiler checks the join's expansion and both futures borrow the test's engine and rigs.",
+      "syntax": "tokio::join"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
       "owner": "crate::the_operator_route_never_retires_a_replacement_of_the_engine_it_marked",
       "path": "src/dst/tests/layout8_ranges.rs",
       "reason": "The repair route and the swap that replaces its engine while it is parked run concurrently in one test task (primitive spawning is owner-only); the compiler checks the join's expansion and both futures borrow the test's rig.",
