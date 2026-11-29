@@ -568,11 +568,25 @@ fn start(state: Arc<AppState>, cfg: FleetCfg, tasks: &crate::tasks::TaskSupervis
         // mt-lint: allow(name-keyed-map): instance name -> last good base URL
         let mut last_good_urls: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
+        // A93_TRACE (ci-proof/a92-a93 only, never merged): each pass's start, its length and its
+        // longest store await, on this instance's clocks.
+        let mut a93_pass: Option<(Instant, i64)> = None;
+        let a93_longest = std::sync::atomic::AtomicU64::new(0);
         'ticks: loop {
             tokio::select! {
                 _ = cancel.cancelled() => return crate::tasks::TaskResult::Done,
                 _ = tokio::time::sleep(cfg.tick) => {}
             }
+            if let Some((started, wall)) = a93_pass.take() {
+                eprintln!(
+                    "A93_TRACE pass me={} start_wall={wall} dur_ms={} longest_io_ms={}",
+                    cfg.instance,
+                    started.elapsed().as_millis(),
+                    a93_longest.load(std::sync::atomic::Ordering::Relaxed) / 1_000
+                );
+            }
+            a93_pass = Some((Instant::now(), now_ms()));
+            a93_longest.store(0, std::sync::atomic::Ordering::Relaxed);
             // This owner reads fresh authority each tick. Interrupted reads
             // publish nothing; interrupted CAS writes retain their document
             // and event outbox for authoritative retry on the next tick.
@@ -583,7 +597,13 @@ fn start(state: Arc<AppState>, cfg: FleetCfg, tasks: &crate::tasks::TaskSupervis
                         biased;
                         _ = cancel.cancelled() => return crate::tasks::TaskResult::Done,
                         _ = tokio::time::sleep_until(pass_deadline) => continue 'ticks,
-                        result = $operation => result,
+                        result = async {
+                            let a93_io = Instant::now();
+                            let result = $operation.await;
+                            let micros = u64::try_from(a93_io.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            a93_longest.fetch_max(micros, std::sync::atomic::Ordering::Relaxed);
+                            result
+                        } => result,
                     }
                 };
             }
@@ -609,6 +629,16 @@ fn start(state: Arc<AppState>, cfg: FleetCfg, tasks: &crate::tasks::TaskSupervis
                 Err(error) => { tracing::warn!(%error, "fleet snapshot deferred; ownership view retained"); continue; }
             };
             for other in heartbeats {
+                if other.instance != cfg.instance {
+                    eprintln!(
+                        "A93_TRACE beat me={} of={} ts_ms={} age_ms={} judged_wall={}",
+                        cfg.instance,
+                        other.instance,
+                        other.ts_ms,
+                        now_ms() - other.ts_ms,
+                        now_ms()
+                    );
+                }
                 hb_age_ms.insert(other.instance.clone(), other.candidacy(now_ms()));
                 if now_ms() - other.ts_ms < 10_000 && !other.draining {
                     let eff_lag = other
