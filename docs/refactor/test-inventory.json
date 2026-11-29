@@ -13175,6 +13175,17 @@
     "scenarios": []
   },
   {
+    "name": "the_load_report_serves_the_rss_gates_own_sample_and_its_peak",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "f2f1c47cabdcc34bcaeebf240ea54727294d847ca0059b3938c2e8fc0f8f4eaa",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/load_in_flight.rs",
+    "scenarios": []
+  },
+  {
     "name": "the_longest_idle_window_is_admitted_and_reported",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

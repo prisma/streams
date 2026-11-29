@@ -2,7 +2,8 @@
 //! N appends, M reads and K creates held at a hook are reported exactly; a request whose client
 //! goes away mid-flight leaves its kind at once; once the rest are released every kind is back to
 //! zero with `started` equal to `finished`; and at every read the kinds' `now` sum to the
-//! controller's own in-flight count.
+//! controller's own in-flight count. And its RSS gate members (Addendum 95): the read after a
+//! memory shed serves the sample the gate compared as its peak.
 
 use super::fixture_http::{HttpRigOptions, http_rig_build};
 use super::fixture_requests::hreq;
@@ -191,4 +192,65 @@ async fn the_load_report_counts_requests_in_flight_by_kind() {
         appends as u64 + 2,
         "the first append, N and the dropped one"
     );
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct Memory {
+    admission_rss_mb: u64,
+    admission_rss_peak_mb: u64,
+}
+
+/// One read of the report's RSS gate members.
+async fn memory(addr: Addr) -> Memory {
+    let (status, _, body) = hreq(addr, "GET", "/v1/debug/load", &[], b"").await;
+    assert_eq!(status, 200);
+    serde_json::from_slice(&body).unwrap_or_else(|e| {
+        panic!(
+            "the report decodes: {e}: {}",
+            String::from_utf8_lossy(&body)
+        )
+    })
+}
+
+/// **The report serves the sample the RSS write gate compared** (Addendum 95). An append the
+/// gate sheds over its line is followed by one read whose peak is that sample, at or over the
+/// line, though the sample has since fallen back; the next read's peak is the current sample.
+/// The line, 100,000 MiB, is far over any real process, so a peak read fresh from /proc could
+/// not reach it. The rig's configured line is 0 (the report's `shed_line_mb`); the gate
+/// enforces the one the test sets, and the peak is held against that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn the_load_report_serves_the_rss_gates_own_sample_and_its_peak() {
+    let (state, addr) = super::fixture_http::http_rig(mem()).await;
+    let path = "/v1/stream/rss-peak";
+    let (status, _, _) = hreq(addr, "PUT", path, &[JSON], b"").await;
+    assert!(status == 200 || status == 201, "create: {status}");
+    let line = 100_000;
+    state.admission.set_rss_shed_mb(line);
+    memory(addr).await; // the read before the shed: its take restarts the peak
+    state.admission.record_rss_mb(line + 1);
+    let (status, _, _) = hreq(addr, "POST", path, &[JSON], br#"[{"n":1}]"#).await;
+    assert_eq!(status, 429, "the RSS gate sheds the append");
+    assert_eq!(
+        state.admission.snapshot().shed.rss,
+        1,
+        "counted as the RSS shed"
+    );
+    state.admission.record_rss_mb(0);
+    let after = memory(addr).await;
+    assert!(
+        after.admission_rss_peak_mb >= state.admission.rss_shed_mb(),
+        "the peak is at or over the gate's line: {after:?}"
+    );
+    assert_eq!(
+        (after.admission_rss_mb, after.admission_rss_peak_mb),
+        (0, line + 1),
+        "the current sample, and the one the gate compared"
+    );
+    let next = memory(addr).await;
+    assert_eq!(
+        (next.admission_rss_mb, next.admission_rss_peak_mb),
+        (0, 0),
+        "the next read's peak is the current sample"
+    );
+    super::fixture_http::engine_shutdown(&state).await;
 }

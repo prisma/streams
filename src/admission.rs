@@ -30,6 +30,7 @@ pub(crate) mod in_flight_kinds;
 pub(crate) mod live_units;
 pub(crate) mod park;
 pub(crate) mod read_memory;
+mod rss_peak;
 mod survival;
 pub(crate) mod waiting;
 pub(crate) mod write_slots;
@@ -158,6 +159,7 @@ struct Inner {
     /// Sampled RSS in MiB (the bootstrap sampler writes it every 250 ms;
     /// a /proc read per request would be silly).
     rss_mb: AtomicU64,
+    rss_peak_mb: AtomicU64, // the largest `rss_mb` since the load report last took it (`rss_peak`)
     project_memory_pressure_bytes: AtomicU64,
     project_memory_release_pct: u64,
     shed_total: AtomicU64,
@@ -297,6 +299,7 @@ impl AdmissionController {
                 rss_shed_mb: knobs.rss_shed_mb,
                 shed_line_mb: AtomicU64::new(knobs.rss_shed_mb),
                 rss_mb: AtomicU64::new(0),
+                rss_peak_mb: AtomicU64::new(0),
                 project_memory_pressure_bytes: AtomicU64::new(knobs.project_memory_pressure_bytes),
                 project_memory_release_pct: knobs.project_memory_release_pct.clamp(1, 100),
                 shed_total: AtomicU64::new(0),
@@ -554,6 +557,7 @@ impl AdmissionController {
 
     pub(crate) fn record_rss_mb(&self, mb: u64) {
         self.inner.rss_mb.store(mb, Ordering::Relaxed);
+        self.inner.rss_peak_mb.fetch_max(mb, Ordering::Relaxed);
     }
 
     pub(crate) fn rss_mb(&self) -> u64 {

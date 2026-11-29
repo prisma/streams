@@ -46,8 +46,10 @@ async fn require_deployment_bearer(
 }
 
 /// `/v1/debug/load`, with the requests in flight by kind (`in_flight`, GATE-DECISION-s22-join-2026-11-20
-/// Addendum 81): `{append|read|create|other: {now, started, finished}}`. Added to the report the
-/// load handler builds rather than inside it, whose exception contract does not grow.
+/// Addendum 81): `{append|read|create|other: {now, started, finished}}`; and the RSS write gate's own
+/// 250 ms sample and its peak since this report's last read (`admission_rss_mb`,
+/// `admission_rss_peak_mb`, Addendum 95; the take resets the peak to the current sample). Added to the
+/// report the load handler builds rather than inside it, whose exception contract does not grow.
 pub(super) async fn load_by_kind(State(state): State<Arc<AppState>>) -> Response {
     use axum::response::IntoResponse;
     let report = super::debug_load(State(state.clone())).await;
@@ -66,5 +68,11 @@ pub(super) async fn load_by_kind(State(state): State<Arc<AppState>>) -> Response
         );
     };
     doc.insert("in_flight".to_string(), state.admission.in_flight_json());
+    let admission = &state.admission;
+    doc.insert("admission_rss_mb".to_string(), admission.rss_mb().into());
+    doc.insert(
+        "admission_rss_peak_mb".to_string(),
+        admission.take_rss_peak_mb().into(),
+    );
     axum::Json(serde_json::Value::Object(doc)).into_response()
 }

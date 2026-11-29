@@ -1,7 +1,8 @@
 #![cfg(test)]
 //! The RSS and memory lines a project's writes meet (layout 6A package 1):
 //! the per-project memory line at a byte weight and the lease-ending
-//! write's hard line.
+//! write's hard line; and the RSS gate's peak sample the load report
+//! takes (Addendum 95).
 use super::{AdmissionController, AdmissionKnobs, SubscriptionCapacity, WriteRefusal};
 
 fn ctl(rss_shed_mb: u64) -> AdmissionController {
@@ -70,4 +71,25 @@ fn a_lease_ending_write_passes_the_rss_gate_until_the_hard_line() {
     let off = ctl(0);
     off.record_rss_mb(10_000);
     assert_eq!(off.admit_lease_ending_write(), Ok(()), "no line");
+}
+
+/// The load report's RSS peak (Addendum 95): over the gate's samples 300, 520 and 400 the first
+/// take answers 520 with the current sample 400, and the next take, with no sample between,
+/// answers 400 and 400: each take restarts the peak at the current sample, not at 0.
+#[test]
+fn the_rss_peak_is_the_largest_gate_sample_since_the_last_take() {
+    let c = ctl(500);
+    for mb in [300, 520, 400] {
+        c.record_rss_mb(mb);
+    }
+    assert_eq!(
+        (c.take_rss_peak_mb(), c.rss_mb()),
+        (520, 400),
+        "the first read"
+    );
+    assert_eq!(
+        (c.take_rss_peak_mb(), c.rss_mb()),
+        (400, 400),
+        "the next read"
+    );
 }

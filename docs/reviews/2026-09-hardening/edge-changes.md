@@ -3958,6 +3958,41 @@ None of these changes alters a status or code on a path that worked before, and 
   - src/dst/tests/fleet_count_balance.rs::a_member_at_the_receive_line_receives_no_count_move (was the half-threshold case).
 - **Risk reason:** low: the refusal only stops a configuration no deployment uses, and the line it protects keeps a receiver from being handed straight back what it lags on. A home at 44-48 s that then misses its seal reaches the lag move's threshold eleven or more seconds later, two ticks after which it gives the shard away as before.
 - **Status:** to be ratified (Addendum 95 accepts the record low as proposed).
+
+### #276 (this record's commit) — GET /v1/debug/load reports the RSS write gate's own sample and the largest sample since the endpoint's last answer
+
+- **Program item:** prisma/streams#149, GATE-DECISION-s22-join-2026-11-20 Addendum 95 (Fable 5.2 under the owner's delegation, ruling package 6's proposal of Addendum 94). On scout-036c124 the 70k step's 573 RSS sheds fell on the split parents. The rig's RSS, `/proc/1/statm` read about 6.8 s apart, showed the 500 MB line crossed once. Reading a split parent's memory needs the value the gate shed on.
+- **Surface:** operator-debug
+- **Endpoint:** `GET /v1/debug/load`, behind the one `/v1/debug` gate (#39); the 401 path is unchanged. No product, raw or fleet-internal route.
+- **Condition:** Every answer.
+- **Before:**
+  - The answer carried `rss_mb`, a fresh `/proc/self/statm` read taken when it answers. It also carried `shed_line_mb` (the configured line), `admit_shed_rss` and the kernel's `cgroup_peak_bytes` (monotonic since the container started).
+  - It did not carry the sample the RSS write gate compares to its line, nor any peak of those samples.
+  - The ops snapshot's `rss_peak_since_scrape_mb` is drained by each ops scrape and is served on no HTTP route.
+- **After:**
+  - The answer gains `admission_rss_mb`, the gate's last sample in whole MiB. The bootstrap sampler writes it every 250 ms, after its allocator purge, and `admit_write_memory` compares it to the line.
+  - The answer also gains `admission_rss_peak_mb`, the largest such sample since the endpoint's previous answer. Each answer resets the peak to the current sample, not to 0, so a read right after another reports the level then.
+  - Two readers of this endpoint share the peak: each answer reports the largest sample since any reader's last answer, as `inflight_peak` is shared.
+  - The ops snapshot's peak (`ops::RSS_PEAK_MB`) is a separate counter with its own reader and is unchanged.
+  - Every existing member keeps its name, value and type. serde_json's map is sorted, so the two members sort among the old ones.
+- **Retry semantics:** None.
+- **Who is affected:**
+  - Operators, and the scouting rigs: package 6's `rig/a78c-lifecycle-info` (87c251bc3) keeps both members from its per-second reader and from its watch.
+  - A reader that rejects unknown members fails. In the repository, the bench scripts save the answer whole and the DSTs read their members by name.
+- **Given up:** One `fetch_max` per 250 ms sample and one swap per answer. Nothing on a request path.
+  - The peak lives in `Inner` beside `rss_mb`, with its take in `admission/rss_peak.rs`.
+  - The members are added by the `http::debug::load_by_kind` wrapper (#273), so `debug_load`'s exception contract does not grow, and `AdmissionController::snapshot`'s contract does not either.
+- **Deployment comparison:** Not applicable: no setting changes.
+- **Pinning tests:**
+  - src/admission/line_tests.rs::the_rss_peak_is_the_largest_gate_sample_since_the_last_take. New: over the gate's samples 300, 520 and 400, the first take answers peak 520 with current 400, and the next answers 400 and 400. Red without the take: it does not compile. Red with a reset to 0: the second take answers 0.
+  - src/dst/tests/load_in_flight.rs::the_load_report_serves_the_rss_gates_own_sample_and_its_peak. New, on a raw append:
+    - The gate sheds it at a sample of 100,001 MiB over a line of 100,000 (429, counted as the RSS shed).
+    - With the sample back at 0, one read answers `admission_rss_peak_mb` 100,001, at or over the gate's line, and `admission_rss_mb` 0. The next read answers 0 and 0.
+    - The line is far over any real process, so a peak taken from a fresh statm read cannot reach it: the value served is the value the gate compared.
+    - Red without the members: the report does not decode (`missing field`). Red with the peak fed from a fresh statm read: the read after the shed answers the test process's own RSS.
+    - The rig's configured line is 0, so its `shed_line_mb` reads 0. The test sets the gate's line and holds the peak against that.
+- **Risk reason:** low. Two members are added to an operator-debug answer, every existing member keeps its value, and nothing changes on a request path. The risk is a tool outside the repository that requires the exact member set. WIRE-MATRIX: the `/v1/debug/load` line names the members.
+- **Status:** to be ratified (Addendum 95 rules it a low edge, ratified from this text).
 - **Check against commit:** written with the change.
 
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
