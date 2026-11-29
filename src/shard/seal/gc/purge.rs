@@ -101,7 +101,11 @@ impl ShardEngine {
     /// and merges of a shard that never purged anything read none.
     pub(crate) async fn probe_heads(&self) -> Result<(), slatedb::Error> {
         let prefix = crate::spill::runindex::sentinel_prefix(gc::HEAD_TAG);
-        let mut rows = self.db.scan_prefix(&prefix[..], ..).await?;
+        let options = crate::shard::open_index::sentinel_scan_opts();
+        let mut rows = self
+            .db
+            .scan_prefix_with_options(&prefix[..], .., &options)
+            .await?;
         if rows.next().await?.is_some() {
             self.gc_state().signal_heads();
         }

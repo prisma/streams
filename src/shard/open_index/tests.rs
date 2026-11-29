@@ -547,6 +547,66 @@ fn the_sentinel_scan_options_are_pinned() {
     assert!(options.cache_blocks);
 }
 
+/// The body of the function `signature` names in `source`: from its signature to the closing
+/// brace at its own indentation.
+fn body_of<'a>(source: &'a str, signature: &str) -> &'a str {
+    let at = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("{signature} is in its file"));
+    let line = source[..at].rfind('\n').map_or(0, |n| n + 1);
+    let indent = &source[line..at];
+    let indent = &indent[..indent.len() - indent.trim_start().len()];
+    let close = format!("\n{indent}}}\n");
+    let end = source[at..]
+        .find(&close)
+        .expect("the function's closing brace");
+    &source[at..at + end]
+}
+
+/// **Every scan of the sealer's open takes these options** (GATE-DECISION-s22-join-2026-11-20
+/// Addendum 86 §1): the directory's (`seal::open::rebuild_directory`), the heads probe
+/// (`seal::gc::purge::probe_heads`), the run index's pointer and orphan rows
+/// (`seal::fold::rebuild_run_index`) and the open's two index scans (`index_rows`, under
+/// `seal::open::scan_tails`). Read from their source: each names `sentinel_scan_opts` and none
+/// scans on SlateDB's defaults, so a scan added to one of them on the defaults fails here.
+#[test]
+fn the_sealer_opens_scans_take_the_sentinel_scan_options() {
+    let users = [
+        (
+            include_str!("../seal/open.rs"),
+            "async fn rebuild_directory",
+            1,
+        ),
+        (
+            include_str!("../seal/gc/purge.rs"),
+            "async fn probe_heads",
+            1,
+        ),
+        (
+            include_str!("../seal/fold.rs"),
+            "async fn rebuild_run_index",
+            2,
+        ),
+        (include_str!("../open_index.rs"), "async fn index_rows", 1),
+    ];
+    for (source, function, scans) in users {
+        let body = body_of(source, function);
+        assert_eq!(
+            body.matches(".scan_prefix_with_options(").count(),
+            scans,
+            "{function}: its scans take options"
+        );
+        assert!(
+            !body.contains(".scan_prefix("),
+            "{function} scans on SlateDB's default options"
+        );
+        assert!(
+            body.contains("sentinel_scan_opts()"),
+            "{function} takes the sentinel scan options"
+        );
+    }
+}
+
 /// **A flushed shard's open reads its members' tails in bounded round trips**
 /// (GATE-DECISION-f5-pause-log-reads-2026-11-17, fix 2). Every one of 1,000 and then 4,000
 /// streams a member of the unsealed index, over four flushed tables, reopened cold: the open's

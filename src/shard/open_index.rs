@@ -76,8 +76,10 @@ pub(crate) fn dirty_cleared(through: u64, durable: Option<u64>) -> bool {
 }
 
 /// The options of every scan of the log's sentinel rows (GATE-DECISION-open-cost-2026-11-17): the
-/// open's and the sealer's index scans here, and the split's log reads (`topology::split::reads`,
-/// `gc::trim::intervals_at`). SlateDB's defaults fetch one 4 KiB block per GET, one at a time and
+/// open's and the sealer's index scans here, the split's log reads (`topology::split::reads`,
+/// `gc::trim::intervals_at`), and the sealer's open (Addendum 86: `rebuild_directory`,
+/// `probe_heads`, both scans of `rebuild_run_index`; `scan_tails` reads through `index_rows`),
+/// whose reads `seal_ready` holds every sealed read behind. SlateDB's defaults fetch one 4 KiB block per GET, one at a time and
 /// uncached, so a prefix holding thousands of index versions and tombstones cost one round trip
 /// per block: these read 1 MiB ahead, sixteen fetches at once, and keep the blocks cached, so a
 /// second read of the same tables (the sealer's after the open, the pause's after Preparing)

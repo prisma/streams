@@ -646,8 +646,12 @@ impl ShardEngine {
     pub(in crate::shard::seal) async fn rebuild_run_index(&self) -> anyhow::Result<()> {
         let fs = self.fold_state();
         let mut set = BTreeMap::new();
+        let options = crate::shard::open_index::sentinel_scan_opts();
         let prefix = sentinel_prefix(POINTER_TAG);
-        let mut rows = self.db.scan_prefix(&prefix[..], ..).await?;
+        let mut rows = self
+            .db
+            .scan_prefix_with_options(&prefix[..], .., &options)
+            .await?;
         while let Some(kv) = rows.next().await? {
             let decoded = parse_sentinel_key(POINTER_TAG, &kv.key)
                 .and_then(|id| runindex::decode_pointer(id, &kv.value));
@@ -660,7 +664,10 @@ impl ShardEngine {
         }
         let mut orphans = BTreeMap::new();
         let prefix = sentinel_prefix(ORPHAN_TAG);
-        let mut rows = self.db.scan_prefix(&prefix[..], ..).await?;
+        let mut rows = self
+            .db
+            .scan_prefix_with_options(&prefix[..], .., &options)
+            .await?;
         while let Some(kv) = rows.next().await? {
             let decoded = parse_sentinel_key(ORPHAN_TAG, &kv.key)
                 .and_then(|id| Some((id, runindex::decode_orphans(&kv.value)?)));

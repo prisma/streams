@@ -9,6 +9,9 @@
 use crate::shard::ShardEngine;
 use crate::spill::directory::{self, Directory};
 
+#[cfg(test)]
+mod tests;
+
 /// A load failure that is the store's, not the stream's: the store closed
 /// (a fence among them) or is unavailable.
 fn store_failed(error: &slatedb::Error) -> bool {
@@ -73,7 +76,11 @@ impl ShardEngine {
     /// other row is served.
     pub(super) async fn rebuild_directory(&self) -> anyhow::Result<Directory> {
         let prefix = directory::directory_prefix();
-        let mut rows = self.db.scan_prefix(&prefix[..], ..).await?;
+        let options = crate::shard::open_index::sentinel_scan_opts();
+        let mut rows = self
+            .db
+            .scan_prefix_with_options(&prefix[..], .., &options)
+            .await?;
         let mut dir = Directory::default();
         while let Some(kv) = rows.next().await? {
             let decoded = directory::parse_directory_key(&kv.key)
