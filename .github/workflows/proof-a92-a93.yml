@@ -1,0 +1,64 @@
+name: proof-a92-a93
+
+# Temporary (ci-proof/a92-a93 only; the PR is a draft, never merged). Addendum 100 §C:
+# A92's 480 rounds of the memory test on the fixed tree, and A93's six traced runs of the
+# stale-member DST, on the runners where the symptom was found. The logs carry only the
+# summary lines below; nothing is uploaded.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  a92-rounds:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the release test binary
+        run: cargo test --locked --release --lib --no-run 2>&1 | tail -3
+      - name: Sixty rounds of the memory test
+        run: |
+          T=shard::seal::memory_tests::many_engines_hold_unsealed_pages_near_the_trigger_and_bounded_directory_entries
+          bad=0
+          for i in $(seq 1 60); do
+            if ! cargo test --locked --release --lib -- --exact "$T" > round.log 2>&1; then
+              bad=$((bad+1))
+              echo "round $i FAILED: $(grep -m1 -E 'A87_LEDGER|panicked at' round.log | cut -c1-300)"
+            elif ! grep -q '^test result: ok. 1 passed' round.log; then
+              bad=$((bad+1))
+              echo "round $i ran no test: $(grep -m1 '^test result' round.log)"
+            fi
+          done
+          echo "A92_ROUNDS leg=${{ matrix.leg }} failed=$bad/60"
+          test "$bad" -eq 0
+
+  a93-traced:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the release test binary
+        run: cargo test --locked --release --lib --no-run 2>&1 | tail -3
+      - name: Six traced runs, stopping at the first red
+        run: |
+          T=dst::dst_tests::fleet_record::a_listed_member_stale_on_one_reader_leaves_that_readers_ring_alone
+          for i in 1 2 3 4 5 6; do
+            rc=0
+            cargo test --locked --release --lib -- --exact "$T" --nocapture > run.log 2>&1 || rc=$?
+            echo "== A93 run $i rc=$rc $(grep -m1 '^test result' run.log)"
+            grep -E '^A93_TRACE (writer_held|ring_dropped|pass me=streams-1)|^A93_TRACE beat me=streams-1 of=streams-2' run.log | cut -c1-200
+            grep -m1 -A2 'panicked at' run.log | cut -c1-300
+            grep -q '^test result: ok. 1 passed' run.log || { echo "A93_RED run=$i"; exit 1; }
+          done
+          echo "A93_RUNS clean=6/6"
