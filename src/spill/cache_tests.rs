@@ -186,3 +186,29 @@ fn an_engine_reads_under_its_own_scope_until_it_adopts_the_stores() {
     engine.adopt(store);
     assert_eq!(engine.key("p"), store.key("p"));
 }
+
+/// A deleted sealed object leaves both of the process's caches under the engine's scope
+/// (`cache::evict_object`, Addendum 79), and the same path under another scope stays.
+#[test]
+fn a_deleted_object_leaves_both_process_caches_under_its_scope() {
+    use super::cache::{EngineScope, IndexValue, chunk_cache, evict_object, index_cache};
+    let (scope, other) = (EngineScope::default(), EngineScope::default());
+    let path = "shards/00/hseg/evicted-by-scope";
+    let footer = || IndexValue::Footer(std::sync::Arc::new(Vec::new()));
+    for at in [&scope, &other] {
+        index_cache().insert(&at.key(path), 0, footer(), 8);
+        chunk_cache().insert(&at.key(path), 0, bytes::Bytes::from_static(b"chunk"), 5);
+    }
+    evict_object(&scope, path);
+    let held = |at: &EngineScope| {
+        (
+            index_cache().get(&at.key(path), 0).is_some(),
+            chunk_cache().get(&at.key(path), 0).is_some(),
+        )
+    };
+    assert_eq!(
+        (held(&scope), held(&other)),
+        ((false, false), (true, true)),
+        "the deleted object's keys leave the index and chunk caches under its scope only"
+    );
+}
