@@ -761,5 +761,10 @@ mod tests {
             0,
             "a void entry takes no place"
         );
+        assert_eq!(
+            owned_by(&doc, &active, &leaves, home),
+            owned + 1,
+            "a void entry's leaf is owned by its ring home"
+        );
     }
 }
