@@ -3957,7 +3957,7 @@ None of these changes alters a status or code on a path that worked before, and 
   - src/dst/tests/fleet_record.rs::a_home_up_its_seals_sawtooth_takes_its_shard_back (new: the home on a 45 s sawtooth, `10` parked 34 s up it, returned within three passes; red on 036c124a3 by `return held ... why=home_lag` with the home's lag between 30 and 45).
   - src/dst/tests/fleet_count_balance.rs::a_member_at_the_receive_line_receives_no_count_move (was the half-threshold case).
 - **Risk reason:** low: the refusal only stops a configuration no deployment uses, and the line it protects keeps a receiver from being handed straight back what it lags on. A home at 44-48 s that then misses its seal reaches the lag move's threshold eleven or more seconds later, two ticks after which it gives the shard away as before.
-- **Status:** to be ratified (Addendum 95 accepts the record low as proposed).
+- **Status:** ratified (GATE-DECISION-s22-join-2026-11-20 Addendum 103, Fable 5.2 under the owner's delegation, against 20f3ad04b): low; the reds accepted by their texts. Noted with it: RUNBOOK's "count balance makes no move" while a join is pending is broader than Addendum 95's ruling, and accepted since the pause is bounded at `JOIN_PHASE` (139 s).
 
 ### #276 (this record's commit) — GET /v1/debug/load reports the RSS write gate's own sample and the largest sample since the endpoint's last answer
 
