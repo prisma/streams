@@ -780,6 +780,9 @@ async fn publish(
         }
     };
     phases.record(&format!("open {}", pair.prefix), opening.elapsed());
+    if let Some(engine) = &engine {
+        phases.note("clone_externals", visited_externals(engine));
+    }
     let draining = std::time::Instant::now();
     drain(pair, DRAIN).await;
     phases.record("drain", draining.elapsed());
@@ -795,6 +798,14 @@ async fn publish(
         phases,
         notes,
     })
+}
+
+/// The external databases `M`'s clone visited (Addendum 98), read from open `M`'s manifest with no
+/// store read: the clone copies no table; it names each source owning tables and each of their
+/// still-referenced ancestors, and loads and checkpoints every one in turn, so its time follows
+/// this count.
+fn visited_externals(merged: &ShardEngine) -> u64 {
+    u64::try_from(merged.db.manifest().external_dbs().len()).unwrap_or(u64::MAX)
 }
 
 /// Wait, at most `wait`, until neither source holds a queued operation: what the release

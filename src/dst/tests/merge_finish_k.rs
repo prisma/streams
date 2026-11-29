@@ -910,12 +910,15 @@ async fn source_opener(
 /// `lists`, `clones`, `'T'`, `births`, `cas`, `open 00` and `drain`, each a nonzero time; its pause
 /// (park to release) is nonzero and no longer than the phases from the park to the CAS plus `M`'s
 /// open; and its log line's `phases` reads `name=ms` for each, in that order, then the settle's
-/// notes (Addendum 17): `l0 000`, `l0 001` and `settle_ms`.
+/// notes (Addendum 17): `l0 000`, `l0 001` and `settle_ms`; then `clone_externals` (Addendum 98),
+/// as many as `00`'s manifest names, more than one (each half flushed a record to a table).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_published_merge_carries_its_phases_by_name_and_in_order() {
-    let Rig { state, parent, .. } = rig().await;
-    split_00(&state, &parent).await;
-    let halves = halves_of_00(&state).await;
+    let rig = rig().await;
+    let (state, halves) = (rig.state.clone(), halves_with_records(&rig).await);
+    for half in &halves {
+        super::split_pause::flush(half).await;
+    }
     let clock = state.runtime.clock.clone();
     let published = crate::topology::merge::merge(
         &state.shards,
@@ -960,8 +963,20 @@ async fn a_published_merge_carries_its_phases_by_name_and_in_order() {
     let labels: Vec<&str> = published.notes.iter().map(|(l, _)| l.as_str()).collect();
     assert_eq!(
         labels,
-        ["l0 000", "l0 001", "settle_ms"],
-        "the settle's notes"
+        ["l0 000", "l0 001", "settle_ms", "clone_externals"],
+        "the settle's notes, then the clone's external databases"
+    );
+    let merged = &published
+        .merged
+        .2
+        .as_ref()
+        .expect("00 opened at the publish")
+        .db;
+    let externals = u64::try_from(merged.manifest().external_dbs().len()).unwrap();
+    assert!(externals > 1, "00 names {externals} external databases");
+    assert_eq!(
+        published.notes[3].1, externals,
+        "the clone's externals, as 00 names them"
     );
     let line = crate::topology::merge::shown_phases(&published);
     let parts: Vec<String> = expected
