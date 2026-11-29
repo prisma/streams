@@ -995,6 +995,22 @@
     {
       "category": "macro-dsl",
       "count": 1,
+      "owner": "crate::stranded",
+      "path": "src/shard/seal/stranded_tests.rs",
+      "reason": "The second append and the seal's release, run while that append's write is paused between its write and its publication, run concurrently in one test task so the release lands inside the race A87 strands a page in (primitive spawning is owner-only); the compiler checks the join's expansion and both futures borrow the test's engine.",
+      "syntax": "tokio::join"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::strand",
+      "path": "src/dst/tests/stranded_latch.rs",
+      "reason": "The second HTTP append and the seal's release, run while that append's write is paused between its write and its publication, run concurrently in one test task so the release lands inside the race A87 strands a page in (primitive spawning is owner-only); the compiler checks the join's expansion and both futures borrow the test's rig and engine.",
+      "syntax": "tokio::join"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
       "owner": "crate::split_with_t_held",
       "path": "src/dst/tests/split_generations.rs",
       "reason": "The split and the control that holds and then faults its 'T' flush's WAL write run concurrently in one test task, so the fault lands while the split waits on that flush; the compiler checks the join's expansion and both futures borrow the test's cell and fault store.",
@@ -1631,6 +1647,14 @@
       "path": "src/dst/dst_tests.rs",
       "reason": "A runtime that stops while a topology operation's start is in flight (Addendum 22, the topology_colocation shutdown flake): one rig merges with a store operation of the start held on each side of its first durable write; no task is aborted, the held request is answered, and a fresh boot finds no live intent, the topology as stored and every record; compiler and the full DST suite exercise the module.",
       "syntax": "path = \"tests/topology_cancel.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
+      "owner": "crate::stranded_latch",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "What a page no seal looks at costs the instance (GATE-DECISION-s22-join-2026-11-20 Addenda 89 and 90): after one append races a seal's release, a quiet engine's stall latches the instance against another shard's append at 900 s, and beside a healthy peer the lag move takes the shard at 120 s; with the fix neither happens. Compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/stranded_latch.rs\""
     },
     {
       "category": "by-path-module",

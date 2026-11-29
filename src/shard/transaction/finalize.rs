@@ -37,7 +37,13 @@ impl CommitTransaction<'_> {
             }
         };
         self.keep_hot_rows();
+        #[cfg(test)]
+        let (engine, sealed) = (self.engine, !self.effects.seals.is_empty());
         self.write(maintenance).await;
+        #[cfg(test)]
+        if sealed {
+            ledger_check::check(engine, "a seal's commit");
+        }
     }
     /// Every stream whose billing meta this group read takes its usage
     /// counters into the tail it stages, and one whose billing it changed
@@ -67,7 +73,12 @@ impl CommitTransaction<'_> {
     /// it, and a held stream with no unsealed page is released by the
     /// sealer.
     fn stage_pending_rows(&mut self) {
-        for (hash, local) in &self.streams {
+        for (hash, local) in &mut self.streams {
+            // Counted before the hold below (Addendum 89): a release between
+            // the two finds the count; one before both is undone by the hold.
+            if !local.frames.pending.is_empty() {
+                local.frames.staged = Some(overlay::StagedPage::new(&local.handle));
+            }
             if let Some(sealed) = &local.frames.sealed {
                 let bytes = stage_remainder(&mut self.batch, hash, local, sealed);
                 self.engine.note_remainder(bytes);

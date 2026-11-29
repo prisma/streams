@@ -158,7 +158,8 @@ impl LayoutState {
         self.unsealed.lock().unwrap().values().cloned().collect()
     }
 
-    /// Release `hash` once its handle holds no unsealed page.
+    /// Release `hash` once its handle holds no unsealed page and no group with
+    /// one is in flight (Addendum 89).
     #[expect(
         clippy::unwrap_used,
         reason = "LayoutState::release_sealed; a poisoned unsealed set or stream state may hold a half-applied release; recovering it could let a handle holding unsealed pages be evicted, whereas panicking stops its caller instead of acting on a half-applied set: the committer's or the sealer's exit retires the engine and the next open rebuilds the set from the tails, and a failed drain round retries"
@@ -167,7 +168,7 @@ impl LayoutState {
         let mut set = self.unsealed.lock().unwrap();
         if set
             .get(hash)
-            .is_some_and(|h| h.state.lock().unwrap().pending.is_empty())
+            .is_some_and(|h| h.state.lock().unwrap().pending.holds_nothing())
         {
             set.remove(hash);
         }

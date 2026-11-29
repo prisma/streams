@@ -539,7 +539,7 @@ impl ShardEngine {
             if let Some(control) = self.layout.seal.durable_only_leftover(&st) {
                 return control;
             }
-            !st.pending.is_empty()
+            !st.pending.holds_nothing()
         });
         *self.layout.seal.oldest_unsealed.lock().unwrap() = leftover.then_some(snapshot_at);
     }

@@ -135,6 +135,8 @@ mod billing_ledger_shard;
 
 #[path = "tests/spill_scope.rs"]
 mod spill_scope;
+#[path = "tests/stranded_latch.rs"]
+mod stranded_latch;
 
 #[path = "tests/load_in_flight.rs"]
 mod load_in_flight;

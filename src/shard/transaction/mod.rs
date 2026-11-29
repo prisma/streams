@@ -13,6 +13,7 @@ pub(in crate::shard) mod barrier;
 mod billing;
 mod finalize;
 mod hot;
+mod ledger_check;
 mod maintenance;
 mod native_queue;
 mod overlay;

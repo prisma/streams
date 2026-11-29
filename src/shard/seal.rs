@@ -86,6 +86,8 @@ mod read_tests;
 mod runs;
 mod steps;
 #[cfg(test)]
+mod stranded_tests;
+#[cfg(test)]
 pub(crate) mod test_hooks;
 #[cfg(test)]
 mod tests;

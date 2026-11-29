@@ -111,6 +111,11 @@ pub(crate) type PendingPage = (u64, u64, Bytes);
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PendingPages {
     pages: std::collections::VecDeque<PendingPage>,
+    /// Groups that staged a page of the stream and have not ended
+    /// (GATE-DECISION-s22-join-2026-11-20 Addendum 89): their pages reach
+    /// `pages` only at publication, after the write, so a seal's release in
+    /// between must still find the stream holding something.
+    staged: u32,
 }
 
 impl PendingPages {
@@ -159,8 +164,26 @@ impl PendingPages {
         self.pages.iter().filter(move |(_, last, _)| *last >= from)
     }
 
+    /// Tests: whether no page is held (a staged group's is not counted).
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.pages.is_empty()
+    }
+
+    /// A group staged a page of this stream; it counts until `unstage`.
+    pub(crate) fn stage(&mut self) {
+        self.staged = self.staged.saturating_add(1);
+    }
+
+    /// The group that staged a page ended (published or not).
+    pub(crate) fn unstage(&mut self) {
+        self.staged = self.staged.saturating_sub(1);
+    }
+
+    /// Whether the stream holds nothing for the sealer: no page, and no group
+    /// in flight with one (what a seal's release and leftover read).
+    pub(crate) fn holds_nothing(&self) -> bool {
+        self.pages.is_empty() && self.staged == 0
     }
 
     /// Tests: replace the bytes of the page whose first offset is `first`.

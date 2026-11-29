@@ -3918,6 +3918,27 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** to be ratified (Addendum 81 rules it a low edge, ratified from this text).
 - **Check against commit:** written with the change.
 
+### #274 (this record's commit) — An append racing a seal's release no longer strands a page the sealer never seals, so a quiet shard no longer reports a stall that refuses every append on its instance or moves the shard
+
+- **Program item:** prisma/streams#149, GATE-DECISION-s22-join-2026-11-20 Addenda 87, 89, 90 and 92 (Fable 5.2 under the owner's delegation). The edge change is graded low because the fix only removes a refusal and a move; the defect it removes is recorded as high.
+- **Surface:** raw and product append (the refusal), fleet-internal (the move).
+- **Endpoint:** every append the instance owns (`POST /v1/stream/{name}` and the product appends), refused by the instance-wide maintenance latch; and the fleet tick's lag move of a shard.
+- **Condition:** Since 4a3fc836c (2026-10-29, layout 6): an append's commit group in flight while a seal of the same stream releases it from the sealer's unsealed set, the seal having taken every earlier page of that stream; then the stream's shard stays quiet (no other append to that stream, no seal progress on that engine) and resident.
+- **Before:** One append racing a seal's release could leave a page the sealer did not look at: no age trigger, the shard ledger keeping its bytes, `no_progress_secs` growing. The page stayed readable and survived a restart. If the shard stayed quiet and resident for 60 s beside a healthy peer, the lag move handed it to that peer (a fence; an append in flight met G7's ambiguity on a false cause). With no healthy peer, after `absorb_lag_secs` (900 s) the instance's latch answered every append it owned `503 maintenance_backpressure` "absorb lag; retry after maintenance catches up" with `retry-after: 5`, for tenants that never touched that stream, until a restart, a move, or that stream's next append.
+- **After:** The stream stays held from its group's staging to the end of its transaction, so the next seal takes the page within the age and the ledger returns to zero. Neither the refusal nor the move happens for this cause. The latch itself, its limits, its answer and the lag move's rule are unchanged.
+- **Retry semantics:** Unchanged: the refusal (when another cause engages it) is retryable after `retry-after: 5`.
+- **Who is affected:** Every tenant on an instance with a quiet shard that met the race, since 2026-10-29; operators reading lag moves and `return held why=home_lag` on legs since then (not attributed to load until package 6's read).
+- **Given up:** One counter on a stream's pending pages, raised and lowered once per commit group with a page.
+- **Deployment comparison:** Not applicable: no setting changes. An orphan already in a running process stays until that stream's next append, a move, or a restart; the deploy of the fix restarts the process.
+- **Pinning tests:**
+  - src/shard/seal/stranded_tests.rs::a_page_published_across_a_seals_release_is_held_read_and_sealed (new: the race by a deterministic schedule; held, read back exactly, sealed by the next seal, ledger zero, live and across a reopen. Red with the fix reverted: `A87_FATE live=Fate { held: false, stored: (1, true), read: Ok(()), sealed: 0, ledger: 61 }`).
+  - src/shard/seal/stranded_tests.rs::a_last_append_racing_a_release_is_sealed_within_the_age (new; red: "not sealed within the age: 61 B unsealed after 2.005854417s, no_progress_secs 2, held false").
+  - src/dst/tests/stranded_latch.rs::a_page_no_seal_takes_never_latches_the_instance (new; the engine's progress stamp aged 901 s by a test-only accessor, the sampler's latch step run; red: "an append to shard 1 was refused for shard 0's unsealed page: 503 {"error":{"code":"maintenance_backpressure","message":"absorb lag; retry after maintenance catches up"}}").
+  - src/dst/tests/stranded_latch.rs::a_page_no_seal_takes_never_moves_its_shard (new; two members, the stamp aged 120 s; red by the lag move's own line: "rebalancer: moved shard 0 -> streams-1 giver first").
+- **Risk reason:** low: a refusal and a move that had no cause stop; every other path of the latch and the lag move is unchanged. The risk is a release kept too long (a group whose transaction never ends), which only delays a stream's release from the sealer's set, never its seal.
+- **Status:** to be ratified (Addendum 90 rules the edge low and the defect high, from this text).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

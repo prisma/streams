@@ -3125,6 +3125,28 @@
     "scenarios": []
   },
   {
+    "name": "a_page_no_seal_takes_never_latches_the_instance",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "1e8e95e6526499db4e7709624fb9bf978932bd8c3343cdb5b1bf1ce85811e662",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/stranded_latch.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_page_no_seal_takes_never_moves_its_shard",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "4794a714df3648f6783018b9c691674f6647328cd643e7a40496dec1e52c675f",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/stranded_latch.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_pair_whose_holders_briefly_see_different_targets_settles_with_one_merge",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

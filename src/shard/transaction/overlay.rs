@@ -20,6 +20,29 @@ pub(super) struct BillingOverlay {
     pub dirty: bool,
     pub month_finals: Vec<crate::billing::SegmentSnapshot>,
 }
+/// A group's page staged for its stream (GATE-DECISION-s22-join-2026-11-20
+/// Addendum 89). The handle's pending pages count it from the group's hold,
+/// before its write, until the transaction ends, after its publication: a
+/// seal's release in between keeps the stream held, so the unsealed set is
+/// never smaller than the streams with pages. The count is taken and given
+/// back under the state lock alone, never under the unsealed set's: a
+/// release takes the set, then the state.
+pub(super) struct StagedPage(Arc<StreamHandle>);
+impl StagedPage {
+    pub(super) fn new(handle: &Arc<StreamHandle>) -> Self {
+        if let Ok(mut st) = handle.state.lock() {
+            st.pending.stage();
+        }
+        Self(handle.clone())
+    }
+}
+impl Drop for StagedPage {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.0.state.lock() {
+            st.pending.unstage();
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct FrameEffects {
     pub payload_bytes: u64,
@@ -37,6 +60,9 @@ pub(super) struct FrameEffects {
     /// The seal is the group's only op on the stream: its waiters wait for
     /// nothing it changed.
     pub seal_only: bool,
+    /// Set when the group stages a page of the stream, at its hold: counted
+    /// on the handle's pending pages until the transaction ends (Addendum 89).
+    pub staged: Option<StagedPage>,
     /// The group's page cipher and the subkey it was derived from.
     cipher: Option<(
         [u8; crate::crypto::KEY_LEN],

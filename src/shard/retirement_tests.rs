@@ -12,30 +12,49 @@ const SECOND: [u8; 16] = [118; 16];
 type Reply = oneshot::Receiver<Result<AppendAck, AppendErr>>;
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum CompletionPhase {
+pub(crate) enum CompletionPhase {
     NoWrite,
     Written,
     Durable,
 }
-pub(super) struct CompletionPause {
+pub(crate) struct CompletionPause {
     phase: CompletionPhase,
     entered: Semaphore,
     resume: Semaphore,
 }
 impl CompletionPause {
-    async fn entered(&self) {
+    pub(crate) async fn entered(&self) {
         tokio::time::timeout(Duration::from_secs(10), self.entered.acquire())
             .await
             .unwrap()
             .unwrap()
             .forget();
     }
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         self.resume.add_permits(1);
     }
 }
 impl ShardEngine {
-    fn pause_completion(&self, phase: CompletionPhase) -> Arc<CompletionPause> {
+    /// Tests outside the shard: pause the next group with a write between its write and its
+    /// publication (`CompletionPhase::Written`).
+    pub(crate) fn pause_written_for_tests(&self) -> Arc<CompletionPause> {
+        self.pause_completion(CompletionPhase::Written)
+    }
+    /// Tests outside the shard: the maintenance ledger's progress stamp set `secs` back, and
+    /// nothing else (GATE-DECISION-s22-join-2026-11-20 Addendum 92): the stall reads the wall
+    /// clock (`now_ms`), so this is how a test advances a quiet engine's clock.
+    pub(crate) fn age_progress_for_tests(&self, secs: i64) {
+        let m = self.maintenance_snapshot();
+        self.publish_maintenance(crate::shard::ShardMaintenance {
+            last_progress_ms: m.last_progress_ms - secs * 1_000,
+            ..m
+        });
+    }
+    /// Tests outside the shard: a seal's release of `hash` (`release_sealed`, its step 8).
+    pub(crate) fn release_sealed_for_tests(&self, hash: &[u8; 16]) {
+        self.layout.release_sealed(hash);
+    }
+    pub(super) fn pause_completion(&self, phase: CompletionPhase) -> Arc<CompletionPause> {
         let pause = Arc::new(CompletionPause {
             phase,
             entered: Semaphore::new(0),
