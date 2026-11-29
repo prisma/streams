@@ -322,6 +322,7 @@ async fn a_listed_member_stale_on_one_reader_leaves_that_readers_ring_alone() {
     let (_, listed_tag) = stored(&fleet).await;
     let beats = "fleet/streams-2.json";
     let _held = silent.hold_class_under(StoreOp::Put, ObjClass::Fleet, beats, u64::MAX);
+    eprintln!("A93_TRACE writer_held wall={}", crate::shard::now_ms());
     let t0 = tokio::time::Instant::now();
     while a.state.ownership.ring_active() != names(one) {
         assert!(
@@ -335,6 +336,11 @@ async fn a_listed_member_stale_on_one_reader_leaves_that_readers_ring_alone() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    eprintln!(
+        "A93_TRACE ring_dropped wall={} after_hold_ms={}",
+        crate::shard::now_ms(),
+        t0.elapsed().as_millis()
+    );
     let after = (stored(&fleet).await, b.state.ownership.ring_active());
     silent.release_hold();
     assert_eq!(after, ((Some(names(both)), listed_tag), names(both)));
