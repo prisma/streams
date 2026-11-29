@@ -502,9 +502,15 @@ OWNERS = (
           'dst_tests::topology_colocation_shield:: '
           # C6(a)'s gate and C6(b)'s no-op (§22's join, Addendum 6).
           'dst_tests::fleet_join::a_leaf_named_by_an_entry_is_returned_only_by_its_holder '
-          'dst_tests::fleet_join::a_split_childs_no_op_entry_then_a_scale_out_moves_nothing'),
+          'dst_tests::fleet_join::a_split_childs_no_op_entry_then_a_scale_out_moves_nothing '
+          # The pending join's holds (Addenda 94 §2, 95).
+          'dst_tests::fleet_pending_join::'),
     owner('fleet_count_balance', 'src/fleet/count_balance.rs',
           'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'fleet::count_balance:: dst_tests::fleet_controller::count_balance::'),
+    # A pending join's prospective ring and its hold's two clocks (Addenda 94 §2, 95).
+    owner('fleet_pending', 'src/fleet/pending.rs',
+          'fleet::pending:: dst_tests::fleet_pending_join:: '
+          'dst_tests::fleet_controller::count_balance::a_pending_join_holds_the_count_move_for_at_most_join_phase'),
     # The CAS over an in-memory fleet store (owner 2026-11-10: "Approve (1)+(2)"); the policy's
     # co-location DSTs pin it end to end.
     owner('fleet_colocate', 'src/fleet/colocate.rs', 'fleet::colocate::'),

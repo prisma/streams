@@ -649,6 +649,14 @@ async fn a_split_pair_with_no_room_on_either_side_asks_for_an_instance_and_is_me
     whole_and_shut(&[&a, &b, &c], &kept).await;
 }
 
+/// `lines` with the count held at the cell's two: under a loaded suite the controller would raise
+/// it, and a pending join (Addenda 94 §2, 95) holds the return this case waits for, which is not
+/// its subject.
+fn two_held(cli: &mut crate::config::CliArgs) {
+    lines(cli);
+    cli.fleet_max = 2;
+}
+
 /// **Return-home skips a live intent's sources** (S4-DESIGN §4.4: the intent is a move reservation
 /// that return-home and the rebalancer skip; Fable 5.2's B4-c). On two instances the ring gives
 /// `00 01` to `streams-1` and `10 11` to `streams-2`; an override 400 s old (past
@@ -665,7 +673,7 @@ async fn return_home_skips_a_live_intents_sources() {
         &fleet,
         &data,
         ("streams-1", RigRuntime::first()),
-        lines,
+        two_held,
         leaves(),
     )
     .await;
@@ -675,7 +683,7 @@ async fn return_home_skips_a_live_intents_sources() {
         &fleet,
         &data,
         ("streams-2", RigRuntime::incarnation(1)),
-        lines,
+        two_held,
         leaves(),
     )
     .await;

@@ -2012,6 +2012,17 @@
     "scenarios": []
   },
   {
+    "name": "a_join_that_never_lands_holds_a_return_only_until_its_bound",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "ce8af844e707fbf4964ead110ac211e899c31cede861e1b30d9e702735972887",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_pending_join.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_joiner_past_its_phase_joins_and_the_unpinned_move_is_counted",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -3343,6 +3354,19 @@
     "scenarios": []
   },
   {
+    "name": "a_pending_join_holds_the_count_move_for_at_most_join_phase",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "8338269e5031b82caed7b608357b31dc41e576fe252d9e4890de1c19292452d2",
+    "mechanisms": [],
+    "configuration": [
+      "let body = format!(r#\"{{\"count\":3,\"epoch\":2,\"reason\":\"seed\",\"computed_at_ms\":{now}}}\"#);"
+    ],
+    "file": "src/dst/tests/fleet_count_balance.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_pile_after_a_move_in_stays_within_the_store_count_bound",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -4537,6 +4561,28 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_moves.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_return_in_a_pending_join_waits_and_its_leaf_moves_once",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "695055b2b6f15e78d33d2d21547bf6b7c7b8fc0acd24721bd4096dcb2c4f38ea",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_pending_join.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_return_the_joins_share_would_undo_waits_and_nothing_moves",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "5c34378764c392bfe832bb8f93d77ac71f25cc93e9751c4eb35aea82ab3172d9",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_pending_join.rs",
     "scenarios": []
   },
   {
@@ -11931,7 +11977,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "0be82de3b3ac296d169e4a89099cf78341b645c71c3af016c88d806e4823b2fb",
+    "function_sha256": "a18d307a67b60457e4b0118546caa92389bde96e8c5890f96ddb0a8e74f4f1a8",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/topology_colocation.rs",

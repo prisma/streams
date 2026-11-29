@@ -57,6 +57,8 @@ mod fleet_join_boot;
 mod fleet_leave;
 #[path = "tests/fleet_moves.rs"]
 mod fleet_moves;
+#[path = "tests/fleet_pending_join.rs"]
+mod fleet_pending_join;
 #[path = "tests/fleet_record.rs"]
 mod fleet_record;
 #[path = "tests/fleet_rejoin.rs"]

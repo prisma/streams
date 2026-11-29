@@ -33,9 +33,12 @@ fn scout(fleet: &mut crate::config::FleetConfig) {
 
 /// The policy's lines with a 5 s merge sustain and a second's reversal, so the pair is a merge
 /// candidate (and shielded) well inside count balance's first cooldown after boot, and six shards
-/// an instance at most, so the actor is the target in both cases.
+/// an instance at most, so the actor is the target in both cases. The count is held at the cell's
+/// three: under a loaded suite the controller would raise it, and a pending join (Addenda 94 §2,
+/// 95) holds every count move, which is not these cases' subject.
 fn quick(cli: &mut crate::config::CliArgs) {
     lines(cli);
+    cli.fleet_max = 3;
     cli.shard_merge_sustain_secs = 5;
     cli.shard_split_reversal_min_secs = 1;
     cli.shards_per_instance_max = 6;

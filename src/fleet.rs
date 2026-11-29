@@ -41,6 +41,8 @@ pub(crate) use dead::DEAD_MS;
 mod leave;
 // The tick's return-home and lag move.
 mod moves;
+// A pending join: the leaf it is about to move, moved by nobody else (Addenda 94 §2, 95).
+mod pending;
 #[cfg(test)]
 pub(crate) use moves::return_held;
 mod outbox;

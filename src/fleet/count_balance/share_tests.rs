@@ -44,6 +44,7 @@ fn the_share_divides_by_the_members_within_the_count() {
             ..Overrides::default()
         },
         aged_before_ms: 1,
+        join_pending: false,
     };
     let moves = [
         read(2).plan(&prefixes, "streams-1", 10),
@@ -52,4 +53,51 @@ fn the_share_divides_by_the_members_within_the_count() {
     ];
     let three = Some(("000".to_string(), "streams-2".to_string()));
     assert_eq!(moves, [None, None, three]);
+}
+
+/// Why a pending join pauses count balance (GATE-DECISION-s22-join-2026-11-20 Addenda 94 §2, 95):
+/// eight leaves over `streams-1` and `streams-2` with the count risen to three and `streams-3` not
+/// yet listed. `streams-1` holds its four homes and `001` by an aged entry, one past the share of
+/// four, and the move it would make gives `001` to `streams-2`, though `001`'s home over the
+/// prospective ring is the joiner: the join would then move it again. The pass holds it instead
+/// (`a_pending_join_holds_the_count_move_for_at_most_join_phase` pins the pause).
+#[test]
+fn a_count_move_in_a_pending_join_would_move_a_leaf_the_join_moves_again() {
+    let active: Vec<String> = ["streams-1", "streams-2"].map(String::from).to_vec();
+    let prefixes: Vec<String> = (0..8).map(|k| format!("{k:03b}")).collect();
+    let entry = OverrideEntry {
+        to: "streams-1".to_string(),
+        ms: 0,
+    };
+    let overrides = Overrides {
+        entries: [("001".to_string(), entry)].into_iter().collect(),
+        members: Some(
+            active
+                .iter()
+                .map(|name| crate::fleet::Member {
+                    name: name.clone(),
+                    boot_id: None,
+                })
+                .collect(),
+        ),
+        ..Overrides::default()
+    };
+    let prospective = crate::fleet::pending::prospective(&active, &overrides, 3).unwrap();
+    let home = |ring: &[String]| ring[crate::ownership::ring_pick("001", ring)].clone();
+    assert_eq!(
+        (home(&active), home(&prospective)),
+        ("streams-2".into(), "streams-3".into())
+    );
+    let read = FleetRead {
+        active: active.clone(),
+        count: 3,
+        lags: active.iter().map(|member| (member.clone(), 0)).collect(),
+        reserved: HashMap::new(),
+        sources: Vec::new(),
+        overrides,
+        aged_before_ms: 1,
+        join_pending: true,
+    };
+    let moved = Some(("001".to_string(), "streams-2".to_string()));
+    assert_eq!(read.plan(&prefixes, "streams-1", 60), moved);
 }

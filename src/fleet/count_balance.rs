@@ -273,6 +273,8 @@ struct FleetRead {
     overrides: Overrides,
     /// An override stamped before now less `REBALANCE_RETURN_SECS` no longer pins its shard (A5).
     aged_before_ms: i64,
+    /// Whether a pending join holds every count move (`fleet::pending`, Addenda 94 §2 and 95).
+    join_pending: bool,
 }
 
 impl FleetRead {
@@ -289,6 +291,7 @@ impl FleetRead {
         let (candidacies, lags) = fold(heartbeats, now_ms());
         let reserved = reserved_by_member(&candidacies);
         let (desired, _) = state.fleet.read_desired_state().await.ok()?;
+        let rise_ms = desired.as_ref().map(|desired| desired.computed_at_ms);
         let count = desired.map_or(1, |desired| desired.count);
         let (overrides, _) = state.fleet.read_overrides().await.ok()?;
         // The ring of the document read, over these candidates (§22 C1-C3).
@@ -296,6 +299,10 @@ impl FleetRead {
         let candidates = candidates.with_boot(&state.runtime.identity.boot_id);
         let active = candidates.ring(overrides.members.as_deref());
         let window = Duration::from_secs(state.config.fleet.rebalance_return_secs);
+        let unlisted = super::pending::prospective(&active, &overrides, count).is_some();
+        let sighting = state.fleet.standing().returns_held().sighting();
+        let now = state.runtime.clock.monotonic();
+        let join_pending = sighting.holds(unlisted, rise_ms, now_ms(), now);
         Some(Self {
             active,
             count,
@@ -305,6 +312,7 @@ impl FleetRead {
             overrides,
             aged_before_ms: now_ms()
                 .saturating_sub(window.as_millis().try_into().unwrap_or(i64::MAX)),
+            join_pending,
         })
     }
 
@@ -391,6 +399,11 @@ async fn pass(state: &AppState, me: &str, pacing: &mut Pacing) {
     let Some(read) = FleetRead::read(state, me).await else {
         return pacing.idle();
     };
+    // A share about to become a joiner's would move leaves the join then moves again.
+    if read.join_pending {
+        tracing::info!(why = "join_pending", "count balance held");
+        return pacing.nothing_to_move(now);
+    }
     let Some((prefix, to)) = read.plan(&state.shards.prefixes(), me, threshold) else {
         return pacing.nothing_to_move(now);
     };
@@ -676,6 +689,7 @@ mod tests {
                 ..Default::default()
             },
             aged_before_ms: i64::MIN,
+            join_pending: false,
         };
         let prefixes: Vec<String> = ["00", "01", "10", "11"].map(str::to_owned).to_vec();
         assert_eq!(
@@ -707,6 +721,7 @@ mod tests {
                 ..Default::default()
             },
             aged_before_ms: 1_000,
+            join_pending: false,
         };
         let prefixes: Vec<String> = ["00", "01", "10", "11"].map(str::to_owned).to_vec();
         assert_eq!(read(1_000).plan(&prefixes, "streams-1", 60), None, "young");
@@ -745,6 +760,7 @@ mod tests {
             sources: vec![source.clone()],
             overrides: Overrides::default(),
             aged_before_ms: i64::MIN,
+            join_pending: false,
         };
         let mut prefixes: Vec<String> = ones.iter().chain(&twos).cloned().collect();
         prefixes.sort();

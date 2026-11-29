@@ -354,6 +354,33 @@ async fn a_member_at_half_the_lag_threshold_receives_no_count_move() {
     stop(rig).await;
 }
 
+/// **A pending join holds every count move, for at most `JOIN_PHASE`** (GATE-DECISION-s22-join-
+/// 2026-11-20 Addenda 94 §2, 95). The document lists `streams-1` and `streams-2` (only a join CAS
+/// lists a joiner), the count rises to three at once, stamped now, and `streams-3` never beats:
+/// `streams-1`, past the share of two by the seeded entries, moves nothing past its
+/// boot cooldown, since a share about to become a third's would move leaves the join then moves
+/// again. At `JOIN_PHASE` on its own clock from its first sight of the join pending the hold
+/// lapses and 00 moves, as with no rise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_pending_join_holds_the_count_move_for_at_most_join_phase() {
+    let fleet = mem();
+    let now = now_ms();
+    let body = format!(r#"{{"count":3,"epoch":2,"reason":"seed","computed_at_ms":{now}}}"#);
+    put(&fleet, "fleet/desired.json", body.into_bytes()).await;
+    seed_overrides(&fleet, [AGED_MS, AGED_MS]).await;
+    super::super::fixture_members::joined_peer(&fleet, "streams-2").await;
+    let first = RigRuntime::first();
+    super::super::fixture_members::seed_members(&fleet, &[("streams-1", &first)]).await;
+    let rig = started(fleet.clone(), 2, |cli| cli.fleet_max = 3).await;
+    let seeded = entries(&rig).await;
+    rig.clock.advance_monotonic(Duration::from_secs(61));
+    holds(&rig, &seeded, "a pending join holds the count move").await;
+    let phase = crate::fleet::JOIN_PHASE;
+    rig.clock.advance_monotonic(phase - Duration::from_secs(61));
+    moves_00(&rig, &seeded).await;
+    stop(rig).await;
+}
+
 /// A ring of one holds every shard within its share: nothing moves. Once
 /// the desired count names a second member, 00 does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]

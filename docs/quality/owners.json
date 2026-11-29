@@ -1667,6 +1667,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::fleet_pending_join",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "A pending join holds the moves it is about to make (GATE-DECISION-s22-join-2026-11-20 Addenda 94 section 2 and 95): real fleet members through a count rise with the joiner not yet booted, a return held join_pending and its leaf moved once when the join lands, a return the join's share would undo held over_share with nothing moved, and a join that never lands holding a return only until its bound; compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/fleet_pending_join.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::fleet_join",
       "path": "src/dst/dst_tests.rs",
       "reason": "§22's join (GATE-DECISION-s22-addendum-2026-11-19 C5-C8, C13, §9; GATE-DECISION-tla049-r1-r3-2026-11-20 R1-R3): a scale-out moves nothing, a joiner waits for its holders' pins or joins past JOIN_PHASE counted, a restart rejoins in place, a count drop mid-join, a scale-out by three, a refreshing peer, a restart after a drain, and an idle fleet's writes; compiler and the full DST suite exercise the module.",

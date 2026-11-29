@@ -43,12 +43,15 @@ const MAX_PENDING_EVENTS: usize = 64;
 
 /// Why return-home last held back each shard an entry names this instance for
 /// (GATE-DECISION-s22-join-2026-11-20 Addendum 77 §1), by prefix: a diagnosis line, `return held
-/// shard=.. home=.. why=home_lag|over_share|skips|shield|not_returnable`, logged once per change
-/// of reason and not every pass. No stable-key promise beyond that (RUNBOOK §3.5b).
+/// shard=.. home=.. why=home_lag|over_share|join_pending|skips|shield|not_returnable`, logged once
+/// per change of reason and not every pass. No stable-key promise beyond that (RUNBOOK §3.5b).
+/// Beside it, this instance's first sight of a pending join (Addendum 95), which count balance
+/// reads too.
 #[derive(Debug, Default)]
 pub(crate) struct Held(
     // mt-lint: allow(name-keyed-map): keys are shard prefixes (layout-4 leaves), never stream or tenant names.
     std::sync::Mutex<HashMap<String, &'static str>>,
+    super::pending::Sighting,
 );
 
 impl Held {
@@ -67,6 +70,10 @@ impl Held {
         if changed {
             tracing::info!(shard = %prefix, %home, why, "return held");
         }
+    }
+    /// This instance's first sight of a pending join (`fleet::pending`).
+    pub(super) fn sighting(&self) -> &super::pending::Sighting {
+        &self.1
     }
     /// Tests: why `prefix` is held, if it is.
     #[cfg(test)]
@@ -148,6 +155,9 @@ impl Tick<'_> {
     pub(super) fn returns(&self, overrides: &Overrides) -> Vec<String> {
         let return_secs: i64 = self.state.config.fleet.rebalance_return_secs as i64;
         let mut drop_keys: Vec<String> = Vec::new();
+        // While a join is pending a return is judged on the prospective ring (Addenda 94 §2, 95).
+        let prospective = self.prospective(overrides);
+        let ring = prospective.as_deref().unwrap_or(&self.active);
         // A live topology intent's sources keep their override (S4-DESIGN §4.4).
         for (prefix, entry) in &overrides.entries {
             let standing = self.state.fleet.standing();
@@ -179,11 +189,13 @@ impl Tick<'_> {
                 drop_keys.push(prefix.clone()); // C6(b): a no-op over the counted ordinals
                 continue;
             }
-            let why = if returnable(&home, self.me, self.count) {
-                let rank = return_rank(overrides, &self.active, self.count, &home, prefix);
-                self.holds_back(&home, overrides, rank)
-            } else {
+            let why = if !returnable(&home, self.me, self.count) {
                 Some("not_returnable")
+            } else if ring[crate::ownership::ring_pick(prefix, ring)] != home {
+                Some("join_pending") // the join moves it, once
+            } else {
+                let rank = return_rank(overrides, ring, self.count, &home, prefix);
+                self.holds_back(&home, overrides, ring, rank)
             };
             held(why);
             if why.is_some() {
@@ -194,10 +206,30 @@ impl Tick<'_> {
         drop_keys
     }
 
-    /// Why `home` may not take back the shard at `rank` in its return order (`return_rank`):
-    /// `home_lag` unless it is healthy, `over_share` when its holdings and the `rank` candidates
-    /// before it reach its fair share; `None` when it may.
-    fn holds_back(&self, home: &str, overrides: &Overrides, rank: usize) -> Option<&'static str> {
+    /// The ring a pending join will make (`fleet::pending`), while its hold stands; `None`
+    /// otherwise, when every move plans over the ring.
+    fn prospective(&self, overrides: &Overrides) -> Option<Vec<String>> {
+        let ring = super::pending::prospective(&self.active, overrides, self.count);
+        let standing = self.state.fleet.standing();
+        let rise = standing.doc_times().desired_computed_ms;
+        let now = self.state.runtime.clock.monotonic();
+        let holds = standing
+            .returns_held()
+            .sighting()
+            .holds(ring.is_some(), rise, now_ms(), now);
+        ring.filter(|_| holds)
+    }
+
+    /// Why `home` may not take back the shard at `rank` in its return order (`return_rank`) over
+    /// `ring`: `home_lag` unless it is healthy, `over_share` when its holdings and the `rank`
+    /// candidates before it reach its fair share over `ring`; `None` when it may.
+    fn holds_back(
+        &self,
+        home: &str,
+        overrides: &Overrides,
+        ring: &[String],
+        rank: usize,
+    ) -> Option<&'static str> {
         let shards = &self.state.shards;
         let peer_lag = self.peer_load.get(home).map(|(_, lag)| *lag);
         let threshold = self.state.config.fleet.rebalance_lag_secs;
@@ -211,10 +243,10 @@ impl Tick<'_> {
         // shards back.
         // Read from the document and the ring, as every giver reads them, not from this giver's
         // own queue (GATE-DECISION-s22-join-2026-11-20 Addendum 83 §1).
-        let owned = owned_by(overrides, &self.active, &shards.prefixes(), home);
+        let owned = owned_by(overrides, ring, &shards.prefixes(), home);
         let gain = rank + 1 + self.candidacies.reserved_of(home);
         let leaves = shards.prefixes().len();
-        (!within_share(owned, gain, leaves, &self.active, self.count)).then_some("over_share")
+        (!within_share(owned, gain, leaves, ring, self.count)).then_some("over_share")
     }
 
     /// The lag move's plan: this instance's laggiest shard (`AppState::lag_victim`, over the
