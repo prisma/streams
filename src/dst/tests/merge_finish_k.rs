@@ -908,10 +908,10 @@ async fn source_opener(
 /// **A published merge carries its phases by name and in order, and its pause** (GATE-DECISION-
 /// s22-join-2026-11-20 Addendum 9 (1), the merge's phase line). A merge of `00`'s halves publishes:
 /// its phases are exactly `prepare`, `quiesce`, `park`, `flush` and `checkpoint` of each source,
-/// `lists`, `clones`, `'T'`, `births`, `cas`, `open 00` and `drain`, each a nonzero time; its pause
-/// (park to release) is nonzero and no longer than the phases from the park to the CAS plus `M`'s
-/// open; and its log line's `phases` reads `name=ms` for each, in that order, then the settle's
-/// notes (Addendum 17): `l0 000`, `l0 001` and `settle_ms`; then `clone_externals` (Addendum 98),
+/// `lists scan`, `lists put`, `clones`, `'T'`, `births`, `cas`, `open 00` and `drain`, all nonzero;
+/// its pause (park to release) is nonzero and no longer than the phases from the park to the CAS
+/// plus `M`'s open; its log line's `phases` reads `name=ms` for each, in order, then the settle's
+/// notes (Addendum 17), the pause's `lists` and `rows` (143), then `clone_externals` (Addendum 98),
 /// as many as `00`'s manifest names, more than one (each half flushed a record to a table); then
 /// `tables` (Addendum 107), `00`'s L0 and sorted-run tables, more than one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
@@ -940,7 +940,8 @@ async fn a_published_merge_carries_its_phases_by_name_and_in_order() {
         "checkpoint 000",
         "flush 001",
         "checkpoint 001",
-        "lists",
+        "lists scan",
+        "lists put",
         "clones",
         "'T'",
         "births",
@@ -956,7 +957,7 @@ async fn a_published_merge_carries_its_phases_by_name_and_in_order() {
         .map(|(n, _)| n.as_str())
         .collect();
     assert!(zero.is_empty(), "phases that took no time: {zero:?}");
-    let paused: Duration = published.phases[3..13].iter().map(|(_, took)| *took).sum();
+    let paused: Duration = published.phases[3..14].iter().map(|(_, took)| *took).sum();
     assert!(
         !published.pause.is_zero() && published.pause <= paused,
         "the pause {:?} against its phases {paused:?}",
@@ -964,9 +965,9 @@ async fn a_published_merge_carries_its_phases_by_name_and_in_order() {
     );
     let labels: Vec<&str> = published.notes.iter().map(|(l, _)| l.as_str()).collect();
     assert_eq!(
-        labels,
-        ["l0 000", "l0 001", "settle_ms", "clone_externals", "tables"],
-        "the settle's notes, then the clone's external databases and 00's tables"
+        labels.join(" "),
+        "l0 000 l0 001 settle_ms lists rows clone_externals tables",
+        "the settle's notes, the pause's lists and rows, the clone's databases and 00's tables"
     );
     let engine = published.merged.2.as_ref().expect("00 opened");
     let m = engine.db.manifest();
@@ -978,7 +979,7 @@ async fn a_published_merge_carries_its_phases_by_name_and_in_order() {
         tables > 1 && m.segments().is_empty(),
         "00 has {tables} tables"
     );
-    let noted = (published.notes[3].1, published.notes[4].1);
+    let noted = (published.notes[5].1, published.notes[6].1);
     assert_eq!(noted, (externals, tables), "as 00 names them");
     let line = crate::topology::merge::shown_phases(&published);
     let parts: Vec<String> = expected

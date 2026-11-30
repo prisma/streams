@@ -294,7 +294,7 @@ async fn preparing_stands_collection_down_the_undo_resumes_it_an_idle_pair_drain
         assert_eq!(gate.take_touched().len(), 1, "{}: marking", source.prefix);
         gate.start_marking();
     }
-    super::undo(&dir, &*store, &pair).await;
+    super::undo(&dir, &*store, &pair, None).await;
     for (source, _) in &pair.sources {
         let gate = &source.gc_state().gate;
         assert!(
@@ -399,4 +399,27 @@ async fn the_drain_waits_for_queued_operations_and_returns_once_none_is_or_at_it
     assert!(waited < Duration::from_secs(2), "{waited:?}");
     behind.unwrap().resume();
     drop(dir.shutdown(Duration::from_secs(5)).await);
+}
+
+/// The pause's guard (Addendum 143): a holding Preparing listed is lost when the quiesced lists
+/// lack it, under its home or with its home gone; holdings added since lose nothing. Lists are
+/// sorted, as `sentinel::child_lists` makes them.
+#[test]
+fn a_holding_preparing_listed_is_lost_only_when_the_park_lacks_it() {
+    use super::Lists;
+    use crate::spill::gc::ObjectKind::{RunIndex, Segment};
+    let prepared = Lists::from([
+        (1, vec![(Segment, 1, 2), (RunIndex, 1, 3)]),
+        (4, vec![(Segment, 2, 1)]),
+    ]);
+    let grown = Lists::from([
+        (1, vec![(Segment, 1, 2), (Segment, 1, 9), (RunIndex, 1, 3)]),
+        (4, vec![(Segment, 2, 1)]),
+        (7, vec![(Segment, 5, 5)]),
+    ]);
+    assert_eq!(super::lost(&prepared, &grown), None, "only added");
+    let shrunk = Lists::from([(1, vec![(Segment, 1, 2)]), (4, vec![(Segment, 2, 1)])]);
+    assert_eq!(super::lost(&prepared, &shrunk), Some((1, (RunIndex, 1, 3))));
+    let gone = Lists::from([(1, vec![(Segment, 1, 2), (RunIndex, 1, 3)])]);
+    assert_eq!(super::lost(&prepared, &gone), Some((4, (Segment, 2, 1))));
 }

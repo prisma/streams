@@ -77,6 +77,8 @@ mod merge_finish_k;
 mod merge_join;
 #[path = "tests/merge_k.rs"]
 mod merge_k;
+#[path = "tests/merge_lists.rs"]
+mod merge_lists;
 #[path = "tests/merge_pause.rs"]
 mod merge_pause;
 #[path = "tests/move_release.rs"]

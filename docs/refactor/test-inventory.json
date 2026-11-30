@@ -1946,6 +1946,17 @@
     "scenarios": []
   },
   {
+    "name": "a_holding_lost_between_preparing_and_the_park_fails_the_merge",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "a67dbf566cac5e3971c2b5d640288f4e689f4d1dcc06d752dd22f6396a6e752c",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/merge_lists.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_home_up_its_seals_sawtooth_takes_its_shard_back",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -3740,7 +3751,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "417cb9b25e74e9ea71d0cd40c14e9938d1116dbc2641243bf85d7b540363915a",
+    "function_sha256": "c6c075e1532891f184fa2134c5cb8cff14daac8fcbf3e1e59002dc92046da942",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/merge_finish_k.rs",
@@ -3898,6 +3909,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/merge_finish_k.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_quiet_merge_puts_one_list_per_ancestor_home",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "b372821106fe921f9690c7674559b7380f5d9f05f88e5560b54e4ee8b10521c7",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/merge_lists.rs",
     "scenarios": []
   },
   {
@@ -4658,6 +4680,17 @@
     "scenarios": []
   },
   {
+    "name": "a_rollback_after_a_seal_in_the_window_leaves_no_list",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "964496d3bf877173bff6ff04a15a1a0fbefc1d8f870ebf7bc59ef1ba8fba49d4",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/merge_lists.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_rolled_back_split_is_not_started_again_at_the_next_tick",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -4806,6 +4839,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_join.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_seal_and_a_fold_in_the_window_only_add_holdings",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "16b793d0c3cc5da0470a15b47c5fe92346ff328b36531d28d8af47ba45819203",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/merge_lists.rs",
     "scenarios": []
   },
   {

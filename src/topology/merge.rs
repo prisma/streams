@@ -18,7 +18,7 @@ use slatedb::config::{CheckpointOptions, CheckpointScope};
 
 use super::model::born_home_path;
 use super::sentinel::{Counts, Row};
-use super::split::key_bounds;
+use super::split::{Lists, key_bounds};
 use super::{fence, intent, sentinel, store};
 use crate::keyspace::SENTINEL;
 use crate::keyspace::range::Range;
@@ -335,12 +335,12 @@ async fn run(
     let [(left, _), (right, _)] = &pair.sources;
     let prepared = prepare(dir, store, pair, op.phases).await;
     let prepared = match prepared {
-        Ok(()) => actor.still_owned("the pause").await,
+        Ok(lists) => actor.still_owned("the pause").await.map(|()| lists),
         Err(e) => Err(e),
     };
     op.phases.mark("prepare");
     let holds = match &prepared {
-        Ok(()) => {
+        Ok(_) => {
             let first = left.gc_state().gate.exclusive(QUIESCE).await;
             let second = match first {
                 Some(_) => right.gc_state().gate.exclusive(QUIESCE).await,
@@ -374,7 +374,7 @@ async fn run(
         drop(point.go.await);
     }
     let copied = match (&prepared, &barriers) {
-        (Ok(()), Some(_)) => copy(op).await,
+        (Ok(lists), Some(_)) => copy(op, lists).await,
         (Err(e), _) => Err(e.clone()),
         (_, None) => Err("the quiesce did not complete within its deadline".to_string()),
     };
@@ -407,7 +407,7 @@ async fn run(
                 b.resume();
             }
             drop(holds);
-            undo(dir, store, pair).await;
+            undo(dir, store, pair, prepared.as_ref().ok()).await;
             let why = match retired {
                 Err(Retiring::Before(why) | Retiring::After(why)) => why,
                 Ok(()) => "the barriers were lost".to_string(),
@@ -502,14 +502,14 @@ async fn begin(
 /// Preparing, unpaused: both sources' logs settle first (`settle`, as a split's parent does:
 /// GATE-DECISION-s22-join-2026-11-20 Addendum 17), so the pause's checkpoint does not wait for a
 /// compaction, and past its bound the merge rolls back before the park; then each source folds
-/// what it can, its collection stands down and its touched-queue mark starts; `M`'s lists are made
-/// from the merged sentinel and PUT.
+/// what it can, its collection stands down and its touched-queue mark starts; `M`'s reference lists
+/// are made from the merged sentinel and PUT (S6-DESIGN §7 step 2), and handed to the pause.
 async fn prepare(
     dir: &ShardDirectory,
     store: &dyn ObjectStore,
     pair: &Pair,
     phases: &Phases,
-) -> Result<(), String> {
+) -> Result<Lists, String> {
     let settling = std::time::Instant::now();
     for (source, _) in &pair.sources {
         let settled = super::settle::settled(source)
@@ -529,8 +529,9 @@ async fn prepare(
         gate.set_collection_off(true);
         gate.start_marking();
     }
-    let merged = merged_rows(pair).await?;
-    put_lists(dir, store, pair, &merged).await
+    let lists = lists_of(&merged_rows(pair).await?)?;
+    put_lists(dir, store, pair.home, &lists, lineage::reference_list_path).await?;
+    Ok(lists)
 }
 
 /// `M`'s sentinel rows: the merge rules over both sources' sentinel rows, read now.
@@ -592,28 +593,35 @@ fn counts_of(merged: &[Row]) -> Result<Counts, String> {
     Ok(counts)
 }
 
-/// `M`'s reference lists, one under each ancestor home's root it holds objects of.
+/// `M`'s lists by ancestor home (`sentinel::child_lists`): per home, the objects of that home it
+/// holds in the merged rows `merged`.
+fn lists_of(merged: &[Row]) -> Result<Lists, String> {
+    let counts = counts_of(merged)?;
+    sentinel::child_lists(merged, &counts).map_err(|e| e.to_string())
+}
+
+/// `holder`'s lists, one under each ancestor home's root in `lists`, at `path_of(root, holder)`:
+/// its reference lists in Preparing, and the pause's (`pause_lists_of`).
 async fn put_lists(
     dir: &ShardDirectory,
     store: &dyn ObjectStore,
-    pair: &Pair,
-    merged: &[Row],
+    holder: u32,
+    lists: &Lists,
+    path_of: fn(&str, u32) -> String,
 ) -> Result<(), String> {
-    let counts = counts_of(merged)?;
-    let lists = sentinel::child_lists(merged, &counts).map_err(|e| e.to_string())?;
     let snapshot = dir.prefixes();
     for (ancestor, entries) in lists {
         let root = snapshot
             .shards
             .homes
-            .get(&ancestor)
+            .get(ancestor)
             .map(|h| h.path.clone())
             .ok_or_else(|| format!("home {ancestor} is not in the topology"))?;
-        let path = lineage::reference_list_path(&root, pair.home);
+        let path = path_of(&root, holder);
         store
             .put(
                 &object_store::path::Path::from(path.as_str()),
-                lineage::encode(&entries).into(),
+                lineage::encode(entries).into(),
             )
             .await
             .map_err(|e| format!("{path}: {e}"))?;
@@ -621,10 +629,38 @@ async fn put_lists(
     Ok(())
 }
 
-/// Quiesced: both WALs flushed and checkpointed, the lists written again from the quiesced
-/// sentinels, then `M` cloned as the union of both checkpoints, each projected onto its range,
-/// and seeded (its `'Y'` last).
-async fn copy(op: &Op<'_>) -> Result<(), String> {
+/// The pause's lists (S6-DESIGN §7 step 2, S4-DESIGN §7.3, as the split's pause), from the
+/// quiesced rows `merged` against `prepared`, the lists Preparing PUT: a reference list for each
+/// home Preparing did not list and a `-d` list of the holdings added since under each home it did
+/// (`super::split::pause_lists`); every other list stands as Preparing wrote it. A `-d` list only
+/// adds, so a holding Preparing listed that the quiesced rows lack fails the merge (it rolls back)
+/// rather than leave a diff that cannot say so. None is expected: collection is off on both
+/// sources from Preparing, and with it the consolidation and the fold's merge, the steps that drop
+/// a holding.
+fn pause_lists_of(prepared: &Lists, merged: &[Row]) -> Result<(Lists, Lists), String> {
+    let now = lists_of(merged)?;
+    if let Some((home, entry)) = lost(prepared, &now) {
+        return Err(format!(
+            "home {home}'s object {entry:?}, listed in Preparing, is no holding at the park"
+        ));
+    }
+    let added = super::split::supplements(prepared, &now);
+    Ok(super::split::pause_lists(prepared, added))
+}
+
+/// A holding `prepared` lists under a home that `now` does not: the home and the object.
+fn lost(prepared: &Lists, now: &Lists) -> Option<(u32, sentinel::ListEntry)> {
+    prepared.iter().find_map(|(home, entries)| {
+        let held = now.get(home).map_or(&[][..], Vec::as_slice);
+        let gone = entries.iter().find(|e| held.binary_search(e).is_err());
+        gone.map(|entry| (*home, *entry))
+    })
+}
+
+/// Quiesced: both WALs flushed and checkpointed, the pause's lists PUT (`pause_lists_of`), then
+/// `M` cloned as the union of both checkpoints, each projected onto its range, and seeded (its
+/// `'Y'` last).
+async fn copy(op: &Op<'_>, prepared: &Lists) -> Result<(), String> {
     let Op {
         dir,
         store,
@@ -652,8 +688,23 @@ async fn copy(op: &Op<'_>) -> Result<(), String> {
     }
     phases.joined(timed);
     let merged = merged_rows(pair).await?;
-    put_lists(dir, store, pair, &merged).await?;
-    phases.mark("lists");
+    let (first, more) = pause_lists_of(prepared, &merged)?;
+    phases.mark("lists scan");
+    phases.note(
+        "lists",
+        u64::try_from(first.len() + more.len()).unwrap_or(u64::MAX),
+    );
+    phases.note("rows", u64::try_from(merged.len()).unwrap_or(u64::MAX));
+    put_lists(dir, store, pair.home, &first, lineage::reference_list_path).await?;
+    put_lists(
+        dir,
+        store,
+        pair.home,
+        &more,
+        lineage::supplementary_list_path,
+    )
+    .await?;
+    phases.mark("lists put");
     let cloned = clone_merged(pair, &checkpoints, merged).await;
     phases.mark("clones");
     cloned
@@ -901,21 +952,29 @@ async fn open_merged(
 }
 
 /// Undo a merge before `'T'`: collection resumes on both sources, their touched marks are dropped
-/// and `M`'s lists are deleted. `M`'s path, if a clone began, is left for the never-leaf sweeper,
-/// and the intent's `RolledBack` is the actor's (`Started::finish`).
-async fn undo(dir: &ShardDirectory, store: &dyn ObjectStore, pair: &Pair) {
+/// and `M`'s lists are deleted, under every home `prepared` (Preparing's lists, if it PUT them)
+/// names and every home the sources' rows name now. `M`'s path, if a clone began, is left for the
+/// never-leaf sweeper, and the intent's `RolledBack` is the actor's (`Started::finish`).
+async fn undo(
+    dir: &ShardDirectory,
+    store: &dyn ObjectStore,
+    pair: &Pair,
+    prepared: Option<&Lists>,
+) {
     for (source, _) in &pair.sources {
         let gate = &source.gc_state().gate;
         gate.set_collection_off(false);
         drop(gate.take_touched());
     }
-    let Ok(merged) = merged_rows(pair).await else {
-        return;
+    let now = match merged_rows(pair).await {
+        Ok(merged) => lists_of(&merged).unwrap_or_default(),
+        Err(_) => Lists::new(),
     };
-    let lists = counts_of(&merged)
-        .ok()
-        .and_then(|counts| sentinel::child_lists(&merged, &counts).ok())
-        .unwrap_or_default();
+    let lists: std::collections::BTreeSet<u32> = now
+        .keys()
+        .chain(prepared.into_iter().flat_map(Lists::keys))
+        .copied()
+        .collect();
     let snapshot = dir.prefixes();
     let roots: BTreeMap<u32, String> = snapshot
         .shards
@@ -923,7 +982,7 @@ async fn undo(dir: &ShardDirectory, store: &dyn ObjectStore, pair: &Pair) {
         .iter()
         .map(|(h, home)| (*h, home.path.clone()))
         .collect();
-    for ancestor in lists.keys() {
+    for ancestor in &lists {
         if let Some(root) = roots.get(ancestor) {
             for path in [
                 lineage::reference_list_path(root, pair.home),

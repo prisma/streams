@@ -789,11 +789,11 @@ struct Planned {
 }
 
 /// A child's lists: per ancestor home, the objects of that home it holds (`sentinel::child_lists`).
-type Lists = BTreeMap<u32, Vec<sentinel::ListEntry>>;
+pub(super) type Lists = BTreeMap<u32, Vec<sentinel::ListEntry>>;
 
 /// Per ancestor home, the holdings `now` lists that `put` lacks (S4-DESIGN §7.3): what the pause
 /// lists (`pause_lists`). A home with none has no list from the pause.
-fn supplements(put: &Lists, now: &Lists) -> Lists {
+pub(super) fn supplements(put: &Lists, now: &Lists) -> Lists {
     let mut added = Lists::new();
     for (home, entries) in now {
         let had = put.get(home).map_or(&[][..], Vec::as_slice);
@@ -815,7 +815,7 @@ fn supplements(put: &Lists, now: &Lists) -> Lists {
 /// detector, the lineage sweep's `held_by`) require a reference list for every ancestor home a
 /// child holds, and the parent is a live leaf until the publish, so no sweep has yet decided on
 /// one's absence.
-fn pause_lists(put: &Lists, added: Lists) -> (Lists, Lists) {
+pub(super) fn pause_lists(put: &Lists, added: Lists) -> (Lists, Lists) {
     added
         .into_iter()
         .partition(|(home, _)| !put.contains_key(home))

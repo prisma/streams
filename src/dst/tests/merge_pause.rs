@@ -388,8 +388,9 @@ async fn cold(leaf: &Arc<crate::shard::ShardEngine>, addr: std::net::SocketAddr,
 }
 
 /// The merge of `rig`'s pair, traced: the store GETs of its `prepare` (from its start to its first
-/// reference list's PUT), those of its `lists` (from the pause's last checkpoint to its reference
-/// lists' PUT), and the merge as published, with its phases.
+/// reference list's PUT), those of its lists (from the pause's last checkpoint to the first PUT
+/// under `M`'s root, its first list's or its clone's: a quiet pause PUTs no list), and the merge
+/// as published, with its phases.
 async fn merged_gets(rig: &HttpRig, trace: &TraceStore) -> (usize, usize, Published) {
     let from = trace.events().last().map_or(0, |event| event.seq);
     let halves = ["0", "1"].map(|p| rig.state.shards.open(p).expect("the half is open"));
@@ -421,7 +422,16 @@ async fn merged_gets(rig: &HttpRig, trace: &TraceStore) -> (usize, usize, Publis
     };
     let lists = put_to(0, "/lineage/refs/").expect("prepare's lists");
     let checkpoint = put_to(lists, "manifest").expect("a checkpoint");
-    let pause_lists = put_to(checkpoint, "/lineage/refs/").expect("the pause's lists");
+    let (prefix, home, _) = &published.merged;
+    let m_root = format!("{}/", crate::topology::model::born_home_path(prefix, *home));
+    let pause_lists = [
+        put_to(checkpoint, "/lineage/refs/"),
+        put_to(checkpoint, &m_root),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .expect("the pause's lists or M's clone");
     let last_checkpoint = (checkpoint..pause_lists)
         .rev()
         .find(|i| window[*i].op == StoreOp::Put && window[*i].path.contains("manifest"))
@@ -479,14 +489,13 @@ async fn sealed_merge(streams: usize, latency_ms: u64) -> (usize, usize, Publish
     (prepare, lists, published)
 }
 
-/// The time of a published merge's `lists` phase, in ms.
+/// The time of a published merge's lists (its `lists scan` and `lists put` phases), in ms.
 fn lists_ms(published: &Published) -> u128 {
-    published
+    let lists = published
         .phases
         .iter()
-        .find(|(name, _)| name == "lists")
-        .map(|(_, took)| took.as_millis())
-        .expect("the merge timed its lists")
+        .filter(|(name, _)| name.starts_with("lists "));
+    lists.map(|(_, took)| took.as_millis()).sum()
 }
 
 /// **A merge's `prepare` and `lists` make at most 64 store GETs at 1,000 and 8,000 sealed

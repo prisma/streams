@@ -190,9 +190,11 @@ OWNERS = (
     # product born on its actor (§22 C19: fleet_birth's merge DST, which kills a dropped birth). Narrowed
     # to tests whose waits are 30 s or less (GATE-DECISION-mutation-timeout §5): the claimant's and
     # the policy's lapse DSTs (23-56 s) are topology_recover_merge's, topology_fence's and the
-    # policy's.
+    # policy's. Its lineage lists' DSTs (Addendum 143: Preparing's lists, the pause's diff and its
+    # guard) are merge_lists'.
     owner('topology_merge', 'src/topology/merge.rs',
-          'topology::merge::tests:: dst_tests::merge_finish_k:: dst_tests::merge_k::a_merge_of '
+          'topology::merge::tests:: dst_tests::merge_finish_k:: dst_tests::merge_lists:: '
+          'dst_tests::merge_k::a_merge_of '
           'dst_tests::merge_k::the_merge_route dst_tests::merge_k::a_merge_on_an_instance_past_its_ceiling_starts '
           'dst_tests::merge_k::a_merge_waits dst_tests::merge_k::a_merge_past '
           'dst_tests::merge_k::a_merge_serves dst_tests::split_generations::a_quiesced_ '

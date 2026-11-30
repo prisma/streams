@@ -1243,6 +1243,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::merge_lists",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "A merge's lineage lists (S6 7 step 2, S4 7.3, Addendum 143): Preparing PUTs one reference list per ancestor home and the pause only the diff, a seal and a fold between them only add holdings, a lost holding fails the merge, a rollback leaves no list, and every reader sees a full rewrite at the park; compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/merge_lists.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::merge_compacting",
       "path": "src/dst/dst_tests.rs",
       "reason": "A merge of a compacting source (GATE-DECISION-s22-join-2026-11-20 Addenda 11, 12 and 17; F5 1b's H1 for the merge): the merge does not park while a source is unsettled, and past the settle bound it rolls back before the park.",
