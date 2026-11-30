@@ -283,9 +283,23 @@ zeroing of an ancestor object becomes an `'E'`. The object-table GET goes to `pa
 
 ### 3.3 The open-time detector (L5; review finding 10)
 
-At open, after the sentinel load, the engine collects the distinct foreign homes in its `'R'`, `'I'` and
-`'E'` keys (one in-memory pass) and HEADs `path(A)/lineage/refs/<self>` for each (cached for the
-opening). On a miss it refuses to serve (`409`, after a topology refresh, like a `'T'`d engine) and counts
+At open, before the shard serves (S4's open-path fence, `topology::fence::hold_until_served`), the engine
+takes one snapshot of its log, reads every row of its `'R'`, `'I'` and `'E'` keys from it (the three tags at
+once, each whole and ahead with the sentinel scan options), collects the distinct foreign homes, and HEADs
+`path(A)/lineage/refs/<self>` for each, sixteen in flight (`DETECT_FAN_OUT`). Nothing is cached across opens:
+a cached "the list exists" would hide a list deleted after the leaf's birth, the fault this detector exists
+for. Reading every row keeps the set exact for any log, a wrong one included (it never assumes the rows name
+only the leaf's ancestry); the one snapshot keeps a batch that moves a home from `'R'` to `'E'` during the
+check from hiding it. A row whose key is too short to name a home is counted and skipped, as the open's
+other index reads skip an undecodable row; it is no evidence of a missing list and never refuses. No writer
+makes one: `'R'` and `'I'` keys come only from `directory::sentinel_key` (37 bytes), `'E'` keys only from
+`gc::release_key` (38), and a merge or split copies or re-parses those keys (a split refuses a malformed
+`'R'` key as corrupt). The seek-per-home form this replaced would have stopped a tag at such a key (it sorts
+first) and seen none of that tag's homes; it also bounded each tag's scan at the prefix ‖ `0xFF`, so it
+never saw a home at or above `0xFF00_0000`, and it panicked (an empty scan range) on a home of
+`0xFEFF_FFFF`, whose next seek started past that bound; no cell reaches either (homes count up from 0). The store rounds between the engine's placement and its service are a constant plus
+the homes over the fan-out (GATE-DECISION-s22-join-2026-11-20 Addendum 137; before it, one seek and one
+HEAD per home in sequence, about 2.9 s at 82 ancestor homes on a 20 ms store). On a miss it refuses to serve (`409`, after a topology refresh, like a `'T'`d engine) and counts
 `lineage_list_missing`. A late PUT cannot heal it, since a sweep may already have decided on the missing
 list's evidence, so it pages (operator row). TLA-019 control `nc-list-missing-holds-nothing` →
 `NoDeleteWhileReferenced`.

@@ -15,6 +15,8 @@ use super::lineage::LineageSweep;
 use crate::spill::gc::ObjectKind::{RunIndex, Segment};
 use crate::spill::lineage::{self, Entry};
 
+mod detect;
+
 const ROOT: &str = "shards/lineage-test-0";
 
 async fn put(rig: &Rig, path: String, body: Vec<u8>) {
@@ -180,7 +182,7 @@ async fn a_shard_holding_an_ancestors_rows_without_its_list_refuses_to_serve() {
     let rig = gc_rig("lineage-detect").await;
     let own = rig.engine.home();
     row(&rig, REFCOUNT_TAG, own, 1).await;
-    assert_eq!(rig.engine.lineage_refusal().await.unwrap(), None);
+    assert_eq!(rig.engine.lineage_refusal().await.unwrap().refusal, None);
     let list = |home| lineage::reference_list_path(&rig.engine.object_root(home), own);
     row(&rig, REFCOUNT_TAG, 7, 1).await;
     row(&rig, REFCOUNT_TAG, 7, 2).await;
@@ -189,16 +191,16 @@ async fn a_shard_holding_an_ancestors_rows_without_its_list_refuses_to_serve() {
     for home in [7, 8] {
         put(&rig, list(home), lineage::encode(&[])).await;
     }
-    let refusal = rig.engine.lineage_refusal().await.unwrap();
+    let refusal = rig.engine.lineage_refusal().await.unwrap().refusal;
     let reason = refusal.expect("home 9 has no list");
     assert!(
         reason.contains("home 9") && reason.contains(&list(9)),
         "{reason}"
     );
     put(&rig, list(9), lineage::encode(&[])).await;
-    assert_eq!(rig.engine.lineage_refusal().await.unwrap(), None);
+    assert_eq!(rig.engine.lineage_refusal().await.unwrap().refusal, None);
     rig.store.delete(&Path::from(list(8))).await.unwrap();
-    let reason = rig.engine.lineage_refusal().await.unwrap();
+    let reason = rig.engine.lineage_refusal().await.unwrap().refusal;
     assert!(
         reason.is_some_and(|r| r.contains("home 8")),
         "an 'I' row's home counts too"
@@ -227,7 +229,7 @@ async fn the_detector_reads_its_home_from_the_logs_identity_row() {
     }
     // The open's rebuild has not recorded the home yet.
     home.store(0, Relaxed);
-    assert_eq!(rig.engine.lineage_refusal().await.unwrap(), None);
+    assert_eq!(rig.engine.lineage_refusal().await.unwrap().refusal, None);
     assert_eq!(rig.engine.home(), 5, "the check recorded it");
     rig.engine.begin_close();
 }

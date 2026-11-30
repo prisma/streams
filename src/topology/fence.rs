@@ -364,7 +364,7 @@ pub(crate) async fn hold_until_served(
         if verdict == Verdict::Serve {
             // S6 §3.3 (L5): a shard holding an ancestor's rows without its reference list there
             // must not serve, and nothing heals it, so the open fails at once.
-            match engine.lineage_refusal().await {
+            match engine.lineage_refusal().await.map(|check| check.refusal) {
                 Ok(None) => {
                     gate.set_collection_off(false);
                     return Ok(HoldEnd::Served);

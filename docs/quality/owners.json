@@ -6079,6 +6079,14 @@
       "path": "src/dst/tests/l0_watermark.rs",
       "reason": "Exact request documents and expected wire answers of the L0 watermark's DST (edge #234): appends, queue sends and settles, and the 503 shard_l0_backpressure answers; serde macro output is compiled and asserted by the DST.",
       "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::read_tags",
+      "path": "src/shard/seal/gc/lineage.rs",
+      "reason": "The open-time lineage check reads its three tags ('R', 'I', 'E') from one snapshot at once, so their read-ahead overlaps (GATE-DECISION-s22-join-2026-11-20 Addendum 137); the first error ends the check, and the compiler checks the expansion.",
+      "syntax": "futures_util::try_join"
     }
   ]
 }

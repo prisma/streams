@@ -158,6 +158,32 @@ impl ShardEngine {
     }
 }
 
+/// How many of the detector's HEADs are in flight at once (S6-DESIGN §3.3).
+pub(super) const DETECT_FAN_OUT: usize = 16;
+
+/// What one open's lineage check found and decided.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LineageCheck {
+    /// Why the shard must not serve, if it must not.
+    pub(crate) refusal: Option<String>,
+    /// The distinct homes the `'R'`, `'I'` and `'E'` rows name, the shard's own included.
+    pub(crate) homes: [usize; 3],
+    /// The rows of each of the three tags it read.
+    pub(crate) rows: [usize; 3],
+    /// Rows whose key names no home, counted and skipped.
+    pub(crate) unparsed: usize,
+    /// The reference lists it HEADed.
+    pub(crate) heads: usize,
+}
+
+/// What one tag's rows name: its homes, its rows, and the keys that name no home.
+#[derive(Default)]
+pub(super) struct TagRead {
+    pub(super) homes: BTreeSet<u32>,
+    pub(super) rows: usize,
+    pub(super) unparsed: Vec<Vec<u8>>,
+}
+
 impl ShardEngine {
     /// The open-time detector (S6-DESIGN §3.3, L5): why this shard must not
     /// serve, if it holds a row (`'R'`, `'I'` or `'E'`) of an ancestor home
@@ -168,66 +194,124 @@ impl ShardEngine {
     /// first (`record_home`): the fence runs beside the sealer's open, which
     /// does the same, and until one has, `home()` reads 0, so the shard's own
     /// home and `object_root` would both be wrong.
-    pub(crate) async fn lineage_refusal(&self) -> Result<Option<String>, GcError> {
+    ///
+    /// The homes come from one snapshot of the log, every row of the three
+    /// tags read (`read_tags`), so a batch that moves a home from `'R'` to
+    /// `'E'` meanwhile cannot hide it; a row whose key names no home is
+    /// counted and skipped (`note_corrupt_index_row`), never a refusal. The
+    /// lists are HEADed [`DETECT_FAN_OUT`] at a time, and a missing list
+    /// refuses whichever other HEADs fail.
+    pub(crate) async fn lineage_refusal(&self) -> Result<LineageCheck, GcError> {
         let own = self
             .record_home()
             .await
             .map_err(|e| GcError::Store(format!("'Y': {e}")))?;
+        let view = self.db.snapshot().map_err(|e| scan_failed(&e))?;
+        let tags = read_tags(&*view).await?;
+        let mut check = LineageCheck {
+            homes: tags.each_ref().map(|t| t.homes.len()),
+            rows: tags.each_ref().map(|t| t.rows),
+            ..LineageCheck::default()
+        };
         let mut homes = BTreeSet::new();
-        let tags = [
-            crate::spill::directory::REFCOUNT_TAG,
-            crate::spill::runindex::POINTER_TAG,
-            crate::spill::gc::RELEASE_TAG,
-        ];
         for tag in tags {
-            homes.extend(self.homes_under(tag).await?);
+            for key in &tag.unparsed {
+                self.note_corrupt_index_row("lineage", key);
+            }
+            check.unparsed += tag.unparsed.len();
+            homes.extend(tag.homes);
         }
         homes.remove(&own);
-        for home in homes {
-            let path = lineage::reference_list_path(&self.object_root(home), own);
-            match self.data_store.head(&Path::from(path.as_str())).await {
-                Ok(_) => {}
-                Err(object_store::Error::NotFound { .. }) => {
-                    return Ok(Some(format!(
-                        "shard {} holds rows of home {home} but has no reference list at {path}",
-                        self.prefix
-                    )));
-                }
-                Err(e) => return Err(store(&e)),
-            }
-        }
-        Ok(None)
+        check.heads = homes.len();
+        check.refusal = self.missing_list(own, homes).await?;
+        Ok(check)
     }
 
-    /// The distinct homes the sentinel rows of `tag` name (`tag ‖ home BE ‖
-    /// …`): one seek per home, not one read per row.
-    async fn homes_under(&self, tag: u8) -> Result<BTreeSet<u32>, GcError> {
-        let db = |e: slatedb::Error| GcError::Store(e.to_string());
-        let prefix = crate::spill::runindex::sentinel_prefix(tag);
-        let mut end = prefix.clone();
-        end.push(0xFF);
-        let mut homes = BTreeSet::new();
-        let mut from = prefix.clone();
-        loop {
-            let mut rows = self.db.scan(from..end.clone()).await.map_err(db)?;
-            let Some(kv) = rows.next().await.map_err(db)? else {
-                return Ok(homes);
-            };
-            let Some(home) = kv
-                .key
-                .strip_prefix(&prefix[..])
-                .and_then(|rest| rest.first_chunk::<4>())
-                .map(|h| u32::from_be_bytes(*h))
-            else {
-                return Ok(homes);
-            };
-            homes.insert(home);
-            let Some(next) = home.checked_add(1) else {
-                return Ok(homes);
-            };
-            from = [&prefix[..], &next.to_be_bytes()].concat();
+    /// The refusal for the smallest of `homes` without `own`'s reference list under its root, if
+    /// any; a store error only when no list is missing.
+    async fn missing_list(
+        &self,
+        own: u32,
+        homes: BTreeSet<u32>,
+    ) -> Result<Option<String>, GcError> {
+        let probes = homes.into_iter().map(|home| {
+            let path = lineage::reference_list_path(&self.object_root(home), own);
+            async move {
+                let found = self.data_store.head(&Path::from(path.as_str())).await;
+                (home, path, found)
+            }
+        });
+        let mut heads = futures_util::stream::iter(probes).buffer_unordered(DETECT_FAN_OUT);
+        let mut missing: Option<(u32, String)> = None;
+        let mut failed = None;
+        while let Some((home, path, found)) = heads.next().await {
+            match found {
+                Err(object_store::Error::NotFound { .. })
+                    if missing.as_ref().is_none_or(|(named, _)| home < *named) =>
+                {
+                    missing = Some((home, path));
+                }
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => failed = failed.or(Some(store(&e))),
+            }
+        }
+        if let Some((home, path)) = missing {
+            return Ok(Some(format!(
+                "shard {} holds rows of home {home} but has no reference list at {path}",
+                self.prefix
+            )));
+        }
+        failed.map_or(Ok(None), Err)
+    }
+}
+
+fn scan_failed(e: &slatedb::Error) -> GcError {
+    GcError::Store(e.to_string())
+}
+
+/// The rows of `'R'`, `'I'` and `'E'` in `view`, in that order, the three read at once, each
+/// whole and ahead (`open_index::sentinel_scan_opts`): every row is read, so the homes are exact
+/// for any log, a wrong one included.
+pub(super) async fn read_tags<V>(view: &V) -> Result<[TagRead; 3], GcError>
+where
+    V: slatedb::DbReadOps + Sync,
+{
+    let (refcounts, pointers, releases) = futures_util::try_join!(
+        read_tag(view, crate::spill::directory::REFCOUNT_TAG),
+        read_tag(view, crate::spill::runindex::POINTER_TAG),
+        read_tag(view, crate::spill::gc::RELEASE_TAG),
+    )?;
+    Ok([refcounts, pointers, releases])
+}
+
+/// The homes the sentinel rows of `tag` name (`tag ‖ home BE ‖ …`), its rows, and the keys too
+/// short to name a home.
+async fn read_tag<V>(view: &V, tag: u8) -> Result<TagRead, GcError>
+where
+    V: slatedb::DbReadOps + Sync,
+{
+    let prefix = crate::spill::runindex::sentinel_prefix(tag);
+    let options = crate::shard::open_index::sentinel_scan_opts();
+    let mut rows = view
+        .scan_prefix_with_options(&prefix[..], .., &options)
+        .await
+        .map_err(|e| scan_failed(&e))?;
+    let mut read = TagRead::default();
+    while let Some(kv) = rows.next().await.map_err(|e| scan_failed(&e))? {
+        read.rows += 1;
+        let home = kv
+            .key
+            .strip_prefix(&prefix[..])
+            .and_then(|rest| rest.first_chunk::<4>())
+            .map(|h| u32::from_be_bytes(*h));
+        match home {
+            Some(home) => {
+                read.homes.insert(home);
+            }
+            None => read.unparsed.push(kv.key.to_vec()),
         }
     }
+    Ok(read)
 }
 
 /// The entry an object's path under `<root>/<kind dir>/<epoch>/<seq>` names.
