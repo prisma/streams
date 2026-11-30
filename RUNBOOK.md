@@ -552,8 +552,9 @@ was death (§3.6).
   `open_reason`, `waiting`, `incarnation`) and its `opened` line the
   `writer_epoch` and `compactor_epoch` it ended with, beside the engine's
   `shard db closed: Fenced` (`shard`); the sealer's open logs `seal_open`
-  with each step's time, the streams it `loaded` and the log's `tables`.
-  Diagnosis lines with no stable-key promise.
+  with each step's time, the streams it `loaded` and the log's `tables`;
+  each read of the open's fence logs `the open's fence read` (`retired_ms`,
+  `intent_ms`). Diagnosis lines with no stable-key promise.
 - **Waking**: the LB sends out-of-band `/health` pings to desired-but-stale
   ordinals every poll. **Routing must never be the wake mechanism** — a
   filtered ring never routes to dark instances, so they'd never wake

@@ -115,9 +115,13 @@ struct Found {
 }
 
 /// One read of the fence on `engine` under `snapshot`: one point read of `'T'`, one GET of the
-/// intent.
+/// intent, each timed on one line (Addendum 134, diagnosis only: an open's stretch between its log
+/// built and its serving, read directly).
 async fn read(engine: &ShardEngine, snapshot: &Snapshot) -> Result<Found, ReadFailure> {
-    let retired = match engine.db.get(retired_key()).await {
+    let reading = Instant::now();
+    let point = engine.db.get(retired_key()).await;
+    let retired_read = reading.elapsed();
+    let retired = match point {
         Ok(Some(raw)) => Some(
             serde_json::from_slice(&raw).map_err(|e| ReadFailure::Other(format!("'T': {e}")))?,
         ),
@@ -127,9 +131,16 @@ async fn read(engine: &ShardEngine, snapshot: &Snapshot) -> Result<Found, ReadFa
         }
         Err(e) => return Err(ReadFailure::Other(format!("'T': {e}"))),
     };
-    let held = intent::read(&**engine.data_store())
-        .await
-        .map_err(|e| ReadFailure::Other(e.to_string()))?;
+    let reading = Instant::now();
+    let held = intent::read(&**engine.data_store()).await;
+    let intent_read = reading.elapsed();
+    tracing::info!(
+        shard = %engine.prefix,
+        retired_ms = retired_read.as_millis(),
+        intent_ms = intent_read.as_millis(),
+        "the open's fence read"
+    );
+    let held = held.map_err(|e| ReadFailure::Other(e.to_string()))?;
     let live = held.filter(|held| names_source(&held.intent, &engine.prefix, snapshot));
     Ok(Found { retired, live })
 }
