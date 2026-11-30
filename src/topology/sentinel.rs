@@ -182,9 +182,9 @@ impl Released {
 /// its entry stays in a `'K'` row or a run until a fold or merge drops it), less those the stream
 /// has `released`; each `'K'` row decoded whole so every kept chunk keeps the offset the row gives
 /// it (K-SPLIT-DECISION-2026-11-09).
-pub(crate) fn child_counts(
+pub(crate) fn child_counts<'a>(
     rows: &[Row],
-    run_entries: &[([u8; 16], DirEntry)],
+    run_entries: impl IntoIterator<Item = &'a ([u8; 16], DirEntry)>,
     range: Range,
     released: &Released,
 ) -> Result<Counts, PlanError> {

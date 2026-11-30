@@ -107,6 +107,8 @@ mod split_override;
 mod split_pause;
 #[path = "tests/split_purged.rs"]
 mod split_purged;
+#[path = "tests/split_runs.rs"]
+mod split_runs;
 #[path = "tests/split_start.rs"]
 mod split_start;
 #[path = "tests/split_store_inflight.rs"]

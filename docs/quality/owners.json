@@ -1443,6 +1443,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::split_runs",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "A split's plan holds the parent's run-index entries once (GATE-DECISION-s22-join-2026-11-20 Addendum 116): the pause takes Preparing's entries over and each child counts from them in place.",
+      "syntax": "path = \"tests/split_runs.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::split_start",
       "path": "src/dst/dst_tests.rs",
       "reason": "A split's start (S4 6.2 steps 0.1-0.2): a split of a published child starts from the version the first split published at the child's own born home, each published child is its own prefix's engine, and a split under a live intent is refused before it reserves homes; compiler and the full DST suite exercise the module.",

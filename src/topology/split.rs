@@ -85,13 +85,14 @@ pub(crate) type Runs = BTreeMap<ObjectId, Vec<([u8; 16], DirEntry)>>;
 const RUN_READS: usize = 16;
 
 /// The `(hash, entry)` pairs of the run-index objects the source's `'I'` rows name, by object: those
-/// `known` holds as they are, every other one read whole from `root_of(its home)` and checked
-/// against its pointer row, at most [`RUN_READS`] at once.
+/// `known` holds moved over as they are (never copied: GATE-DECISION-s22-join-2026-11-20 Addendum
+/// 116), every other one read whole from `root_of(its home)` and checked against its pointer row,
+/// at most [`RUN_READS`] at once. What `known` holds that the rows no longer name is dropped.
 pub(crate) async fn run_entries(
     store: &dyn ObjectStore,
     root_of: impl Fn(u32) -> String,
     rows: &[Row],
-    known: &Runs,
+    mut known: Runs,
 ) -> Result<Runs, String> {
     use futures_util::StreamExt;
     let mut out = Runs::new();
@@ -102,8 +103,8 @@ pub(crate) async fn run_entries(
         }
         let id = runindex::parse_sentinel_key(tag::POINTER, key)
             .ok_or_else(|| "a corrupt 'I' key".to_string())?;
-        if let Some(entries) = known.get(&id) {
-            out.insert(id, entries.clone());
+        if let Some(entries) = known.remove(&id) {
+            out.insert(id, entries);
             continue;
         }
         let pointer = runindex::decode_pointer(id, value)
@@ -383,9 +384,9 @@ async fn run(op: &Op<'_>, actor: &Actor<'_>) -> Result<Published, Refused> {
     }
     let paused_at = std::time::Instant::now();
     op.phases.start();
-    let copied = match (&prepared, &barrier) {
+    let copied = match (prepared, &barrier) {
         (Ok(put), Some(_)) => copy(op, actor, put).await,
-        (Err(e), _) => Err(e.clone()),
+        (Err(e), _) => Err(e),
         (_, None) => Err("the quiesce did not complete within its deadline".to_string()),
     };
     let retired = match copied {
@@ -588,8 +589,7 @@ async fn prepare(
     {
         drop(point.go.await);
     }
-    let none = Runs::new();
-    let Planned { plan, runs, .. } = plan(store, parent, children, &log, &none).await?;
+    let Planned { plan, runs, .. } = plan(store, parent, children, &log, Runs::new()).await?;
     check_sums(rows, &plan)?;
     let mut put = Vec::with_capacity(children.len());
     for (child, (_, counts)) in children.iter().zip(&plan) {
@@ -649,9 +649,13 @@ async fn drained(queued: impl Fn() -> usize, within: Duration) {
 /// Quiesced (S4-DESIGN §6.2 steps 1.3 to 2.5): the WAL flushed and a checkpoint of everything, the
 /// plan made again from the quiesced sentinel (reading only the run-index objects Preparing did not)
 /// and its sums checked, then each child cloned from the checkpoint into its range and seeded.
-async fn copy(op: &Op<'_>, actor: &Actor<'_>, prepared: &Prepared) -> Result<(), String> {
+async fn copy(op: &Op<'_>, actor: &Actor<'_>, prepared: Prepared) -> Result<(), String> {
     let (store, parent, children, op_id) = (op.store, op.parent, op.children, op.op_id);
-    let settled = &prepared.settled;
+    let Prepared {
+        lists: prepared_lists,
+        runs: prepared_runs,
+        settled,
+    } = prepared;
     op.phases.note(
         "settle_ms",
         usize::try_from(settled.ms).unwrap_or(usize::MAX),
@@ -681,13 +685,13 @@ async fn copy(op: &Op<'_>, actor: &Actor<'_>, prepared: &Prepared) -> Result<(),
     }
     let log = log_reads(parent, Some(op.phases)).await?;
     let rows = &log.rows;
-    let Planned { plan, runs, held } = plan(store, parent, children, &log, &prepared.runs).await?;
+    let Planned { plan, runs, held } = plan(store, parent, children, &log, prepared_runs).await?;
     check_sums(rows, &plan)?;
     op.phases.mark("plan");
     op.phases.note("run_entries", entries_in(&runs));
     op.phases.note("entries_held", held);
     drop(runs);
-    for ((child, (_, counts)), put) in children.iter().zip(&plan).zip(&prepared.lists) {
+    for ((child, (_, counts)), put) in children.iter().zip(&plan).zip(&prepared_lists) {
         let now = sentinel::child_lists(rows, counts).map_err(|e| e.to_string())?;
         let (first, more) = pause_lists(put, supplements(put, &now));
         put_lists(store, parent, child, &first, lineage::reference_list_path).await?;
@@ -729,20 +733,20 @@ async fn plan(
     parent: &ShardEngine,
     children: &[Child],
     log: &LogReads,
-    known: &Runs,
+    known: Runs,
 ) -> Result<Planned, String> {
     let rows = &log.rows;
     let ranges: Vec<Range> = children.iter().map(|c| c.range).collect();
     let routed = sentinel::route(rows, &ranges).map_err(|e| e.to_string())?;
     let runs = run_entries(store, |home| parent.object_root(home), rows, known).await?;
-    let run: Vec<([u8; 16], DirEntry)> = runs.values().flatten().cloned().collect();
     // The run-index entries the plan holds while it counts (GATE-DECISION-s22-join-2026-11-20
-    // Addendum 116): those it was handed, those it read and their flattened copy.
-    let held = entries_in(known) + entries_in(&runs) + run.len();
+    // Addendum 116): those it read, the ones it was handed moved among them; each child counts
+    // from them in place.
+    let held = entries_in(&runs);
     let mut out = Vec::with_capacity(children.len());
     for (routed, range) in routed.into_iter().zip(ranges) {
-        let counts =
-            sentinel::child_counts(rows, &run, range, &log.released).map_err(|e| e.to_string())?;
+        let counts = sentinel::child_counts(rows, runs.values().flatten(), range, &log.released)
+            .map_err(|e| e.to_string())?;
         out.push((routed, counts));
     }
     Ok(Planned {

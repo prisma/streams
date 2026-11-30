@@ -5520,6 +5520,17 @@
     "scenarios": []
   },
   {
+    "name": "a_splits_plan_holds_one_copy_of_the_run_index_entries",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "9be157dd423f0b8a9e7f47aa4de5cf534b7163bcf442356e07fa1b232ee2840c",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_runs.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_stale_applied_cursor_is_refused_after_crash_restart",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
