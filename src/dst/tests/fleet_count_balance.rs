@@ -104,6 +104,14 @@ async fn started(
     members: usize,
     cli: fn(&mut crate::config::CliArgs),
 ) -> HttpRig {
+    let rig = booted(fleet, cli).await;
+    launched(&rig);
+    published(&rig, members).await;
+    rig
+}
+
+/// `streams-1` over `fleet` with shard 00 open and no view, its fleet not yet started.
+async fn booted(fleet: Arc<dyn ObjectStore>, cli: fn(&mut crate::config::CliArgs)) -> HttpRig {
     let ring = ["streams-1".to_string(), "streams-2".to_string()];
     let homes: Vec<usize> = PREFIXES
         .iter()
@@ -143,16 +151,24 @@ async fn started(
     rig.state
         .ownership
         .set_view(Vec::new(), std::collections::HashMap::new());
+    rig
+}
+
+/// Start the fleet; a fleet that did not start fails here at once, not after its waits.
+fn launched(rig: &HttpRig) {
     assert!(crate::fleet::start_configured(
         rig.state.clone(),
         &rig.tasks
     ));
-    // A fleet that did not start fails here at once, not after its waits.
     let tasks = rig.tasks.monitor().snapshot();
     assert!(
         tasks.iter().any(|t| t.name == "fleet"),
         "the fleet tick runs"
     );
+}
+
+/// Wait, bounded, for the tick to publish a ring of `members`.
+async fn published(rig: &HttpRig, members: usize) {
     settled(Duration::from_secs(10), || {
         rig.state.ownership.ring_active().len() == members
     })
@@ -162,7 +178,6 @@ async fn started(
         members,
         "the tick publishes the ring"
     );
-    rig
 }
 
 /// Wait out `QUIET` and assert the stored entries are still `seeded`.
@@ -175,6 +190,11 @@ async fn holds(rig: &HttpRig, seeded: &BTreeMap<String, (String, i64)>, why: &st
 /// Wait, bounded, for the move of 00; assert it is the only change to
 /// `seeded` and that 00 closed here.
 async fn moves_00(rig: &HttpRig, seeded: &BTreeMap<String, (String, i64)>) {
+    moves_00_as(rig, seeded, "00 moves to streams-2").await;
+}
+
+/// [`moves_00`], its move asserted as `why`.
+async fn moves_00_as(rig: &HttpRig, seeded: &BTreeMap<String, (String, i64)>, why: &str) {
     let deadline = tokio::time::Instant::now() + MOVE_BUDGET;
     let mut stored = entries(rig).await;
     while !stored.contains_key("00") && tokio::time::Instant::now() < deadline {
@@ -182,7 +202,7 @@ async fn moves_00(rig: &HttpRig, seeded: &BTreeMap<String, (String, i64)>) {
         stored = entries(rig).await;
     }
     let moved = stored.remove("00").map(|(to, _)| to);
-    assert_eq!(moved.as_deref(), Some("streams-2"), "00 moves to streams-2");
+    assert_eq!(moved.as_deref(), Some("streams-2"), "{why}");
     assert_eq!(&stored, seeded, "the seeded overrides stay as they were");
     settled(Duration::from_secs(10), || !rig.state.shards.is_open("00")).await;
     assert!(
@@ -354,19 +374,21 @@ async fn a_member_at_the_receive_line_receives_no_count_move() {
     stop(rig).await;
 }
 
-/// **A pending join holds every count move, for at most `JOIN_PHASE`** (GATE-DECISION-s22-join-
-/// 2026-11-20 Addenda 94 §2, 95). The document lists `streams-1` and `streams-2` (only a join CAS
-/// lists a joiner), the count rises to three at once, stamped now, and `streams-3` never beats:
-/// `streams-1`, past the share of two by the seeded entries, moves nothing past its
-/// boot cooldown, since a share about to become a third's would move leaves the join then moves
-/// again, and still a second short of `JOIN_PHASE` after boot. At `JOIN_PHASE` on its own clock
-/// from its first sight of the join pending the hold lapses and 00 moves, as with no rise. That
-/// first sight is the first tick to reach return-home or the first count-balance read, any time up
-/// to the boot cooldown's end (a tick's eager opens can pass its deadline before return-home), so
-/// 00 is awaited `JOIN_PHASE` after that end; `fleet::pending`'s unit tests pin the exact lapse
-/// (Addendum 106).
+/// **A pending join holds every count move for `JOIN_PHASE` from the first tick's read; count
+/// balance moves at its first read after, at most one move cooldown later** (GATE-DECISION-s22-
+/// join-2026-11-20 Addenda 94 §2, 95, 106, 109). The document lists `streams-1` and `streams-2`
+/// (only a join CAS lists a joiner), the count rises to three at once, stamped now, and `streams-3`
+/// never beats. The first tick is held after its documents' read, before its eager opens and
+/// return-home, while the clock passes the boot cooldown: `streams-1`, past the share of two by
+/// the seeded entries, moves nothing, since a share about to become a third's would move leaves
+/// the join then moves again, and still nothing a second short of `JOIN_PHASE` after boot, so the
+/// hold does not lapse early. The instance first saw the join pending at that read, before
+/// anything the tick can skip, so the hold lapses at `JOIN_PHASE` on its own clock however late
+/// the tick reached return-home, and count balance moves 00 at its first read after the lapse: a
+/// held read paces the next by one move cooldown, so 00 moves by `JOIN_PHASE` and one move
+/// cooldown after boot, as with no rise. `fleet::pending`'s unit tests pin the exact lapse.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_pending_join_holds_the_count_move_for_at_most_join_phase() {
+async fn a_pending_join_holds_the_count_move_for_join_phase_and_one_cooldown() {
     let fleet = mem();
     let now = now_ms();
     let body = format!(r#"{{"count":3,"epoch":2,"reason":"seed","computed_at_ms":{now}}}"#);
@@ -375,17 +397,29 @@ async fn a_pending_join_holds_the_count_move_for_at_most_join_phase() {
     super::super::fixture_members::joined_peer(&fleet, "streams-2").await;
     let first = RigRuntime::first();
     super::super::fixture_members::seed_members(&fleet, &[("streams-1", &first)]).await;
-    let rig = started(fleet.clone(), 2, |cli| cli.fleet_max = 3).await;
+    let rig = booted(fleet.clone(), |cli| cli.fleet_max = 3).await;
+    let (reached, read) = tokio::sync::oneshot::channel();
+    let (go, held) = tokio::sync::oneshot::channel();
+    let point = crate::topology::gate::PausePoint { reached, go: held };
+    rig.state.fleet.standing().pause_view_publication(point);
+    launched(&rig);
+    let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+    let read = matches!(read, Ok(Ok(())));
+    assert!(read, "the first tick reads the documents");
     let seeded = entries(&rig).await;
-    rig.clock.advance_monotonic(Duration::from_secs(61));
+    let booting = Duration::from_secs(61);
+    rig.clock.advance_monotonic(booting);
     holds(&rig, &seeded, "a pending join holds the count move").await;
-    let (phase, cooldown) = (crate::fleet::JOIN_PHASE, Duration::from_secs(61));
-    rig.clock
-        .advance_monotonic(phase - cooldown - Duration::from_secs(1));
+    assert!(go.send(()).is_ok(), "the held tick goes on");
+    published(&rig, 2).await;
+    let (phase, second) = (crate::fleet::JOIN_PHASE, Duration::from_secs(1));
+    rig.clock.advance_monotonic(phase - booting - second);
     holds(&rig, &seeded, "a second short of JOIN_PHASE").await;
+    let cooldown = rig.state.config.fleet.rebalance_move_cooldown_secs;
     rig.clock
-        .advance_monotonic(cooldown + Duration::from_secs(1));
-    moves_00(&rig, &seeded).await;
+        .advance_monotonic(second + Duration::from_secs(cooldown));
+    let why = "00 moves to streams-2 by JOIN_PHASE and one move cooldown";
+    moves_00_as(&rig, &seeded, why).await;
     stop(rig).await;
 }
 

@@ -60,7 +60,7 @@ fn the_share_divides_by_the_members_within_the_count() {
 /// yet listed. `streams-1` holds its four homes and `001` by an aged entry, one past the share of
 /// four, and the move it would make gives `001` to `streams-2`, though `001`'s home over the
 /// prospective ring is the joiner: the join would then move it again. The pass holds it instead
-/// (`a_pending_join_holds_the_count_move_for_at_most_join_phase` pins the pause).
+/// (`a_pending_join_holds_the_count_move_for_join_phase_and_one_cooldown` pins the pause).
 #[test]
 fn a_count_move_in_a_pending_join_would_move_a_leaf_the_join_moves_again() {
     let active: Vec<String> = ["streams-1", "streams-2"].map(String::from).to_vec();

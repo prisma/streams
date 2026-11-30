@@ -510,7 +510,7 @@ OWNERS = (
     # A pending join's prospective ring and its hold's two clocks (Addenda 94 §2, 95).
     owner('fleet_pending', 'src/fleet/pending.rs',
           'fleet::pending:: dst_tests::fleet_pending_join:: '
-          'dst_tests::fleet_controller::count_balance::a_pending_join_holds_the_count_move_for_at_most_join_phase'),
+          'dst_tests::fleet_controller::count_balance::a_pending_join_holds_the_count_move_for_join_phase_and_one_cooldown'),
     # The CAS over an in-memory fleet store (owner 2026-11-10: "Approve (1)+(2)"); the policy's
     # co-location DSTs pin it end to end.
     owner('fleet_colocate', 'src/fleet/colocate.rs', 'fleet::colocate::'),

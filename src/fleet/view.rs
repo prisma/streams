@@ -29,6 +29,10 @@ pub(super) async fn published(
         .with_boot(&state.runtime.identity.boot_id)
         .with_decided(state.fleet.standing().decided_member());
     let (overrides, version) = super::join::pass(state, candidates, read).await;
+    let ring = candidates.ring(overrides.members.as_deref());
+    let sighting = state.fleet.standing().returns_held().sighting();
+    let now = state.runtime.clock.monotonic();
+    super::pending::sight(sighting, &ring, &overrides, candidates.count(), now);
     // Tests only: a tick held between its read and its publication, the lock still held.
     #[cfg(test)]
     if let Some(point) = state.fleet.standing().take_view_pause()
@@ -46,7 +50,6 @@ pub(super) async fn published(
     held_while_open(state, &map).await;
     // Publish only a complete successful authority read, its ring and entries from the one
     // document. This synchronous replacement cannot expose a mixed ring/map.
-    let ring = candidates.ring(overrides.members.as_deref());
     state.fleet.standing().set_candidates(candidates);
     state.ownership.set_view(ring, map);
     state.fleet.standing().tags().set(tag_of(version.as_ref()));

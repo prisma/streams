@@ -295,14 +295,15 @@ line, the seal's 45 s time trigger plus a fleet tick and a heartbeat, the line
 every placement uses, or it has no fresh beat), `over_share` (the home is at
 its fair share), `join_pending` (the desired count names a member not yet
 listed and the join will change the leaf's home: the join moves it, once;
-held at most `JOIN_PHASE`, 139 s, from the rise or from this instance's
-first pass that judged a return or a count move while the join was
-pending, whichever ends first), `skips` (within the
+a return is held at most `JOIN_PHASE`, 139 s, from the first pass that read
+the count risen), `skips` (within the
 return window, or a live topology intent names it), `shield`, or
 `not_returnable` (the home is beyond the count). While a join is pending
 the home's share is judged over the members the join will make, and count
-balance makes no move (`count balance held why=join_pending`). It is a
-diagnosis line with no stable-key promise.
+balance makes no move in that time (`count balance held why=join_pending`)
+and resumes at its first read after it, at most one move cooldown
+(`REBALANCE_MOVE_COOLDOWN_SECS`) later. It is a diagnosis line with no
+stable-key promise.
 
 The same document's `members` is the ring of record (§22): a list of
 `{"name": "streams-N", "boot_id": "..."}` entries. An instance is in its

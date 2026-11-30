@@ -65,16 +65,38 @@ impl Sighting {
         now_ms: i64,
         now: MonotonicNow,
     ) -> bool {
-        let Ok(mut first) = self.0.lock() else {
-            return false;
-        };
+        let stands_from =
+            |first: MonotonicNow, rise| stands(now_ms.saturating_sub(rise), now.since(first));
+        self.see(unlisted, now)
+            .is_some_and(|first| rise_ms.is_some_and(|rise| stands_from(first, rise)))
+    }
+
+    /// Record this instance's sight at `now` of whether a join is pending (`unlisted`): the first
+    /// instant it saw one pending, kept until it sees none, which clears it. `None` when none is
+    /// pending or the sighting is poisoned.
+    fn see(&self, unlisted: bool, now: MonotonicNow) -> Option<MonotonicNow> {
+        let mut first = self.0.lock().ok()?;
         if !unlisted {
             *first = None;
-            return false;
+            return None;
         }
-        let first = *first.get_or_insert(now);
-        rise_ms.is_some_and(|rise| stands(now_ms.saturating_sub(rise), now.since(first)))
+        Some(*first.get_or_insert(now))
     }
+}
+
+/// The tick's sight of a pending join, taken where it reads the overrides document, over `ring`
+/// and `count` (GATE-DECISION-s22-join-2026-11-20 Addendum 106): before its eager opens, which can
+/// pass the tick's deadline and skip return-home, so a tick cut short still starts this instance's
+/// own `JOIN_PHASE` from the first document that showed the join pending.
+pub(super) fn sight(
+    sighting: &Sighting,
+    ring: &[String],
+    overrides: &Overrides,
+    count: u64,
+    now: MonotonicNow,
+) {
+    let unlisted = prospective(ring, overrides, count).is_some();
+    sighting.see(unlisted, now);
 }
 
 #[cfg(test)]
