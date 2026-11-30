@@ -73,6 +73,8 @@ mod merge_claim_traffic;
 mod merge_compacting;
 #[path = "tests/merge_finish_k.rs"]
 mod merge_finish_k;
+#[path = "tests/merge_join.rs"]
+mod merge_join;
 #[path = "tests/merge_k.rs"]
 mod merge_k;
 #[path = "tests/merge_pause.rs"]

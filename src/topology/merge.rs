@@ -156,6 +156,15 @@ impl Phases {
         }
     }
 
+    /// Phases that ran beside each other ended now: each with its own time, in the order given;
+    /// the next phase starts now.
+    fn joined(&self, timed: Vec<(String, Duration)>) {
+        if let Ok(mut timing) = self.0.lock() {
+            timing.since = std::time::Instant::now();
+            timing.taken.extend(timed);
+        }
+    }
+
     /// The count `label` is `count`, for the phase line after the phases.
     fn note(&self, label: &str, count: u64) {
         if let Ok(mut timing) = self.0.lock() {
@@ -343,7 +352,7 @@ async fn run(
     };
     op.phases.mark("quiesce");
     let barriers = match holds {
-        Some(_) => match (left.barrier().await, right.barrier().await) {
+        Some(_) => match futures_util::future::join(left.barrier(), right.barrier()).await {
             (Ok(a), Ok(b)) => Some((a, b)),
             (Ok(a), Err(_)) | (Err(_), Ok(a)) => {
                 a.resume();
@@ -526,8 +535,12 @@ async fn prepare(
 
 /// `M`'s sentinel rows: the merge rules over both sources' sentinel rows, read now.
 async fn merged_rows(pair: &Pair) -> Result<Vec<Row>, String> {
-    let left = sentinel_rows(&pair.sources[0].0).await?;
-    let right = sentinel_rows(&pair.sources[1].0).await?;
+    let (left, right) = futures_util::future::join(
+        sentinel_rows(&pair.sources[0].0),
+        sentinel_rows(&pair.sources[1].0),
+    )
+    .await;
+    let (left, right) = (left?, right?);
     let merged = merged_sentinel(&left, &right).map_err(|e| format!("merge rules: {e:?}"))?;
     Ok(merged.into_iter().collect())
 }
@@ -620,29 +633,55 @@ async fn copy(op: &Op<'_>) -> Result<(), String> {
         phases,
         ..
     } = *op;
+    // GATE-DECISION-s22-join-2026-11-20 Addendum 115 (a): both sources' flush-then-checkpoint run
+    // at once, and both are driven to their end before the step returns (`join`, never
+    // `try_join`, which would drop the other's checkpoint in flight on the first error: it could
+    // still land after the rollback resumed the barriers). TLA-048's `Checkpoint` is one action
+    // over both sources, after `Park`, setting `ckpt` for both; this step returns only once both
+    // landed, and nothing reads one source's checkpoint alone.
+    let [(left, _), (right, _)] = &pair.sources;
+    let both = futures_util::future::join(checkpointed(left, op_id), checkpointed(right, op_id));
+    let (left_done, right_done) = both.await;
     let mut checkpoints = Vec::with_capacity(2);
-    for (source, _) in &pair.sources {
-        source.db.flush().await.map_err(|e| format!("flush: {e}"))?;
-        phases.mark(&format!("flush {}", source.prefix));
-        let options = CheckpointOptions {
-            lifetime: Some(CHECKPOINT_LIFETIME),
-            source: None,
-            name: Some(format!("topo-{op_id}")),
-        };
-        let checkpoint = source
-            .db
-            .create_checkpoint(CheckpointScope::All, &options)
-            .await
-            .map_err(|e| format!("checkpoint: {e}"))?;
-        phases.mark(&format!("checkpoint {}", source.prefix));
+    let mut timed = Vec::with_capacity(4);
+    for ((source, _), done) in pair.sources.iter().zip([left_done, right_done]) {
+        let (checkpoint, [flushed, took]) = done?;
+        timed.push((format!("flush {}", source.prefix), flushed));
+        timed.push((format!("checkpoint {}", source.prefix), took));
         checkpoints.push(checkpoint);
     }
+    phases.joined(timed);
     let merged = merged_rows(pair).await?;
     put_lists(dir, store, pair, &merged).await?;
     phases.mark("lists");
     let cloned = clone_merged(pair, &checkpoints, merged).await;
     phases.mark("clones");
     cloned
+}
+
+/// `source`'s WAL flushed, then its `topo-<op_id>` checkpoint: the checkpoint and the two steps'
+/// times.
+async fn checkpointed(
+    source: &ShardEngine,
+    op_id: &str,
+) -> Result<(slatedb::CheckpointCreateResult, [Duration; 2]), String> {
+    let began = std::time::Instant::now();
+    source.db.flush().await.map_err(|e| format!("flush: {e}"))?;
+    let flushed = began.elapsed();
+    let options = CheckpointOptions {
+        lifetime: Some(CHECKPOINT_LIFETIME),
+        source: None,
+        name: Some(format!("topo-{op_id}")),
+    };
+    let checkpoint = source
+        .db
+        .create_checkpoint(CheckpointScope::All, &options)
+        .await
+        .map_err(|e| format!("checkpoint: {e}"))?;
+    Ok((
+        checkpoint,
+        [flushed, began.elapsed().saturating_sub(flushed)],
+    ))
 }
 
 /// `M`'s log cloned from both checkpoints, each source projected onto its own range, and seeded

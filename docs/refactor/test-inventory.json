@@ -1269,6 +1269,19 @@
     "scenarios": []
   },
   {
+    "name": "a_failed_checkpoint_waits_for_the_other_sources_checkpoint_in_flight",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "cdc556fde263b3a14fe6a3cf61bbb17baa40171b9591f76f36cc8e8a9143f5c8",
+    "mechanisms": [],
+    "configuration": [
+      "let faults = FaultStore::uniform(inner, 0x0115, FaultPlan::CLEAN);"
+    ],
+    "file": "src/dst/tests/merge_join.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_failed_config_scan_aborts_the_delete_untouched",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -2379,6 +2392,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/open_fence.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_lone_checkpoint_of_either_source_is_rolled_back_alike",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "56defe6facdf156ae42c751a912afc26db305d42b05aed0ae451b9e6b8c8f7b9",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/merge_join.rs",
     "scenarios": []
   },
   {

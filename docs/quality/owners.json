@@ -1259,6 +1259,22 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::merge_join",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "The merge's joined checkpoints (GATE-DECISION-s22-join-2026-11-20 Addendum 115 (a)): the pause returns only once neither source has a checkpoint in flight, and a lone checkpoint of either source is rolled back alike.",
+      "syntax": "path = \"tests/merge_join.rs\""
+    },
+    {
+      "category": "macro-dsl",
+      "count": 2,
+      "owner": "crate::a_failed_checkpoint_waits_for_the_other_sources_checkpoint_in_flight",
+      "path": "src/dst/tests/merge_join.rs",
+      "reason": "The joined-checkpoint DST drives the merge future beside its probes: expression selection between the merge ending (a red: it returned too early) and a short sleep while the held checkpoint CAS engages, and around the parked merge; compiler checks expansion.",
+      "syntax": "tokio::select"
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::never_leaf_k",
       "path": "src/dst/dst_tests.rs",
       "reason": "The never-leaf child-path sweep DST (S6 §4 step 5, S4 §15 N1): a rolled-back split's late-clone paths and their final checkpoints swept, the view's never_leaf_paths 2 to 0, the live leaf's tables kept.",
