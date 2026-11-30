@@ -468,20 +468,16 @@ fn a_cache_with_a_capacity_is_bounded_at_the_bytes_asked_for() {
     assert_eq!(cache.options.shards, default.shards);
 }
 
-/// Every database sharing the process cache reads under its own scope, and
-/// a database reopened at the same path finds its entries under the same one.
+/// A scope is the same name's at every call, and two names' differ: the read spool and the
+/// rollup, which read under their own paths, never share an entry with each other or with the
+/// shard logs (whose one scope `compaction_guard` names).
 #[test]
-fn each_database_path_names_its_own_cache_scope() {
-    let shard = "streams/shards/0007/log";
-    assert_eq!(super::scope_of(shard), super::scope_of(shard));
-    let scopes: std::collections::HashSet<u64> = [
-        shard,
-        "streams/shards/0008/log",
-        "telemetry/read-spool/solo",
-        "rollup",
-    ]
-    .into_iter()
-    .map(super::scope_of)
-    .collect();
-    assert_eq!(scopes.len(), 4);
+fn a_scope_is_its_names_and_two_names_differ() {
+    let spool = "telemetry/read-spool/solo";
+    assert_eq!(super::scope_of(spool), super::scope_of(spool));
+    let scopes: std::collections::HashSet<u64> = [spool, "rollup", "shard-logs"]
+        .into_iter()
+        .map(super::scope_of)
+        .collect();
+    assert_eq!(scopes.len(), 3);
 }

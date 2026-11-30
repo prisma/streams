@@ -101,9 +101,10 @@ impl BlockCache {
     }
 }
 
-/// The block cache scope of the database at `path`: SlateDB keys a shared
-/// cache's entries by scope, so every database names its own, the same one
-/// at every open in the process.
+/// The block cache scope named `path`: SlateDB keys a shared cache's entries
+/// by scope. Every shard log reads under one (`compaction_guard`'s
+/// `SHARD_LOG_SCOPE`, so a clone finds its source's blocks); every other
+/// database names its own path, the same scope at every open in the process.
 pub(crate) fn scope_of(path: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();

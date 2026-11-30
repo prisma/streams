@@ -9,6 +9,16 @@
 //! decision of 2026-10-26); the module keeps its path for `bootstrap::run`.
 use std::sync::Arc;
 
+#[cfg(test)]
+mod tests;
+
+/// The block cache scope every shard log reads under (GATE-DECISION-s22-join-2026-11-20 Addendum
+/// 117): one for all of them. A split's children and a merge's `M` are clones that name their
+/// source's tables by the same SST ids, so under one scope they find the blocks their source
+/// read; under a scope per path (f827f1545, 2026-10-30, to this fix) every clone opened cold.
+/// SST ids are ULIDs, so two logs' tables never share a key by accident.
+const SHARD_LOG_SCOPE: &str = "shard-logs";
+
 /// The shard log's database builder: `settings`' compactor options run under
 /// SlateDB's own scheduler (layout 7: one tree, `crate::keyspace`), and the
 /// log's memtable freeze size is recorded for its sealer.
@@ -20,13 +30,13 @@ pub(crate) fn shard_log_builder(
     crate::spill::metrics::for_log(path).note_freeze_bytes(settings.l0_sst_size_bytes);
     ShardLogBuilder {
         builder: crate::keyspace::db_builder(path, store).with_settings(settings),
-        scope: crate::runtime::block_cache::scope_of(path),
+        scope: crate::runtime::block_cache::scope_of(SHARD_LOG_SCOPE),
         path: path.to_string(),
     }
 }
 
-/// A shard log's builder whose shared block cache is scoped to its path, so
-/// two logs sharing the process cache never share an entry.
+/// A shard log's builder that reads through the process's shared block cache under the one scope
+/// every shard log shares (`SHARD_LOG_SCOPE`).
 pub(crate) struct ShardLogBuilder {
     builder: slatedb::DbBuilder<object_store::path::Path>,
     scope: u64,
@@ -34,7 +44,7 @@ pub(crate) struct ShardLogBuilder {
 }
 
 impl ShardLogBuilder {
-    /// The builder reads through `cache` under the log's scope.
+    /// The builder reads through `cache` under the shard logs' scope.
     pub(crate) fn with_db_cache(self, cache: Arc<dyn slatedb::db_cache::DbCache>) -> Self {
         Self {
             builder: self.builder.with_db_cache(cache, self.scope),
