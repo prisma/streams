@@ -199,6 +199,10 @@ OWNERS = (
           'dst_tests::merge_k::a_merge_waits dst_tests::merge_k::a_merge_past '
           'dst_tests::merge_k::a_merge_serves dst_tests::split_generations::a_quiesced_ '
           'dst_tests::fleet_birth::a_merges_child dst_tests::merge_compacting::'),
+    # A split's and a merge's lineage-list PUTs, sixteen at a time (Addenda 141 and 143): its unit
+    # tests (the rounds pin and the failure's drain) and the merge's and split's list DSTs.
+    owner('topology_lists', 'src/topology/lists.rs',
+          'topology::lists:: dst_tests::merge_lists:: dst_tests::split_lists::'),
     owner('topology_recover', 'src/topology/recover.rs', 'topology::recover dst_tests::open_fence:: dst_tests::split_k::'),
     # A split's children born on its actor (GATE-DECISION-f2-children-on-actor A2): its unit test and
     # the two-member birth DSTs, each a few seconds.

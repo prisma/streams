@@ -530,7 +530,8 @@ async fn prepare(
         gate.start_marking();
     }
     let lists = lists_of(&merged_rows(pair).await?)?;
-    put_lists(dir, store, pair.home, &lists, lineage::reference_list_path).await?;
+    let reference: super::lists::PathOf = lineage::reference_list_path;
+    put_lists(dir, store, pair.home, &[(&lists, reference)]).await?;
     Ok(lists)
 }
 
@@ -600,33 +601,26 @@ fn lists_of(merged: &[Row]) -> Result<Lists, String> {
     sentinel::child_lists(merged, &counts).map_err(|e| e.to_string())
 }
 
-/// `holder`'s lists, one under each ancestor home's root in `lists`, at `path_of(root, holder)`:
-/// its reference lists in Preparing, and the pause's (`pause_lists_of`).
+/// `holder`'s lists, each set of `sets` at its own path (`lists::PathOf`) under each home's root in
+/// the topology, PUT sixteen at a time (`super::lists`): its reference lists in Preparing, and the
+/// pause's (`pause_lists_of`).
 async fn put_lists(
     dir: &ShardDirectory,
     store: &dyn ObjectStore,
     holder: u32,
-    lists: &Lists,
-    path_of: fn(&str, u32) -> String,
+    sets: &[(&Lists, super::lists::PathOf)],
 ) -> Result<(), String> {
     let snapshot = dir.prefixes();
-    for (ancestor, entries) in lists {
-        let root = snapshot
-            .shards
-            .homes
-            .get(ancestor)
-            .map(|h| h.path.clone())
-            .ok_or_else(|| format!("home {ancestor} is not in the topology"))?;
-        let path = path_of(&root, holder);
-        store
-            .put(
-                &object_store::path::Path::from(path.as_str()),
-                lineage::encode(entries).into(),
-            )
-            .await
-            .map_err(|e| format!("{path}: {e}"))?;
+    let root_of = |home: u32| {
+        let at = snapshot.shards.homes.get(&home);
+        at.map(|h| h.path.clone())
+            .ok_or_else(|| format!("home {home} is not in the topology"))
+    };
+    let mut puts = Vec::new();
+    for (lists, path_of) in sets {
+        super::lists::add(&mut puts, holder, lists, root_of, *path_of)?;
     }
-    Ok(())
+    super::lists::put(store, puts).await
 }
 
 /// The pause's lists (S6-DESIGN §7 step 2, S4-DESIGN §7.3, as the split's pause), from the
@@ -695,15 +689,11 @@ async fn copy(op: &Op<'_>, prepared: &Lists) -> Result<(), String> {
         u64::try_from(first.len() + more.len()).unwrap_or(u64::MAX),
     );
     phases.note("rows", u64::try_from(merged.len()).unwrap_or(u64::MAX));
-    put_lists(dir, store, pair.home, &first, lineage::reference_list_path).await?;
-    put_lists(
-        dir,
-        store,
-        pair.home,
-        &more,
-        lineage::supplementary_list_path,
-    )
-    .await?;
+    let sets: [(&Lists, super::lists::PathOf); 2] = [
+        (&first, lineage::reference_list_path),
+        (&more, lineage::supplementary_list_path),
+    ];
+    put_lists(dir, store, pair.home, &sets).await?;
     phases.mark("lists put");
     let cloned = clone_merged(pair, &checkpoints, merged).await;
     phases.mark("clones");

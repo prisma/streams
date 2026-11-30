@@ -558,6 +558,17 @@
     "scenarios": []
   },
   {
+    "name": "a_clone_that_fails_after_a_seal_in_the_window_leaves_no_list",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "7fded9c45c2b374a693a376822e06d0fea2beb05367a82bf902b7368b55e68df",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/merge_lists.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_close_that_reaches_the_rollup_after_february_closed_reverses_february",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -1356,6 +1367,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/queue_product.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_failed_pause_list_put_waits_for_the_others_with_both_sources_parked",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "5b12d2d4ce8a2b22c729b780257c1c1a779cfad5e8d670dc3489bda6c6518bb8",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/merge_lists.rs",
     "scenarios": []
   },
   {

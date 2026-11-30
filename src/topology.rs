@@ -11,6 +11,8 @@ pub(crate) mod gate;
 // their tests until the split's route calls them (S4 step 13).
 pub(crate) mod intent;
 pub(crate) mod lineage;
+// A split's and a merge's lineage-list PUTs, sixteen at a time (Addenda 141 and 143).
+mod lists;
 pub(crate) mod model;
 pub(crate) mod ops;
 pub(crate) mod policy;

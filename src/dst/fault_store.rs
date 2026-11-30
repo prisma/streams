@@ -486,6 +486,13 @@ impl FaultStore {
         seen
     }
 
+    /// The next matching operation under `under` fails before it is dispatched, with no hold: a
+    /// hold elsewhere may park other operations at the same time (Addendum 141 (a)).
+    pub(crate) fn fail_next_under(&self, op: StoreOp, class: ObjClass, under: &str) {
+        let toxic = (op, class, under.to_string(), Toxic::ErrorBeforeDispatch);
+        *self.st.once.lock().unwrap() = Some(toxic);
+    }
+
     /// Release the hold, its first parked operation then landing with its response lost (the
     /// caller sees an error for a write that took effect).
     pub(crate) fn release_hold_lost(&self) {

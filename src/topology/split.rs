@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::ObjectStore;
 use slatedb::config::{CheckpointOptions, CheckpointScope};
 
 use super::actor::Actor;
@@ -143,8 +143,8 @@ async fn read_run(
     path: &str,
     len: u64,
 ) -> Result<Vec<([u8; 16], DirEntry)>, String> {
-    let got = store
-        .get(&object_store::path::Path::from(path))
+    let at = object_store::path::Path::from(path);
+    let got = object_store::ObjectStoreExt::get(store, &at)
         .await
         .map_err(|e| format!("{path}: {e}"))?;
     let body = got.bytes().await.map_err(|e| format!("{path}: {e}"))?;
@@ -602,11 +602,15 @@ async fn prepare(
     } = plan(store, parent, children, &log, stream::Boundaries::default()).await?;
     check_sums(rows, &plan)?;
     let mut put = Vec::with_capacity(children.len());
+    let mut puts = Vec::new();
+    let root_of = |home: u32| Ok(parent.object_root(home));
     for (child, (_, counts)) in children.iter().zip(&plan) {
         let lists = sentinel::child_lists(rows, counts).map_err(|e| e.to_string())?;
-        put_lists(store, parent, child, &lists, lineage::reference_list_path).await?;
+        let reference = lineage::reference_list_path;
+        super::lists::add(&mut puts, child.home, &lists, root_of, reference)?;
         put.push(lists);
     }
+    super::lists::put(store, puts).await?;
     let settled = warm::warmed(parent, settled, seen).await?;
     Ok(Prepared {
         lists: put,
@@ -714,19 +718,22 @@ async fn copy(op: &Op<'_>, actor: &Actor<'_>, prepared: Prepared) -> Result<(), 
     // boundaries kept since Preparing (Addenda 135 and 136).
     op.phases.note("run_objects", objects);
     op.phases.note("run_objects_new", new_objects);
+    let mut puts = Vec::new();
+    let root_of = |home: u32| Ok(parent.object_root(home));
     for ((child, (_, counts)), put) in children.iter().zip(&plan).zip(&prepared_lists) {
         let now = sentinel::child_lists(rows, counts).map_err(|e| e.to_string())?;
         let (first, more) = pause_lists(put, supplements(put, &now));
-        put_lists(store, parent, child, &first, lineage::reference_list_path).await?;
-        put_lists(
-            store,
-            parent,
-            child,
+        let (home, reference) = (child.home, lineage::reference_list_path);
+        super::lists::add(&mut puts, home, &first, root_of, reference)?;
+        super::lists::add(
+            &mut puts,
+            home,
             &more,
+            root_of,
             lineage::supplementary_list_path,
-        )
-        .await?;
+        )?;
     }
+    super::lists::put(store, puts).await?;
     op.phases.mark("lists");
     // A clone CASes its final checkpoint onto the parent's manifest, which no writer epoch fences
     // (S4-REVIEW-rev2 N1): ownership is checked right before and right after them.
@@ -819,28 +826,6 @@ pub(super) fn pause_lists(put: &Lists, added: Lists) -> (Lists, Lists) {
     added
         .into_iter()
         .partition(|(home, _)| !put.contains_key(home))
-}
-
-/// `child`'s lists, one under each ancestor home's root in `lists`, at `path_of(root, child.home)`:
-/// its reference lists in Preparing, its supplementary (`-d`) lists in the pause.
-async fn put_lists(
-    store: &dyn ObjectStore,
-    parent: &ShardEngine,
-    child: &Child,
-    lists: &Lists,
-    path_of: fn(&str, u32) -> String,
-) -> Result<(), String> {
-    for (ancestor, entries) in lists {
-        let path = path_of(&parent.object_root(*ancestor), child.home);
-        store
-            .put(
-                &object_store::path::Path::from(path.as_str()),
-                lineage::encode(entries).into(),
-            )
-            .await
-            .map_err(|e| format!("{path}: {e}"))?;
-    }
-    Ok(())
 }
 
 /// C4 (S4-DESIGN §6.2 step 2.4, the fork's `CloneBuilder::with_initial_rows`): `child`'s log is

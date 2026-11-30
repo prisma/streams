@@ -128,6 +128,10 @@ async fn exists(store: &dyn ObjectStore, path: &str) -> bool {
 /// Preparing's last reference list PUT (under the newest home's root, the third of `ready.roots`)
 /// is parked, so its rows were read and the sources serve and seal freely (no gate is held); once
 /// it parks, `window` runs, the PUT is let go and `then` runs at once, before the merge goes on.
+/// Why a parked PUT and not a held topology gate: a test holding a source's gate shared stalls the
+/// quiesce, but the merge's queued exclusive then blocks that source's own seal behind it, so the
+/// window's seal waited out the quiesce's deadline. That deadlock is the test's own hold, not the
+/// product's; parking Preparing's last PUT stalls the merge with every gate free.
 async fn merge_with_window<W: std::future::Future<Output = ()>>(
     ready: &Ready,
     op_id: &str,
@@ -384,5 +388,112 @@ async fn a_holding_lost_between_preparing_and_the_park_fails_the_merge() {
     );
     let lists = lists_of_m(&*ready.rig.store, ready.m).await;
     assert_eq!(lists, BTreeSet::new(), "lists of M left after the rollback");
+    engine_shutdown(&ready.rig.state).await;
+}
+
+/// **A pause whose list PUT fails returns only once its other list PUTs ended, both sources still
+/// parked** (Addenda 141 (a) and 143, test 2). With a seal in the window the pause PUTs two `-d`
+/// lists at once; the left child's (sent first) is held while the right child's fails at once.
+/// Until the held one is let go the merge has not returned and both sources' barriers still hold;
+/// then it rolls back, and no list of `M` is left under any home, the held one included. Red
+/// before: one PUT at a time, so the second was not sent while the first was held (one `-d` PUT
+/// in flight, not two).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_failed_pause_list_put_waits_for_the_others_with_both_sources_parked() {
+    let ready = ready().await;
+    let first = lineage::supplementary_list_path(&ready.roots[1], ready.m);
+    let second = lineage::supplementary_list_path(&ready.roots[2], ready.m);
+    let slot: std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicU64>>> = Default::default();
+    let from = ready.trace.events().last().map_or(0, |e| e.seq);
+    let window = append_and_seal(&ready.rig, &ready.children, 8);
+    let arm = || {
+        let parked = ready
+            .faults
+            .hold_class_under(StoreOp::Put, ObjClass::Other, &first, 1);
+        ready
+            .faults
+            .fail_next_under(StoreOp::Put, ObjClass::Other, &second);
+        *slot.lock().unwrap() = Some(parked);
+    };
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let merging = async {
+        let merged = merge_with_window(&ready, "op-f", window, arm).await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        merged
+    };
+    let control = async {
+        let parks = || {
+            let held = slot.lock().unwrap();
+            held.as_ref()
+                .is_some_and(|p| p.load(std::sync::atomic::Ordering::SeqCst) > 0)
+        };
+        until(parks, "the left child's -d PUT parks").await;
+        let sent = || list_puts(&ready.trace, from, ready.m).1;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while sent() < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(sent(), 2, "the pause sent its two -d PUTs at once");
+        until(
+            || ready.faults.injected_errors() > 0,
+            "the right child's failed",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let returned = done.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(!returned, "the merge returned with a list PUT in flight");
+        for child in &ready.children {
+            let parked = child.gc_state().gate.parked();
+            assert!(
+                parked,
+                "{}: resumed with a list PUT in flight",
+                child.prefix
+            );
+        }
+        ready.faults.release_hold();
+    };
+    let (merged, ()) = futures_util::future::join(merging, control).await;
+    assert!(
+        matches!(merged, Err(Refused::RolledBack(_))),
+        "{:?}",
+        merged.err()
+    );
+    let left = lists_of_m(&*ready.rig.store, ready.m).await;
+    assert_eq!(left, BTreeSet::new(), "lists of M left after the rollback");
+    engine_shutdown(&ready.rig.state).await;
+}
+
+/// **A merge whose clone fails after a seal in the window leaves no list of `M`** (Addendum 143).
+/// A manifest that does not decode sits at `M`'s path, so `M`'s clone fails on every try (the fault
+/// of `merge_finish_k::a_quiesced_source_writes_nothing_until_the_merge_rolls_back`; SlateDB
+/// retries a failed store request, not a manifest that does not decode). With a seal in the window
+/// the pause PUT its two `-d` lists first. The merge rolls back naming the path, and no list of
+/// `M`, reference or `-d`, is left under any home.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_clone_that_fails_after_a_seal_in_the_window_leaves_no_list() {
+    let ready = ready().await;
+    let path = crate::topology::model::born_home_path("00", ready.m);
+    let junk = format!("{path}/manifest/00000000000000000001.manifest");
+    let junk = object_store::path::Path::from(junk.as_str());
+    object_store::ObjectStoreExt::put(&*ready.rig.store, &junk, b"junk".to_vec().into())
+        .await
+        .expect("the junk manifest");
+    let from = ready.trace.events().last().map_or(0, |e| e.seq);
+    let window = append_and_seal(&ready.rig, &ready.children, 9);
+    let merged = merge_with_window(&ready, "op-c", window, || {}).await;
+    let Err(Refused::RolledBack(why)) = merged else {
+        panic!("the merge rolls back: {:?}", merged.map(|p| p.version));
+    };
+    assert!(
+        why.contains(&path),
+        "the clone's failure names M's path: {why}"
+    );
+    assert_eq!(
+        list_puts(&ready.trace, from, ready.m),
+        (3, 2),
+        "Preparing's three reference lists and the pause's two -d lists were PUT"
+    );
+    let left = lists_of_m(&*ready.rig.store, ready.m).await;
+    assert_eq!(left, BTreeSet::new(), "lists of M left after the rollback");
     engine_shutdown(&ready.rig.state).await;
 }
