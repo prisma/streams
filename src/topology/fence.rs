@@ -145,6 +145,31 @@ async fn read(engine: &ShardEngine, snapshot: &Snapshot) -> Result<Found, ReadFa
     Ok(Found { retired, live })
 }
 
+/// The open's lineage check (S6-DESIGN §3.3, L5): why `engine` must not serve, if it must not.
+/// Each check logs `the open's lineage check` with its time and what it read: the distinct homes
+/// the `'R'`, `'I'` and `'E'` rows name, those rows, the keys naming no home, and the lists it
+/// HEADed (GATE-DECISION-s22-join-2026-11-20 Addendum 137).
+async fn lineage_checked(engine: &ShardEngine) -> Result<Option<String>, String> {
+    let checking = Instant::now();
+    let check = engine.lineage_refusal().await.map_err(|e| e.to_string())?;
+    let [homes_r, homes_i, homes_e] = check.homes;
+    let [rows_r, rows_i, rows_e] = check.rows;
+    tracing::info!(
+        shard = %engine.prefix,
+        lineage_ms = checking.elapsed().as_millis(),
+        homes_r,
+        homes_i,
+        homes_e,
+        rows_r,
+        rows_i,
+        rows_e,
+        unparsed = check.unparsed,
+        heads = check.heads,
+        "the open's lineage check"
+    );
+    Ok(check.refusal)
+}
+
 /// Why a read of the fence failed: the engine's log was opened by a newer writer (a claimant's
 /// maintenance open of a sibling mid-open, say), which no later read on this engine survives; or
 /// anything else, which the fence holds on and reads again.
@@ -364,7 +389,7 @@ pub(crate) async fn hold_until_served(
         if verdict == Verdict::Serve {
             // S6 §3.3 (L5): a shard holding an ancestor's rows without its reference list there
             // must not serve, and nothing heals it, so the open fails at once.
-            match engine.lineage_refusal().await.map(|check| check.refusal) {
+            match lineage_checked(engine).await {
                 Ok(None) => {
                     gate.set_collection_off(false);
                     return Ok(HoldEnd::Served);

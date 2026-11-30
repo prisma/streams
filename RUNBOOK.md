@@ -554,7 +554,10 @@ was death (§3.6).
   `shard db closed: Fenced` (`shard`); the sealer's open logs `seal_open`
   with each step's time, the streams it `loaded` and the log's `tables`;
   each read of the open's fence logs `the open's fence read` (`retired_ms`,
-  `intent_ms`). Diagnosis lines with no stable-key promise.
+  `intent_ms`), and each lineage check `the open's lineage check`
+  (`lineage_ms`; the homes and rows its `'R'`, `'I'` and `'E'` rows name,
+  `homes_r`/`_i`/`_e`, `rows_r`/`_i`/`_e`; `unparsed`; the lists it HEADed,
+  `heads`). Diagnosis lines with no stable-key promise.
 - **Waking**: the LB sends out-of-band `/health` pings to desired-but-stale
   ordinals every poll. **Routing must never be the wake mechanism** — a
   filtered ring never routes to dark instances, so they'd never wake
