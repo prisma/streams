@@ -4563,6 +4563,22 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::access_log",
+      "path": "src/bin/s3lite.rs",
+      "reason": "The s3lite binary's access log (one line per S3 request for bench evidence, behind --access-log) wraps the served router only; declared by path because a binary root's child modules resolve beside src/bin, and it stays out of the emulator file the provider contract suite includes.",
+      "syntax": "path = \"s3lite/access_log.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
+      "owner": "crate::tests",
+      "path": "src/bin/s3lite/access_log.rs",
+      "reason": "Directly cfg(test) checks run requests through the logged emulator router, in process and over a served loopback connection, and read back each request's exact line.",
+      "syntax": "path = \"access_log/tests.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::emulator",
       "path": "src/bootstrap/tests/provider_contract/s3lite_harness.rs",
       "reason": "The provider contract suite serves the s3lite emulator from the binary's own source over loopback HTTP, so the production S3 client is qualified against the emulator the benches use rather than a copy.",

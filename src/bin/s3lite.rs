@@ -24,6 +24,9 @@ mod emulator;
 #[path = "s3lite/emulator.rs"]
 mod emulator;
 
+#[path = "s3lite/access_log.rs"]
+mod access_log;
+
 #[derive(Parser, Debug)]
 #[command(name = "s3lite")]
 struct Args {
@@ -39,15 +42,22 @@ struct Args {
     /// reads SST bodies back. Never used in correctness tests.
     #[arg(long)]
     discard_substr: Option<String>,
+    /// Bench evidence: write one JSON line per S3 request to this file
+    /// (method, path, range, start, duration, status, bytes).
+    #[arg(long)]
+    access_log: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let app = emulator::router(emulator::AppState::new(
+    let mut app = emulator::router(emulator::AppState::new(
         Duration::from_millis(args.latency_ms),
         args.discard_substr,
     ));
+    if let Some(path) = &args.access_log {
+        app = access_log::layer(app, access_log::AccessLog::create(path)?);
+    }
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     eprintln!(
         "s3lite listening on {} (latency {}ms per op)",

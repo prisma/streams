@@ -51,7 +51,13 @@ pub(crate) fn builder() -> hyper_util::server::conn::auto::Builder<hyper_util::r
 
 /// Serve one connection until it ends, and report how it ended if it
 /// failed.
+/// Each request carries its connection's peer address as axum's
+/// `ConnectInfo`, so the access log can name the client that sent it.
 async fn connection(socket: tokio::net::TcpStream, router: axum::Router) {
+    let router = match socket.peer_addr() {
+        Ok(peer) => router.layer(axum::Extension(axum::extract::ConnectInfo(peer))),
+        Err(_) => router,
+    };
     let service = hyper_util::service::TowerToHyperService::new(router);
     if let Err(error) = builder()
         .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
