@@ -782,6 +782,7 @@ async fn publish(
     phases.record(&format!("open {}", pair.prefix), opening.elapsed());
     if let Some(engine) = &engine {
         phases.note("clone_externals", visited_externals(engine));
+        phases.note("tables", named_tables(engine));
     }
     let draining = std::time::Instant::now();
     drain(pair, DRAIN).await;
@@ -806,6 +807,20 @@ async fn publish(
 /// this count.
 fn visited_externals(merged: &ShardEngine) -> u64 {
     u64::try_from(merged.db.manifest().external_dbs().len()).unwrap_or(u64::MAX)
+}
+
+/// The tables open `M`'s manifest names (Addendum 107, A104 §1), read with no store read: every
+/// tree's L0 tables and the tables of its sorted runs, the default tree's and each segment's. `M`'s
+/// open resolves each one's path, so an open that grows with them shows here.
+fn named_tables(merged: &ShardEngine) -> u64 {
+    let manifest = merged.db.manifest();
+    let segments = manifest.segments().iter();
+    let l0 = (segments.clone().map(|segment| segment.l0().len())).chain([manifest.l0().len()]);
+    let runs = segments
+        .flat_map(|segment| segment.compacted().iter())
+        .chain(manifest.compacted().iter());
+    let tables: usize = l0.chain(runs.map(|run| run.sst_views().len())).sum();
+    u64::try_from(tables).unwrap_or(u64::MAX)
 }
 
 /// Wait, at most `wait`, until neither source holds a queued operation: what the release

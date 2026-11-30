@@ -3716,7 +3716,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "0c79235a05d119a38765c1f3ea8fd67fe004a4589e079d634493f9f45ddf54b8",
+    "function_sha256": "417cb9b25e74e9ea71d0cd40c14e9938d1116dbc2641243bf85d7b540363915a",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/merge_finish_k.rs",

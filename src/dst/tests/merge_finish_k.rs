@@ -912,7 +912,8 @@ async fn source_opener(
 /// (park to release) is nonzero and no longer than the phases from the park to the CAS plus `M`'s
 /// open; and its log line's `phases` reads `name=ms` for each, in that order, then the settle's
 /// notes (Addendum 17): `l0 000`, `l0 001` and `settle_ms`; then `clone_externals` (Addendum 98),
-/// as many as `00`'s manifest names, more than one (each half flushed a record to a table).
+/// as many as `00`'s manifest names, more than one (each half flushed a record to a table); then
+/// `tables` (Addendum 107), `00`'s L0 and sorted-run tables, more than one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_published_merge_carries_its_phases_by_name_and_in_order() {
     let rig = rig().await;
@@ -964,21 +965,21 @@ async fn a_published_merge_carries_its_phases_by_name_and_in_order() {
     let labels: Vec<&str> = published.notes.iter().map(|(l, _)| l.as_str()).collect();
     assert_eq!(
         labels,
-        ["l0 000", "l0 001", "settle_ms", "clone_externals"],
-        "the settle's notes, then the clone's external databases"
+        ["l0 000", "l0 001", "settle_ms", "clone_externals", "tables"],
+        "the settle's notes, then the clone's external databases and 00's tables"
     );
-    let merged = &published
-        .merged
-        .2
-        .as_ref()
-        .expect("00 opened at the publish")
-        .db;
-    let externals = u64::try_from(merged.manifest().external_dbs().len()).unwrap();
+    let engine = published.merged.2.as_ref().expect("00 opened");
+    let m = engine.db.manifest();
+    let externals = u64::try_from(m.external_dbs().len()).unwrap();
     assert!(externals > 1, "00 names {externals} external databases");
-    assert_eq!(
-        published.notes[3].1, externals,
-        "the clone's externals, as 00 names them"
+    let runs: usize = m.compacted().iter().map(|run| run.sst_views().len()).sum();
+    let tables = u64::try_from(m.l0().len() + runs).unwrap();
+    assert!(
+        tables > 1 && m.segments().is_empty(),
+        "00 has {tables} tables"
     );
+    let noted = (published.notes[3].1, published.notes[4].1);
+    assert_eq!(noted, (externals, tables), "as 00 names them");
     let line = crate::topology::merge::shown_phases(&published);
     let parts: Vec<String> = expected
         .iter()
