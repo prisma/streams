@@ -391,6 +391,10 @@ pub(crate) async fn open_unopened_sources(
     for prefix in &live.sources {
         let unopened = state.ownership.is_mine(prefix) && !state.shards.is_open(prefix);
         if unopened {
+            let _reason = state.shards.open_reason(
+                prefix,
+                crate::sharddir::open_reason::OpenReason::IntentSource,
+            );
             let outcome = state
                 .shards
                 .open_or_wait(prefix, Duration::from_secs(1))

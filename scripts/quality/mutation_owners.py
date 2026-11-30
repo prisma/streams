@@ -169,6 +169,7 @@ OWNERS = (
           'dst_tests::topology_scaling:: '
           '--skip=post_split_throughput_scales'),
     owner('sharddir', 'src/sharddir.rs', 'sharddir:: dst_tests::fleet_handoff_drain::'),
+    owner('sharddir_open_reason', 'src/sharddir/open_reason.rs', 'sharddir::open_reason::'),
     # The cell's versioned shard topology (S4-DESIGN §3): its stored map, the directory's
     # snapshot of it and the revalidation that installs a newer one.
     owner('topology_mod', 'src/topology.rs', 'topology::'),
@@ -507,6 +508,9 @@ OWNERS = (
           'dst_tests::fleet_pending_join:: dst_tests::fleet_record::a_home_'),
     owner('fleet_count_balance', 'src/fleet/count_balance.rs',
           'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'fleet::count_balance:: dst_tests::fleet_controller::count_balance::'),
+    # The planners' share inputs on their lines (Addendum 124).
+    owner('fleet_count_balance_judged', 'src/fleet/count_balance/judged.rs', 'fleet::count_balance::judged::'),
+    owner('fleet_share_line', 'src/fleet/share_line.rs', 'fleet::share_line:: fleet::moves::'),
     # A pending join's prospective ring and its hold's two clocks (Addenda 94 §2, 95).
     owner('fleet_pending', 'src/fleet/pending.rs',
           'fleet::pending:: dst_tests::fleet_pending_join:: '

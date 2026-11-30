@@ -41,6 +41,9 @@ impl Parts {
             })?;
         let mut engines = Vec::with_capacity(2);
         for half in &halves {
+            let _reason = self
+                .dir
+                .open_reason(half, crate::sharddir::open_reason::OpenReason::MergeSource);
             let engine = self
                 .dir
                 .resolve(&route_of(half), Adoption::Internal)

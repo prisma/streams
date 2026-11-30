@@ -13,6 +13,7 @@ use crate::shard::ShardEngine;
 #[cfg(test)]
 #[cfg(test)]
 use crate::sharddir::OpenFn;
+use crate::sharddir::open_reason::{OpenReason, OpenWaiters, Waiting};
 use crate::sharddir::supersede::Supersession;
 use crate::sharddir::{EngineIncarnation, OpenGate, OpenOutcome};
 
@@ -148,6 +149,8 @@ struct DirInner {
     topology_ops: crate::topology::ops::Handle,
     /// The prefixes a planned move holds (F6, `sharddir::handoff`).
     handoffs: Arc<crate::sharddir::handoff::Handoffs>,
+    /// The reasons of the callers waiting on each open (A120, `sharddir::open_reason`).
+    waiters: Arc<OpenWaiters>,
 }
 
 /// The two open timings the directory's gate applies: the ceiling on
@@ -243,7 +246,9 @@ impl ShardDirectory {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 Some(snapshot.clone())
             });
-            let opener = crate::topology::fence::fenced(opener(notifier).into(), snapshot);
+            let waiters = Arc::new(OpenWaiters::default());
+            let opener =
+                crate::topology::fence::fenced(opener(notifier).into(), snapshot, waiters.clone());
             let gate = OpenGate::new(shards.clone(), opener, timing.open_deadline);
             DirInner {
                 topology,
@@ -255,6 +260,7 @@ impl ShardDirectory {
                 open_wait: timing.open_wait,
                 topology_ops: crate::topology::ops::Handle::default(),
                 handoffs: Arc::default(),
+                waiters,
             }
         });
         Self { inner }
@@ -453,7 +459,14 @@ impl ShardDirectory {
                 retry_after_secs: 1,
             };
         }
+        let _eager = self.open_reason(prefix, OpenReason::Eager);
         self.open_viewed(prefix, wait, false).await
+    }
+
+    /// Register `reason` as a reason to open `prefix` while the returned guard lives: an open that
+    /// starts meanwhile names the most specific reason waiting (A120, `sharddir::open_reason`).
+    pub(crate) fn open_reason(&self, prefix: &str, reason: OpenReason) -> Waiting {
+        self.inner.waiters.waiting(prefix, reason)
     }
 
     /// The one way this directory starts or joins an open. A fleet instance whose view names
@@ -472,6 +485,12 @@ impl ShardDirectory {
                 retry_after_secs: 1,
             };
         }
+        let adopted = if external {
+            OpenReason::Request
+        } else {
+            OpenReason::Internal
+        };
+        let _waiting = self.open_reason(prefix, adopted);
         self.inner.gate.get_or_open_as(prefix, wait, external).await
     }
 

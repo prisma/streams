@@ -841,6 +841,10 @@ async fn open_merged(
     route: &[u8; 16],
     prefix: &str,
 ) -> Result<Arc<ShardEngine>, String> {
+    let _reason = dir.open_reason(
+        prefix,
+        crate::sharddir::open_reason::OpenReason::MergeProduct,
+    );
     let opening = async {
         loop {
             match dir.resolve(route, Adoption::Internal).await {

@@ -49,9 +49,11 @@ mod outbox;
 mod planning;
 // The membership of record and its ring (§22 C1-C4, C17; R1).
 mod record;
+// The inputs a planner judged a share by, on its line (Addendum 124).
 /// PR 6.1.1-C: the coordination store lives in its own module; this file is
 /// the fleet loop's home and must not also be the storage layer.
 pub(crate) mod repository;
+mod share_line;
 mod stale;
 mod standing;
 // The overrides document's version this instance holds (F6 step 8).

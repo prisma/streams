@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use object_store::UpdateVersion;
 
 use super::planning::{Candidacy, Reservations as _};
+use super::share_line::Inputs;
 use super::{AppState, FleetDocument, Overrides, pick_move_target, return_home_allowed};
 use crate::shard::now_ms;
 
@@ -56,8 +57,14 @@ pub(crate) struct Held(
 
 impl Held {
     /// `prefix` held back from its ring home `home` for `why`, or no longer held (`None`): one
-    /// INFO line when its reason changes.
-    pub(super) fn note(&self, prefix: &str, home: &str, why: Option<&'static str>) {
+    /// INFO line when its reason changes, with the `inputs` return-home judged by (Addendum 124).
+    pub(super) fn note(
+        &self,
+        prefix: &str,
+        home: &str,
+        why: Option<&'static str>,
+        inputs: impl FnOnce() -> Inputs,
+    ) {
         let Ok(mut held) = self.0.lock() else {
             return;
         };
@@ -68,7 +75,8 @@ impl Held {
         let changed = held.insert(prefix.to_string(), why) != Some(why);
         drop(held);
         if changed {
-            tracing::info!(shard = %prefix, %home, why, "return held");
+            let inputs = inputs();
+            tracing::info!(shard = %prefix, %home, why, %inputs, "return held");
         }
     }
     /// This instance's first sight of a pending join (`fleet::pending`).
@@ -165,14 +173,17 @@ impl Tick<'_> {
                 continue;
             }
             let home = self.active[crate::ownership::ring_pick(prefix, &self.active)].clone();
+            let age_ms = now_ms() - entry.ms;
+            let inputs = || self.return_inputs(overrides, ring, &home, age_ms);
             let held = |why| {
                 standing.returns_held().note(
                     prefix,
                     &home,
                     held_for(self.me, &entry.to, &home, why),
+                    inputs,
                 )
             };
-            let skips = standing.return_home_skips(prefix, now_ms() - entry.ms, return_secs);
+            let skips = standing.return_home_skips(prefix, age_ms, return_secs);
             let skipped = skipped((skips, standing.shielded(prefix)));
             if skipped.is_some() {
                 held(skipped);
@@ -201,9 +212,33 @@ impl Tick<'_> {
             if why.is_some() {
                 continue;
             }
+            let inputs = inputs();
+            tracing::info!(shard = %prefix, %home, %inputs, "return-home returns");
             drop_keys.push(prefix.clone());
         }
         drop_keys
+    }
+
+    /// The inputs return-home judges `home`'s share by for an entry `age_ms` old (Addendum 124): the
+    /// share over the leaves and the members of `ring` within the count, the home's holdings by the
+    /// document and its reserve (`holds_back`'s, as every giver reads them).
+    fn return_inputs(
+        &self,
+        overrides: &Overrides,
+        ring: &[String],
+        home: &str,
+        age_ms: i64,
+    ) -> Inputs {
+        let leaves = self.state.shards.prefixes();
+        let members = super::record::sharing(ring, self.count);
+        Inputs {
+            share: super::share_line::share(leaves.len(), members.len()),
+            members,
+            leaves: leaves.len(),
+            holdings: owned_by(overrides, ring, &leaves, home),
+            reserved: self.candidacies.reserved_of(home),
+            entry_age_ms: Some(age_ms),
+        }
     }
 
     /// The ring a pending join will make (`fleet::pending`), while its hold stands; `None`
@@ -690,10 +725,10 @@ mod tests {
             None,
             Some("over_share"),
         ] {
-            held.note("01", "streams-2", why);
+            held.note("01", "streams-2", why, inputs);
         }
-        held.note("10", "streams-2", Some("over_share"));
-        held.note("10", "streams-2", Some("over_share"));
+        held.note("10", "streams-2", Some("over_share"), inputs);
+        held.note("10", "streams-2", Some("over_share"), inputs);
         // The capture records the field as its Debug form: each reason in quotes.
         assert_eq!(
             log.causes(),
@@ -702,6 +737,34 @@ mod tests {
                 "\"over_share\"",
                 "\"over_share\"",
                 "\"over_share\""
+            ]
+        );
+    }
+
+    /// A share's inputs as a test's hold reads them.
+    fn inputs() -> super::Inputs {
+        super::Inputs {
+            share: 2,
+            members: vec!["streams-1".to_string(), "streams-2".to_string()],
+            leaves: 4,
+            holdings: 2,
+            reserved: 0,
+            entry_age_ms: Some(9_000),
+        }
+    }
+
+    /// `return held` carries the inputs return-home judged by (Addendum 124), on the line of each
+    /// change of reason only.
+    #[test]
+    fn a_return_hold_names_the_inputs_it_was_judged_by() {
+        let log = crate::sse::test_log::ErrorLog::capture_field("inputs");
+        let held = Held::default();
+        held.note("01", "streams-2", Some("over_share"), inputs);
+        held.note("01", "streams-2", Some("over_share"), inputs);
+        assert_eq!(
+            log.causes(),
+            [
+                "share=2 members=streams-1,streams-2 leaves=4 holdings=2 reserved=0 entry_age_ms=9000"
             ]
         );
     }

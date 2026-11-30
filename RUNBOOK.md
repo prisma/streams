@@ -303,7 +303,10 @@ the home's share is judged over the members the join will make, and count
 balance makes no move in that time (`count balance held why=join_pending`)
 and resumes at its first read after it, at most one move cooldown
 (`REBALANCE_MOVE_COOLDOWN_SECS`) later. It is a diagnosis line with no
-stable-key promise.
+stable-key promise. It, the `return-home returns` line of a return made,
+and count balance's `a shard past the fair share` carry `inputs`: the
+share, the members it divides by, the leaves, the judged member's holdings
+and reserve, and the entry's age, so one line answers why a leaf moved.
 
 The same document's `members` is the ring of record (§22): a list of
 `{"name": "streams-N", "boot_id": "..."}` entries. An instance is in its
@@ -544,7 +547,13 @@ was death (§3.6).
 - **Fencing**: opening a shard fences the previous owner via CAS on the
   shard manifest; a fenced owner's next write fails cleanly. Routing errors
   cost a retry, never corruption. A just-fenced shard is held off 3 s
-  (anti-flap) → brief 503s during handoff are normal.
+  (anti-flap) → brief 503s during handoff are normal. To trace who fenced
+  whom, each open logs `shard log open starts` (`shard`, `path`,
+  `open_reason`, `waiting`, `incarnation`) and its `opened` line the
+  `writer_epoch` and `compactor_epoch` it ended with, beside the engine's
+  `shard db closed: Fenced` (`shard`); the sealer's open logs `seal_open`
+  with each step's time, the streams it `loaded` and the log's `tables`.
+  Diagnosis lines with no stable-key promise.
 - **Waking**: the LB sends out-of-band `/health` pings to desired-but-stale
   ordinals every poll. **Routing must never be the wake mechanism** — a
   filtered ring never routes to dark instances, so they'd never wake

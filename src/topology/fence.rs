@@ -38,8 +38,10 @@ use object_store::ObjectStore;
 
 use serde::{Deserialize, Serialize};
 
+use crate::native_queue::compaction_guard::log_start;
 use crate::runtime::Clock;
 use crate::shard::ShardEngine;
+use crate::sharddir::open_reason::OpenWaiters;
 use crate::topology::intent::{self, Held, Lapse};
 use crate::topology::model::Snapshot;
 use crate::topology::recover;
@@ -168,6 +170,7 @@ pub(crate) type SnapshotFn = Arc<dyn Fn() -> Option<Arc<Snapshot>> + Send + Sync
 pub(crate) fn fenced(
     open: crate::sharddir::LogOpener,
     snapshot: SnapshotFn,
+    waiters: Arc<OpenWaiters>,
 ) -> crate::sharddir::OpenFn {
     let open = Arc::new(open.0);
     // The cell's data store, which holds the intent: every engine this opener opens carries it, so
@@ -176,10 +179,24 @@ pub(crate) fn fenced(
     // per process start (bootstrap::run, which builds the opener and holds the store, is frozen);
     // restarts are finite, so the liveness argument (TLA-048 option (b)) holds.
     let intents: Arc<OnceLock<Arc<dyn ObjectStore>>> = Arc::default();
+    let fence = Fence {
+        snapshot,
+        intents,
+        waiters,
+    };
     Box::new(move |prefix, incarnation| {
-        let (open, snapshot, intents) = (open.clone(), snapshot.clone(), intents.clone());
-        Box::pin(async move { open_held(&open, prefix, incarnation, &snapshot, &intents).await })
+        let (open, fence) = (open.clone(), fence.clone());
+        Box::pin(async move { open_held(&open, prefix, incarnation, &fence).await })
     })
+}
+
+/// What every fenced open of one directory shares: its topology, the cell's data store once known
+/// (the intent's), and the reasons its callers wait with (A120, `sharddir::open_reason`).
+#[derive(Clone)]
+struct Fence {
+    snapshot: SnapshotFn,
+    intents: Arc<OnceLock<Arc<dyn ObjectStore>>>,
+    waiters: Arc<OpenWaiters>,
 }
 
 /// The fenced open of `prefix` (see [`fenced`]): the hold before the open, the open (its engine built
@@ -193,9 +210,13 @@ async fn open_held(
     open: &crate::sharddir::OpenAt,
     prefix: String,
     incarnation: crate::sharddir::EngineIncarnation,
-    snapshot: &SnapshotFn,
-    intents: &OnceLock<Arc<dyn ObjectStore>>,
+    fence: &Fence,
 ) -> anyhow::Result<Arc<ShardEngine>> {
+    let Fence {
+        snapshot,
+        intents,
+        waiters,
+    } = fence;
     let started = Instant::now();
     loop {
         let lapse = match intents.get() {
@@ -212,6 +233,7 @@ async fn open_held(
             anyhow::bail!("not_a_leaf: {prefix}");
         }
         let path = log_path(held.as_deref(), &prefix);
+        log_start(waiters, &prefix, &path, incarnation);
         let opened = open(prefix.clone(), path.clone(), incarnation);
         let engine = ShardEngine::placed(path.clone(), snapshot.clone(), opened).await?;
         refuse_misplaced(&engine, &path).await?;

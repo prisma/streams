@@ -95,7 +95,9 @@ impl ShardLogBuilder {
 /// id less one, less the last WAL id its memtables already held) and the memtable bytes after it,
 /// the store GETs it made (manifests, the WAL objects, SST metadata), its requests of every kind
 /// by component (`requests`: the build's fences, puts, heads and lists, and the compactor's start
-/// within it), and the identity check's time.
+/// within it), and the identity check's time; and the writer and compactor epochs the open ended
+/// with, with the version of the manifest in hand they are read from (A120: a later fenced close
+/// of this log is compared against them).
 fn log_open(
     path: &str,
     db: &slatedb::Db,
@@ -119,6 +121,57 @@ fn log_open(
         store_gets = gets,
         requests,
         identity_ms = identity.as_millis(),
+        manifest_id = manifest.id(),
+        writer_epoch = manifest.writer_epoch(),
+        compactor_epoch = manifest.compactor_epoch(),
         "shard log opened, by phase (build: manifest, fence, WAL replay)"
     );
+}
+
+/// The start of one open of `prefix`'s log at `path` (A120, diagnosis only; `topology::fence` calls
+/// it at each open, a reopen after a newer writer fenced the held open included): the most specific
+/// reason of the callers waiting on it (`sharddir::open_reason`), how many wait, and the engine's
+/// incarnation.
+pub(crate) fn log_start(
+    waiters: &crate::sharddir::open_reason::OpenWaiters,
+    prefix: &str,
+    path: &str,
+    incarnation: crate::sharddir::EngineIncarnation,
+) {
+    let (reason, waiting) = waiters.reason(prefix);
+    let reason = reason.map_or(
+        "none_waiting",
+        crate::sharddir::open_reason::OpenReason::as_str,
+    );
+    tracing::info!(shard = %prefix, path, open_reason = reason, waiting, ?incarnation, "shard log open starts");
+}
+
+/// The sealer's open of `prefix`'s log, as one INFO line (Addendum 129, diagnosis only;
+/// `ShardEngine::seal_open`): each step by name with its time, the streams with unsealed pages it
+/// loaded, and the tables the log's manifest names (`tables`), the count its scans may follow.
+pub(crate) fn log_seal_open(
+    prefix: &str,
+    db: &slatedb::Db,
+    steps: [(&'static str, std::time::Duration); 6],
+    loaded: usize,
+) {
+    let steps: Vec<String> = steps
+        .iter()
+        .map(|(step, took)| format!("{step}={}ms", took.as_millis()))
+        .collect();
+    let steps = steps.join(" ");
+    let tables = tables(db);
+    tracing::info!(shard = %prefix, steps, loaded, tables, "seal_open");
+}
+
+/// The tables `db`'s manifest names, read with no store read: every tree's L0 tables and the
+/// tables of its sorted runs, the default tree's and each segment's.
+fn tables(db: &slatedb::Db) -> usize {
+    let manifest = db.manifest();
+    let segments = manifest.segments().iter();
+    let l0 = (segments.clone().map(|segment| segment.l0().len())).chain([manifest.l0().len()]);
+    let runs = segments
+        .flat_map(|segment| segment.compacted().iter())
+        .chain(manifest.compacted().iter());
+    l0.chain(runs.map(|run| run.sst_views().len())).sum()
 }

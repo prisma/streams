@@ -92,6 +92,8 @@ mod holdoff;
 use holdoff::{Departure, ledger_after};
 /// A planned move's hold on a prefix: resolves wait on it (F6).
 pub(crate) mod handoff;
+/// Why an open started: each waiting caller's reason, read when the log's open starts (A120).
+pub(crate) mod open_reason;
 /// Fleet off: a process that lost an engine to a newer boot opens no shard again (#179).
 pub(crate) mod supersede;
 /// The opener's unwind boundary; `new` wraps every opener with it.

@@ -204,6 +204,33 @@ fn merge_of(snapshot: &Snapshot, retired: Option<&Retired>, live: Option<&Held>)
     })
 }
 
+/// The claimant's maintenance open of the other source `prefix`'s log at `path`, which fences its
+/// writer. Its start and the writer and compactor epochs it ended with are logged as every shard
+/// log's open is (A120, diagnosis only; `topology::fence`, `compaction_guard`).
+async fn fence_open(
+    prefix: &str,
+    path: &str,
+    store: &Arc<dyn ObjectStore>,
+) -> Result<slatedb::Db, String> {
+    let open_reason = "merge_recovery_fence";
+    tracing::info!(shard = %prefix, path, open_reason, "shard log open starts");
+    let db = crate::keyspace::db_builder(path, store.clone())
+        .build()
+        .await
+        .map_err(|e| format!("fence {path}: {e}"))?;
+    let manifest = db.manifest();
+    tracing::info!(
+        shard = %prefix,
+        path,
+        open_reason,
+        manifest_id = manifest.id(),
+        writer_epoch = manifest.writer_epoch(),
+        compactor_epoch = manifest.compactor_epoch(),
+        "shard log opened for a merge's recovery"
+    );
+    Ok(db)
+}
+
 /// Recover the lapsed merge the opening `engine` is a source of (see the module).
 pub(crate) async fn recover(
     engine: &ShardEngine,
@@ -230,10 +257,7 @@ pub(crate) async fn recover(
             .get(home)
             .map(|h| h.path.clone())
             .ok_or_else(|| format!("home {home} is not in the topology"))?;
-        let db = crate::keyspace::db_builder(path.as_str(), store.clone())
-            .build()
-            .await
-            .map_err(|e| format!("fence {path}: {e}"))?;
+        let db = fence_open(prefix, &path, &store).await?;
         sources.push(Source::Fenced { db, path });
     }
     let acted = decide_and_act(&store, snapshot, &merge, &sources, claimed.as_ref()).await;

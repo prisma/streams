@@ -201,6 +201,10 @@ impl Parts {
             return Err(Refused::UnknownPrefix);
         }
         self.fleet_settled().await?;
+        let _reason = self.dir.open_reason(
+            prefix,
+            crate::sharddir::open_reason::OpenReason::SplitParent,
+        );
         let parent = self
             .dir
             .resolve(&route_of(prefix), Adoption::Internal)

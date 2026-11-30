@@ -43,11 +43,23 @@ impl ShardEngine {
         #[cfg(test)]
         self.injected_open_fault()?;
         self.gc_state().note_opened();
+        // Each step's time, for the open's one line (Addendum 129).
+        let step = std::time::Instant::now();
         self.record_home().await?;
+        let record_home = step.elapsed();
+        let step = std::time::Instant::now();
         self.probe_heads().await?;
+        let probe_heads = step.elapsed();
+        let step = std::time::Instant::now();
         let dir = self.rebuild_directory().await?;
+        let rebuild_directory = step.elapsed();
+        let step = std::time::Instant::now();
         self.rebuild_run_index().await?;
+        let rebuild_run_index = step.elapsed();
+        let step = std::time::Instant::now();
         let unsealed = self.scan_tails().await?;
+        let scan_tails = step.elapsed();
+        let (step, loaded) = (std::time::Instant::now(), unsealed.len());
         // Each stream the scan found with unsealed pages is held through
         // the handle the engine serves it from (a request's load may have
         // put it there first). A store that closed (a fence: the next owner
@@ -60,6 +72,15 @@ impl ShardEngine {
                 Err(e) => self.note_corrupt_stream(&hash, &e.to_string()),
             }
         }
+        let steps = [
+            ("record_home", record_home),
+            ("probe_heads", probe_heads),
+            ("rebuild_directory", rebuild_directory),
+            ("rebuild_run_index", rebuild_run_index),
+            ("scan_tails", scan_tails),
+            ("open_load", step.elapsed()),
+        ];
+        crate::native_queue::compaction_guard::log_seal_open(&self.prefix, &self.db, steps, loaded);
         let sp = &self.layout.seal;
         sp.publish_directory_rebuilt(dir);
         if !self.layout.unsealed().is_empty() {

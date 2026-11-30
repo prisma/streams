@@ -905,6 +905,10 @@ async fn publish(
     let opens = children.iter().map(|child| async move {
         let bits = u128::from_str_radix(&child.prefix, 2).unwrap_or(0);
         let route = (bits << (128 - child.prefix.len())).to_be_bytes();
+        let _reason = dir.open_reason(
+            &child.prefix,
+            crate::sharddir::open_reason::OpenReason::SplitChild,
+        );
         let opening = std::time::Instant::now();
         let engine = dir.resolve(&route, Adoption::Internal).await;
         phases.record(&format!("open {}", child.prefix), opening.elapsed());
