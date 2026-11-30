@@ -589,7 +589,7 @@ async fn prepare(
         drop(point.go.await);
     }
     let none = Runs::new();
-    let (plan, runs) = plan(store, parent, children, &log, &none).await?;
+    let Planned { plan, runs, .. } = plan(store, parent, children, &log, &none).await?;
     check_sums(rows, &plan)?;
     let mut put = Vec::with_capacity(children.len());
     for (child, (_, counts)) in children.iter().zip(&plan) {
@@ -681,9 +681,12 @@ async fn copy(op: &Op<'_>, actor: &Actor<'_>, prepared: &Prepared) -> Result<(),
     }
     let log = log_reads(parent, Some(op.phases)).await?;
     let rows = &log.rows;
-    let (plan, _) = plan(store, parent, children, &log, &prepared.runs).await?;
+    let Planned { plan, runs, held } = plan(store, parent, children, &log, &prepared.runs).await?;
     check_sums(rows, &plan)?;
     op.phases.mark("plan");
+    op.phases.note("run_entries", entries_in(&runs));
+    op.phases.note("entries_held", held);
+    drop(runs);
     for ((child, (_, counts)), put) in children.iter().zip(&plan).zip(&prepared.lists) {
         let now = sentinel::child_lists(rows, counts).map_err(|e| e.to_string())?;
         let (first, more) = pause_lists(put, supplements(put, &now));
@@ -727,19 +730,39 @@ async fn plan(
     children: &[Child],
     log: &LogReads,
     known: &Runs,
-) -> Result<(Vec<(Vec<Row>, Counts)>, Runs), String> {
+) -> Result<Planned, String> {
     let rows = &log.rows;
     let ranges: Vec<Range> = children.iter().map(|c| c.range).collect();
     let routed = sentinel::route(rows, &ranges).map_err(|e| e.to_string())?;
     let runs = run_entries(store, |home| parent.object_root(home), rows, known).await?;
     let run: Vec<([u8; 16], DirEntry)> = runs.values().flatten().cloned().collect();
+    // The run-index entries the plan holds while it counts (GATE-DECISION-s22-join-2026-11-20
+    // Addendum 116): those it was handed, those it read and their flattened copy.
+    let held = entries_in(known) + entries_in(&runs) + run.len();
     let mut out = Vec::with_capacity(children.len());
     for (routed, range) in routed.into_iter().zip(ranges) {
         let counts =
             sentinel::child_counts(rows, &run, range, &log.released).map_err(|e| e.to_string())?;
         out.push((routed, counts));
     }
-    Ok((out, runs))
+    Ok(Planned {
+        plan: out,
+        runs,
+        held,
+    })
+}
+
+/// What `plan` made: each child's routed rows and counts, the run-index entries it read, and how
+/// many run-index entries it held at once while it counted.
+struct Planned {
+    plan: Vec<(Vec<Row>, Counts)>,
+    runs: Runs,
+    held: usize,
+}
+
+/// The run-index entries `runs` holds.
+fn entries_in(runs: &Runs) -> usize {
+    runs.values().map(Vec::len).sum()
 }
 
 /// A child's lists: per ancestor home, the objects of that home it holds (`sentinel::child_lists`).

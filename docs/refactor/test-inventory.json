@@ -3727,7 +3727,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "395ed6b87f85668e04e347ada1d73ab2fbd40c35bfe7897f58df49f96db685e8",
+    "function_sha256": "fb800ebfecbfe446547648c796f1d8cb077b30c585960011e7602457d834a9e9",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_start.rs",
