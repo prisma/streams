@@ -1,5 +1,6 @@
 //! A whole run-index object, every layer checked (S3a §2.6): the trailer, the footer against its
-//! CRC, and each run against its footer entry. A split reads its parent's run indexes through it.
+//! CRC, and each run against its footer entry: the tests' reader (a split's plan streams the run
+//! index, `topology::split::stream`, GATE-DECISION-s22-join-2026-11-20 Addendum 133).
 //! It is not in `format`, which the `run_index` fuzz target compiles by path under a frozen
 //! exception contract; `format` keeps its test-built copy, for its own tests, and the fuzz target
 //! checks the same layers itself.

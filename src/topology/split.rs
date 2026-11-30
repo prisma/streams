@@ -6,8 +6,8 @@
 //! - [`key_bounds`]: a child's range of keys in the log, which its clone projects.
 //! - [`seed_rows`]: what a child is seeded with: its routed rows, its recomputed `'R'` and `'O'` rows
 //!   and a fresh `'Y'` naming its home.
-//! - [`run_entries`]: the parent's run-index entries (one GET per object its `'I'` rows name, of
-//!   those a plan has not read yet), which the children's counts include.
+//! - [`stream`]: the children's counts from the parent's run index, streamed by stream hash, one
+//!   stream's entries at a time, from run boundaries kept since Preparing.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -21,11 +21,15 @@ use slatedb::config::{CheckpointOptions, CheckpointScope};
 use super::actor::Actor;
 use super::sentinel::{Counts, Row};
 use super::{fence, intent, recover, sentinel, store};
+use crate::keyspace::SENTINEL;
 use crate::keyspace::range::Range;
-use crate::keyspace::{SENTINEL, tag};
+#[cfg(test)]
+use crate::keyspace::tag;
 use crate::shard::ShardEngine;
 use crate::shard_directory::{Adoption, RetirementReason, ShardDirectory};
+#[cfg(test)]
 use crate::spill::directory::DirEntry;
+#[cfg(test)]
 use crate::spill::object::ObjectId;
 use crate::spill::{gc, lineage, runindex};
 
@@ -79,15 +83,18 @@ pub(crate) fn seed_rows(routed: &[Row], counts: &Counts, home: u32) -> Vec<Row> 
 /// The run-index objects a plan read, by id, each as its `(hash, entry)` pairs. A run-index object
 /// is immutable, so the pause reuses what Preparing read and reads only the objects new since
 /// (S4-DESIGN §9.2: the pause's delta and checks cost no store read of what Preparing read).
+#[cfg(test)]
 pub(crate) type Runs = BTreeMap<ObjectId, Vec<([u8; 16], DirEntry)>>;
 
 /// At most this many run-index objects are read at once.
+#[cfg(test)]
 const RUN_READS: usize = 16;
 
 /// The `(hash, entry)` pairs of the run-index objects the source's `'I'` rows name, by object: those
 /// `known` holds moved over as they are (never copied: GATE-DECISION-s22-join-2026-11-20 Addendum
 /// 116), every other one read whole from `root_of(its home)` and checked against its pointer row,
 /// at most [`RUN_READS`] at once. What `known` holds that the rows no longer name is dropped.
+#[cfg(test)]
 pub(crate) async fn run_entries(
     store: &dyn ObjectStore,
     root_of: impl Fn(u32) -> String,
@@ -130,6 +137,7 @@ pub(crate) async fn run_entries(
 
 /// The `(hash, entry)` pairs of the run-index object at `path`, read whole and checked to be `len`
 /// bytes long.
+#[cfg(test)]
 async fn read_run(
     store: &dyn ObjectStore,
     path: &str,
@@ -589,7 +597,9 @@ async fn prepare(
     {
         drop(point.go.await);
     }
-    let Planned { plan, runs, .. } = plan(store, parent, children, &log, Runs::new()).await?;
+    let Planned {
+        plan, boundaries, ..
+    } = plan(store, parent, children, &log, stream::Boundaries::default()).await?;
     check_sums(rows, &plan)?;
     let mut put = Vec::with_capacity(children.len());
     for (child, (_, counts)) in children.iter().zip(&plan) {
@@ -600,16 +610,18 @@ async fn prepare(
     let settled = warm::warmed(parent, settled, seen).await?;
     Ok(Prepared {
         lists: put,
-        runs,
+        boundaries,
         settled,
     })
 }
 
-/// What Preparing leaves the pause: each child's lists as it PUT them, and the run-index objects
-/// it read.
+/// What Preparing leaves the pause: each child's lists as it PUT them, and the run boundaries of
+/// the run-index objects it read. No run index: the pause's plan streams it again from those
+/// boundaries, reading only the runs of an object Preparing read (GATE-DECISION-s22-join-2026-11-20
+/// Addenda 133 and 135, P1).
 struct Prepared {
     lists: Vec<Lists>,
-    runs: Runs,
+    boundaries: stream::Boundaries,
     /// How Preparing's wait for a settled log ended (`settle`).
     settled: super::settle::Settled,
 }
@@ -653,7 +665,7 @@ async fn copy(op: &Op<'_>, actor: &Actor<'_>, prepared: Prepared) -> Result<(), 
     let (store, parent, children, op_id) = (op.store, op.parent, op.children, op.op_id);
     let Prepared {
         lists: prepared_lists,
-        runs: prepared_runs,
+        boundaries,
         settled,
     } = prepared;
     op.phases.note(
@@ -685,12 +697,23 @@ async fn copy(op: &Op<'_>, actor: &Actor<'_>, prepared: Prepared) -> Result<(), 
     }
     let log = log_reads(parent, Some(op.phases)).await?;
     let rows = &log.rows;
-    let Planned { plan, runs, held } = plan(store, parent, children, &log, prepared_runs).await?;
+    let planned = plan(store, parent, children, &log, boundaries).await?;
+    let Planned {
+        plan,
+        read,
+        held,
+        objects,
+        new_objects,
+        ..
+    } = planned;
     check_sums(rows, &plan)?;
     op.phases.mark("plan");
-    op.phases.note("run_entries", entries_in(&runs));
+    op.phases.note("run_entries", read);
     op.phases.note("entries_held", held);
-    drop(runs);
+    // The run-index objects the pause streamed, and those it read whole, its other objects'
+    // boundaries kept since Preparing (Addenda 135 and 136).
+    op.phases.note("run_objects", objects);
+    op.phases.note("run_objects_new", new_objects);
     for ((child, (_, counts)), put) in children.iter().zip(&plan).zip(&prepared_lists) {
         let now = sentinel::child_lists(rows, counts).map_err(|e| e.to_string())?;
         let (first, more) = pause_lists(put, supplements(put, &now));
@@ -726,47 +749,43 @@ fn check_sums(rows: &[Row], plan: &[(Vec<Row>, Counts)]) -> Result<(), String> {
     sentinel::check_sums(rows, &counts).map_err(|e| e.to_string())
 }
 
-/// Each child's routed rows and counts from what `log_reads` read of the parent's log, with the run-index objects `known` holds
-/// reused (`run_entries`); and the run-index objects it used. It reads nothing more from the log.
+/// Each child's routed rows and counts from what `log_reads` read of the parent's log and the
+/// run-index objects its `'I'` rows name, streamed (`stream::counts`: no run index held decoded,
+/// GATE-DECISION-s22-join-2026-11-20 Addenda 132 and 133), reading only the runs of an object
+/// whose boundaries `known` holds (Addendum 135). It reads nothing more from the log.
 async fn plan(
     store: &dyn ObjectStore,
     parent: &ShardEngine,
     children: &[Child],
     log: &LogReads,
-    known: Runs,
+    known: stream::Boundaries,
 ) -> Result<Planned, String> {
     let rows = &log.rows;
     let ranges: Vec<Range> = children.iter().map(|c| c.range).collect();
     let routed = sentinel::route(rows, &ranges).map_err(|e| e.to_string())?;
-    let runs = run_entries(store, |home| parent.object_root(home), rows, known).await?;
-    // The run-index entries the plan holds while it counts (GATE-DECISION-s22-join-2026-11-20
-    // Addendum 116): those it read, the ones it was handed moved among them; each child counts
-    // from them in place.
-    let held = entries_in(&runs);
-    let mut out = Vec::with_capacity(children.len());
-    for (routed, range) in routed.into_iter().zip(ranges) {
-        let counts = sentinel::child_counts(rows, runs.values().flatten(), range, &log.released)
-            .map_err(|e| e.to_string())?;
-        out.push((routed, counts));
-    }
+    let root_of = |home| parent.object_root(home);
+    let released = (&ranges[..], &log.released);
+    let streamed = stream::counts(store, root_of, rows, released, known).await?;
     Ok(Planned {
-        plan: out,
-        runs,
-        held,
+        plan: routed.into_iter().zip(streamed.counts).collect(),
+        read: streamed.read,
+        held: streamed.peak,
+        objects: streamed.boundaries.objects(),
+        new_objects: streamed.footers_read,
+        boundaries: streamed.boundaries,
     })
 }
 
-/// What `plan` made: each child's routed rows and counts, the run-index entries it read, and how
-/// many run-index entries it held at once while it counted.
+/// What `plan` made: each child's routed rows and counts, the run-index entries it read, and the
+/// most entries it held decoded at once (one stream's, `stream::Streamed::peak`); the run-index
+/// objects it streamed, those it read whole, and their boundaries.
 struct Planned {
     plan: Vec<(Vec<Row>, Counts)>,
-    runs: Runs,
+    read: usize,
     held: usize,
-}
-
-/// The run-index entries `runs` holds.
-fn entries_in(runs: &Runs) -> usize {
-    runs.values().map(Vec::len).sum()
+    objects: usize,
+    new_objects: usize,
+    boundaries: stream::Boundaries,
 }
 
 /// A child's lists: per ancestor home, the objects of that home it holds (`sentinel::child_lists`).
@@ -964,6 +983,8 @@ pub(crate) use birth::Birth;
 mod phases;
 use phases::Phases;
 mod reads;
+/// The streamed plan (Addenda 132 and 133).
+mod stream;
 mod warm;
 use reads::{LogReads, log_reads};
 

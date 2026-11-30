@@ -188,12 +188,14 @@ async fn a_published_split_carries_its_phases_in_order() {
             "rows",
             "heads",
             "run_entries",
-            "entries_held"
+            "entries_held",
+            "run_objects",
+            "run_objects_new"
         ],
-        "Preparing's settle, the pause's read counts and its plan's run-index entries"
+        "Preparing's settle, the pause's read counts and its plan's run-index entries and objects"
     );
     let shown = crate::topology::split::shown_phases(&published);
-    let held = format!(" entries_held={}", published.notes[7].1);
+    let held = format!(" run_objects_new={}", published.notes[9].1);
     assert!(
         shown.starts_with("flush=") && shown.contains(" drain=") && shown.ends_with(&held),
         "the log line's phases then counts: {shown}"

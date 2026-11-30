@@ -612,7 +612,7 @@ if it is above 1.5 s).
 |---|---:|---:|
 | gate and barrier | 0 | 0 |
 | `flush()`, then `checkpoint(All)` | ≈ 1 + 6.5 | ≈ 1 + 6.5 |
-| delta and checks | 0 store (local) + 1 if a `-d` list | same |
+| delta and checks | 0 store (local) + 1 if a `-d` list; since GATE-DECISION-s22-join-2026-11-20 Addenda 133 and 135 (edge #261 amendment B3, to be ratified), plus the run index re-streamed from Preparing's kept run boundaries: one ranged read per segment per object Preparing read (at most 16 in flight), and a new object read whole. Measured: +19 ms at forty run-index objects on a 25 ms store (+46 ms on a 10 ms store, mostly the plan's walk of the runs, CPU), +22 ms at 300k sealed records on a 20 ms store. This supersedes meas149-reshaping F1c's "no run-index object Preparing read" for the run index, so that the split's memory does not follow sealed history; the delta recount (P2, NEXT-WORK) would restore zero reads | same |
 | per child, in parallel: clone (+ seed SST PUTs) | ≈ 14 + 3 (retry) + 2 ≈ 19 | ≈ 17 |
 | per child: maintenance open, seed, flush, close | — | ≈ 18-20 (24.3 measured less the compactor's ≈ 5) |
 | `'T'` + flush | 1 | 1 |

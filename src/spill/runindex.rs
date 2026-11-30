@@ -27,6 +27,7 @@ use crate::spill::object::ObjectId;
 
 pub(crate) mod format;
 pub(crate) mod tiling;
+#[cfg(test)]
 pub(crate) mod whole;
 
 #[cfg(test)]

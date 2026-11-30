@@ -3751,7 +3751,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "fb800ebfecbfe446547648c796f1d8cb077b30c585960011e7602457d834a9e9",
+    "function_sha256": "be9660157b13716e5616ec7d86e79b1deb4b520bce1242e975443835f3376e4d",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_start.rs",
@@ -5544,11 +5544,11 @@
     "scenarios": []
   },
   {
-    "name": "a_splits_plan_holds_one_copy_of_the_run_index_entries",
+    "name": "a_splits_plan_holds_one_streams_run_index_entries_at_a_time",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "9be157dd423f0b8a9e7f47aa4de5cf534b7163bcf442356e07fa1b232ee2840c",
+    "function_sha256": "fdac98ee5496e25c0d1996a3b4a8758ced41902596a594fc6490d1b9ec886b30",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_runs.rs",
@@ -13384,17 +13384,6 @@
     "scenarios": []
   },
   {
-    "name": "the_pause_reads_no_run_index_object_preparing_read",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "4fc308593a4d80fdb17f7f92bef4b82bd90e54752a50623cc8b19b27214112b0",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/split_k.rs",
-    "scenarios": []
-  },
-  {
     "name": "the_pause_sequence_quiesces_writers_and_its_rollback_resumes_them",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -13403,6 +13392,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_barrier.rs",
+    "scenarios": []
+  },
+  {
+    "name": "the_pause_streams_each_run_index_object_once",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "6a8dbd5a9f5366fc8cf8a5937a34f5bc917a9e86132628378bdacd338a67a1c8",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_k.rs",
     "scenarios": []
   },
   {

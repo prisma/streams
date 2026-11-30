@@ -4,29 +4,28 @@
 
 use std::collections::BTreeMap;
 
-use super::Refcount;
-use crate::spill::directory::DirEntry;
+use super::{IndexChunk, Refcount};
 use crate::spill::object::ObjectId;
 
 /// The `'R'` rows `entries` need: per object they name, its live chunks and its live bytes (the
 /// encoded length each entry carries, the unit a decrement takes), with the creation time and the
 /// object's length from the parent's row, or 0 where the parent had none. An object no entry names
 /// has no row: zero is absent.
-pub(crate) fn recompute<'a>(
-    entries: impl IntoIterator<Item = &'a DirEntry>,
+pub(crate) fn recompute<'a, E: IndexChunk + 'a>(
+    entries: impl IntoIterator<Item = &'a E>,
     parent: &BTreeMap<ObjectId, Refcount>,
 ) -> Vec<(ObjectId, Refcount)> {
     let mut out: BTreeMap<ObjectId, Refcount> = BTreeMap::new();
     for e in entries {
-        let row = out.entry(e.object).or_insert_with(|| {
-            let of = parent.get(&e.object).copied().unwrap_or_default();
+        let row = out.entry(e.object()).or_insert_with(|| {
+            let of = parent.get(&e.object()).copied().unwrap_or_default();
             Refcount {
                 created_ms: of.created_ms,
                 object_len: of.object_len,
                 ..Refcount::default()
             }
         });
-        row.live_bytes += u64::from(e.chunk_len);
+        row.live_bytes += u64::from(e.chunk_len());
         row.live_chunks += 1;
     }
     out.into_iter().collect()
@@ -92,6 +91,6 @@ mod tests {
             [(id(9), fresh)],
             "no parent row: no time or length"
         );
-        assert_eq!(recompute(&[], &parent), [], "zero is absent");
+        assert_eq!(recompute::<DirEntry>(&[], &parent), [], "zero is absent");
     }
 }

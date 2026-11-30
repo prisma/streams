@@ -1467,6 +1467,22 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::tests",
+      "path": "src/topology/split/stream.rs",
+      "reason": "The streamed plan's tests in a cfg(test) child (stream_tests.rs): the equality test against the whole-map plan (`run_entries`, test-only), the peak, the kept boundaries and the mid-pass delete; production dispatch never reaches it.",
+      "syntax": "path = \"stream_tests.rs\""
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::an_object_deleted_mid_pass_fails_it",
+      "path": "src/topology/split/stream_tests.rs",
+      "reason": "The mid-pass delete drives the pass beside its control (waits for the held read, deletes the object, releases the hold) on one task: no spawn; compiler checks expansion.",
+      "syntax": "tokio::join"
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::split_start",
       "path": "src/dst/dst_tests.rs",
       "reason": "A split's start (S4 6.2 steps 0.1-0.2): a split of a published child starts from the version the first split published at the child's own born home, each published child is its own prefix's engine, and a split under a live intent is refused before it reserves homes; compiler and the full DST suite exercise the module.",

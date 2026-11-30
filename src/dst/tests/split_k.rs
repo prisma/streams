@@ -391,8 +391,9 @@ async fn pause_at(ms: u64) {
         ..
     } = cell_over(store).await;
     parent.seal_requested().await.expect("seal");
-    // A parent with history (meas149-reshaping F1c): forty run-index objects, which the pause
-    // reads none of. Collection off, as Preparing sets it: no merge joins them.
+    // A parent with history (meas149-reshaping F1c): forty run-index objects, whose runs the pause
+    // reads once each from Preparing's boundaries (Addendum 135). Collection off, as Preparing
+    // sets it: no merge joins them.
     parent.gc_state().gate.set_collection_off(true);
     for n in 0..40 {
         assert_eq!(append(addr, &low, 100 + n).await.0, 204, "append {n}");
@@ -487,19 +488,26 @@ async fn pause_requests(runs: u32) -> (usize, usize) {
     (window.len(), run_reads)
 }
 
-/// **The pause reads no run-index object Preparing read** (GATE-DECISION-meas149-reshaping F1c,
-/// S4-DESIGN §9.2). A parent with one run-index object and one with forty, each from a fold of its
-/// own seal: from the barrier's park to the topology CAS, the split makes as many store requests of
-/// its own for forty as for one (a shard log's own manifest, SST, compaction, gc and WAL requests
-/// follow the window's length and are not counted), and none of them reads a run-index object.
+/// **The pause reads each run-index object's runs once, and nothing else grows with them**
+/// (GATE-DECISION-s22-join-2026-11-20 Addenda 133 and 135, P1: the plan streams the run index and
+/// holds none of it, so the pause reads its runs again). A parent
+/// with one run-index object and one with forty, each from a fold of its own seal: from the
+/// barrier's park to the topology CAS, the split reads each object once (its one segment's runs,
+/// by one ranged read: Preparing kept each object's run boundaries, Addendum 135, so the pause
+/// reads no trailer or footer of an object Preparing read; a new object would be read whole), and
+/// makes as many store requests of its own besides for forty as for one (a shard log's own
+/// manifest, SST, compaction, gc and WAL requests follow the window's length and are not counted).
+/// This supersedes F1c's "no run-index object Preparing read" (S4-DESIGN §9.2) for the run index,
+/// under Addenda 133 and 135, to bound the split's memory; P2 (NEXT-WORK) would restore it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn the_pause_reads_no_run_index_object_preparing_read() {
+async fn the_pause_streams_each_run_index_object_once() {
     let one = pause_requests(1).await;
     let forty = pause_requests(40).await;
-    assert_eq!((one.1, forty.1), (0, 0), "run-index reads in the pause");
+    assert_eq!((one.1, forty.1), (1, 40), "run-index reads in the pause");
     assert_eq!(
-        forty.0, one.0,
-        "the pause's requests grow with the parent's runs"
+        forty.0 - forty.1,
+        one.0 - one.1,
+        "the pause's other requests grow with the parent's runs"
     );
 }
 

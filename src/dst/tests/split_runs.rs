@@ -1,9 +1,10 @@
 #![cfg(test)]
-//! A split's plan holds the parent's run-index entries once (GATE-DECISION-s22-join-2026-11-20
-//! Addendum 116): the pause's read takes Preparing's entries over instead of copying them, and
-//! each child counts from them in place. a112-mem measured the copies: three of the parent's
-//! decoded run index alive at the pause's plan, about 33 MB at 18,500 streams of eight sealed
-//! records, held from Preparing to `'T'`.
+//! A split's plan holds one stream's run-index entries at a time, not the run index
+//! (GATE-DECISION-s22-join-2026-11-20 Addenda 116, 132 and 133): it streams the parent's run-index
+//! objects by stream hash and counts each stream before it reads the next. a112-mem measured the
+//! decoded run index held whole: about 33 MB at 18,500 streams of eight sealed records (three
+//! copies, Addendum 116), and the de-clone's one copy still rose with sealed history (+35 MB at
+//! 148k records, +56 at 300k).
 
 use super::fixture_http::engine_shutdown;
 use super::fixture_split::{Cell, append, cold_cell};
@@ -26,13 +27,13 @@ async fn sealed(leaf: &std::sync::Arc<crate::shard::ShardEngine>) {
     }
 }
 
-/// **A split's plan holds one copy of the parent's run-index entries.** Leaf `00` holds two
-/// streams sealed and folded `ROUNDS` times, so its log names `ROUNDS` run-index objects. Its
-/// split's pause notes the run-index entries its plan read (`run_entries`) and how many it held at
-/// once while it counted (`entries_held`): the same number. A plan that copies them (Preparing's
-/// kept beside the pause's, and a flattened copy to count from) holds three times as many.
+/// **A split's plan holds one stream's run-index entries at a time.** Leaf `00` holds two streams
+/// sealed and folded `ROUNDS` times, so its log names `ROUNDS` run-index objects, one entry a stream
+/// in each. Its split's pause notes the run-index entries its plan read (`run_entries`) and the most
+/// it held decoded at once (`entries_held`): at most one stream's, `ROUNDS`, of the `2 x ROUNDS` it
+/// read. A plan holding the run index whole holds all it read (and Addendum 116's, three copies).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_splits_plan_holds_one_copy_of_the_run_index_entries() {
+async fn a_splits_plan_holds_one_streams_run_index_entries_at_a_time() {
     let Cell {
         state,
         addr,
@@ -67,15 +68,14 @@ async fn a_splits_plan_holds_one_copy_of_the_run_index_entries() {
     };
     let (read, held) = (note("run_entries"), note("entries_held"));
     assert!(
-        read >= u64::from(ROUNDS),
-        "the plan read the parent's run-index entries: {:?}",
+        read >= 2 * u64::from(ROUNDS),
+        "the plan read both streams' run-index entries: {:?}",
         published.notes
     );
-    assert_eq!(
-        held,
-        read,
-        "the plan held {held} run-index entries at once against the {read} it read: {} copies",
-        held / read
+    assert!(
+        held <= u64::from(ROUNDS),
+        "the plan held {held} run-index entries at once of the {read} it read: more than one \
+         stream's ({ROUNDS})"
     );
     engine_shutdown(&state).await;
 }

@@ -164,14 +164,14 @@ impl Released {
     }
 
     /// Whether the stream of `hash` already released `entry`.
-    pub(crate) fn holds(&self, hash: &[u8; 16], entry: &DirEntry) -> bool {
+    pub(crate) fn holds(&self, hash: &[u8; 16], entry: &impl gc::IndexChunk) -> bool {
         self.below
             .get(hash)
-            .is_some_and(|reclaimed| entry.last < *reclaimed)
+            .is_some_and(|reclaimed| entry.last() < *reclaimed)
             || self
                 .intervals
                 .get(hash)
-                .is_some_and(|k| k.inside(entry.first, entry.last))
+                .is_some_and(|k| k.inside(entry.first(), entry.last()))
     }
 }
 

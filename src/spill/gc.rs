@@ -349,17 +349,20 @@ pub(crate) fn sweep_key(kind: ObjectKind) -> Vec<u8> {
 /// copied), and of two chunks of one span the newer object's kept (a
 /// cleaner's copy supersedes its original, `seal::gc::clean`). Two chunks
 /// of one span in one object are not a state any writer makes: an error.
-pub(crate) fn live_entries(mut entries: Vec<DirEntry>) -> Result<Vec<DirEntry>, String> {
+pub(crate) fn live_entries<E: IndexChunk>(mut entries: Vec<E>) -> Result<Vec<E>, String> {
     sort_for_drop(&mut entries, span_of);
-    let mut distinct: Vec<DirEntry> = Vec::with_capacity(entries.len());
+    let mut distinct: Vec<E> = Vec::with_capacity(entries.len());
     for e in entries {
         match distinct.last() {
-            Some(prev) if (prev.first, prev.last) == (e.first, e.last) => {
+            Some(prev) if (prev.first(), prev.last()) == (e.first(), e.last()) => {
                 // Sorted newest first: `prev` is the copy, or `e` itself.
-                if prev.object == e.object && prev.chunk_off != e.chunk_off {
+                if prev.object() == e.object() && prev.chunk_off() != e.chunk_off() {
                     return Err(format!(
                         "two chunks hold [{}, {}]: {:?} and {:?}",
-                        e.first, e.last, prev.object, e.object
+                        e.first(),
+                        e.last(),
+                        prev.object(),
+                        e.object()
                     ));
                 }
             }
@@ -377,11 +380,40 @@ pub(crate) fn live_entries(mut entries: Vec<DirEntry>) -> Result<Vec<DirEntry>, 
         .collect())
 }
 
-fn span_of(e: &DirEntry) -> Span {
+fn span_of<E: IndexChunk>(e: &E) -> Span {
     Span {
-        first: e.first,
-        last: e.last,
-        rank: crate::spill::runindex::tiling::rank_of(e.object),
+        first: e.first(),
+        last: e.last(),
+        rank: crate::spill::runindex::tiling::rank_of(e.object()),
+    }
+}
+
+/// What [`live_entries`] and `recompute` read of an index entry: the object its chunk is in, the
+/// chunk's offset and length there, and the offsets it spans. A decoded [`DirEntry`] is one; a split's plan reads a slimmer
+/// one (`topology::split::stream`, GATE-DECISION-s22-join-2026-11-20 Addendum 133), the same rule.
+pub(crate) trait IndexChunk {
+    fn object(&self) -> ObjectId;
+    fn chunk_off(&self) -> u64;
+    fn chunk_len(&self) -> u32;
+    fn first(&self) -> u64;
+    fn last(&self) -> u64;
+}
+
+impl IndexChunk for DirEntry {
+    fn object(&self) -> ObjectId {
+        self.object
+    }
+    fn chunk_off(&self) -> u64 {
+        self.chunk_off
+    }
+    fn chunk_len(&self) -> u32 {
+        self.chunk_len
+    }
+    fn first(&self) -> u64 {
+        self.first
+    }
+    fn last(&self) -> u64 {
+        self.last
     }
 }
 
