@@ -15,7 +15,8 @@
 //! cooldown anywhere in the fleet (lag moves included: the fleet makes at
 //! most one count move per cooldown, and none within a cooldown of any
 //! move), and an imbalance seen by two consecutive reads. It reads nothing while its mirror of the ring keeps it within the
-//! share, and a read that finds no move holds the next for a cooldown.
+//! share, and a read that finds no move holds the next for a cooldown. No shard moves within a
+//! cooldown of its arrival here ([`arrivals`]), which a return-home's deleted override cannot show.
 //! Return-home admits a return only within the same share
 //! ([`super::return_home_allowed`]), so the two passes never undo each other.
 
@@ -57,9 +58,9 @@ fn past_share(owned: usize, shards: usize, members: usize) -> bool {
 /// member below the share. Members past
 /// the share move at the same ticks, so each takes a different target: the
 /// one at its own rank, by name, among the members past the share, of the
-/// members below it ordered by fewest shards. Only a shard `movable` admits
-/// moves: one with no override naming a member, or one past the return window (F2 A5), so a
-/// count move never undoes a recent lag or count move. None when `me` is within the share, or no member
+/// members below it ordered by fewest shards. Only a shard `movable` admits moves: one here a move
+/// cooldown (A148 §3) with no override naming a member, or one past the return window (F2 A5), so a
+/// count move never undoes a recent lag, count or return move. None when `me` is within the share, or no member
 /// is below it, or none of its shards may move.
 pub(crate) fn pick(
     owners: &[(String, String)],
@@ -135,6 +136,7 @@ fn document_owners(
 #[derive(Debug)]
 struct Pacing {
     cooldown: Duration,
+    arrivals: arrivals::Arrivals,
     held_from: MonotonicNow,
     hold: Duration,
     streak: u32,
@@ -146,6 +148,7 @@ impl Pacing {
     fn booted(now: MonotonicNow, cooldown: Duration) -> Self {
         Self {
             cooldown,
+            arrivals: arrivals::Arrivals::booted(now, cooldown),
             held_from: now,
             hold: cooldown,
             streak: 0,
@@ -319,7 +322,12 @@ impl FleetRead {
     /// The move `me` would make over `prefixes` (see [`pick`]). A member's reserved shards count as
     /// shards it holds, and neither they nor what `Standing::unmovable` names (a source of the live
     /// topology intent, a shielded half) ever move (S4-DESIGN §4.4; Addendum 13 (2)).
-    fn plan(&self, prefixes: &[String], me: &str) -> Option<(String, String)> {
+    fn plan(
+        &self,
+        prefixes: &[String],
+        me: &str,
+        here: impl Fn(&str) -> bool,
+    ) -> Option<(String, String)> {
         let mut owners = document_owners(prefixes, &self.active, &self.overrides);
         let held = owners.len();
         for (member, reserved) in &self.reserved {
@@ -343,7 +351,7 @@ impl FleetRead {
                 let unowned = self.overrides.entries.get(prefix).is_none_or(|entry| {
                     !self.active.contains(&entry.to) || entry.ms < self.aged_before_ms
                 });
-                real && !source && unowned
+                real && !source && unowned && here(prefix)
             },
         )
     }
@@ -359,32 +367,14 @@ impl FleetRead {
     }
 }
 
-/// Whether this instance owns more than the fair share in its mirror of
-/// the ring: the cheap test that spares a balanced fleet every read.
-fn past_share_in_mirror(state: &AppState, me: &str) -> bool {
-    let active = state.ownership.ring_active();
-    let prefixes = state.shards.prefixes();
-    let owned = prefixes
-        .iter()
-        .filter(|prefix| state.ownership.effective_owner(prefix).as_deref() == Some(me))
-        .count();
-    // The share over the members within the count the tick's last pass read, as the plan's
-    // (Addendum 60 §2); before the first pass, every member.
-    let count = state.fleet.standing().pass_count().unwrap_or(u64::MAX);
-    past_share(
-        owned,
-        prefixes.len(),
-        super::record::sharing(&active, count).len(),
-    )
-}
-
 /// One pass: read the fleet when this instance may be past the share, and
 /// move one shard when the pacing allows.
 async fn pass(state: &AppState, me: &str, pacing: &mut Pacing) {
     let threshold = state.config.fleet.rebalance_lag_secs;
     let (_, _, my_lag) = state.fleet_pressure();
     let now = state.runtime.clock.monotonic();
-    if !pacing.may_read(now) || !may_shed(my_lag, threshold) || !past_share_in_mirror(state, me) {
+    let past = arrivals::past_share_in_mirror(state, me, &mut pacing.arrivals);
+    if !pacing.may_read(now) || !may_shed(my_lag, threshold) || !past {
         return pacing.idle();
     }
     let Some(read) = FleetRead::read(state, me).await else {
@@ -395,7 +385,8 @@ async fn pass(state: &AppState, me: &str, pacing: &mut Pacing) {
         tracing::info!(why = "join_pending", "count balance held");
         return pacing.nothing_to_move(now);
     }
-    let Some((prefix, to)) = read.plan(&state.shards.prefixes(), me) else {
+    let here = |prefix: &str| pacing.arrivals.settled(prefix, now);
+    let Some((prefix, to)) = read.plan(&state.shards.prefixes(), me, here) else {
         return pacing.nothing_to_move(now);
     };
     if !pacing.due(now, read.newest_override_age_ms()) {
@@ -444,6 +435,7 @@ async fn run(state: Arc<AppState>, instance: String, cancel: Cancellation) -> Ta
     }
 }
 
+mod arrivals;
 mod judged;
 #[cfg(test)]
 mod share_tests;
@@ -686,7 +678,7 @@ mod tests {
         };
         let prefixes: Vec<String> = ["00", "01", "10", "11"].map(str::to_owned).to_vec();
         assert_eq!(
-            read.plan(&prefixes, "streams-1"),
+            read.plan(&prefixes, "streams-1", |_| true),
             Some(("00".to_owned(), "streams-2".to_owned()))
         );
     }
@@ -717,8 +709,12 @@ mod tests {
             join_pending: false,
         };
         let prefixes: Vec<String> = ["00", "01", "10", "11"].map(str::to_owned).to_vec();
-        assert_eq!(read(1_000).plan(&prefixes, "streams-1"), None, "young");
-        let moved = read(999).plan(&prefixes, "streams-1");
+        assert_eq!(
+            read(1_000).plan(&prefixes, "streams-1", |_| true),
+            None,
+            "young"
+        );
+        let moved = read(999).plan(&prefixes, "streams-1", |_| true);
         assert_eq!(moved, Some(("00".to_owned(), "streams-2".to_owned())));
     }
 
@@ -757,16 +753,24 @@ mod tests {
         };
         let mut prefixes: Vec<String> = ones.iter().chain(&twos).cloned().collect();
         prefixes.sort();
-        assert_eq!(read(0).plan(&prefixes, "streams-2"), None, "balanced");
         assert_eq!(
-            read(2).plan(&prefixes, "streams-2"),
+            read(0).plan(&prefixes, "streams-2", |_| true),
+            None,
+            "balanced"
+        );
+        assert_eq!(
+            read(2).plan(&prefixes, "streams-2", |_| true),
             Some((twos[1].clone(), "streams-1".to_owned()))
         );
-        assert_eq!(read(2).plan(&prefixes, "streams-1"), None);
+        assert_eq!(read(2).plan(&prefixes, "streams-1", |_| true), None);
         // Holding only the source and three reserved, streams-2 is past the share with nothing
         // it may shed: a reserved shard is no shard to move.
         let held: Vec<String> = ones.iter().chain([&source]).cloned().collect();
-        assert_eq!(read(3).plan(&held, "streams-2"), None, "only reserved");
+        assert_eq!(
+            read(3).plan(&held, "streams-2", |_| true),
+            None,
+            "only reserved"
+        );
     }
 
     /// Every member's reservation is read from its beat, none for one that reserves none.

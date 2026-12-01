@@ -213,7 +213,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c9e36cb565ea5de5695811a4d5cf252a3d574b7ffdda7fcfe698626504743ebd",
+    "function_sha256": "e54a6a8ad89732276fc951f19f080d4d852d45194d6d969de50836f3e9350c0a",
     "mechanisms": [],
     "configuration": [
       "let desired = r#\"{\"count\":6,\"epoch\":1,\"reason\":\"seed\",\"computed_at_ms\":0}\"#;"
@@ -2293,6 +2293,28 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_join.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_leaf_resident_a_cooldown_moves_beside_one_just_returned",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "31474a8c271438da4b513e5e4b62dbf594c8a1eed37d7fa9aa019f05216aa7c7",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_count_balance.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_leaf_returned_here_waits_a_move_cooldown_before_a_count_move",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "60f34a578d95337075a1ded59c2668aa8179bea9280b4cb58fa17887c0a4a755",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_count_balance.rs",
     "scenarios": []
   },
   {

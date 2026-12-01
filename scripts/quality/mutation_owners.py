@@ -514,6 +514,10 @@ OWNERS = (
           'dst_tests::fleet_pending_join:: dst_tests::fleet_record::a_home_'),
     owner('fleet_count_balance', 'src/fleet/count_balance.rs',
           'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'fleet::count_balance:: dst_tests::fleet_controller::count_balance::'),
+    # A shard's arrival here and the mirror's share test (Addendum 148 §3): its units and the count
+    # balance DSTs, the two returned-leaf ones among them.
+    owner('fleet_count_balance_arrivals', 'src/fleet/count_balance/arrivals.rs',
+          'fleet::count_balance:: dst_tests::fleet_controller::count_balance::'),
     # The planners' share inputs on their lines (Addendum 124).
     owner('fleet_count_balance_judged', 'src/fleet/count_balance/judged.rs', 'fleet::count_balance::judged::'),
     owner('fleet_share_line', 'src/fleet/share_line.rs', 'fleet::share_line:: fleet::moves::'),

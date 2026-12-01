@@ -614,3 +614,140 @@ async fn return_home_counts_its_homes_reserved_shards() {
     assert!(report.aborted.is_empty(), "{report:?}");
     engine_shutdown(&rig.state).await;
 }
+
+/// The overrides document: each `(prefix, to)` of `placed`, [`AGED_MS`] old.
+async fn seed_placed(store: &Arc<dyn ObjectStore>, placed: &[(&str, &str)]) {
+    let ms = now_ms() - AGED_MS;
+    let entries = placed.iter().map(|(prefix, to)| {
+        let entry = crate::fleet::OverrideEntry {
+            to: (*to).to_string(),
+            ms,
+        };
+        ((*prefix).to_string(), entry)
+    });
+    let overrides = crate::fleet::Overrides {
+        entries: entries.collect(),
+        ..Default::default()
+    };
+    put(
+        store,
+        "fleet/overrides.json",
+        serde_json::to_vec(&overrides).unwrap(),
+    )
+    .await;
+}
+
+/// 00's override deleted, as a return-home by its holder leaves the document: no entry for it.
+async fn return_00(store: &Arc<dyn ObjectStore>) {
+    let path = Path::from("fleet/overrides.json");
+    let body = store.get(&path).await.unwrap().bytes().await.unwrap();
+    let mut overrides: crate::fleet::Overrides = serde_json::from_slice(&body).unwrap();
+    assert!(
+        overrides.entries.remove("00").is_some(),
+        "00 was placed away"
+    );
+    put(
+        store,
+        "fleet/overrides.json",
+        serde_json::to_vec(&overrides).unwrap(),
+    )
+    .await;
+}
+
+/// Seed `placed` (00 to `streams-2` among them), start `streams-1`, and return 00 to it half a
+/// move cooldown after its boot: returns once its view names it 00's owner, with the entries then
+/// stored, and the clock at the boot cooldown's end, 31 s after 00's return. The shards the ring
+/// gives it at boot are noted by count balance's passes before the clock moves.
+async fn returned_at_half_cooldown(
+    placed: &[(&str, &str)],
+) -> (HttpRig, BTreeMap<String, (String, i64)>) {
+    let inner = mem();
+    seed_count(&inner, 2, 1).await;
+    seed_placed(&inner, placed).await;
+    beat(&inner, "streams-2", 0).await;
+    let rig = started(inner.clone(), 2, held_at_two).await;
+    // Two count-balance passes (a 2 s tick) note the shards the ring gives `streams-1` at boot.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let owner = |rig: &HttpRig| rig.state.ownership.effective_owner("00");
+    settled(Duration::from_secs(10), || {
+        owner(&rig).as_deref() == Some("streams-2")
+    })
+    .await;
+    assert_eq!(owner(&rig).as_deref(), Some("streams-2"), "00 starts away");
+    rig.clock.advance_monotonic(Duration::from_secs(30));
+    return_00(&inner).await;
+    settled(Duration::from_secs(10), || {
+        owner(&rig).as_deref() == Some("streams-1")
+    })
+    .await;
+    assert_eq!(
+        owner(&rig).as_deref(),
+        Some("streams-1"),
+        "00 is returned here"
+    );
+    let seeded = entries(&rig).await;
+    rig.clock.advance_monotonic(Duration::from_secs(31));
+    (rig, seeded)
+}
+
+/// **A leaf just given to a member is not count-balanced away within a move cooldown of its
+/// arrival** (GATE-DECISION-s22-join-2026-11-20 Addendum 148 §3). A return-home leaves no
+/// override, so neither the return window nor the cooldown since the fleet's newest override sees
+/// it. 00 comes home to `streams-1` by its override's deletion half a cooldown after boot, while
+/// 01, 10 and 11 are pinned to it by entries inside the return window: past its share of two, with
+/// only 00 movable, it moves nothing at the boot cooldown's end (00 arrived 31 s before); 00 moves
+/// once it has been here a cooldown (the empty read holds the next for one). 00 is never opened in
+/// that window: its arrival is the view that names it here, not an open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_leaf_returned_here_waits_a_move_cooldown_before_a_count_move() {
+    let placed = [
+        ("00", "streams-2"),
+        ("01", "streams-1"),
+        ("10", "streams-1"),
+        ("11", "streams-1"),
+    ];
+    let (rig, seeded) = returned_at_half_cooldown(&placed).await;
+    assert_eq!(seeded.keys().collect::<Vec<_>>(), ["01", "10", "11"]);
+    let opened = |rig: &HttpRig| rig.state.shards.is_open("00");
+    assert!(!opened(&rig), "00 is returned here, never opened");
+    let why = "00 was returned here 31 s ago: no count move within a move cooldown of its arrival";
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(entries(&rig).await, seeded, "{why}");
+    assert!(!opened(&rig), "00 stays unopened through the cooldown");
+    rig.clock.advance_monotonic(Duration::from_secs(61));
+    moves_00_as(&rig, &seeded, "00 moves once it has been here a cooldown").await;
+    stop(rig).await;
+}
+
+/// **A leaf resident here longer than a move cooldown moves as before**, beside one just returned
+/// (Addendum 148 §3): with 01 here since boot by the ring and 00 returned 31 s before the boot
+/// cooldown's end, count balance moves 01, the first of its leaves by name that may move, and
+/// leaves 00.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_leaf_resident_a_cooldown_moves_beside_one_just_returned() {
+    let placed = [
+        ("00", "streams-2"),
+        ("10", "streams-1"),
+        ("11", "streams-1"),
+    ];
+    let (rig, seeded) = returned_at_half_cooldown(&placed).await;
+    assert_eq!(seeded.keys().collect::<Vec<_>>(), ["10", "11"]);
+    let deadline = tokio::time::Instant::now() + MOVE_BUDGET;
+    let mut stored = entries(&rig).await;
+    while stored.len() == seeded.len() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stored = entries(&rig).await;
+    }
+    let moved: Vec<(&String, &str)> = stored
+        .iter()
+        .filter(|(prefix, _)| !seeded.contains_key(*prefix))
+        .map(|(prefix, (to, _))| (prefix, to.as_str()))
+        .collect();
+    let want = "01".to_string();
+    assert_eq!(
+        moved,
+        [(&want, "streams-2")],
+        "the resident 01 moves, the returned 00 stays"
+    );
+    stop(rig).await;
+}

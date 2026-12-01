@@ -706,9 +706,10 @@ async fn split_on(rig: &HttpRig, prefix: &str, leaves: &[&str]) {
 /// `""`, then its child `1`, so the leaves `0`, `10` and `11`, all three ringed to `streams-6`, are
 /// born on it. Past the return window (the entries' stamps moved back) return-home gives
 /// `streams-6` one of them, its fair share of three leaves over three members; the actor still holds
-/// two by their overrides. Count balance, once its own move cooldown passed on the rig's clock,
-/// moves one of those to `streams-5`: every member holds one. Red with the addendum as written (a
-/// born override never movable): the actor holds two for ever.
+/// two by their overrides. Count balance, once they have been on it a move cooldown by the rig's
+/// clock (A148 §3), moves one of those to `streams-5`: every member holds one, within a cooldown
+/// and one count-balance tick of the second split. Red with the addendum as written (a born
+/// override never movable): the actor holds two for ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_born_override_does_not_pin_a_child_past_the_return_window() {
     let fleet = mem();
@@ -754,6 +755,7 @@ async fn a_born_override_does_not_pin_a_child_past_the_return_window() {
     // Past the move cooldown (the cell's next split may start), within the return window.
     age_entries(&actor.state, &["0", "1"], "streams-4", move_ms + 10_000).await;
     split_on(actor, "1", &["0", "10", "11"]).await;
+    let split_at = actor.state.runtime.clock.monotonic();
     let owner = |p: &str| actor.state.ownership.effective_owner(p).unwrap_or_default();
     let ringed = ["0", "10", "11"].map(|p| {
         let active = actor.state.ownership.ring_active();
@@ -776,24 +778,47 @@ async fn a_born_override_does_not_pin_a_child_past_the_return_window() {
         window_ms + 60_000,
     )
     .await;
-    // Count balance paces itself on each rig's manual clock: its boot hold, one move cooldown.
-    // Every member's passes, not only the actor's: under load a member may miss a beat in another's
-    // view for a tick, so return-home there sees a share of two and gives a member both returns;
-    // that member's count balance then moves one on.
-    let past_cooldown = u64::try_from(move_ms).unwrap() + 1_000;
+    // Count balance paces itself on each rig's manual clock: its boot hold, and a move cooldown
+    // after a leaf arrives on a member, a birth or a return alike (A148 §3). The clock holds through
+    // three of its 2 s ticks of real time, so every member's passes note what it holds at the second
+    // split (and return-home, unpaced by it, returns meanwhile); then one step of a cooldown settles
+    // them all. Every member's passes, not only the actor's: under load a member may miss a beat in
+    // another's view for a tick, so return-home there sees a share of two and gives a member both
+    // returns; that member's count balance then moves one on.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let past_cooldown = Duration::from_millis(u64::try_from(move_ms).unwrap() + 1_000);
+    spread_by_steps(&rigs, names, past_cooldown).await;
+    // A birth's arrival waits no more than its born overrides' cooldown and one tick (A148 §3).
+    let took = actor.state.runtime.clock.monotonic().since(split_at);
+    assert!(
+        took <= Duration::from_millis(u64::try_from(move_ms).unwrap() + 2_000),
+        "the leaves spread within a move cooldown and one count-balance tick of the second split by \
+         the rig's clock: {took:?}"
+    );
     for rig in &rigs {
-        rig.clock
-            .advance_monotonic(Duration::from_millis(past_cooldown));
+        let report = rig.tasks.shutdown(Duration::from_secs(3)).await;
+        assert!(report.aborted.is_empty(), "{report:?}");
     }
+    for rig in &rigs {
+        engine_shutdown(&rig.state).await;
+    }
+}
+
+/// Step every rig's monotonic clock by `step` now and every 5 s of real time until the leaves
+/// `0`, `10` and `11` are held one each by `names`, by the first rig's view. Count balance ticks in
+/// real time, so a pass may first see a leaf only after a step.
+async fn spread_by_steps(rigs: &[HttpRig], names: [&str; 3], step: Duration) {
+    let actor = &rigs[0];
+    let owner = |p: &str| actor.state.ownership.effective_owner(p).unwrap_or_default();
     let spread = || {
         let mut held = ["0", "10", "11"].map(owner);
         held.sort();
         held == names.map(str::to_string)
     };
-    let bound = BOUND * 2;
     let t0 = tokio::time::Instant::now();
+    let mut polls = 0_u32;
     while !spread() {
-        if t0.elapsed() >= bound {
+        if t0.elapsed() >= BOUND * 2 {
             let doc = actor.state.fleet.read_overrides().await.unwrap().0;
             let entries: Vec<(&String, &str, i64)> = doc
                 .entries
@@ -810,14 +835,12 @@ async fn a_born_override_does_not_pin_a_child_past_the_return_window() {
                 ["0", "10", "11"].map(owner)
             );
         }
+        if polls.is_multiple_of(25) {
+            rigs.iter()
+                .for_each(|rig| rig.clock.advance_monotonic(step));
+        }
+        polls += 1;
         tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    for rig in &rigs {
-        let report = rig.tasks.shutdown(Duration::from_secs(3)).await;
-        assert!(report.aborted.is_empty(), "{report:?}");
-    }
-    for rig in &rigs {
-        engine_shutdown(&rig.state).await;
     }
 }
 

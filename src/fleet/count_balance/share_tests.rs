@@ -47,9 +47,9 @@ fn the_share_divides_by_the_members_within_the_count() {
         join_pending: false,
     };
     let moves = [
-        read(2).plan(&prefixes, "streams-1"),
-        read(2).plan(&prefixes, "streams-3"),
-        read(3).plan(&prefixes, "streams-1"),
+        read(2).plan(&prefixes, "streams-1", |_| true),
+        read(2).plan(&prefixes, "streams-3", |_| true),
+        read(3).plan(&prefixes, "streams-1", |_| true),
     ];
     let three = Some(("000".to_string(), "streams-2".to_string()));
     assert_eq!(moves, [None, None, three]);
@@ -99,5 +99,5 @@ fn a_count_move_in_a_pending_join_would_move_a_leaf_the_join_moves_again() {
         join_pending: true,
     };
     let moved = Some(("001".to_string(), "streams-2".to_string()));
-    assert_eq!(read.plan(&prefixes, "streams-1"), moved);
+    assert_eq!(read.plan(&prefixes, "streams-1", |_| true), moved);
 }
