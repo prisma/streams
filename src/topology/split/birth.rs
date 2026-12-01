@@ -14,7 +14,8 @@
 //! The entries carry no `rebalance_move` event: a birth is not a move, and the split's own event
 //! names the children. A lost CAS is read again, three tries in all; after the third the split
 //! publishes anyway (ring-born, as before F2) and says so at WARN. The step never fails the split.
-//! A fleet-off cell writes nothing.
+//! A fleet-off cell writes nothing. The actor remembers what it bore (`fleet::repository::bearer`): on it a
+//! born entry holds its leaf one move cooldown, not the return window (Addendum 154 (a)).
 
 use crate::fleet::{FleetDocument, FleetRepository, OverrideEntry, Overrides};
 use crate::ownership::OwnershipService;
@@ -56,6 +57,8 @@ impl Birth {
             );
             return false;
         };
+        // Its window on this member is a move cooldown, not the return window (Addendum 154 (a)).
+        self.fleet.bearer().bore(&written, children);
         crate::fleet::view::installed(&self.fleet, &self.ownership, &written);
         true
     }
@@ -188,6 +191,46 @@ mod tests {
             [("10", "streams-1"), ("11", "streams-1")].map(|(p, o)| (p.to_owned(), o.to_owned()))
         );
         assert!(doc.pending_events.is_empty(), "no rebalance_move event");
+    }
+
+    /// **A merge's product born off its ring is remembered by its bearer, and a runtime starts
+    /// remembering nothing** (Addendum 154 (a), merges included by the lead, 2026-12-01).
+    /// `streams-1` bears a merge's product whose ring home in its view is `streams-2`
+    /// (`born_off_ring`): its entry holds the product there one move cooldown. A second repository
+    /// over the same fleet store, as a restarted runtime builds one, reads the same entry by the
+    /// return window: the record of births is built empty and has no persisted source.
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn a_merges_product_is_remembered_by_its_bearer_and_a_restart_remembers_nothing() {
+        let dir = directory();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let fleet = FleetRepository::new(Some(store.clone()));
+        let ownership = fleet.ownership("streams-1".into());
+        let members = vec!["streams-1".to_owned(), "streams-2".to_owned()];
+        ownership.set_view(members.clone(), Default::default());
+        let product = ["0", "1", "00", "01", "10", "11"]
+            .into_iter()
+            .find(|p| members[crate::ownership::ring_pick(p, &members)] == "streams-2")
+            .expect("a prefix whose ring home is streams-2");
+        let birth = Birth::new(fleet.clone(), ownership, "streams-1".into());
+        assert!(birth.born_off_ring(&dir, &[product], "op-merge").await);
+        let (doc, _) = fleet.read_overrides().await.unwrap();
+        let entry = doc.entries.get(product).expect("the product's entry");
+        let config = crate::config::FleetConfig {
+            rebalance_move_cooldown_secs: 60,
+            rebalance_return_secs: 300,
+            ..Default::default()
+        };
+        let window = |fleet: &FleetRepository| {
+            let aged = fleet.bearer().aged(&config, "streams-1", entry.ms);
+            aged.window_ms(product, entry)
+        };
+        assert_eq!(window(&fleet), 60_000, "its bearer's: one move cooldown");
+        let restarted = FleetRepository::new(Some(store));
+        assert_eq!(
+            window(&restarted),
+            300_000,
+            "after a restart: the return window"
+        );
     }
 
     /// **A birth names the actor for both children, over another instance's entry, and adds no

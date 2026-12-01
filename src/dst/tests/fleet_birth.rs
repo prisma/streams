@@ -597,7 +597,12 @@ pub(super) async fn age_the_children(a: &crate::http::AppState) {
 }
 
 /// `children`'s entries, each naming `actor`, stamped `back_ms` earlier, by CAS.
-async fn age_entries(a: &crate::http::AppState, children: &[&str], actor: &str, back_ms: i64) {
+pub(super) async fn age_entries(
+    a: &crate::http::AppState,
+    children: &[&str],
+    actor: &str,
+    back_ms: i64,
+) {
     let t0 = tokio::time::Instant::now();
     loop {
         let (mut aged, version) = a.fleet.read_overrides().await.unwrap();
@@ -673,7 +678,7 @@ async fn exactly_one_child_returns_home_after_the_window() {
 }
 
 /// Wait until the cell's intent at `state` is absent or terminal.
-async fn intent_ended(state: &crate::http::AppState) {
+pub(super) async fn intent_ended(state: &crate::http::AppState) {
     let t0 = tokio::time::Instant::now();
     while crate::topology::intent::read(&*state.data_store)
         .await
@@ -712,6 +717,14 @@ async fn split_on(rig: &HttpRig, prefix: &str, leaves: &[&str]) {
 /// override never movable): the actor holds two for ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_born_override_does_not_pin_a_child_past_the_return_window() {
+    three_born_leaves_spread(|_, window_ms| window_ms + 60_000).await;
+}
+
+/// The three members of [`a_born_override_does_not_pin_a_child_past_the_return_window`], its
+/// split twice on the actor, `0`'s entry stamped back past the return window and `10`'s and `11`'s
+/// `back_ms(move cooldown, return window)`, and every member holding one leaf within a cooldown and
+/// one count-balance tick of the second split by the rig's clock.
+pub(super) async fn three_born_leaves_spread(back_ms: fn(i64, i64) -> i64) {
     let fleet = mem();
     // The ring is the first `count` ordinal names that beat: a count of six over members 4-6.
     let desired = r#"{"count":6,"epoch":1,"reason":"seed","computed_at_ms":0}"#;
@@ -752,7 +765,10 @@ async fn a_born_override_does_not_pin_a_child_past_the_return_window() {
         i64::try_from(actor.state.config.fleet.rebalance_move_cooldown_secs).unwrap() * 1000;
     let window_ms = i64::try_from(actor.state.config.fleet.rebalance_return_secs).unwrap() * 1000;
     split_on(actor, "", &["0", "1"]).await;
-    // Past the move cooldown (the cell's next split may start), within the return window.
+    // Past the move cooldown (the cell's next split may start), within the return window. Setup
+    // only: the actor forgets this split's births, as a restart would, so its stored window keeps
+    // `0` and `1` on it through the next split (a born child leaves its bearer after a cooldown).
+    actor.state.fleet.bearer().forget();
     age_entries(&actor.state, &["0", "1"], "streams-4", move_ms + 10_000).await;
     split_on(actor, "1", &["0", "10", "11"]).await;
     let split_at = actor.state.runtime.clock.monotonic();
@@ -771,13 +787,11 @@ async fn a_born_override_does_not_pin_a_child_past_the_return_window() {
         ["streams-4"; 3].map(str::to_string),
         "born"
     );
-    age_entries(
-        &actor.state,
-        &["0", "10", "11"],
-        "streams-4",
-        window_ms + 60_000,
-    )
-    .await;
+    // `0`, forgotten, past its stored window: return-home ranks every entry homed to `streams-6`,
+    // so it gives `streams-6` `0` (Addendum 83 §1). The second split's children by `back_ms`.
+    age_entries(&actor.state, &["0"], "streams-4", window_ms + 60_000).await;
+    let back = back_ms(move_ms, window_ms);
+    age_entries(&actor.state, &["10", "11"], "streams-4", back).await;
     // Count balance paces itself on each rig's manual clock: its boot hold, and a move cooldown
     // after a leaf arrives on a member, a birth or a return alike (A148 §3). The clock holds through
     // three of its 2 s ticks of real time, so every member's passes note what it holds at the second

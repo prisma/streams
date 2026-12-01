@@ -1683,6 +1683,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::fleet_bearer",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "A leaf a member bore is held on it one move cooldown, not the return window (Addendum 154 (a), edge change #265 as amended): the split's actor gives a child back to its ring home a cooldown after the birth, and after a restart only past the return window; compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/fleet_bearer.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::fleet_handoff",
       "path": "src/dst/dst_tests.rs",
       "reason": "A planned move hands off giver first (meas149-rerun F6, S5 addendum F6 rev 2): two real fleet members over a store 20 ms away under the rig's in-flight cap, a returned child moved while appends to both children reach both members; the giver is never fenced and no append is refused; compiler and the full DST suite exercise the module.",

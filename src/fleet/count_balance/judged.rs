@@ -68,7 +68,7 @@ mod tests {
                     .collect(),
                 ..Default::default()
             },
-            aged_before_ms: 0,
+            aged: crate::fleet::repository::bearer::Aged::before(0),
             join_pending: false,
             beats: vec![("streams-2".to_string(), 1_500)],
         };

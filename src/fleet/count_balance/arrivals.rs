@@ -151,7 +151,7 @@ mod tests {
                 entries: ["10", "11"].map(aged).into_iter().collect(),
                 ..Default::default()
             },
-            aged_before_ms: 2_000,
+            aged: crate::fleet::repository::bearer::Aged::before(2_000),
             join_pending: false,
             beats: Vec::new(),
         };

@@ -274,8 +274,9 @@ struct FleetRead {
     reserved: HashMap<String, u32>,
     sources: Vec<String>,
     overrides: Overrides,
-    /// An override stamped before now less `REBALANCE_RETURN_SECS` no longer pins its shard (A5).
-    aged_before_ms: i64,
+    /// An override past its window (`REBALANCE_RETURN_SECS`, A5; one move cooldown for a leaf this
+    /// member bore, Addendum 154 (a)) no longer pins its shard.
+    aged: super::repository::bearer::Aged,
     /// Whether a pending join holds every count move (`fleet::pending`, Addenda 94 §2 and 95).
     join_pending: bool,
     beats: Vec<(String, i64)>,
@@ -302,7 +303,6 @@ impl FleetRead {
         let candidates = planning::active_members(count, me, &candidacies);
         let candidates = candidates.with_boot(&state.runtime.identity.boot_id);
         let active = candidates.ring(overrides.members.as_deref());
-        let window = Duration::from_secs(state.config.fleet.rebalance_return_secs);
         let unlisted = super::pending::prospective(&active, &overrides, count).is_some();
         let sighting = state.fleet.standing().returns_held().sighting();
         let now = state.runtime.clock.monotonic();
@@ -314,8 +314,7 @@ impl FleetRead {
             reserved,
             sources: state.fleet.standing().unmovable(),
             overrides,
-            aged_before_ms: now_ms()
-                .saturating_sub(window.as_millis().try_into().unwrap_or(i64::MAX)),
+            aged: state.fleet.bearer().aged(&state.config.fleet, me, now_ms()),
             join_pending,
             beats: super::share_line::beats(&candidacies),
         })
@@ -351,7 +350,7 @@ impl FleetRead {
                 let real = owners[..held].iter().any(|(p, _)| p == prefix);
                 let source = self.sources.iter().any(|p| p == prefix);
                 let unowned = self.overrides.entries.get(prefix).is_none_or(|entry| {
-                    !self.active.contains(&entry.to) || entry.ms < self.aged_before_ms
+                    !self.active.contains(&entry.to) || self.aged.lapsed(prefix, entry)
                 });
                 real && !source && unowned && here(prefix)
             },
@@ -448,6 +447,7 @@ mod tests {
         FleetRead, Heartbeat, OverrideEntry, Overrides, Pacing, document_owners, fair_share, fold,
         may_receive, may_shed, moved_document, past_share, pick, reserved_by_member,
     };
+    use crate::fleet::repository::bearer::Aged;
     use crate::runtime::{Clock, ManualClock};
     use std::time::Duration;
 
@@ -675,7 +675,7 @@ mod tests {
                 .collect(),
                 ..Default::default()
             },
-            aged_before_ms: i64::MIN,
+            aged: Aged::before(i64::MIN),
             join_pending: false,
             beats: Vec::new(),
         };
@@ -708,7 +708,7 @@ mod tests {
                     .into(),
                 ..Default::default()
             },
-            aged_before_ms: 1_000,
+            aged: Aged::before(1_000),
             join_pending: false,
             beats: Vec::new(),
         };
@@ -752,7 +752,7 @@ mod tests {
                 .collect(),
             sources: vec![source.clone()],
             overrides: Overrides::default(),
-            aged_before_ms: i64::MIN,
+            aged: Aged::before(i64::MIN),
             join_pending: false,
             beats: Vec::new(),
         };

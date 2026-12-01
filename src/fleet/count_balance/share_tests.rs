@@ -43,7 +43,7 @@ fn the_share_divides_by_the_members_within_the_count() {
             entries: entries.clone().into_iter().collect(),
             ..Overrides::default()
         },
-        aged_before_ms: 1,
+        aged: crate::fleet::repository::bearer::Aged::before(1),
         join_pending: false,
         beats: Vec::new(),
     };
@@ -96,7 +96,7 @@ fn a_count_move_in_a_pending_join_would_move_a_leaf_the_join_moves_again() {
         reserved: HashMap::new(),
         sources: Vec::new(),
         overrides,
-        aged_before_ms: 1,
+        aged: crate::fleet::repository::bearer::Aged::before(1),
         join_pending: true,
         beats: Vec::new(),
     };

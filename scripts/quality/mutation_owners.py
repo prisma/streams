@@ -517,6 +517,8 @@ OWNERS = (
     owner('fleet_moves', 'src/fleet/moves.rs',
           'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'fleet::moves:: dst_tests::fleet_moves:: dst_tests::fleet_controller:: '
           'dst_tests::fleet_birth::exactly_one_child_returns_home_after_the_window '
+          # A born entry's window on its bearer (Addendum 154 (a)).
+          'dst_tests::fleet_bearer::a_child_leaves_its_bearer_ '
           'dst_tests::fleet_count_balance::return_home_counts_its_homes_reserved_shards '
           'dst_tests::fleet_topology::a_live_intents_source_is_never_the_lag_moves_shard '
           'dst_tests::topology_colocation::return_home_skips_a_live_intents_sources '
@@ -527,11 +529,16 @@ OWNERS = (
           # The pending join's holds and the receive line (Addenda 94, 95).
           'dst_tests::fleet_pending_join:: dst_tests::fleet_record::a_home_'),
     owner('fleet_count_balance', 'src/fleet/count_balance.rs',
-          'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'fleet::count_balance:: dst_tests::fleet_controller::count_balance::'),
+          'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'fleet::count_balance:: dst_tests::fleet_controller::count_balance:: '
+          'dst_tests::fleet_bearer::a_born_override_pins_'),
     # A shard's arrival here and the mirror's share test (Addendum 148 §3): its units and the count
     # balance DSTs, the two returned-leaf ones among them.
     owner('fleet_count_balance_arrivals', 'src/fleet/count_balance/arrivals.rs',
           'fleet::count_balance:: dst_tests::fleet_controller::count_balance::'),
+    # A born entry's window on its bearer (Addendum 154 (a)): its units, the bearer DSTs (one spreads
+    # three born children by count balance) and the birth's units (a merge's product, a restart).
+    owner('fleet_bearer', 'src/fleet/repository/bearer.rs',
+          'fleet::repository::bearer:: dst_tests::fleet_bearer:: topology::split::birth'),
     # The planners' share inputs on their lines (Addendum 124).
     owner('fleet_count_balance_judged', 'src/fleet/count_balance/judged.rs', 'fleet::count_balance::judged::'),
     owner('fleet_share_line', 'src/fleet/share_line.rs', 'fleet::share_line:: fleet::moves::'),

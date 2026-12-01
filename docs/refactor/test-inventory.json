@@ -213,12 +213,21 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "e54a6a8ad89732276fc951f19f080d4d852d45194d6d969de50836f3e9350c0a",
+    "function_sha256": "e927cbb42665fd78231b008f494e6d3926168ee9f23a93c070b52e95a24d0a52",
     "mechanisms": [],
-    "configuration": [
-      "let desired = r#\"{\"count\":6,\"epoch\":1,\"reason\":\"seed\",\"computed_at_ms\":0}\"#;"
-    ],
+    "configuration": [],
     "file": "src/dst/tests/fleet_birth.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_born_override_pins_a_child_on_its_bearer_one_move_cooldown",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "1549ba44b5c62e57682ffcabefc77b30700aa4a18b8180e1d1ce52d9aafe81d1",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_bearer.rs",
     "scenarios": []
   },
   {
@@ -425,6 +434,17 @@
       "CRT-006",
       "FRK-013"
     ]
+  },
+  {
+    "name": "a_child_leaves_its_bearer_a_move_cooldown_after_its_birth",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "6c9f57a45c65264b27eb878d192dc16b9f2030ec7a191aedb06b8c2f9b27fd73",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_bearer.rs",
+    "scenarios": []
   },
   {
     "name": "a_child_that_fails_to_open_after_the_publish_leaves_the_split_published",
@@ -4545,6 +4565,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_restart.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_restarted_bearer_holds_its_children_the_return_window",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "48158906b4ceef8129d940aac6d905c87f5429acba724edfe778afb7bf903775",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_bearer.rs",
     "scenarios": []
   },
   {

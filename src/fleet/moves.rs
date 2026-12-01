@@ -161,7 +161,12 @@ impl Tick<'_> {
     /// another listed member, whatever its beats say. Otherwise moves are sticky and an instance
     /// that lagged once is drained forever (ladder p3: streams-2 owned nothing by D3).
     pub(super) fn returns(&self, overrides: &Overrides) -> Vec<String> {
-        let return_secs: i64 = self.state.config.fleet.rebalance_return_secs as i64;
+        // A born entry's window on its bearer is one move cooldown (Addendum 154 (a)).
+        let aged = self
+            .state
+            .fleet
+            .bearer()
+            .aged(&self.state.config.fleet, self.me, now_ms());
         let mut drop_keys: Vec<String> = Vec::new();
         // While a join is pending a return is judged on the prospective ring (Addenda 94 §2, 95).
         let prospective = self.prospective(overrides);
@@ -183,7 +188,8 @@ impl Tick<'_> {
                     inputs,
                 )
             };
-            let skips = standing.return_home_skips(prefix, age_ms, return_secs);
+            let window_secs = aged.window_ms(prefix, entry) / 1000;
+            let skips = standing.return_home_skips(prefix, age_ms, window_secs);
             let skipped = skipped((skips, standing.shielded(prefix)));
             if skipped.is_some() {
                 held(skipped);

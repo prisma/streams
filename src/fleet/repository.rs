@@ -18,6 +18,8 @@ use object_store::{
 
 use super::{Desired, Heartbeat, Overrides};
 
+// A leaf this runtime bore is held on it a move cooldown, not the return window (Addendum 154).
+pub(crate) mod bearer;
 mod drains;
 mod members;
 
@@ -53,6 +55,8 @@ pub(crate) struct FleetRepository {
     standing: Arc<super::standing::Standing>,
     /// Whom the fleet tick reads, and the copies it revalidates.
     members: Arc<members::Members>,
+    /// The leaves this runtime bore (Addendum 154 (a)).
+    bearer: Arc<bearer::Bearer>,
 }
 
 impl FleetRepository {
@@ -61,6 +65,7 @@ impl FleetRepository {
             store,
             standing: Arc::default(),
             members: Arc::default(),
+            bearer: Arc::default(),
         }
     }
 
@@ -72,6 +77,11 @@ impl FleetRepository {
 
     pub(crate) fn standing(&self) -> &super::standing::Standing {
         &self.standing
+    }
+
+    /// The leaves this runtime bore, and the window each entry holds its leaf for.
+    pub(crate) fn bearer(&self) -> &bearer::Bearer {
+        &self.bearer
     }
 
     /// Whether this runtime participates in fleet coordination.
