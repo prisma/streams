@@ -501,3 +501,42 @@ async fn a_retirement_because_ownership_moved_is_counted_as_a_tick_yield() {
     }
     assert_eq!(counted, [1, 0], "(ownership moved, fleet eviction)");
 }
+
+/// **A close past the handoff's bound logs once when it lands** (A78 (a), GATE-DECISION-s22-join-
+/// 2026-11-20 Addendum 155): its shard, its total, the bound and `waited_on=unknown`. The engine's
+/// WAL PUT is held 400 ms into its close, past the 300 ms bound; a close that ends inside the
+/// bound logs nothing. One thread, so the capture sees the close's task.
+#[tokio::test(crate = "crate::test_rt")]
+async fn a_close_past_the_handoffs_bound_logs_once_when_it_lands() {
+    let log = crate::sse::test_log::ErrorLog::capture_field("waited_on");
+    let (quick, _) = fixture_named("late-close-quick", 1818).await;
+    quick.begin_close();
+    assert!(
+        quick
+            .await_terminated(Duration::from_secs(10))
+            .await
+            .is_ok(),
+        "the quick close ends"
+    );
+    assert_eq!(
+        log.causes(),
+        Vec::<String>::new(),
+        "a quick close logs no late line"
+    );
+    let (engine, store) = held_wal().await;
+    engine.begin_close();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    store.release_hold();
+    assert!(
+        engine
+            .await_terminated(Duration::from_secs(10))
+            .await
+            .is_ok(),
+        "the late close ends"
+    );
+    assert_eq!(
+        log.causes(),
+        ["\"unknown\""],
+        "one late-close line, naming what it waited on as unknown"
+    );
+}

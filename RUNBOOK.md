@@ -307,6 +307,13 @@ stable-key promise. It, the `return-home returns` line of a return made,
 and count balance's `a shard past the fair share` carry `inputs`: the
 share, the members it divides by, the leaves, the judged member's holdings
 and reserve, and the entry's age, so one line answers why a leaf moved.
+A planned move's close is held to 300 ms; past it the move ends as a
+takeover by fence (`handoff: the close did not end clean`, WARN). When such
+a close, or any engine's close past 300 ms, finally lands, it logs
+`a late close landed shard=.. total_ms=.. close_bound_ms=300
+waited_on=unknown` at INFO: the close cannot see the store library's GC
+pass or compaction it waited behind, so the store's access log names it.
+It is a diagnosis line with no stable-key promise.
 
 The same document's `members` is the ring of record (§22): a list of
 `{"name": "streams-N", "boot_id": "..."}` entries. An instance is in its

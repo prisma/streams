@@ -35,7 +35,7 @@ const FLUSH: Duration = Duration::from_millis(300);
 /// Step 4: the released queue answered (H2).
 pub(crate) const QUEUE: Duration = Duration::from_millis(100);
 /// Step 5: the engine's close, to its verdict (D1).
-const CLOSE: Duration = Duration::from_millis(300);
+const CLOSE: Duration = crate::shard::EngineShutdown::LATE;
 /// Steps 6 and 7 end this long before the hold does, for the mirror and the wake: the commit's three
 /// tries share the hold's remainder less this (GATE-DECISION-s22-join-2026-11-20 Addendum 26 (a);
 /// it was a fixed 400 ms, so no move committed on a store slower than that).

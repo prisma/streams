@@ -73,10 +73,12 @@ impl EngineTasks {
         self.failure.lock().unwrap().get_or_insert(role);
     }
     pub(super) fn begin_close(&self, db: Arc<slatedb::Db>, prefix: String) {
+        let began = std::time::Instant::now();
         self.supervisor
             .begin_shutdown_with(WORKER_GRACE, "storage-close", async move {
                 match super::storage_close::close_db(&db).await {
                     Ok(()) => {
+                        late_close(&prefix, began.elapsed());
                         tracing::info!(shard = %prefix, "engine workers and store terminated");
                         TaskResult::Done
                     }
@@ -115,10 +117,25 @@ impl EngineTasks {
             });
     }
 }
+/// A close that took `took`, past `EngineShutdown::LATE`, logs once when it lands (A78 (a),
+/// GATE-DECISION-s22-join-2026-11-20 Addendum 155): its total and the bound. What it waited on is
+/// `unknown`: the close cannot see SlateDB's GC pass or compactor (`DbStatus` exposes neither), so
+/// a leg's store access log names the cause.
+fn late_close(prefix: &str, took: Duration) {
+    if took.saturating_sub(EngineShutdown::LATE).is_zero() {
+        return;
+    }
+    let (total_ms, close_bound_ms) = (took.as_millis(), EngineShutdown::LATE.as_millis());
+    let waited_on = "unknown";
+    tracing::info!(shard = %prefix, total_ms, close_bound_ms, waited_on, "a late close landed");
+}
 /// Retains join authority and its report, without retaining engine caches.
 #[derive(Clone)]
 pub(crate) struct EngineShutdown(TaskSupervisor);
 impl EngineShutdown {
+    /// A close past this is late: the bound a planned move's close is held to (`fleet::handoff`'s
+    /// step 5), past which the move is a takeover by fence.
+    pub(crate) const LATE: Duration = Duration::from_millis(300);
     pub(crate) fn failure(&self) -> Option<String> {
         self.0.incomplete_shutdown_failure()
     }
