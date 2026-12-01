@@ -54,6 +54,9 @@ pub(crate) use tests::shared_cell_profile;
 mod certification_tests;
 
 #[cfg(test)]
+mod gc_ages_tests;
+
+#[cfg(test)]
 mod numeric_tests;
 
 #[cfg(test)]

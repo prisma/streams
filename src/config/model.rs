@@ -95,8 +95,8 @@ pub struct EngineConfig {
 
 impl EngineConfig {
     // The garbage-collection cadences and age floors of every shard
-    // database. Constants: no deployment set them, and the two age floors
-    // are safety margins, not tuning.
+    // database. Constants: no deployment set them, and the age floors are
+    // safety margins, not tuning (pinned by `config::gc_ages_tests`).
     /// WAL garbage-collection cadence. O14a finding: at 50 ms flush a
     /// loaded shard mints ~20 WAL SSTs/s; the upstream default retention
     /// (min_age 300 s, sweep 60 s) keeps thousands of objects per shard for
@@ -121,6 +121,24 @@ impl EngineConfig {
     /// Only versions BELOW the GC boundary die, so this is a safety floor
     /// against clock skew, not a retention feature.
     pub(crate) const COMPACTIONS_GC_MIN_AGE: Duration = Duration::from_secs(120);
+    /// Min age before a compacted or L0 SST no manifest names may be
+    /// reaped. The third guard against a superseded owner's GC pass deleting
+    /// a table the new owner wrote: before it, a pass keeps every table whose
+    /// ULID time is at or after its own start minus this age, and the
+    /// newest-L0 and compaction low-watermark bounds. The property holds
+    /// while clock skew plus one pass's staleness stays under this age (about
+    /// 1.4 s observed; GATE-DECISION-s22-join-2026-11-20 Addendum 155). The
+    /// fork's default value, set here so a fork bump cannot move it.
+    pub(crate) const COMPACTED_GC_MIN_AGE: Duration = Duration::from_secs(300);
+    /// Min age before a superseded manifest version may be reaped: with the
+    /// boundary files, the floor the store asks to exceed a stalled writer's
+    /// lifetime. The fork's default value, set here so a bump cannot move it.
+    pub(crate) const MANIFEST_GC_MIN_AGE: Duration = Duration::from_secs(300);
+    /// The manifest and compactions GCs advance their boundary objects before
+    /// deleting an id, so a writer stalled past the min age cannot recreate a
+    /// deleted id and report its stale update as made. The object stores we
+    /// run on take the conditional overwrites this needs. The fork's default.
+    pub(crate) const GC_BOUNDARY_FILES: bool = true;
     /// Static sweep interval for the quiet GC directories: manifest,
     /// compacted, and the WAL fence pass. Under the retired fork these
     /// backed off adaptively toward this same value as a CEILING; upstream

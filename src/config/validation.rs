@@ -82,12 +82,15 @@ pub(crate) fn shard_settings(args: &CliArgs, engine: &crate::config::EngineConfi
             });
             gc.manifest_options = Some(slatedb::config::GarbageCollectorDirectoryOptions {
                 interval: quiet,
+                min_age: crate::config::EngineConfig::MANIFEST_GC_MIN_AGE,
                 ..gc.manifest_options.unwrap_or_default()
             });
             gc.compacted_options = Some(slatedb::config::GarbageCollectorDirectoryOptions {
                 interval: quiet,
+                min_age: crate::config::EngineConfig::COMPACTED_GC_MIN_AGE,
                 ..gc.compacted_options.unwrap_or_default()
             });
+            gc.boundary_files_enabled = crate::config::EngineConfig::GC_BOUNDARY_FILES;
             Some(gc)
         },
         ..Default::default()
