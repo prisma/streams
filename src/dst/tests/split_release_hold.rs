@@ -12,7 +12,9 @@
 //!   release one parked append's client goes away, the count falls under the line, and the pile is
 //!   released then, oldest first, well before its deadlines (each its own arrival plus 2 s).
 //!
-//! The pile is sent 2 ms apart, so its order of arrival at the barrier is its order of sending.
+//! Each pile append is sent only once the one before it waits on the barrier, so its order of
+//! arrival there is its order of sending, under any load (2 ms apart was not, under three mutant
+//! deals at once: k-11 stored 1009 before 1007).
 
 use super::billing_closure_debts::{JSON, raw_put, stored};
 use super::fixture_requests::hreq;
@@ -49,13 +51,21 @@ async fn stream_outside_00(state: &State, addr: Addr) -> String {
     panic!("no stream lands outside 00");
 }
 
-/// The pile: `PILE` appends to `streams` in turn, sent 2 ms apart, each answered: when it was
-/// sent, its status, and when it was answered.
-async fn pile(addr: Addr, streams: &[String]) -> Vec<(Instant, u16, Instant)> {
+/// The pile: `PILE` appends to `streams` in turn, each sent once the one before it waits on the
+/// barrier (holds a waiting place), each answered: when it was sent, its status, and when it was
+/// answered.
+async fn pile(state: &State, addr: Addr, streams: &[String]) -> Vec<(Instant, u16, Instant)> {
     let sends = (0..PILE).map(|k| {
         let path = format!("/v1/stream/{}", streams[k % streams.len()]);
         async move {
-            tokio::time::sleep(Duration::from_millis(2 * u64::try_from(k).unwrap())).await;
+            let began = Instant::now();
+            while state.admission.waiting_places() < i64::try_from(k).unwrap() {
+                assert!(
+                    began.elapsed() < Duration::from_secs(2),
+                    "append {k}'s turn comes"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
             let sent = Instant::now();
             let body = format!(r#"[{{"n":{}}}]"#, FIRST + k);
             let (status, _, _) = hreq(addr, "POST", &path, &[JSON], body.as_bytes()).await;
@@ -83,7 +93,7 @@ async fn split_under_the_hook(
     let streams = [cell.low.clone(), cell.high.clone()];
     let control = async {
         reached_rx.await.expect("the split parks");
-        let answers = pile(cell.addr, &streams);
+        let answers = pile(&cell.state, cell.addr, &streams);
         let hook = async {
             let began = Instant::now();
             while cell.state.admission.waiting_places() < i64::try_from(PILE).unwrap() {
