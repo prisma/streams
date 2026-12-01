@@ -85,9 +85,16 @@ impl AdmissionController {
     /// The judged count went down: wake the paces waiting for headroom, if any.
     pub(super) fn lowered(&self) {
         let state = &self.inner.release;
-        if state.waiters.load(Ordering::SeqCst) > 0 {
-            state.headroom.notify_waiters();
+        if state.waiters.load(Ordering::SeqCst) == 0 {
+            return;
         }
+        state.headroom.notify_waiters();
+    }
+
+    /// Tests: the paces waiting for headroom now.
+    #[cfg(test)]
+    pub(crate) fn headroom_waiters(&self) -> usize {
+        self.inner.release.waiters.load(Ordering::SeqCst)
     }
 }
 

@@ -179,10 +179,9 @@ impl Pacer {
             self.queue.extend(left);
             return ended;
         }
-        let answers = !self.answering.is_empty();
         let woke = tokio::select! {
             got = rx.recv() => Woke::Op(got.map(Box::new)),
-            Some(ms) = self.answering.next(), if answers => Woke::Answered(ms),
+            Some(ms) = self.answering.next() => Woke::Answered(ms),
             () = tokio::time::sleep_until(self.spec.until) => Woke::Other,
             () = self.engine.closed() => Woke::Op(None),
         };
@@ -206,13 +205,12 @@ impl Pacer {
             }
             return;
         }
-        let answers = !self.answering.is_empty();
         if !self.spec.admission.has_headroom() {
             self.tally.headroom_waits += 1;
             let admission = self.spec.admission.clone();
             let woke = tokio::select! {
                 _ = admission.headroom_by(due) => Woke::Other,
-                Some(ms) = self.answering.next(), if answers => Woke::Answered(ms),
+                Some(ms) = self.answering.next() => Woke::Answered(ms),
                 got = rx.recv() => Woke::Op(got.map(Box::new)),
             };
             self.woke(woke);
@@ -224,7 +222,7 @@ impl Pacer {
             let places = self.places.clone();
             let woke = tokio::select! {
                 Ok(permit) = places.acquire_owned() => Woke::Place(permit),
-                Some(ms) = self.answering.next(), if answers => Woke::Answered(ms),
+                Some(ms) = self.answering.next() => Woke::Answered(ms),
                 got = rx.recv() => Woke::Op(got.map(Box::new)),
                 () = tokio::time::sleep_until(due) => Woke::Other,
             };
@@ -286,7 +284,7 @@ impl Pacer {
             .take_while(|paced| matches!(paced, Paced::Held(_)))
             .count();
         let mut permits = Vec::new();
-        while permits.len() < held {
+        for _ in 0..held {
             match self.places.clone().try_acquire_owned() {
                 Ok(permit) => permits.push(permit),
                 Err(_) => break,
@@ -346,3 +344,6 @@ impl Pacer {
         );
     }
 }
+
+#[cfg(test)]
+mod tests;

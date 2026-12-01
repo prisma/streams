@@ -4429,7 +4429,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "ae81202ac92f53b75f474e7142da69496798f84a62591db37b8f74492b5033da",
+    "function_sha256": "3f5044e9d3acec22b2759626a0ab7ab7df06b3f200ca0e84770c3f4e2ad1dd14",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_release_bound.rs",
@@ -10056,7 +10056,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "10284ed1d1f97a3db526135805e425526fc6795165309dd0a71aef58dc1e6395",
+    "function_sha256": "caf474f096f91b6535f68f174af9f0c9d76c039c499317a3c097ab31745abc10",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::park_append_after_resolve(&parked);",
@@ -14328,7 +14328,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "187c5883c05cd7f8ca85f79ba2e7fdcc3de3f57266ca59e8a0e9cbe72e8840b9",
+    "function_sha256": "5ae0c496bbff97f213333fbd2cac7fc08393ddea5a7712d9b9c056619085c971",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_release_bound.rs",

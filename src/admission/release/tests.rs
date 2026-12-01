@@ -66,8 +66,18 @@ async fn a_dropped_request_wakes_a_pace_waiting_for_headroom() {
         tokio::task::yield_now().await;
         drop(held.pop());
     };
-    let (woke, ()) = futures_util::future::join(c.headroom_by(deadline), dropped).await;
+    let watched = async {
+        tokio::task::yield_now().await;
+        c.headroom_waiters()
+    };
+    let (woke, (), waiting) =
+        futures_util::future::join3(c.headroom_by(deadline), dropped, watched).await;
     assert!(woke, "the drop made headroom");
+    assert_eq!(
+        (waiting, c.headroom_waiters()),
+        (1, 0),
+        "a pace waiting for headroom is counted while it waits, and only then"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "woken by the drop, not at the deadline: {:?}",
@@ -114,9 +124,10 @@ async fn a_wait_with_no_headroom_ends_at_its_deadline() {
 async fn the_release_places_serve_their_waiters_in_order() {
     let c = controller(8);
     let places = c.release_places();
+    assert_eq!(places.available_permits(), 2, "a cap of 8 has two places");
     let mut taken = vec![
-        places.clone().acquire_owned().await.expect("a place"),
-        places.clone().acquire_owned().await.expect("a place"),
+        places.clone().try_acquire_owned().expect("a place"),
+        places.clone().try_acquire_owned().expect("a place"),
     ];
     let order = std::sync::Mutex::new(Vec::new());
     let waiter = |name: &'static str| {
@@ -133,7 +144,9 @@ async fn the_release_places_serve_their_waiters_in_order() {
         tokio::task::yield_now().await;
         drop(taken.pop());
     };
-    let (_first, _second, ()) =
-        futures_util::future::join3(waiter("first"), waiter("second"), freed).await;
+    let served = futures_util::future::join3(waiter("first"), waiter("second"), freed);
+    let (_first, _second, ()) = tokio::time::timeout(Duration::from_secs(10), served)
+        .await
+        .expect("both waiters served within 10 s");
     assert_eq!(*order.lock().unwrap(), ["first", "second"]);
 }

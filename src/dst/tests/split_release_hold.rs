@@ -135,8 +135,10 @@ async fn no_held_append_is_released_while_the_gate_has_no_headroom() {
         crate::failpoints::release_append_after_resolve(&parked);
         run
     };
-    let (_, (answers, fell)) =
-        futures_util::future::join(futures_util::future::join_all(sends), run).await;
+    let all = futures_util::future::join(futures_util::future::join_all(sends), run);
+    let (_, (answers, fell)) = tokio::time::timeout(Duration::from_secs(30), all)
+        .await
+        .expect("the hook's appends and the pile answered within 30 s");
     let early = answers.iter().filter(|a| a.2 < fell).count();
     let last = answers.iter().map(|a| a.2).max().unwrap();
     println!(

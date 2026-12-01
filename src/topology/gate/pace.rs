@@ -204,3 +204,6 @@ impl Release {
         true
     }
 }
+
+#[cfg(test)]
+mod tests;

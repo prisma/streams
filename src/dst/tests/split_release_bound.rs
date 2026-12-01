@@ -69,9 +69,9 @@ async fn parked(state: &State, n: i64) {
     }
 }
 
-/// The paced counts of the engines `prefixes` once their paces ended: released, placed,
-/// bounded, summed.
-async fn paced(state: &State, prefixes: &[&str]) -> [u64; 3] {
+/// The paced counts of the engines `prefixes` once their paces ended: released, placed, bounded,
+/// headroom waits and place waits summed, and the longest answer from the park.
+async fn paced(state: &State, prefixes: &[&str]) -> [u64; 6] {
     let began = Instant::now();
     loop {
         let reported: Vec<Option<[u64; 6]>> = prefixes
@@ -85,8 +85,15 @@ async fn paced(state: &State, prefixes: &[&str]) -> [u64; 3] {
             .collect();
         if reported.iter().all(Option::is_some) {
             let flat = reported.into_iter().flatten();
-            return flat.fold([0; 3], |sum, c| {
-                [sum[0] + c[0], sum[1] + c[1], sum[2] + c[2]]
+            return flat.fold([0; 6], |s, c| {
+                [
+                    s[0] + c[0],
+                    s[1] + c[1],
+                    s[2] + c[2],
+                    s[3] + c[3],
+                    s[4] + c[4],
+                    s[5].max(c[5]),
+                ]
             });
         }
         assert!(
@@ -176,7 +183,10 @@ async fn split_withheld(withheld: Withheld) {
         usize::try_from(CAP / 4).unwrap(),
         "every place back"
     );
-    at_the_deadline(&answers, counts);
+    if matches!(withheld, Withheld::Places) {
+        assert!(counts[4] > 0, "the pile waited for a place: {counts:?}");
+    }
+    at_the_deadline(&answers, [counts[0], counts[1], counts[2]]);
     super::fixture_http::engine_shutdown(&cell.state).await;
 }
 
@@ -274,7 +284,7 @@ async fn with_no_headroom_a_pile_spread_over_the_hold_leaves_as_it_arrived_two_s
         .collect();
     cell.state.admission.add_inflight_for_test(-CAP);
     super::fixture_http::engine_shutdown(&cell.state).await;
-    spread_left_as_it_came(&answers, at, &releases, counts);
+    spread_left_as_it_came(&answers, at, &releases, [counts[0], counts[1], counts[2]]);
 }
 
 /// The spread pile's verdict: every held append acked, none before its own arrival plus 2 s and
@@ -538,7 +548,10 @@ async fn a_released_append_returns_its_place_answered_or_dropped() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
-    let (published, answers, ()) = futures_util::future::join3(split, control, sampled).await;
+    let all = futures_util::future::join3(split, control, sampled);
+    let (published, answers, ()) = tokio::time::timeout(ANSWERED_WITHIN, all)
+        .await
+        .expect("the pile is answered within 10 s");
     let in_flight = size - fewest.into_inner();
     published
         .map_err(|r| r.to_string())
@@ -555,9 +568,18 @@ async fn a_released_append_returns_its_place_answered_or_dropped() {
     );
     let pile = u64::try_from(PILE).unwrap();
     assert_eq!(
-        counts,
+        [counts[0], counts[1], counts[2]],
         [pile, pile, 0],
         "the whole pile, dropped requests included, went by headroom"
+    );
+    let rounds = u64::try_from(PILE - usize::try_from(CAP / 4).unwrap()).unwrap();
+    assert!(
+        counts[4] <= rounds,
+        "the free places were taken together, a wait only for the rest: {counts:?}"
+    );
+    assert!(
+        counts[5] > 0,
+        "the answers' age from the park was counted: {counts:?}"
     );
     assert_eq!(
         acked,

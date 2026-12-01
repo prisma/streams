@@ -102,6 +102,7 @@ OWNERS = (
           'dst_tests::read_reserve:: admission:: dst_tests::read_memory:: dst_tests::live_wait::'),
     owner('admission_park', 'src/admission/park.rs',
           'dst_tests::read_reserve:: admission:: dst_tests::parked_waits:: dst_tests::read_memory:: '
+          'dst_tests::split_release_hold:: '
           'dst_tests::shared_cell_hostile::a_create_pays_for_its_registry_writes '
           'dst_tests::shared_cell_hostile::a_listing_pays_for_the_descriptors_it_reads '
           'dst_tests::quota_stream_seed:: '
@@ -185,13 +186,16 @@ OWNERS = (
     owner('topology_gate_parked', 'src/topology/gate/parked.rs', 'dst_tests::parked_waits::writes_ dst_tests::parked_waits::other_leaves_ dst_tests::parked_waits::a_queues_sends_ dst_tests::parked_waits::creates_with_content_'),
     owner('topology_gate', 'src/topology/gate.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'shard::seal::gc::gate_tests:: dst_tests::split_barrier:: shard::native_queue_tests::touched dst_tests::parked_waits::writes_parked_at ' 'dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
     owner('topology_gate_pace', 'src/topology/gate/pace.rs',
-          'dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
+          'topology::gate::pace:: dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
     owner('topology_intent', 'src/topology/intent.rs', 'topology::intent:: dst_tests::open_fence:: dst_tests::fleet_topology:: dst_tests::topology_reclaim::'),
     owner('topology_reclaim', 'src/topology/reclaim.rs', 'topology::reclaim:: dst_tests::topology_reclaim::'),
     owner('topology_fence', 'src/topology/fence.rs', 'topology::fence dst_tests::open_fence:: dst_tests::merge_claim_traffic:: shard::seal::gc::lineage_tests::the_open_path_fence'),
     owner('topology_sentinel', 'src/topology/sentinel.rs', 'topology::sentinel'),
     owner('topology_store', 'src/topology/store.rs', 'topology::store'),
-    owner('topology_split', 'src/topology/split.rs', 'topology::split dst_tests::split_k:: dst_tests::split_lists:: dst_tests::split_generations::a_quiesced_ dst_tests::split_t_outcome:: dst_tests::split_start::'),
+    # The paced release's hook DST too: the split's park, retirement and reroute drive its pile. Not
+    # topology_split_phases: it times and logs the split, which the hook DST does not read (split_start's
+    # pins do).
+    owner('topology_split', 'src/topology/split.rs', 'topology::split dst_tests::split_k:: dst_tests::split_lists:: dst_tests::split_generations::a_quiesced_ dst_tests::split_t_outcome:: dst_tests::split_start:: dst_tests::split_release_hold::'),
     # The merge (S6): its unit tests, its pause, publish and tail DSTs, the merge route's, and the
     # final flag it sets at 'T' (DESIGN-DECISION-c3-incomplete-rig-2026-11-11 Addendum 7), and its
     # product born on its actor (§22 C19: fleet_birth's merge DST, which kills a dropped birth). Narrowed
@@ -391,12 +395,12 @@ OWNERS = (
     owner('commit_handoff_loom_tests', 'src/shard/commit_handoff/loom_tests.rs',
           'shard::commit_handoff::'),
     owner('commit_plan', 'src/shard/commit_plan.rs', 'shard::'),
-    owner('shard_lifecycle', 'src/shard/lifecycle.rs', 'shard::'),
+    owner('shard_lifecycle', 'src/shard/lifecycle.rs', 'shard:: dst_tests::split_release_hold::'),
     owner('transaction_finalize', 'src/shard/transaction/finalize.rs', 'shard::'),
     owner('transaction_maintenance', 'src/shard/transaction/maintenance.rs', 'shard::'),
     owner('transaction_group', 'src/shard/transaction/mod.rs', 'shard:: dst_tests::split_barrier:: ' 'dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
     owner('transaction_pace', 'src/shard/transaction/pace.rs',
-          'dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
+          'shard::transaction::pace:: dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
     owner('transaction_barrier', 'src/shard/transaction/barrier.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'dst_tests::split_barrier::'),
     owner('transaction_billing', 'src/shard/transaction/billing.rs', 'shard::'),
     owner('transaction_overlay', 'src/shard/transaction/overlay.rs', 'shard::'),
