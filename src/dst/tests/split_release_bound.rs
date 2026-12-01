@@ -69,6 +69,22 @@ async fn parked(state: &State, n: i64) {
     }
 }
 
+/// Waits, at most 5 s, until a child of `00`'s split began its pace.
+async fn pace_begun(state: &State) {
+    let began = Instant::now();
+    let begun = |p: &str| {
+        let engine = state.shards.open(p);
+        engine.is_some_and(|e| e.gc_state().gate.release.arrivals().0.is_some())
+    };
+    while !begun("000") && !begun("001") {
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "a child's pace begins"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 /// The paced counts of the engines `prefixes` once their paces ended: released, placed, bounded,
 /// headroom waits and place waits summed, and the longest answer from the park.
 async fn paced(state: &State, prefixes: &[&str]) -> [u64; 6] {
@@ -184,7 +200,10 @@ async fn split_withheld(withheld: Withheld) {
         "every place back"
     );
     if matches!(withheld, Withheld::Places) {
-        assert!(counts[4] > 0, "the pile waited for a place: {counts:?}");
+        assert_eq!(
+            counts[4], 0,
+            "no place was given: every append went at its deadline"
+        );
     }
     at_the_deadline(&answers, [counts[0], counts[1], counts[2]]);
     super::fixture_http::engine_shutdown(&cell.state).await;
@@ -491,12 +510,17 @@ async fn a_pile_reaching_its_pace_past_its_deadlines_goes_at_once() {
 
 /// The held appends whose clients the test drops.
 const GONE: usize = 10;
+/// How long the places pin holds every place after the release, so the pace's first held append
+/// waits for one and is placed with the place its wait is given.
+const HELD_AT_RELEASE: Duration = Duration::from_millis(200);
 
 /// **A released append returns its place when it is answered, and when its client went away**
 /// (Fable's conditions after Addendum 150). A split of `00` holds `PILE` appends and is let go at
-/// once with headroom; `GONE` of the clients drop their requests while held. The pace releases the
-/// whole pile by headroom, and once it ended every place is free again: the answered appends' and
-/// the dropped requests' alike.
+/// once with headroom; `GONE` of the clients drop their requests while held, and the test holds
+/// every place for `HELD_AT_RELEASE` after the release, so the first held append is placed with a
+/// waited-for place. The pace releases the whole pile by headroom, the free places taken together,
+/// and once it ended every place is free again: the answered appends' and the dropped requests'
+/// alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_released_append_returns_its_place_answered_or_dropped() {
     let cell = super::fixture_split::cell().await;
@@ -533,7 +557,12 @@ async fn a_released_append_returns_its_place_answered_or_dropped() {
             handles[..GONE]
                 .iter()
                 .for_each(futures_util::future::AbortHandle::abort);
+            let all = u32::try_from(CAP / 4).unwrap();
+            let held = places.clone().acquire_many_owned(all).await;
             assert!(go_tx.send(()).is_ok(), "the split waits for go");
+            pace_begun(&cell.state).await;
+            tokio::time::sleep(HELD_AT_RELEASE).await;
+            drop(held.expect("every place, held at the release"));
         };
         let answers = futures_util::future::join(sent, dropped).await.0;
         done.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -572,10 +601,16 @@ async fn a_released_append_returns_its_place_answered_or_dropped() {
         [pile, pile, 0],
         "the whole pile, dropped requests included, went by headroom"
     );
+    // The first held append waits while the test holds every place (none of the pace's own in
+    // flight) and is placed with the place its wait is given: that is the 1, and the + 1. The test
+    // then frees all of them at once, so placements 2 to 16 find free places; past 16 the pace's own
+    // are all in flight, and each further placement waits for one answer: at most the pile less the
+    // places.
     let rounds = u64::try_from(PILE - usize::try_from(CAP / 4).unwrap()).unwrap();
     assert!(
-        counts[4] <= rounds,
-        "the free places were taken together, a wait only for the rest: {counts:?}"
+        (1..=rounds + 1).contains(&counts[4]),
+        "the free places were taken together, a waited-for place only for the rest (and the first, \
+         the places the test held at the release): {counts:?}"
     );
     assert!(
         counts[5] > 0,

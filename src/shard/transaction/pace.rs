@@ -42,6 +42,8 @@ struct Tally {
     placed: u64,
     bounded: u64,
     headroom_waits: u64,
+    /// Held appends placed with a place their wait was given (none was free when they reached the
+    /// head): at most the pile less the places, since a wait comes only with every place in flight.
     place_waits: u64,
     longest_from_park_ms: u64,
 }
@@ -218,7 +220,6 @@ impl Pacer {
         }
         let mut permits = self.free_places();
         if permits.is_empty() {
-            self.tally.place_waits += 1;
             let places = self.places.clone();
             let woke = tokio::select! {
                 Ok(permit) = places.acquire_owned() => Woke::Place(permit),
@@ -227,7 +228,10 @@ impl Pacer {
                 () = tokio::time::sleep_until(due) => Woke::Other,
             };
             match woke {
-                Woke::Place(permit) => permits.push(permit),
+                Woke::Place(permit) => {
+                    self.tally.place_waits += 1;
+                    permits.push(permit);
+                }
                 other => {
                     self.woke(other);
                     return;
