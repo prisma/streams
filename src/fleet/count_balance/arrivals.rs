@@ -153,6 +153,7 @@ mod tests {
             },
             aged_before_ms: 2_000,
             join_pending: false,
+            beats: Vec::new(),
         };
         let clock = ManualClock::at(0);
         let mut arrivals = Arrivals::booted(clock.monotonic(), COOLDOWN);

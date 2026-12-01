@@ -30,6 +30,7 @@ impl FleetRead {
                 .entries
                 .get(prefix)
                 .map(|entry| now_ms - entry.ms),
+            beats: self.beats.clone(),
         }
     }
 }
@@ -43,7 +44,7 @@ mod tests {
     /// The move line's inputs: six leaves, five by entries naming `streams-1`, over three members
     /// within a count of two, with `streams-2` reserving two shards, give a share of four (eight
     /// shards over two members); the entry's age is read at the line's instant, and a leaf with no
-    /// entry has none.
+    /// entry has none; the beats read are carried as read.
     #[test]
     fn the_move_line_names_the_inputs_the_plan_judged_by() {
         let active: Vec<String> = ["streams-1", "streams-2", "streams-3"]
@@ -69,6 +70,7 @@ mod tests {
             },
             aged_before_ms: 0,
             join_pending: false,
+            beats: vec![("streams-2".to_string(), 1_500)],
         };
         let judged = read.judged(&prefixes, "streams-1", "000", 5_000);
         let holdings = judged.holdings;
@@ -81,6 +83,7 @@ mod tests {
                 holdings,
                 reserved: 0,
                 entry_age_ms: Some(4_000),
+                beats: read.beats.clone(),
             }
         );
         assert!(

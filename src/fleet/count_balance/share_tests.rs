@@ -45,6 +45,7 @@ fn the_share_divides_by_the_members_within_the_count() {
         },
         aged_before_ms: 1,
         join_pending: false,
+        beats: Vec::new(),
     };
     let moves = [
         read(2).plan(&prefixes, "streams-1", |_| true),
@@ -97,6 +98,7 @@ fn a_count_move_in_a_pending_join_would_move_a_leaf_the_join_moves_again() {
         overrides,
         aged_before_ms: 1,
         join_pending: true,
+        beats: Vec::new(),
     };
     let moved = Some(("001".to_string(), "streams-2".to_string()));
     assert_eq!(read.plan(&prefixes, "streams-1", |_| true), moved);

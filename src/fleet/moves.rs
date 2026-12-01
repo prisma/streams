@@ -238,6 +238,7 @@ impl Tick<'_> {
             holdings: owned_by(overrides, ring, &leaves, home),
             reserved: self.candidacies.reserved_of(home),
             entry_age_ms: Some(age_ms),
+            beats: super::share_line::beats(self.candidacies),
         }
     }
 
@@ -750,6 +751,7 @@ mod tests {
             holdings: 2,
             reserved: 0,
             entry_age_ms: Some(9_000),
+            beats: Vec::new(),
         }
     }
 
@@ -764,7 +766,7 @@ mod tests {
         assert_eq!(
             log.causes(),
             [
-                "share=2 members=streams-1,streams-2 leaves=4 holdings=2 reserved=0 entry_age_ms=9000"
+                "share=2 members=streams-1,streams-2 leaves=4 holdings=2 reserved=0 entry_age_ms=9000 beats=none"
             ]
         );
     }

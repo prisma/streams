@@ -259,9 +259,9 @@ pub(super) fn moved_document(
     overrides
 }
 
-/// What one read gives a pass: the ring's active members, the fresh
-/// members' lag, and the overrides document (the move itself rereads it,
-/// `fleet::handoff`).
+/// What one read gives a pass: the ring's active members, the fresh members' lag, the overrides
+/// document (the move itself rereads it, `fleet::handoff`), and in `beats` each heartbeat read
+/// with its age (`share_line::beats`, Addendum 148 §3).
 struct FleetRead {
     active: Vec<String>,
     /// The count read (C11).
@@ -278,6 +278,7 @@ struct FleetRead {
     aged_before_ms: i64,
     /// Whether a pending join holds every count move (`fleet::pending`, Addenda 94 §2 and 95).
     join_pending: bool,
+    beats: Vec<(String, i64)>,
 }
 
 impl FleetRead {
@@ -316,6 +317,7 @@ impl FleetRead {
             aged_before_ms: now_ms()
                 .saturating_sub(window.as_millis().try_into().unwrap_or(i64::MAX)),
             join_pending,
+            beats: super::share_line::beats(&candidacies),
         })
     }
 
@@ -675,6 +677,7 @@ mod tests {
             },
             aged_before_ms: i64::MIN,
             join_pending: false,
+            beats: Vec::new(),
         };
         let prefixes: Vec<String> = ["00", "01", "10", "11"].map(str::to_owned).to_vec();
         assert_eq!(
@@ -707,6 +710,7 @@ mod tests {
             },
             aged_before_ms: 1_000,
             join_pending: false,
+            beats: Vec::new(),
         };
         let prefixes: Vec<String> = ["00", "01", "10", "11"].map(str::to_owned).to_vec();
         assert_eq!(
@@ -750,6 +754,7 @@ mod tests {
             overrides: Overrides::default(),
             aged_before_ms: i64::MIN,
             join_pending: false,
+            beats: Vec::new(),
         };
         let mut prefixes: Vec<String> = ones.iter().chain(&twos).cloned().collect();
         prefixes.sort();

@@ -1,6 +1,6 @@
 {
   "command": "python3 scripts/quality/mutation_driver.py --measure-sizes",
-  "commit": "29ddbc6063386d3359e2584d7d2da1c7a6d2a2c2",
+  "commit": "9ad10899164d6cbbd7eebe0b2926b6ca3f734e5d",
   "measured_on": "2026-12-01",
   "owners": {
     "admission_body": 14,
@@ -77,11 +77,11 @@
     "fleet_moves": 96,
     "fleet_outbox": 9,
     "fleet_pending": 23,
-    "fleet_planning": 133,
+    "fleet_planning": 136,
     "fleet_record": 100,
     "fleet_repository": 69,
     "fleet_shard_load": 52,
-    "fleet_share_line": 3,
+    "fleet_share_line": 10,
     "fleet_stale": 10,
     "fleet_standing": 175,
     "fleet_tags": 23,

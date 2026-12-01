@@ -71,6 +71,11 @@ impl Candidacy {
         (self.boot, member(is_self, Some(self)))
     }
 
+    /// The heartbeat's age on the reader's clock when it was read.
+    pub(super) fn age_ms(&self) -> i64 {
+        self.age_ms
+    }
+
     /// The shards it holds in reserve for its own live split, which the rebalancers count as held.
     pub(super) fn reserved_shards(&self) -> u32 {
         self.reserved_shards
