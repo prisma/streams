@@ -3993,7 +3993,7 @@ None of these changes alters a status or code on a path that worked before, and 
     - Red without the members: the report does not decode (`missing field`). Red with the peak fed from a fresh statm read: the read after the shed answers the test process's own RSS.
     - The rig's configured line is 0, so its `shed_line_mb` reads 0. The test sets the gate's line and holds the peak against that.
 - **Risk reason:** low. Two members are added to an operator-debug answer, every existing member keeps its value, and nothing changes on a request path. The risk is a tool outside the repository that requires the exact member set. WIRE-MATRIX: the `/v1/debug/load` line names the members.
-- **Status:** to be ratified (Addendum 95 rules it a low edge, ratified from this text).
+- **Status:** ratified by the owner, 2026-12-01 ("accept both"): low, as written in this record (Addendum 95's grade).
 - **Check against commit:** written with the change.
 
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
