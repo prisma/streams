@@ -6,7 +6,7 @@
 //! many refuses; and its store rounds between the engine's placement and its service grow with
 //! the homes over the fan-out, not one per home.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -118,6 +118,7 @@ async fn the_detectors_homes_equal_the_seek_oracles_on_generated_logs() {
     let rig = gc_rig("lineage-oracle").await;
     let db = &rig.engine.db;
     let own = rig.engine.home();
+    let mut written = Written::default();
     for (tag, home, seq) in [
         (POINTER_TAG, 8, 1),
         (RELEASE_TAG, 9, 1),
@@ -125,23 +126,25 @@ async fn the_detectors_homes_equal_the_seek_oracles_on_generated_logs() {
         (REFCOUNT_TAG, 11, 1),
         (REFCOUNT_TAG, 11, 2),
     ] {
-        db.put(key(tag, home, seq), b"x").await.unwrap();
+        db.put(written.put(tag, home, seq), b"x").await.unwrap();
     }
-    db.write(move_to_release(10, 1)).await.unwrap();
-    db.write(move_to_release(11, 1)).await.unwrap();
+    db.write(written.moved(10, 1)).await.unwrap();
+    db.write(written.moved(11, 1)).await.unwrap();
     let mut rng = StdRng::seed_from_u64(0xA137);
     let pool = [0, 1, 2, 7, own, 500, 65_536, BLIND - 2, BLIND - 1];
     for round in 0..12u64 {
         for n in 0..rng.random_range(1..12u64) {
             let tag = TAGS[rng.random_range(0..TAGS.len())];
             let home = pick_home(&mut rng, &pool);
-            db.put(key(tag, home, round * 100 + n), b"x").await.unwrap();
+            db.put(written.put(tag, home, round * 100 + n), b"x")
+                .await
+                .unwrap();
         }
         let moved = rng.random_range(0..pool.len());
-        db.put(key(REFCOUNT_TAG, pool[moved], 7_000 + round), b"x")
+        db.put(written.put(REFCOUNT_TAG, pool[moved], 7_000 + round), b"x")
             .await
             .unwrap();
-        db.write(move_to_release(pool[moved], 7_000 + round))
+        db.write(written.moved(pool[moved], 7_000 + round))
             .await
             .unwrap();
         if round % 3 == 2 {
@@ -151,8 +154,55 @@ async fn the_detectors_homes_equal_the_seek_oracles_on_generated_logs() {
         let found = homes_in(&*view).await;
         assert_eq!(found, seek_homes(db).await, "round {round}");
         assert!(found.is_superset(&[8, 9, 10, 11].into()), "round {round}");
+        written.check(&rig, own, round).await;
     }
     rig.engine.begin_close();
+}
+
+/// The rows a test wrote, per tag in [`TAGS`]' order (the check's), each key with the home it
+/// names: the oracle for what the check reports it read (Addendum 137's figures).
+#[derive(Default)]
+struct Written([BTreeMap<Vec<u8>, u32>; 3]);
+
+impl Written {
+    /// `tag`'s row naming `home`'s object `seq`, written: its key.
+    fn put(&mut self, tag: u8, home: u32, seq: u64) -> Vec<u8> {
+        let row = key(tag, home, seq);
+        let at = TAGS.iter().position(|t| *t == tag).expect("one of TAGS");
+        self.0[at].insert(row.clone(), home);
+        row
+    }
+
+    /// [`move_to_release`] of `home`'s object `seq`, its `'R'` row gone and its `'E'` row written.
+    fn moved(&mut self, home: u32, seq: u64) -> WriteBatch {
+        self.0[0].remove(&key(REFCOUNT_TAG, home, seq));
+        self.put(RELEASE_TAG, home, seq);
+        move_to_release(home, seq)
+    }
+
+    /// The check on `rig` reports the rows written per tag, the homes each tag's rows name, and
+    /// one HEAD per home named besides `own`.
+    async fn check(&self, rig: &Rig, own: u32, round: u64) {
+        let check = rig.engine.lineage_refusal().await.unwrap();
+        let homes = self
+            .0
+            .each_ref()
+            .map(|t| t.values().copied().collect::<BTreeSet<u32>>());
+        let mut ancestors: BTreeSet<u32> = homes.iter().flatten().copied().collect();
+        ancestors.remove(&own);
+        assert_eq!(
+            check.rows,
+            self.0.each_ref().map(BTreeMap::len),
+            "round {round}: rows"
+        );
+        assert_eq!(
+            check.homes,
+            homes.each_ref().map(BTreeSet::len),
+            "round {round}: homes"
+        );
+        assert_eq!(check.heads, ancestors.len(), "round {round}: lists HEADed");
+        assert_eq!(check.unparsed, 0, "round {round}");
+    }
 }
 
 /// A view of `inner` whose `'R'` scan starts only after its `'E'` scan has started and `batch` has
@@ -318,6 +368,53 @@ async fn one_missing_list_among_many_homes_refuses_the_open() {
         );
         rig.engine.begin_close();
     }
+}
+
+/// **The refusal names the smallest home without its list, whichever HEAD answers first**
+/// (Addendum 137 condition 3): homes 5 and 9 of forty lack their lists, and home 5's HEAD is held
+/// by the fault store until every other HEAD has been sent (the last of them waits on all but
+/// fifteen answers, home 9's among them), so home 9's absence is seen first; the check still
+/// names home 5.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn the_refusal_names_the_smallest_missing_home_whichever_head_answers_first() {
+    use crate::dst::{ObjClass, StoreOp};
+    let rig = gc_rig("lineage-late-smallest").await;
+    let (smallest, larger, homes) = (5, 9, 40);
+    holder(&rig, 1..=homes, &[smallest, larger]).await;
+    let late = lineage::reference_list_path(&rig.engine.object_root(smallest), rig.engine.home());
+    let class = ObjClass::of(&late);
+    let sent_before = rig.fault.count(StoreOp::Get, class);
+    let parked = rig.fault.hold_class_under(StoreOp::Get, class, &late, 1);
+    // Bounded: a check that never parks home 5's HEAD or sends fewer than every HEAD fails here,
+    // by its own message, rather than holding the test or passing without the order it exists for.
+    let release = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let progress = || {
+            let held = parked.load(Ordering::SeqCst) > 0;
+            (held, rig.fault.count(StoreOp::Get, class) - sent_before)
+        };
+        let (mut held, mut sent) = progress();
+        while !(held && sent >= u64::from(homes)) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            (held, sent) = progress();
+        }
+        if !(held && sent >= u64::from(homes)) {
+            rig.fault.release_hold();
+        }
+        assert!(
+            held && sent >= u64::from(homes),
+            "home {smallest}'s HEAD parked: {held}; {sent} of {homes} HEADs sent"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        rig.fault.release_hold();
+    };
+    let (check, ()) = tokio::join!(rig.engine.lineage_refusal(), release);
+    let refusal = check.unwrap().refusal.expect("two lists are missing");
+    assert!(
+        refusal.contains(&format!("home {smallest} ")),
+        "names the smallest missing home, not the first seen: {refusal}"
+    );
+    rig.engine.begin_close();
 }
 
 /// A topology snapshot with no shards: the fence's read finds no intent and serves.
@@ -665,6 +762,12 @@ async fn a_key_too_short_to_name_a_home_hides_nothing_and_refuses_nothing() {
     let check = rig.engine.lineage_refusal().await.unwrap();
     assert_eq!((check.refusal, check.unparsed), (None, 1));
     assert_eq!(check.homes, [2, 0, 0], "homes 7 and 8");
+    assert_eq!(
+        check.rows,
+        [3, 0, 0],
+        "the rows of homes 7 and 8, and the short key"
+    );
+    assert_eq!(check.heads, 2, "the lists of homes 7 and 8");
     rig.engine.begin_close();
 }
 

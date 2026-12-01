@@ -195,6 +195,14 @@
     {
       "category": "macro-dsl",
       "count": 1,
+      "owner": "crate::the_refusal_names_the_smallest_missing_home_whichever_head_answers_first",
+      "path": "src/shard/seal/gc/lineage_tests/detect.rs",
+      "reason": "The lineage check and the bounded wait that releases its held HEAD once every other HEAD is sent run concurrently in one test task (primitive spawning is owner-only); the compiler checks the join's expansion and both futures borrow the test's rig.",
+      "syntax": "tokio::join"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
       "owner": "crate::requires_test",
       "path": "tools/quality-syntax/src/facts.rs",
       "reason": "Pinned syn type macro for parsing comma-separated cfg syntax; compiled tool tests cover aliases and mixed cfg.",

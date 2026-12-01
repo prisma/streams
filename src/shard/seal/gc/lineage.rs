@@ -11,7 +11,7 @@
 //! holder's list or a log that does not decode, or a declared holder without
 //! a list, stops the sweep before any DELETE.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::StreamExt;
 use object_store::ObjectStoreExt;
@@ -242,20 +242,18 @@ impl ShardEngine {
             }
         });
         let mut heads = futures_util::stream::iter(probes).buffer_unordered(DETECT_FAN_OUT);
-        let mut missing: Option<(u32, String)> = None;
+        let mut missing = BTreeMap::new();
         let mut failed = None;
         while let Some((home, path, found)) = heads.next().await {
             match found {
-                Err(object_store::Error::NotFound { .. })
-                    if missing.as_ref().is_none_or(|(named, _)| home < *named) =>
-                {
-                    missing = Some((home, path));
+                Err(object_store::Error::NotFound { .. }) => {
+                    missing.insert(home, path);
                 }
-                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                Ok(_) => {}
                 Err(e) => failed = failed.or(Some(store(&e))),
             }
         }
-        if let Some((home, path)) = missing {
+        if let Some((home, path)) = missing.pop_first() {
             return Ok(Some(format!(
                 "shard {} holds rows of home {home} but has no reference list at {path}",
                 self.prefix
