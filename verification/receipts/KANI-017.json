@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "ea6411b1efa2cd74cd07c55a513d0c84775f7377b9af509fc40ce2a7413582c2",
+      "log_sha256": "c6f2fa7ef8b22fa38eabe40dcbfcb82f202eb57dbefd15027a8e4460167c1b95",
       "role": "baseline",
-      "seconds": 75.6,
+      "seconds": 50.7,
       "verdict": "pass"
     },
     {
@@ -17,9 +17,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "43213fde199e1663055dc92cf6df7958cbcd45fb7f137ee2a414510337b87bc2",
+      "log_sha256": "cf16a70baadc87b8e5f28dac95d4cca763a93b9556024525d2c60fe6436b32f7",
       "role": "baseline",
-      "seconds": 73.8,
+      "seconds": 78.8,
       "verdict": "pass"
     },
     {
@@ -28,9 +28,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "f996cb7216935307acee0b5bc28c1e4638f449c36505ddc1b48f1c34aeb31be4",
+      "log_sha256": "80aa8a78e4b33ebafa4749a4634187e38400f937e1fd394cffb19f44c433ef37",
       "role": "baseline",
-      "seconds": 43.9,
+      "seconds": 48.4,
       "verdict": "pass"
     },
     {
@@ -39,9 +39,9 @@
       "covers_satisfied": 1,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "fcf7899d3a8d4ae4e976fc06ab98acff602f165ed7b7e670212af10f33e7f3a9",
+      "log_sha256": "74639eb5da70cca76383340654276249924e0fb78dd135bb9c21258478d5470d",
       "role": "baseline",
-      "seconds": 45.9,
+      "seconds": 50.4,
       "verdict": "pass"
     },
     {
@@ -52,7 +52,7 @@
       "failed_checks": [
         "\"an admitted page ends at the offset naming it\""
       ],
-      "log_sha256": "798aa0061e47b283b1b8bf5be5cc1ea1d1c25de313722df0e5aae16f62809395",
+      "log_sha256": "33335c807bdab00bd47904ce00c45d0481b94cf11cc48d35a1f25da1fce1214a",
       "mutated": {
         "src/crypto_page/header.rs": {
           "baseline": "1aed88e68a1a6cdc29c003bd57009c25c8438e1e68632b10a95570769d392b81",
@@ -60,7 +60,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 43.9,
+      "seconds": 48.6,
       "verdict": "fail"
     },
     {
@@ -71,7 +71,7 @@
       "failed_checks": [
         "\"an admitted page is exactly one whole page with its tag\""
       ],
-      "log_sha256": "86d50ba8fe33a8bd34cb00b4f32760476d34464dea0647d128c2ab52abe1b548",
+      "log_sha256": "1c85c18e4a91b5df35aaaed0cf5540dcae73df6fc38b3e83aaab6a03bb023726",
       "mutated": {
         "src/crypto_page/header.rs": {
           "baseline": "1aed88e68a1a6cdc29c003bd57009c25c8438e1e68632b10a95570769d392b81",
@@ -79,7 +79,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 78.8,
+      "seconds": 85.5,
       "verdict": "fail"
     },
     {
@@ -90,7 +90,7 @@
       "failed_checks": [
         "\"an admitted page holds 1 to 4,096 records\""
       ],
-      "log_sha256": "524e8f2d2dec3a0aa937bdd995b279a9b064a91169cc02ef9e2cae791aeadcf3",
+      "log_sha256": "10a810a03cca61a13e8138867b2d411103354dce9b6aba887e79e3ef5738dff3",
       "mutated": {
         "src/crypto_page/header.rs": {
           "baseline": "1aed88e68a1a6cdc29c003bd57009c25c8438e1e68632b10a95570769d392b81",
@@ -98,7 +98,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 45.6,
+      "seconds": 50.5,
       "verdict": "fail"
     },
     {
@@ -109,7 +109,7 @@
       "failed_checks": [
         "\"an admitted page ends at the offset naming it\""
       ],
-      "log_sha256": "3ae089c6eba8d66bce90e6dd5754236c9afb8d337d24c2a17e51d22c52a5af82",
+      "log_sha256": "927a799c32c81bf96211974b7d5072fe856844837e6230aca73b945b6177439f",
       "mutated": {
         "src/crypto_page/header.rs": {
           "baseline": "1aed88e68a1a6cdc29c003bd57009c25c8438e1e68632b10a95570769d392b81",
@@ -117,7 +117,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 45.1,
+      "seconds": 47.9,
       "verdict": "fail"
     },
     {
@@ -128,7 +128,7 @@
       "failed_checks": [
         "\"an admitted page ends at the offset naming it\""
       ],
-      "log_sha256": "d6548f93958e8c66fdefbc01e7baa75504a2ce811f42bd3070be8717cc1fcaf1",
+      "log_sha256": "c9283a3ba36de20ae5add905c7e7f5b518aa0c34fbc9f6fa6063930b964c2739",
       "mutated": {
         "src/crypto_page.rs": {
           "baseline": "d02605bd52438d04b1c0f876f916556117dadd9be1b54b5d8ba0d963230517e1",
@@ -136,7 +136,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 77.2,
+      "seconds": 85.0,
       "verdict": "fail"
     }
   ],
@@ -148,8 +148,8 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "f6ae4c629b132f0c521ed2ac32164018405c0d20298f21ff9678a62aa20bfbfd",
-      "Cargo.toml": "c16000255b787c2f51c15c4c6b6cde2867a405ee7a044aecb26dfe3a4e094823",
+      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -244,18 +244,34 @@
           {
             "docs": true,
             "fork": "e14e58df812434aedc70440ca09db90da5e97bc1"
+          },
+          {
+            "fork": "31c2cd71326e68bb9c384d5068627914ed4d76f1",
+            "issue": 2304
+          },
+          {
+            "docs": true,
+            "fork": "acf01057054d836b0773f49c433c5fd556ba239e"
+          },
+          {
+            "fork": "4b83119d0257a626daf2206445fc214bdd1cc18c",
+            "issue": 2307
+          },
+          {
+            "docs": true,
+            "fork": "0c76379052ff287075497dc5da0f5782dda82b32"
           }
         ],
         "git": "https://github.com/prisma/slatedb.git",
-        "rev": "e14e58df812434aedc70440ca09db90da5e97bc1",
+        "rev": "0c76379052ff287075497dc5da0f5782dda82b32",
         "upstream": "https://github.com/slatedb/slatedb.git"
       }
     }
   },
-  "inputs_sha256": "40fa9c237e12abac364bb7949603b9fb556d4d5e8c2986e198d441af0278985f",
+  "inputs_sha256": "c59482b601682f7c50a972a2c3ebfd8171cd0411878a9913c66ce958e1d8ca84",
   "run_on": {
     "dirty_tree": false,
-    "revision": "38a8236ce9e16803a763996b8d3b2c1a782b010b"
+    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
   },
   "schema": 2,
   "tools": {

@@ -5,10 +5,10 @@
       "depth": 24,
       "distinct_states": 102027,
       "expected": "pass",
-      "log_sha256": "22f7a9122e3d66ae55ce433ccd56b2cb510b1a0e45915461fad5cc732a005a3a",
+      "log_sha256": "f1741cedcf9182f4f5131a7809f93ded3e5edbd456a1b9d54f1cbcaba1e46a09",
       "property": null,
       "role": "baseline",
-      "seconds": 4.7,
+      "seconds": 4.3,
       "states_generated": 271927,
       "states_left": 0,
       "verdict": "pass"
@@ -18,10 +18,10 @@
       "depth": 27,
       "distinct_states": 2168636,
       "expected": "pass",
-      "log_sha256": "5b2175cf68a0f7495e41215af6e2a5bf4cab5ca0ce0a69633648ff96fd7f5a9d",
+      "log_sha256": "5bb241e6125027c72370065372a414f80a42a72e3284518e42ba039995ee77a3",
       "property": null,
       "role": "baseline",
-      "seconds": 119.4,
+      "seconds": 112.1,
       "states_generated": 6154503,
       "states_left": 0,
       "verdict": "pass"
@@ -31,10 +31,10 @@
       "depth": 33,
       "distinct_states": 3130346,
       "expected": "pass",
-      "log_sha256": "66472219dd6001a34cc502cd8b0d447a23297328e3a2edc9dec60aafdb92d41f",
+      "log_sha256": "fcee45df29c909d420cda10d0bd43a6a80b8533d8aee7aad37b7bb4511cf21fc",
       "property": null,
       "role": "baseline",
-      "seconds": 115.9,
+      "seconds": 116.4,
       "states_generated": 8313250,
       "states_left": 0,
       "verdict": "pass"
@@ -42,92 +42,92 @@
     {
       "check": "TLA-016/nc-prebuilt-remainder",
       "depth": 11,
-      "distinct_states": 5028,
+      "distinct_states": 4906,
       "expected": "violation:I1_AckedReadableAfterRestart",
-      "log_sha256": "7cdb921dd06762e0416de37e112b496862053c673667f2c7fb9a1e10a88d7376",
+      "log_sha256": "91fbac3851b374104f5f930a7772a09bb534d83be19d0e4f66121f6ad90cc381",
       "property": "I1_AckedReadableAfterRestart",
       "role": "negative-control",
-      "seconds": 1.5,
-      "states_generated": 10527,
-      "states_left": 2288,
+      "seconds": 1.1,
+      "states_generated": 10313,
+      "states_left": 2235,
       "verdict": "violation"
     },
     {
       "check": "TLA-016/nc-durable-boundary",
       "depth": 9,
-      "distinct_states": 1524,
+      "distinct_states": 1445,
       "expected": "violation:F2_SealFlushLeavesNoSealedPage",
-      "log_sha256": "c7239a897b1b7ff42a41c43fb7b11f72d690aff70de4fa3223696c49770c8de7",
+      "log_sha256": "44e5667e544cf844f22c5b59ee13c7ce1e29cfe0c3b7b72473abeb7c081d6ed4",
       "property": "F2_SealFlushLeavesNoSealedPage",
       "role": "negative-control",
-      "seconds": 1.0,
-      "states_generated": 2991,
-      "states_left": 783,
+      "seconds": 0.9,
+      "states_generated": 2841,
+      "states_left": 744,
       "verdict": "violation"
     },
     {
       "check": "TLA-016/nc-remainder-keeps-index",
       "depth": 8,
-      "distinct_states": 654,
+      "distinct_states": 651,
       "expected": "violation:W_IndexMatchesPending",
-      "log_sha256": "51dd25fc2895f56b646baf36af5e9b750928414298a9f6ddf91e664ec39e22d3",
+      "log_sha256": "339848d4898b0f3c866c9515630ceca7d4524c56b8256d9cd6a29c3641291417",
       "property": "W_IndexMatchesPending",
       "role": "negative-control",
       "seconds": 0.9,
-      "states_generated": 1224,
-      "states_left": 367,
+      "states_generated": 1216,
+      "states_left": 365,
       "verdict": "violation"
     },
     {
       "check": "TLA-016/witness-SealDurable",
       "depth": 10,
-      "distinct_states": 2734,
+      "distinct_states": 2923,
       "expected": "violation:Witness_SealDurable",
-      "log_sha256": "c0429129cb798b5e0eff61a901fe0e611e5e8f97207ec5a17861d8df618b3eaa",
+      "log_sha256": "e92b57c73539270b86e8c9833629f23fae9278876a1fff7ef72bc932e37193e6",
       "property": "Witness_SealDurable",
       "role": "witness",
-      "seconds": 1.1,
-      "states_generated": 5583,
-      "states_left": 1315,
+      "seconds": 1.0,
+      "states_generated": 5962,
+      "states_left": 1402,
       "verdict": "violation"
     },
     {
       "check": "TLA-016/witness-RemainderCarriesLatePage",
       "depth": 9,
-      "distinct_states": 1497,
+      "distinct_states": 1794,
       "expected": "violation:Witness_RemainderCarriesLatePage",
-      "log_sha256": "7966401e945d568649c708b15b5e60bca9f9b96907ee06f48a74ac5307d9b335",
+      "log_sha256": "9f107b8ddfd4be5cf2fdb467432c51c20ca6d7293387c94b0a7088bf320f4308",
       "property": "Witness_RemainderCarriesLatePage",
       "role": "witness",
       "seconds": 1.0,
-      "states_generated": 2944,
-      "states_left": 766,
+      "states_generated": 3550,
+      "states_left": 915,
       "verdict": "violation"
     },
     {
       "check": "TLA-016/witness-SealGroupCarriesAppend",
       "depth": 8,
-      "distinct_states": 688,
+      "distinct_states": 753,
       "expected": "violation:Witness_SealGroupCarriesAppend",
-      "log_sha256": "99d7599ac5a70e7bd6e6f591ee76c529267151c1b690badbaf0aa4bcc9084700",
+      "log_sha256": "7e3d3d507ce42ab4a0ff443c058cfbd6e37d49c020da34cce051f32d6dafe935",
       "property": "Witness_SealGroupCarriesAppend",
       "role": "witness",
       "seconds": 0.9,
-      "states_generated": 1298,
-      "states_left": 384,
+      "states_generated": 1412,
+      "states_left": 418,
       "verdict": "violation"
     },
     {
       "check": "TLA-016/witness-CrashAfterSealRecovered",
       "depth": 10,
-      "distinct_states": 3153,
+      "distinct_states": 3137,
       "expected": "violation:Witness_CrashAfterSealRecovered",
-      "log_sha256": "daf285b1cb48b8ff45c74cc12c6dfcac7c6ff2c6cfad56efe71ee7f069ab1b20",
+      "log_sha256": "26117095bad2e15cbcc7d548821474793d55c2c93fb36a29aea6da622a157f66",
       "property": "Witness_CrashAfterSealRecovered",
       "role": "witness",
-      "seconds": 1.1,
-      "states_generated": 6432,
-      "states_left": 1519,
+      "seconds": 1.0,
+      "states_generated": 6403,
+      "states_left": 1512,
       "verdict": "violation"
     }
   ],
@@ -142,13 +142,13 @@
       "ASM-SLATEDB-MERGE": "afbf38d680268f74202a5a0c1354980421ea0fc62bec7ff5964624c1140b96c0"
     },
     "files": {
-      "Cargo.lock": "f6ae4c629b132f0c521ed2ac32164018405c0d20298f21ff9678a62aa20bfbfd",
-      "Cargo.toml": "c16000255b787c2f51c15c4c6b6cde2867a405ee7a044aecb26dfe3a4e094823",
+      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
       "src/shard/commit_plan.rs": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
       "src/shard/handle_load.rs": "2f1d68c132b241824c23923324cac3ac72b864c945ec4ab52edeb8bca9862349",
       "src/shard/seal.rs": "c3e50d48ce5a7778e6a4040d991e5cb04395b9c08b657c7cbab7d045dab901bd",
-      "src/shard/seal/open.rs": "a9cfed0a75a0ce6632d623acd73f7fd866e988a1cb1d98a55f06e4c4093228ec",
+      "src/shard/seal/open.rs": "25304c3ccfeb37735cf4dff30c40fa59e55db2500b9f4911663e2313ddc38aa0",
       "src/shard/seal/steps.rs": "1a2dfc0e5326e97359435d2cd3721102fd09d22f48e83b5b661fd0b23a0606e9",
       "src/shard/transaction/finalize.rs": "882e7e837aa4e454cab008d5474519b6d79e8869cbb90500d545da80aeadb807",
       "src/shard/transaction/overlay.rs": "50197ce1855cbb4d21c66e707757cb7981ab0229831cb1c69a58605ad4f0a86b",
@@ -249,22 +249,39 @@
           {
             "docs": true,
             "fork": "e14e58df812434aedc70440ca09db90da5e97bc1"
+          },
+          {
+            "fork": "31c2cd71326e68bb9c384d5068627914ed4d76f1",
+            "issue": 2304
+          },
+          {
+            "docs": true,
+            "fork": "acf01057054d836b0773f49c433c5fd556ba239e"
+          },
+          {
+            "fork": "4b83119d0257a626daf2206445fc214bdd1cc18c",
+            "issue": 2307
+          },
+          {
+            "docs": true,
+            "fork": "0c76379052ff287075497dc5da0f5782dda82b32"
           }
         ],
         "git": "https://github.com/prisma/slatedb.git",
-        "rev": "e14e58df812434aedc70440ca09db90da5e97bc1",
+        "rev": "0c76379052ff287075497dc5da0f5782dda82b32",
         "upstream": "https://github.com/slatedb/slatedb.git"
       }
     }
   },
-  "inputs_sha256": "67f0007e9151ad715f6458b34ca9329e8992a46eda7940bb1b834fa5619b1177",
+  "inputs_sha256": "33dfe619249004c9ebf75b1c1cb93751eeb8384b1c1e225c5870db199895f2d2",
   "run_on": {
     "dirty_tree": false,
-    "revision": "ed87f79582ec057bc1d8d6ae3eef15ceff827ae9"
+    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
   },
   "schema": 2,
   "tools": {
     "java": "17.0.1",
+    "kani": "0.68.0",
     "platform": "aarch64-apple-darwin",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"

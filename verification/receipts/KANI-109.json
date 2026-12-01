@@ -6,27 +6,27 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "96ca311a24c6d743678b3b778a8fc52fd9c69ada24ca241f97acd48321c68a6f",
+      "log_sha256": "0c2ae4dd23b8e26540629cea32455bba2cd5458f41e00af67c033954f96f70bc",
       "role": "baseline",
-      "seconds": 93.6,
+      "seconds": 97.7,
       "verdict": "pass"
     },
     {
       "check": "KANI-109/empty",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "efbaaa837ad20a65fe0702a8b0c467448e3ff6083cbf923e35ac3c2455890e4d",
+      "log_sha256": "d85df6e1ce8983ddcb2906c1e6715fb88c1015d00fdb906ead1a2469ac4951e0",
       "role": "baseline",
-      "seconds": 57.2,
+      "seconds": 61.3,
       "verdict": "pass"
     },
     {
       "check": "KANI-109/count",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "344cebc0f5212d5ffbe3f9c510c8375780dae8658fc715d964e5026eeaf9dd02",
+      "log_sha256": "9ab32282001a585b7035c59b59fd3b8876d91878f58917596c3994d6f358109d",
       "role": "baseline",
-      "seconds": 47.1,
+      "seconds": 88.5,
       "verdict": "pass"
     },
     {
@@ -39,7 +39,7 @@
         "\"an untouched offset of the row is clear\"",
         "\"is_empty holds exactly when no offset is held\""
       ],
-      "log_sha256": "090242a0e40aa5804d152b2344d743d021686920cfa7384a0547551c84aef9e8",
+      "log_sha256": "133f18910a47739f56cf01db69dc2a6231a75ded7d494963755ce30e3650eeb2",
       "mutated": {
         "src/native_queue/range.rs": {
           "baseline": "303cbcb1fbe3fb03d48ebc74ebb88f64aba6503f2b0ae28f9ed43d0667775579",
@@ -47,7 +47,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 101.1,
+      "seconds": 60.5,
       "verdict": "fail"
     },
     {
@@ -59,7 +59,7 @@
         "\"the bitmap holds exactly the offsets its last operations set\"",
         "\"is_empty holds exactly when no offset is held\""
       ],
-      "log_sha256": "30b36b91347ee46367a130d7015d473a4353887b2da8a52ce52b36ec0b1acd66",
+      "log_sha256": "a3dd3325ca03595ff985991a76abedf6c3cbffce4dcb0279880f1769ed932c90",
       "mutated": {
         "src/native_queue/range.rs": {
           "baseline": "303cbcb1fbe3fb03d48ebc74ebb88f64aba6503f2b0ae28f9ed43d0667775579",
@@ -67,7 +67,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 109.6,
+      "seconds": 58.9,
       "verdict": "fail"
     },
     {
@@ -76,7 +76,7 @@
       "failed_checks": [
         "\"count is zero exactly when the bitmap is empty\""
       ],
-      "log_sha256": "0fcffe47d503f73f957af5c099c61018b8d5d66365e15c3bf69a88de64b97374",
+      "log_sha256": "522e78b0bd602251d7705a2fd4a2abd68d19affbbcf8cc22199e69636bdad52f",
       "mutated": {
         "src/native_queue/range.rs": {
           "baseline": "303cbcb1fbe3fb03d48ebc74ebb88f64aba6503f2b0ae28f9ed43d0667775579",
@@ -84,7 +84,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 105.2,
+      "seconds": 74.8,
       "verdict": "fail"
     },
     {
@@ -93,7 +93,7 @@
       "failed_checks": [
         "\"a row is empty exactly when it holds nothing\""
       ],
-      "log_sha256": "65e5ace6e329876fca2cfe878f653718922cff26a19ddb1aa854d58e463d75b5",
+      "log_sha256": "a8f68be988eb504f80c759672e2e3f6e18a45c143f2ed5d844de7b3e328ff2cb",
       "mutated": {
         "src/native_queue/range.rs": {
           "baseline": "303cbcb1fbe3fb03d48ebc74ebb88f64aba6503f2b0ae28f9ed43d0667775579",
@@ -101,7 +101,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 86.0,
+      "seconds": 57.9,
       "verdict": "fail"
     }
   ],
@@ -113,8 +113,8 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "f6ae4c629b132f0c521ed2ac32164018405c0d20298f21ff9678a62aa20bfbfd",
-      "Cargo.toml": "c16000255b787c2f51c15c4c6b6cde2867a405ee7a044aecb26dfe3a4e094823",
+      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -205,18 +205,34 @@
           {
             "docs": true,
             "fork": "e14e58df812434aedc70440ca09db90da5e97bc1"
+          },
+          {
+            "fork": "31c2cd71326e68bb9c384d5068627914ed4d76f1",
+            "issue": 2304
+          },
+          {
+            "docs": true,
+            "fork": "acf01057054d836b0773f49c433c5fd556ba239e"
+          },
+          {
+            "fork": "4b83119d0257a626daf2206445fc214bdd1cc18c",
+            "issue": 2307
+          },
+          {
+            "docs": true,
+            "fork": "0c76379052ff287075497dc5da0f5782dda82b32"
           }
         ],
         "git": "https://github.com/prisma/slatedb.git",
-        "rev": "e14e58df812434aedc70440ca09db90da5e97bc1",
+        "rev": "0c76379052ff287075497dc5da0f5782dda82b32",
         "upstream": "https://github.com/slatedb/slatedb.git"
       }
     }
   },
-  "inputs_sha256": "3ac6f44c6c66ea84916321adb74d0825bcb28c9e24077781ec032d90f2fb6765",
+  "inputs_sha256": "3afa63d43119ac5f1fd38fec8e2d28323f50e5eb5be8dcb974ad09d21c37cfef",
   "run_on": {
     "dirty_tree": false,
-    "revision": "38a8236ce9e16803a763996b8d3b2c1a782b010b"
+    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
   },
   "schema": 2,
   "tools": {
