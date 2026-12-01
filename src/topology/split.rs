@@ -245,6 +245,8 @@ struct Op<'a> {
     birth: Option<&'a Birth>,
     /// Its timings by phase (`phases`).
     phases: &'a Phases,
+    /// Preparing's, from the refusals to the park (`phases::log_preparing`).
+    preparing: &'a Phases,
 }
 
 /// One child: its prefix, home and range.
@@ -264,6 +266,7 @@ pub(crate) struct Started {
     children: Vec<Child>,
     held: intent::Held,
     birth: Option<Birth>,
+    preparing: Phases,
 }
 
 /// Start the split of `parent`'s shard into its two halves as operation `op_id` of `owner`: the
@@ -274,9 +277,11 @@ pub(crate) async fn start(
     op_id: &str,
     owner: &str,
 ) -> Result<Started, Refused> {
-    let store = parent.data_store().clone();
+    let (store, preparing) = (parent.data_store().clone(), Phases::new());
     let home = refuse(dir, parent).await?;
+    preparing.mark("refuse");
     let (version, children, held) = begin(&*store, parent, home, op_id, owner).await?;
+    preparing.mark("begin");
     Ok(Started {
         dir: dir.clone(),
         parent: parent.clone(),
@@ -285,6 +290,7 @@ pub(crate) async fn start(
         children,
         held,
         birth: None,
+        preparing,
     })
 }
 
@@ -326,6 +332,7 @@ impl Started {
         self,
         clock: &dyn crate::runtime::Clock,
     ) -> Result<Published, Refused> {
+        self.preparing.mark("queued");
         let store = self.parent.data_store().clone();
         let actor = Actor::new(&*store, clock, self.held);
         let phases = Phases::new();
@@ -338,6 +345,7 @@ impl Started {
             version: self.version,
             birth: self.birth.as_ref(),
             phases: &phases,
+            preparing: &self.preparing,
         };
         let steps = std::pin::pin!(run(&op, &actor));
         let renewals = std::pin::pin!(actor.renew());
@@ -369,19 +377,23 @@ impl Started {
 async fn run(op: &Op<'_>, actor: &Actor<'_>) -> Result<Published, Refused> {
     let parent = op.parent;
     let gate = &parent.gc_state().gate;
-    let prepared = prepare(op.store, parent, op.children).await;
+    let prepared = prepare(op.store, parent, op.children, op.preparing).await;
     let prepared = match prepared {
         Ok(put) => actor.still_owned("the pause").await.map(|()| put),
         Err(e) => Err(e),
     };
+    op.preparing.mark("owned");
     let hold = match prepared {
         Ok(_) => gate.exclusive(QUIESCE).await,
         Err(_) => None,
     };
+    op.preparing.mark("quiesce");
     let barrier = match hold {
         Some(_) => parent.barrier().await.ok(),
         None => None,
     };
+    op.preparing.mark("barrier");
+    phases::log_preparing(op.op_id, op.preparing);
     // Tests only: the park is reached only once the barrier parked; a test that went away is no
     // reason to stop the split.
     #[cfg(test)]
@@ -572,13 +584,16 @@ async fn prepare(
     store: &dyn ObjectStore,
     parent: &Arc<ShardEngine>,
     children: &[Child],
+    stages: &Phases,
 ) -> Result<Prepared, String> {
     let settled = super::settle::settled(parent).await?;
+    stages.mark("settle");
     fold_ahead(
         || async { parent.fold_once().await.is_ok_and(|report| report.more) },
         PREPARING_FOLDS,
     )
     .await;
+    stages.mark("fold");
     let gate = &parent.gc_state().gate;
     gate.set_collection_off(true);
     // A planned move that claimed the parent after the refusals ran (F6, step 1): it set
@@ -589,6 +604,7 @@ async fn prepare(
     gate.start_marking();
     let seen = warm::compacted_views(parent);
     let log = log_reads(parent, None).await?;
+    stages.mark("reads");
     let rows = &log.rows;
     // Tests only: a point after Preparing read the parent's log.
     #[cfg(test)]
@@ -601,6 +617,7 @@ async fn prepare(
         plan, boundaries, ..
     } = plan(store, parent, children, &log, stream::Boundaries::default()).await?;
     check_sums(rows, &plan)?;
+    stages.mark("plan");
     let mut put = Vec::with_capacity(children.len());
     let mut puts = Vec::new();
     let root_of = |home: u32| Ok(parent.object_root(home));
@@ -611,7 +628,9 @@ async fn prepare(
         put.push(lists);
     }
     super::lists::put(store, puts).await?;
+    stages.mark("lists");
     let settled = warm::warmed(parent, settled, seen).await?;
+    stages.mark("warm");
     Ok(Prepared {
         lists: put,
         boundaries,

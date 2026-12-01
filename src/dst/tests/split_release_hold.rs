@@ -1,5 +1,5 @@
 #![cfg(test)]
-//! **A split's release waits while the write gate has no headroom** (#261 amendment E-pace, to be
+//! **A split's release waits while the write gate has no headroom** (#261 amendment B4, to be
 //! ratified; GATE-DECISION-s22-join-2026-11-20 Addendum 151, the red on the mechanism).
 //!
 //! A hook, not load: 48 appends to a stream outside `00` are parked mid-flight (after their
@@ -10,7 +10,7 @@
 //!   the judged count is at the line.
 //! - **Fixed:** no held append is answered while the count is at or over the line. 300 ms after the
 //!   release one parked append's client goes away, the count falls under the line, and the pile is
-//!   released then, oldest first, well before its deadline (the release + 1 s).
+//!   released then, oldest first, well before its deadlines (each its own arrival plus 2 s).
 //!
 //! The pile is sent 2 ms apart, so its order of arrival at the barrier is its order of sending.
 

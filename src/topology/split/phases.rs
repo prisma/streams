@@ -68,6 +68,15 @@ fn millis(took: Duration) -> u64 {
     u64::try_from(took.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Logs the split's Preparing by stage (GATE-DECISION-s22-join-2026-11-20 Addendum 154 (b)): from
+/// its start (the refusals) to the barrier's park, one line, operators' only view of it.
+pub(crate) fn log_preparing(op_id: &str, preparing: &Phases) {
+    let stages = preparing.taken();
+    let preparing_ms: u64 = stages.iter().map(|(_, ms)| ms).sum();
+    let stages = shown(&stages);
+    tracing::info!(%op_id, preparing_ms, stages, "the split prepared, by stage");
+}
+
 /// `phases` as `name=ms`, space-separated, in order.
 pub(crate) fn shown(phases: &[Phase]) -> String {
     let parts: Vec<String> = phases

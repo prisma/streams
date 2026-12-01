@@ -1,5 +1,5 @@
-//! A split's or a merge's paced release (#261 amendment E-pace, to be ratified;
-//! GATE-DECISION-s22-join-2026-11-20 Addenda 148-150): the bounded set of places its held appends
+//! A split's or a merge's paced release (#261 amendment B4, to be ratified;
+//! GATE-DECISION-s22-join-2026-11-20 Addenda 148-152): the bounded set of places its held appends
 //! take, #179's count, and the headroom they are released under.
 //!
 //! - **The places** (A148): a quarter of the in-flight cap (128 with no cap), the count a

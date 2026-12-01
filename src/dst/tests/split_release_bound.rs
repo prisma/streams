@@ -1,11 +1,13 @@
 #![cfg(test)]
-//! **A paced release's deadline and its places** (#261 amendment E-pace, to be ratified;
-//! GATE-DECISION-s22-join-2026-11-20 Addendum 150 and Fable's notes after it).
+//! **A paced release's deadlines and its places** (#261 amendment B4, to be ratified;
+//! GATE-DECISION-s22-join-2026-11-20 Addenda 150 and 152 and Fable's notes after 150).
 //!
-//! - **(iv) The deadline:** with the instance's headroom (or every place) withheld for the whole
-//!   window, a split's or a merge's held appends wait at the pace until the earlier of the release
-//!   plus 1 s and the park plus 2 s, then all go: the pace never adds to a held request's wait
-//!   beyond 2 s from the park. A pile reaching its pace already past that goes at once.
+//! - **The deadline, per request (A152 (a)):** with the instance's headroom (or every place)
+//!   withheld for the whole window, each of a split's or a merge's held appends waits at the pace
+//!   until its own arrival plus 2 s, then goes: the pace never holds a request past 2 s from its
+//!   own arrival. A pile whose arrivals are spread over the hold leaves as it arrived, two seconds
+//!   later, never two closer together than they came. A pile reaching its pace already past its
+//!   deadlines goes at once.
 //! - **The places:** a released append returns its place when it is answered, and when its client
 //!   went away. (v), the wake by a request dropped mid-flight, is pinned in `split_release_hold`.
 //!
@@ -28,18 +30,28 @@ const REOPEN_HOLDOFF: Duration = Duration::from_millis(3_100);
 const ANSWERED_WITHIN: Duration = Duration::from_secs(10);
 /// What a held append's own commit may add past its deadline (a group on the memory store).
 const COMMIT: Duration = Duration::from_millis(250);
+/// Each held request's deadline: its own arrival plus this (`HELD_AT_MOST`, A152 (a)).
+const HELD: Duration = crate::topology::gate::pace::HELD_AT_MOST;
 
 type State = Arc<crate::http::AppState>;
 type Addr = std::net::SocketAddr;
 
-/// `PILE` appends to `streams` in turn, each answered: its status and when.
-async fn pile(addr: Addr, streams: &[String]) -> Vec<(u16, Instant)> {
+/// One held append's answer: its status, when it was sent, and when it was answered.
+type Answer = (u16, Instant, Instant);
+
+/// `PILE` appends to `streams` in turn, the `k`th sent `spread * k` after the first, each
+/// answered.
+async fn pile(addr: Addr, streams: &[String], spread: Duration) -> Vec<Answer> {
+    let first = Instant::now();
     let sends = (0..PILE).map(|k| {
         let path = format!("/v1/stream/{}", streams[k % streams.len()]);
+        let at = first + spread * u32::try_from(k).unwrap();
         async move {
+            tokio::time::sleep_until(at).await;
+            let sent = Instant::now();
             let body = format!(r#"[{{"n":{k}}}]"#);
             let (status, _, _) = hreq(addr, "POST", &path, &[JSON], body.as_bytes()).await;
-            (status, Instant::now())
+            (status, sent, Instant::now())
         }
     });
     futures_util::future::join_all(sends).await
@@ -86,24 +98,24 @@ async fn paced(state: &State, prefixes: &[&str]) -> [u64; 3] {
 }
 
 /// The held appends' answers with the headroom withheld: every one acked, all of them at the bound,
-/// and none later than 2 s after the park plus its commit (the pace never adds to a held request's
-/// wait beyond 2 s from the park).
-fn at_the_deadline(answers: &[(u16, Instant)], parked: Instant, counts: [u64; 3]) {
+/// and none later than its own arrival plus 2 s plus its commit (the pace never holds a request
+/// past 2 s from its own arrival).
+fn at_the_deadline(answers: &[Answer], counts: [u64; 3]) {
     let latest = answers
         .iter()
-        .map(|a| a.1.duration_since(parked))
+        .map(|a| a.2.duration_since(a.1))
         .max()
         .unwrap();
     println!(
-        "PACE_BOUND latest {latest:?} after the park; paced [released, placed, bounded] {counts:?}"
+        "PACE_BOUND the longest held append {latest:?} from its own arrival; paced [released, placed, bounded] {counts:?}"
     );
     assert!(
         answers.iter().all(|a| a.0 == 204),
         "every held append acked: {answers:?}"
     );
     assert!(
-        latest <= Duration::from_secs(2) + COMMIT,
-        "the pace added to a held request's wait beyond 2 s from the park: {latest:?}"
+        latest <= HELD + COMMIT,
+        "the pace held a request past 2 s from its own arrival: {latest:?}"
     );
     let pile = u64::try_from(PILE).unwrap();
     assert_eq!(
@@ -138,18 +150,16 @@ async fn split_withheld(withheld: Withheld) {
     let places = cell.state.admission.release_places();
     let control = async {
         reached_rx.await.expect("the split parks");
-        let at = Instant::now();
-        let answers = pile(cell.addr, &streams);
+        let answers = pile(cell.addr, &streams, Duration::ZERO);
         let withhold = async {
             parked(&cell.state, i64::try_from(PILE).unwrap()).await;
             let taken = withhold_from(&cell.state, withheld).await;
             assert!(go_tx.send(()).is_ok(), "the split waits for go");
             taken
         };
-        let (answers, taken) = futures_util::future::join(answers, withhold).await;
-        (at, answers, taken)
+        futures_util::future::join(answers, withhold).await
     };
-    let (published, (at, answers, taken)) =
+    let (published, (answers, taken)) =
         tokio::time::timeout(ANSWERED_WITHIN, futures_util::future::join(split, control))
             .await
             .expect("the pile is answered within 10 s");
@@ -166,7 +176,7 @@ async fn split_withheld(withheld: Withheld) {
         usize::try_from(CAP / 4).unwrap(),
         "every place back"
     );
-    at_the_deadline(&answers, at, counts);
+    at_the_deadline(&answers, counts);
     super::fixture_http::engine_shutdown(&cell.state).await;
 }
 
@@ -194,26 +204,144 @@ async fn withhold_from(
     }
 }
 
-/// **A split's held appends are answered within 2 s of the park with no headroom at all** (A150
-/// (iv)).
+/// **Each of a split's held appends is answered within 2 s of its own arrival with no headroom at
+/// all** (A152 (a)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn with_no_headroom_a_splits_pile_is_answered_within_2_s_of_the_park() {
+async fn with_no_headroom_each_of_a_splits_held_appends_is_answered_within_2_s_of_its_arrival() {
     split_withheld(Withheld::Headroom).await;
 }
 
 /// **The deadline proceeds without a permit** (Fable's conditions after Addendum 150): with every
-/// release place taken and headroom left, the pile waits for a place until the deadline, then
-/// every held append goes without one, within 2 s of the park.
+/// release place taken and headroom left, each held append waits for a place until its own
+/// deadline, then goes without one, within 2 s of its arrival.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn with_no_place_free_a_splits_pile_proceeds_at_the_deadline_without_one() {
     split_withheld(Withheld::Places).await;
+}
+
+/// How far apart the spread pile's appends are sent: `PILE` of them over about 1.2 s of the hold.
+const SPREAD: Duration = Duration::from_millis(40);
+/// How late a release may come after its deadline, and so how much nearer the next one it may
+/// be than their arrivals were (a wake on a loaded test host).
+const JITTER: Duration = Duration::from_millis(20);
+
+/// **With no headroom, a pile whose arrivals are spread over the hold leaves as it arrived, two
+/// seconds later** (A152 (a), the delay-line property). A split of `00` parks; `PILE` appends are
+/// sent `SPREAD` apart while it holds, the headroom withheld once all are held, and the split let
+/// go about 1.2 s after its park.
+/// - **Unfixed (one deadline for the pile, the park plus 2 s):** the tail goes at the park plus
+///   2 s, before its own arrival plus 2 s.
+/// - **Fixed:** each held append is answered no sooner than its own arrival plus 2 s and no later
+///   than that plus its commit; the pace releases them in arrival order, none nearer the last
+///   than their arrivals were (by `JITTER`), all at the bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn with_no_headroom_a_pile_spread_over_the_hold_leaves_as_it_arrived_two_seconds_later() {
+    let cell = super::fixture_split::cell().await;
+    cell.state.admission.set_max_inflight(CAP);
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go) = tokio::sync::oneshot::channel();
+    let gate = &cell.parent.gc_state().gate;
+    gate.pause_at_park(crate::topology::gate::PausePoint { reached, go });
+    let clock = cell.state.runtime.clock.clone();
+    let split =
+        crate::topology::split::split(&cell.state.shards, &cell.parent, "op-s", "inst-a", &*clock);
+    let streams = [cell.low.clone(), cell.high.clone()];
+    let control = async {
+        reached_rx.await.expect("the split parks");
+        let at = Instant::now();
+        let answers = pile(cell.addr, &streams, SPREAD);
+        let withhold = async {
+            tokio::time::sleep(SPREAD * u32::try_from(PILE - 1).unwrap()).await;
+            parked(&cell.state, i64::try_from(PILE).unwrap()).await;
+            withhold_from(&cell.state, Withheld::Headroom).await;
+            assert!(go_tx.send(()).is_ok(), "the split waits for go");
+        };
+        let (answers, ()) = futures_util::future::join(answers, withhold).await;
+        (at, answers)
+    };
+    let (published, (at, answers)) =
+        tokio::time::timeout(ANSWERED_WITHIN, futures_util::future::join(split, control))
+            .await
+            .expect("the pile is answered within 10 s");
+    published
+        .map_err(|r| r.to_string())
+        .expect("the split publishes");
+    let counts = paced(&cell.state, &["000", "001"]).await;
+    let releases: Vec<(Instant, Instant)> = ["000", "001"]
+        .iter()
+        .filter_map(|p| cell.state.shards.open(p))
+        .flat_map(|e| e.gc_state().gate.release.releases())
+        .collect();
+    cell.state.admission.add_inflight_for_test(-CAP);
+    super::fixture_http::engine_shutdown(&cell.state).await;
+    spread_left_as_it_came(&answers, at, &releases, counts);
+}
+
+/// The spread pile's verdict: every held append acked, none before its own arrival plus 2 s and
+/// none after that plus its commit; the pace's releases in arrival order, each within `JITTER` of
+/// its deadline and none nearer the one before than their arrivals were, less `JITTER`.
+fn spread_left_as_it_came(
+    answers: &[Answer],
+    parked: Instant,
+    releases: &[(Instant, Instant)],
+    counts: [u64; 3],
+) {
+    let after = |t: Instant| t.saturating_duration_since(parked);
+    let shown: Vec<_> = answers.iter().map(|a| (after(a.1), after(a.2))).collect();
+    println!("PACE_SPREAD (sent, answered) after the park {shown:?}; paced {counts:?}");
+    assert!(
+        answers.iter().all(|a| a.0 == 204),
+        "every held append acked: {answers:?}"
+    );
+    for (k, a) in answers.iter().enumerate() {
+        assert!(
+            a.2 >= a.1 + HELD,
+            "held append {k}, sent {:?} after the park, answered {:?} after the park: before its own arrival plus 2 s",
+            after(a.1),
+            after(a.2)
+        );
+        assert!(
+            a.2 <= a.1 + HELD + COMMIT,
+            "held append {k} answered {:?} after its arrival",
+            a.2.duration_since(a.1)
+        );
+    }
+    let mut by_arrival = releases.to_vec();
+    by_arrival.sort_by_key(|r| r.0);
+    assert_eq!(by_arrival.len(), PILE, "the pace released the pile");
+    for pair in by_arrival.windows(2) {
+        let (came, went) = (
+            pair[1].0 - pair[0].0,
+            pair[1].1.saturating_duration_since(pair[0].1),
+        );
+        assert!(
+            pair[1].1 >= pair[0].1 && went + JITTER >= came,
+            "released {went:?} apart, arrived {came:?} apart"
+        );
+    }
+    assert!(
+        by_arrival
+            .iter()
+            .all(|r| r.1 >= r.0 + HELD && r.1 <= r.0 + HELD + JITTER),
+        "each released at its own deadline: {:?}",
+        by_arrival
+            .iter()
+            .map(|r| r.1.saturating_duration_since(r.0))
+            .collect::<Vec<_>>()
+    );
+    let pile = u64::try_from(PILE).unwrap();
+    assert_eq!(
+        counts,
+        [pile, 0, pile],
+        "the whole pile went at its deadlines"
+    );
 }
 
 /// What a merge's release left: when both sources parked, the pile's answers, `00`'s paced counts
 /// (all six), and when `00`'s pace began.
 struct Merged {
     at: Instant,
-    answers: Vec<(u16, Instant)>,
+    answers: Vec<Answer>,
     counts: [u64; 6],
     began: Option<Instant>,
 }
@@ -248,7 +376,7 @@ async fn merge_withheld(op_id: &str, wait_out_holdoff: bool) -> Merged {
     let control = async {
         reached_rx.await.expect("the merge parks");
         let at = Instant::now();
-        let answers = pile(rig.addr, &streams);
+        let answers = pile(rig.addr, &streams, Duration::ZERO);
         let withheld = async {
             parked(&rig.state, i64::try_from(PILE).unwrap()).await;
             withhold_from(&rig.state, Withheld::Headroom).await;
@@ -283,30 +411,26 @@ async fn merge_withheld(op_id: &str, wait_out_holdoff: bool) -> Merged {
     }
 }
 
-/// **A merge's held appends wait no longer than 2 s from the park with no headroom at all** (A150
-/// (iv)): both sources' piles enter `00`'s one pace before the deadline, wait there for headroom
-/// that never comes, and all go at its deadline (here the release plus 1 s, the earlier).
+/// **A merge's held appends wait no longer than 2 s from their own arrival with no headroom at
+/// all** (A152 (a)): both sources' piles enter `00`'s one pace before their deadlines, wait there
+/// for headroom that never comes, and each goes at its own arrival plus 2 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn with_no_headroom_a_merges_pile_waits_no_longer_than_2_s_from_the_park() {
+async fn with_no_headroom_a_merges_held_appends_wait_no_longer_than_2_s_from_their_arrival() {
     let run = merge_withheld("op-mb", true).await;
     assert!(
         run.counts[3] > 0,
         "the pile waited for headroom at the pace: {:?}",
         run.counts
     );
-    at_the_deadline(
-        &run.answers,
-        run.at,
-        [run.counts[0], run.counts[1], run.counts[2]],
-    );
+    at_the_deadline(&run.answers, [run.counts[0], run.counts[1], run.counts[2]]);
 }
 
-/// **A pile that reaches its pace past 2 s from its park goes at once** (the case the merge pin
-/// first found; the note after Addendum 150). Started right after the setup's split, the merge's
-/// product `00` opens only when the directory's reopen holdoff on `00` passes (3 s after that
-/// split), so its pace begins, and both piles reach it, more than 2 s after the park. Every held
-/// append is sent to the commit on arrival: none waits for headroom or a place, all count at the
-/// bound, and each is answered within a commit of the pace's start.
+/// **A pile that reaches its pace past its deadlines goes at once** (the case the merge pin first
+/// found; the note after Addendum 150). Started right after the setup's split, the merge's product
+/// `00` opens only when the directory's reopen holdoff on `00` passes (3 s after that split), so its
+/// pace begins, and both piles (sent at the park) reach it, more than 2 s after they arrived. Every
+/// held append is sent to the commit on arrival: none waits for headroom or a place, all count at
+/// the bound, and each is answered within a commit of the pace's start.
 ///
 /// **#249's two sides, and why these are served, not answered 503:** #249's 2 s runs from the
 /// barrier's park to its release (`shard::transaction::barrier::park`).
@@ -321,11 +445,11 @@ async fn with_no_headroom_a_merges_pile_waits_no_longer_than_2_s_from_the_park()
 /// new shard's open passes 2 s. The pace adds nothing to that wait; the hold is reported per leg
 /// (A144, B6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_pile_reaching_its_pace_past_2_s_from_its_park_goes_at_once() {
+async fn a_pile_reaching_its_pace_past_its_deadlines_goes_at_once() {
     let run = merge_withheld("op-mp", false).await;
     let began = run.began.expect("00's pace began");
     let late = began.duration_since(run.at);
-    let last = run.answers.iter().map(|a| a.1).max().unwrap();
+    let last = run.answers.iter().map(|a| a.2).max().unwrap();
     println!(
         "PACE_LATE the pace began {late:?} after the park; the last answer {:?} after it; counts [released, placed, bounded, headroom waits, place waits, longest] {:?}",
         last.saturating_duration_since(began),

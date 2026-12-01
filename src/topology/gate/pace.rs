@@ -1,12 +1,12 @@
-//! What an engine's gate keeps for a paced release (#261 amendment E-pace, to be ratified;
-//! GATE-DECISION-s22-join-2026-11-20 Addenda 148-150).
+//! What an engine's gate keeps for a paced release (#261 amendment B4, to be ratified;
+//! GATE-DECISION-s22-join-2026-11-20 Addenda 148-152).
 //!
 //! - **On a split's parent, or a merge's source:** the admission controller its held requests
 //!   named when they parked (`parked::answered`), when its barrier parked, and when it was retired.
-//!   From them, the deadline of its children's pace: the earlier of the release plus 1 s and the
-//!   park plus 2 s, so the pace never adds to a held request's wait beyond 2 s from the park
-//!   (A150 (iv) and Fable's note after it; what comes before a held request reaches the pace, the
-//!   pause and the new shard's open, is the hold, #249's).
+//!   From them, how long its children's pace lasts: until every held request's own deadline has
+//!   passed. Each held request's deadline is its own arrival plus `HELD_AT_MOST` (A152 (a)): the
+//!   pace never holds a request past 2 s from its own arrival (what comes before a held request
+//!   reaches the pace, the pause and the new shard's open, is the hold, #249's).
 //! - **On a child, or a merge's product:** the front of its pace while one runs. The held appends
 //!   its sources reroute (`Paced::Held`) and every append, close and seal fence a request sends it
 //!   (`Paced::Direct`) enter one queue, in arrival order, which the pace drains into the engine
@@ -23,10 +23,8 @@ use tokio::time::Instant;
 use crate::admission::AdmissionController;
 use crate::shard::CommitOp;
 
-/// How long after the release the pile may wait at most (A148 B4).
-pub(crate) const RELEASE_WAIT: Duration = Duration::from_secs(1);
-/// How long after the park any held request is answered at most (A150 (iv)).
-pub(crate) const FROM_PARK: Duration = Duration::from_secs(2);
+/// How long after its own arrival a held request waits at the pace at most (A152 (a)).
+pub(crate) const HELD_AT_MOST: Duration = Duration::from_secs(2);
 
 /// One operation entering a paced engine.
 pub(crate) enum Paced {
@@ -73,13 +71,17 @@ pub(crate) struct Release {
     begun_at: Mutex<Option<Instant>>,
     #[cfg(test)]
     arrived: Mutex<Vec<(String, Instant)>>,
+    /// Tests: each held append the pace released, in order: its arrival and its release.
+    #[cfg(test)]
+    released: Mutex<Vec<(Instant, Instant)>>,
 }
 
-/// The pace a source's children run: the instance's admission controller, the park, and the
-/// deadline.
+/// The pace a source's children run: the instance's admission controller, the park, and when
+/// the last held request's deadline has passed.
 pub(crate) struct Spec {
     pub(crate) admission: AdmissionController,
     pub(crate) parked: Instant,
+    /// Every held request arrived before the release, so none has a deadline after this.
     pub(crate) until: Instant,
 }
 
@@ -105,7 +107,7 @@ impl Release {
     }
 
     /// The pace this source's children run, once a held request named the admission controller:
-    /// the deadline is the earlier of the release + `RELEASE_WAIT` and the park + `FROM_PARK`.
+    /// it lasts until the release + `HELD_AT_MOST`, the latest deadline a held request can have.
     pub(crate) fn spec(&self) -> Option<Spec> {
         let admission = self.admission.get()?.clone();
         let released = lock(&self.retired_at).unwrap_or_else(Instant::now);
@@ -113,7 +115,7 @@ impl Release {
         Some(Spec {
             admission,
             parked,
-            until: (released + RELEASE_WAIT).min(parked + FROM_PARK),
+            until: released + HELD_AT_MOST,
         })
     }
 
@@ -163,6 +165,18 @@ impl Release {
     #[cfg(test)]
     pub(crate) fn arrivals(&self) -> (Option<Instant>, Vec<(String, Instant)>) {
         (*lock(&self.begun_at), lock(&self.arrived).clone())
+    }
+
+    /// Tests: the pace released a held append that arrived `arrival`.
+    #[cfg(test)]
+    pub(crate) fn note_released(&self, arrival: Instant) {
+        lock(&self.released).push((arrival, Instant::now()));
+    }
+
+    /// Tests: each held append this engine's pace released, in order: its arrival and its release.
+    #[cfg(test)]
+    pub(crate) fn releases(&self) -> Vec<(Instant, Instant)> {
+        lock(&self.released).clone()
     }
 
     /// Tests: the pace logged `counts`.

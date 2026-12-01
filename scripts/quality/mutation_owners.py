@@ -220,7 +220,8 @@ OWNERS = (
     # A split's timings by phase (GATE-DECISION-meas149-rerun-10000 M): its unit tests and the
     # split_start DST that pins the published phases in order.
     owner('topology_split_phases', 'src/topology/split/phases.rs',
-          'topology::split::phases dst_tests::split_start::a_published_split_carries'),
+          'topology::split::phases dst_tests::split_start::a_published_split_carries '
+          'dst_tests::split_start::a_split_logs_its_preparing'),
     owner('topology_split_reads', 'src/topology/split/reads.rs',
           'dst_tests::split_start::a_published_split_carries dst_tests::split_k:: dst_tests::queue_split::a_trim_ dst_tests::split_pause::'),
     # Preparing's settle wait (F5 part 1b, GATE-DECISION-f5-checkpoint-compaction-2026-11-17; the

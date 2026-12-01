@@ -207,3 +207,36 @@ async fn a_published_split_carries_its_phases_in_order() {
     );
     engine_shutdown(&state).await;
 }
+
+/// **A split logs its Preparing by stage** (GATE-DECISION-s22-join-2026-11-20 Addendum 154 (b)):
+/// from its start to the barrier's park, one `the split prepared, by stage` line whose `stages` are
+/// the refusals, the intent, the wait for its task, the settle, the fold, the log reads, the plan,
+/// the lists, the warm check, the ownership check, the quiesce and the barrier, in order. On
+/// confirm-accd28c9f split 10's Preparing took 9.5 s and no line said where.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_split_logs_its_preparing_by_stage() {
+    let Cell { state, parent, .. } = cell().await;
+    let clock = state.runtime.clock.clone();
+    let log = crate::sse::test_log::ErrorLog::capture_field("stages");
+    crate::topology::split::split(&state.shards, &parent, "op-pr", "inst-a", &*clock)
+        .await
+        .map_err(|refused| refused.to_string())
+        .expect("the split publishes");
+    let lines = log.causes();
+    drop(log);
+    assert_eq!(lines.len(), 1, "one Preparing line: {lines:?}");
+    let names: Vec<&str> = lines[0]
+        .trim_matches('"')
+        .split(' ')
+        .map(|stage| stage.split('=').next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "refuse", "begin", "queued", "settle", "fold", "reads", "plan", "lists", "warm",
+            "owned", "quiesce", "barrier"
+        ],
+        "Preparing's stages in order: {lines:?}"
+    );
+    engine_shutdown(&state).await;
+}

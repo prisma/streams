@@ -1,5 +1,5 @@
-//! A split's or a merge's paced release, on the engine it releases into (#261 amendment E-pace, to
-//! be ratified; GATE-DECISION-s22-join-2026-11-20 Addenda 148-150).
+//! A split's or a merge's paced release, on the engine it releases into (#261 amendment B4, to be
+//! ratified; GATE-DECISION-s22-join-2026-11-20 Addenda 148-152).
 //!
 //! The first held append a source reroutes here begins the pace (`held`): from then until it ends,
 //! every operation for this engine enters one queue in arrival order (`topology::gate::pace`), the
@@ -10,12 +10,15 @@
 //!   (`AdmissionController::release_places`), kept until this engine answers it. The places free
 //!   now are taken together, the oldest held appends first; with none free, or no headroom, the
 //!   queue waits;
-//! - at the deadline (the earlier of the release + 1 s and the park + 2 s) every held append still
-//!   waiting goes, counted `bounded`. Pacing refuses and answers nothing: every append is answered
-//!   by this engine's commit, as without it.
+//! - a held append whose own deadline came (its arrival plus 2 s, `HELD_AT_MOST`; A152 (a)) goes
+//!   then, counted `bounded`, whatever the headroom and the places. The pile is in arrival order,
+//!   so the head's deadline governs: with no headroom at all the pile leaves at the rate its
+//!   requests arrived, two seconds later. Pacing refuses and answers nothing: every append is
+//!   answered by this engine's commit, as without it.
 //!
-//! The pace ends once its deadline passed and its queue is empty; from then operations go to the
-//! committer directly. It logs one `split_released` line.
+//! The pace ends once its queue is empty and no held request can still have a deadline to come
+//! (the release plus 2 s); from then operations go to the committer directly. It logs one
+//! `split_released` line.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -27,7 +30,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::shard::{CommitOp, EnqueueError, ShardEngine};
-use crate::topology::gate::pace::{Paced, Sent, Spec};
+use crate::topology::gate::pace::{HELD_AT_MOST, Paced, Sent, Spec};
 
 /// The pace's queue: as long as the committer's.
 const FRONT: usize = 65_536;
@@ -186,12 +189,17 @@ impl Pacer {
         self.woke(woke)
     }
 
-    /// Held appends at the head: past the deadline, all of them go; otherwise, with headroom,
+    /// Held appends at the head: those whose own deadline came go now; otherwise, with headroom,
     /// as many as places are free now (waiting for one when none is), the oldest first.
     async fn release_held(&mut self, rx: &mut mpsc::Receiver<Paced>) {
-        if Instant::now() >= self.spec.until {
-            while matches!(self.queue.front(), Some(Paced::Held(_))) {
+        let Some(due) = self.head_due() else {
+            return;
+        };
+        if Instant::now() >= due {
+            while self.head_due().is_some_and(|due| Instant::now() >= due) {
                 let op = self.queue.pop_front().map(Paced::into_op);
+                #[cfg(test)]
+                self.note_released(op.as_ref());
                 self.tally.released += 1;
                 self.tally.bounded += 1;
                 forward(&self.engine, op).await;
@@ -203,7 +211,7 @@ impl Pacer {
             self.tally.headroom_waits += 1;
             let admission = self.spec.admission.clone();
             let woke = tokio::select! {
-                _ = admission.headroom_by(self.spec.until) => Woke::Other,
+                _ = admission.headroom_by(due) => Woke::Other,
                 Some(ms) = self.answering.next(), if answers => Woke::Answered(ms),
                 got = rx.recv() => Woke::Op(got.map(Box::new)),
             };
@@ -218,7 +226,7 @@ impl Pacer {
                 Ok(permit) = places.acquire_owned() => Woke::Place(permit),
                 Some(ms) = self.answering.next(), if answers => Woke::Answered(ms),
                 got = rx.recv() => Woke::Op(got.map(Box::new)),
-                () = tokio::time::sleep_until(self.spec.until) => Woke::Other,
+                () = tokio::time::sleep_until(due) => Woke::Other,
             };
             match woke {
                 Woke::Place(permit) => permits.push(permit),
@@ -249,6 +257,27 @@ impl Pacer {
         false
     }
 
+    /// The deadline of the held append at the head: its arrival plus `HELD_AT_MOST` (now, for a
+    /// held operation that is not an append); `None` when the head is not a held operation.
+    fn head_due(&self) -> Option<Instant> {
+        match self.queue.front()? {
+            Paced::Held(CommitOp::Append(req)) => {
+                Some(Instant::from_std(req.enqueued_at) + HELD_AT_MOST)
+            }
+            Paced::Held(_) => Some(Instant::now()),
+            Paced::Direct(_) => None,
+        }
+    }
+
+    /// Tests: a held append `op` released now, with its arrival.
+    #[cfg(test)]
+    fn note_released(&self, op: Option<&CommitOp>) {
+        if let Some(CommitOp::Append(req)) = op {
+            let release = &self.engine.gc_state().gate.release;
+            release.note_released(Instant::from_std(req.enqueued_at));
+        }
+    }
+
     /// The places free now, at most one per held append at the head.
     fn free_places(&self) -> Vec<OwnedSemaphorePermit> {
         let held = self
@@ -269,6 +298,8 @@ impl Pacer {
     /// A held append with its place: to the committer, the place kept until its answer, which is
     /// passed on to its request unchanged.
     async fn placed(&mut self, op: CommitOp, permit: OwnedSemaphorePermit) {
+        #[cfg(test)]
+        self.note_released(Some(&op));
         self.tally.released += 1;
         self.tally.placed += 1;
         let CommitOp::Append(mut req) = op else {
