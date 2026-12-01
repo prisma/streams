@@ -325,9 +325,15 @@ async fn an_object_deleted_mid_pass_fails_it() {
         1,
     );
     let deleting = async {
-        while seen.load(Ordering::SeqCst) < 4 {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while seen.load(Ordering::SeqCst) < 4 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        let read = seen.load(Ordering::SeqCst);
+        assert!(
+            read >= 4,
+            "the pass read the object {read} of 4 times within 20 s"
+        );
         let gone = object_store::path::Path::from(path.as_str());
         inner.delete(&gone).await.unwrap();
         faults.release_hold();
@@ -349,7 +355,8 @@ async fn an_object_deleted_mid_pass_fails_it() {
 
 /// **The pause reads only the runs of an object Preparing read** (Addendum 135). A pass handed the
 /// boundaries an earlier pass kept counts exactly what that pass counted and reads no trailer or
-/// footer; one more object written since is read whole, its trailer and footer among them.
+/// footer; one more object written since is read whole, its trailer and footer among them. Each
+/// pass keeps every object's boundaries, the new one's among them (the split's `objects=`).
 #[tokio::test(crate = "crate::test_rt")]
 async fn a_pass_handed_kept_boundaries_reads_only_new_objects_footers() {
     let store = InMemory::new();
@@ -369,6 +376,11 @@ async fn a_pass_handed_kept_boundaries_reads_only_new_objects_footers() {
     .await
     .unwrap();
     assert_eq!(first.footers_read, objects.len());
+    assert_eq!(
+        first.boundaries.objects(),
+        objects.len(),
+        "every object's boundaries kept"
+    );
     let again = pass(&store, root, &rows, (&ranges, &none, first.boundaries), 1)
         .await
         .unwrap();
@@ -395,6 +407,11 @@ async fn a_pass_handed_kept_boundaries_reads_only_new_objects_footers() {
         after.footers_read, 1,
         "only the new object's trailer and footer"
     );
+    assert_eq!(
+        after.boundaries.objects(),
+        objects.len() + 1,
+        "the kept objects' boundaries and the new one's"
+    );
     let whole = pass(
         &store,
         root,
@@ -405,4 +422,116 @@ async fn a_pass_handed_kept_boundaries_reads_only_new_objects_footers() {
     .await
     .unwrap();
     assert_eq!(after.counts, whole.counts);
+}
+
+/// **Two chunks of one span in one segment object fail the pass, as they fail the whole-map plan**
+/// (no writer makes them, `gc::live_entries`). Two run-index objects name one stream's chunk
+/// `[10, 19]` of one segment object at two offsets: the oracle refuses the run index, and the pass
+/// refuses it with the same error at the production segment and at one-byte segments, counting
+/// neither chunk.
+#[tokio::test(crate = "crate::test_rt")]
+async fn two_chunks_of_one_span_in_one_object_fail_the_pass_as_the_oracle() {
+    let store = InMemory::new();
+    let stream = hash(false, 1);
+    let mut moved = entry(segment(1), 10, 19);
+    moved.chunk_off += 1;
+    let mut objects: Index = BTreeMap::new();
+    place(&mut objects, (ridx(1), stream), entry(segment(1), 10, 19));
+    place(&mut objects, (ridx(2), stream), moved);
+    let mut rows = put_objects(&store, &objects).await;
+    rows.extend(sentinel_rows(stream, hash(false, 0x55), &[]));
+    rows.sort();
+    let ranges = [Range::of("0"), Range::of("1")];
+    let none = Released::default();
+    let runs: Runs = run_entries(&store, |_| ROOT.to_string(), &rows, Runs::new())
+        .await
+        .unwrap();
+    let whole = child_counts(&rows, runs.values().flatten(), ranges[0], &none)
+        .err()
+        .map(|e| format!("{e:?}"));
+    let refused = "two chunks hold [10, 19]";
+    assert!(
+        whole.as_deref().is_some_and(|e| e.contains(refused)),
+        "the oracle: {whole:?}"
+    );
+    for segment in [super::SEGMENT_BYTES, 1] {
+        let streamed = pass(
+            &store,
+            |_| ROOT.to_string(),
+            &rows,
+            (&ranges, &none, Boundaries::default()),
+            segment,
+        )
+        .await
+        .err();
+        assert!(
+            streamed.as_deref().is_some_and(|e| e.contains(refused)),
+            "segment {segment}: {streamed:?}"
+        );
+    }
+}
+
+/// **A segment holds runs up to its bytes, a stream that fills it exactly included** (Addendum
+/// 133: each segment holds at most its bytes, and no more segments are read than that needs).
+/// Two streams of 50 bytes each at a segment of 100 bytes are one segment over the whole hash
+/// space; at 99 bytes, two, cut at the second stream's hash.
+#[test]
+fn a_segment_holds_runs_that_fill_it_exactly() {
+    let run = |n: u8| super::Run {
+        hash: [n; 16],
+        off: 0,
+        len: 50,
+        entries: 1,
+        first: 0,
+        last: 0,
+        flags: 0,
+    };
+    let objects = [super::Object {
+        id: ridx(1),
+        len: 100,
+        path: String::new(),
+        runs: vec![run(1), run(2)],
+    }];
+    assert_eq!(
+        super::segments(&objects, 100),
+        [([0; 16], [0xFF; 16])],
+        "one segment, filled exactly"
+    );
+    let below = (u128::from_be_bytes([2; 16]) - 1).to_be_bytes();
+    assert_eq!(
+        super::segments(&objects, 99),
+        [([0; 16], below), ([2; 16], [0xFF; 16])],
+        "a byte less: two, cut at the second stream's hash"
+    );
+}
+
+/// **A run that differs from its footer fails, whatever its flags**: a run of the chunks `[10, 19]`
+/// and `[20, 29]` decodes against the footer entry it was written with; a footer with the same
+/// flags but one entry more, another first or another last each fails it.
+#[test]
+fn a_run_that_differs_from_its_footer_fails_whatever_its_flags() {
+    use crate::spill::runindex::format;
+    let entries = vec![entry(segment(1), 10, 19), entry(segment(1), 20, 29)];
+    let raw = format::encode_run(&entries).unwrap();
+    let run = |count: u32, first: u64, last: u64| super::Run {
+        hash: [1; 16],
+        off: 0,
+        len: u32::try_from(raw.len()).unwrap(),
+        entries: count,
+        first,
+        last,
+        flags: format::run_flags(&entries),
+    };
+    assert!(
+        super::decode("p", &run(2, 10, 29), &raw).is_ok(),
+        "the footer agrees"
+    );
+    for (count, first, last) in [(3, 10, 29), (2, 11, 29), (2, 10, 28)] {
+        let refused = super::decode("p", &run(count, first, last), &raw).err();
+        assert_eq!(
+            refused.as_deref(),
+            Some("p: a run differs from its footer"),
+            "a footer of {count} entries [{first}, {last}] with the run's flags"
+        );
+    }
 }
