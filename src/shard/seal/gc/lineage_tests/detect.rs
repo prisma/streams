@@ -351,6 +351,8 @@ struct Rounds {
     requests: AtomicU64,
     bytes: AtomicU64,
     slow_ms: AtomicU64,
+    heads_in_flight: AtomicU64,
+    heads_peak: AtomicU64,
 }
 
 const LATENCY: Duration = Duration::from_millis(3);
@@ -410,12 +412,21 @@ impl ObjectStore for RoundStore {
     }
 
     async fn get_opts(&self, location: &ObjPath, options: GetOptions) -> OsResult<GetResult> {
+        let head = options.head && self.rounds.on.load(Ordering::SeqCst);
+        if head {
+            let now = self.rounds.heads_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.rounds.heads_peak.fetch_max(now, Ordering::SeqCst);
+        }
         let got = self
             .rounds
             .around(self.inner.get_opts(location, options))
             .await;
+        if head {
+            self.rounds.heads_in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
         if let Ok(got) = &got
             && self.rounds.on.load(Ordering::SeqCst)
+            && !head
         {
             let bytes = got.range.end - got.range.start;
             self.rounds.bytes.fetch_add(bytes, Ordering::SeqCst);
@@ -494,8 +505,17 @@ async fn holder_log(homes: u32, rows: u32) -> (Arc<crate::shard::ShardEngine>, A
     (engine, rounds)
 }
 
-/// The rounds on the critical chain of the open-path fence over [`holder_log`]'s log.
-async fn fence_rounds(homes: u32, rows: u32) -> u64 {
+/// What the open-path fence over [`holder_log`]'s log asked of the store.
+#[derive(Debug)]
+struct FenceFigures {
+    rounds: u64,
+    requests: u64,
+    bytes: u64,
+    heads_peak: u64,
+}
+
+/// The open-path fence over [`holder_log`]'s log, measured.
+async fn fence_figures(homes: u32, rows: u32) -> FenceFigures {
     let (engine, rounds) = holder_log(homes, rows).await;
     rounds.on.store(true, Ordering::SeqCst);
     let held = crate::topology::fence::hold_until_served(&engine, &empty(), None).await;
@@ -505,36 +525,87 @@ async fn fence_rounds(homes: u32, rows: u32) -> u64 {
         "{held:?}"
     );
     engine.begin_close();
-    rounds.deepest.load(Ordering::SeqCst)
+    FenceFigures {
+        rounds: rounds.deepest.load(Ordering::SeqCst),
+        requests: rounds.requests.load(Ordering::SeqCst),
+        bytes: rounds.bytes.load(Ordering::SeqCst),
+        heads_peak: rounds.heads_peak.load(Ordering::SeqCst),
+    }
 }
 
 /// The rounds the fence may take besides the lists' HEADs and the rows' read-ahead: its `'T'`
 /// and intent reads, the `'Y'` read and the three tags' first reads, each a round or two.
 const FENCE_ROUNDS: u64 = 8;
 
-/// The `'R'` rows one more round of the tags' read-ahead covers: the rows arm read 8,000 rows in
-/// 2 rounds and 80,000 in 7 (Addendum 138, at 37 bytes a key and a refcount's value).
-const ROWS_PER_ROUND: u64 = 16_384;
+/// The fence's store requests besides the lists' HEADs and the rows' GETs: its `'T'` and intent
+/// reads, the `'Y'` read and the three tags' first reads (each a block or two).
+const FENCE_REQUESTS: u64 = 24;
 
-/// **The fence's store rounds grow with the homes over the fan-out and the rows over the
-/// read-ahead** (Addenda 137 and 138's speed pin): between the engine's placement and its service,
-/// at 20 and at 80 ancestor homes with one `'R'` row each, and at 80 homes with 10 and 1,000 each
-/// (80,000 rows, about the root's on the leg diag-a114), the critical chain is at most
-/// [`FENCE_ROUNDS`] plus one round per [`DETECT_FAN_OUT`] homes and one per [`ROWS_PER_ROUND`]
-/// rows. Before Addendum 137 it
-/// grew by one round per home (its HEADs, and its seeks once their blocks were cold).
+/// The `'R'` rows one GET of the tags' read-ahead brings at the least (about 160 KiB at 39 bytes a
+/// row; the read-ahead asks for up to 1 MiB at once).
+const ROWS_PER_GET: u64 = 4_096;
+
+/// The bytes the fence fetches besides the rows: the `'T'`, `'Y'` and intent reads and the tags'
+/// first blocks.
+const FENCE_BYTES: u64 = 512 << 10;
+
+/// The bytes one `'R'` row costs at most, key, value and block overhead (the rows arm read 39).
+const BYTES_PER_ROW: u64 = 48;
+
+/// **The fence's store rounds grow with the homes over the fan-out, and its requests and bytes
+/// with the rows** (Addenda 137, 138 and 146's speed pin), between the engine's placement and its
+/// service. The homes axis, 20 and 80 ancestor homes with one `'R'` row each: the critical chain
+/// is at most [`FENCE_ROUNDS`] plus one round per [`DETECT_FAN_OUT`] homes, and the lists' HEADs
+/// in flight reach [`DETECT_FAN_OUT`] and never pass it. The rows axis, 80 homes with 1 to 100
+/// rows each: at most [`FENCE_REQUESTS`] plus one HEAD per home plus one GET per
+/// [`ROWS_PER_GET`] rows, and at most [`FENCE_BYTES`] plus [`BYTES_PER_ROW`] a row. Rounds are a
+/// property of the code only where the code fixes the batches: the HEADs go out sixteen at a time
+/// by the code, the rows' GETs as fast as a reader keeps up with the read-ahead, so on a loaded
+/// machine the rows' rounds count CPU time, and the rows axis bounds what is fetched instead.
+/// Neither is exact run to run: a background read of the log lands in the window or not (8 to 13
+/// requests, about 500 bytes, at every size). The root's 80,000 rows on the leg diag-a114 are a
+/// measurement, not an arm (`a138_rows_arm`; 26 rounds under three mutation baselines, 2 to 7
+/// alone); the read-ahead that bounds their GETs is pinned with the sentinel scan options
+/// (`open_index`'s `the_sentinel_scan_options_are_pinned`, which names this scan). The 8,000-row
+/// arm is the one that catches a scan on SlateDB's default options (181 requests against 106); the
+/// 800-row arm misses it by 2 or 3 and only when the background read lands, so it does not cover it. Before
+/// Addendum 137 the fence grew by one round per home (its HEADs, and its seeks once their blocks
+/// were cold).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn the_fences_rounds_grow_with_the_homes_over_the_fan_out() {
     let fan_out = u64::try_from(DETECT_FAN_OUT).unwrap();
-    for (homes, rows) in [(20, 20), (80, 80), (80, 800), (80, 80_000)] {
-        let rounds = fence_rounds(homes, rows).await;
-        let bound = FENCE_ROUNDS
-            + u64::from(homes).div_ceil(fan_out)
-            + u64::from(rows).div_ceil(ROWS_PER_ROUND);
-        println!("A137 pin: {homes} homes, {rows} 'R' rows: {rounds} rounds (bound {bound})");
+    let mut measured = Vec::new();
+    for (homes, rows) in [(20, 20), (80, 80), (80, 800), (80, 8_000)] {
+        let figures = fence_figures(homes, rows).await;
+        println!("A146 pin: {homes} homes, {rows} 'R' rows: {figures:?}");
+        measured.push((homes, rows, figures));
+    }
+    for (homes, rows, figures) in measured {
+        let (homes64, rows64) = (u64::from(homes), u64::from(rows));
+        let peak = fan_out.min(homes64);
+        assert_eq!(
+            figures.heads_peak, peak,
+            "{homes} homes: the lists' HEADs in flight at once"
+        );
+        if rows == homes {
+            let bound = FENCE_ROUNDS + homes64.div_ceil(fan_out);
+            assert!(
+                figures.rounds <= bound,
+                "{homes} homes: {} rounds on the critical chain, over {bound}",
+                figures.rounds
+            );
+        }
+        let requests = FENCE_REQUESTS + homes64 + rows64.div_ceil(ROWS_PER_GET);
         assert!(
-            rounds <= bound,
-            "{homes} homes, {rows} 'R' rows: {rounds} rounds on the critical chain, over {bound}"
+            figures.requests <= requests,
+            "{homes} homes, {rows} 'R' rows: {} requests, over {requests}",
+            figures.requests
+        );
+        let bytes = FENCE_BYTES + rows64 * BYTES_PER_ROW;
+        assert!(
+            figures.bytes <= bytes,
+            "{homes} homes, {rows} 'R' rows: {} bytes fetched, over {bytes}",
+            figures.bytes
         );
     }
 }

@@ -534,9 +534,20 @@ async fn a_flushed_shards_open_reads_its_indexes_in_bounded_round_trips() {
 
 /// **The sentinel's scans read 1 MiB ahead, sixteen fetches at once, cached, at Memory
 /// durability** (GATE-DECISION-open-cost-2026-11-17): the four values pinned, Memory being F1b's
-/// condition for the split's reads at one sequence.
+/// condition for the split's reads at one sequence. The open-time lineage check's tag reads
+/// (`seal::gc::lineage`'s `read_tag`) take them too, and its speed pin bounds their fetches up to
+/// 8,000 rows only: at the root's 80,000 (GATE-DECISION-s22-join-2026-11-20 Addendum 146) the
+/// read-ahead pinned here is what keeps them to a few GETs, so `read_tag` is checked to take them.
 #[test]
 fn the_sentinel_scan_options_are_pinned() {
+    let lineage = body_of(
+        include_str!("../seal/gc/lineage.rs"),
+        "async fn read_tag<V>",
+    );
+    assert!(
+        lineage.contains("sentinel_scan_opts()") && !lineage.contains(".scan_prefix("),
+        "the lineage check's tag reads take the sentinel scan options"
+    );
     let options = super::sentinel_scan_opts();
     assert_eq!(
         options.durability_filter,
