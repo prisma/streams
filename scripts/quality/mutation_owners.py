@@ -473,7 +473,10 @@ OWNERS = (
     owner('fleet_outbox', 'src/fleet/outbox.rs', 'fleet::'),
     # The repository hands each runtime its standing; only the rigs read a
     # standing back through a published heartbeat.
-    owner('fleet_repository', 'src/fleet/repository.rs', 'fleet:: dst_tests::fleet_controller::'),
+    # The bearer's record is read through the repository (Addendum 154 (a)): the birth's unit
+    # bears through it and judges the window through it again.
+    owner('fleet_repository', 'src/fleet/repository.rs', 'fleet:: dst_tests::fleet_controller:: '
+          'topology::split::birth::tests::a_merges_product_is_remembered_by_its_bearer_'),
     # Whom the tick reads and its revalidated copies: the module tests pin
     # each GET and listing, the rigs the passes that list only to discover.
     owner('fleet_members', 'src/fleet/repository/members.rs', 'fleet:: dst_tests::fleet_controller::'),
