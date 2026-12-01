@@ -139,6 +139,17 @@ async fn no_held_append_is_released_while_the_gate_has_no_headroom() {
     let (_, (answers, fell)) = tokio::time::timeout(Duration::from_secs(30), all)
         .await
         .expect("the hook's appends and the pile answered within 30 s");
+    // The pile went about 0.3 s after the release, but a pace lasts until the latest deadline a held
+    // request can have (the release plus 2 s): a held append rerouted late (a merge's second
+    // source) is still paced. So both children's paces still run once the pile is answered.
+    for child in ["000", "001"] {
+        let engine = cell.state.shards.open(child).expect("the child is open");
+        assert_eq!(
+            engine.gc_state().gate.release.reported(),
+            None,
+            "{child}'s pace still runs once its pile is answered, before the release plus 2 s"
+        );
+    }
     let early = answers.iter().filter(|a| a.2 < fell).count();
     let last = answers.iter().map(|a| a.2).max().unwrap();
     println!(

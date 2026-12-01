@@ -4449,7 +4449,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "3f5044e9d3acec22b2759626a0ab7ab7df06b3f200ca0e84770c3f4e2ad1dd14",
+    "function_sha256": "5b99d950de9aaf1b52df0703b78b8df7d50876669ba5d8673a809163d801e76c",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_release_bound.rs",
@@ -10098,7 +10098,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "caf474f096f91b6535f68f174af9f0c9d76c039c499317a3c097ab31745abc10",
+    "function_sha256": "62ada7c1c4fe492d68b4c1cdbec63c2f178d948a7ead5f9ee0bd64cab074d821",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::park_append_after_resolve(&parked);",
