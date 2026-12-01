@@ -717,14 +717,18 @@ async fn split_on(rig: &HttpRig, prefix: &str, leaves: &[&str]) {
 /// override never movable): the actor holds two for ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_born_override_does_not_pin_a_child_past_the_return_window() {
-    three_born_leaves_spread(|_, window_ms| window_ms + 60_000).await;
+    three_born_leaves_spread(|_, window_ms| window_ms + 60_000, true).await;
 }
 
 /// The three members of [`a_born_override_does_not_pin_a_child_past_the_return_window`], its
-/// split twice on the actor, `0`'s entry stamped back past the return window and `10`'s and `11`'s
-/// `back_ms(move cooldown, return window)`, and every member holding one leaf within a cooldown and
-/// one count-balance tick of the second split by the rig's clock.
-pub(super) async fn three_born_leaves_spread(back_ms: fn(i64, i64) -> i64) {
+/// split twice on the actor, `0`'s entry stamped back past the return window when `first_due`
+/// (else left inside it) and `10`'s and `11`'s `back_ms(move cooldown, return window)`, and every
+/// member holding one leaf within a cooldown and one count-balance tick of the second split by the
+/// rig's clock. The holders of `0`, `10` and `11` then.
+pub(super) async fn three_born_leaves_spread(
+    back_ms: fn(i64, i64) -> i64,
+    first_due: bool,
+) -> [String; 3] {
     let fleet = mem();
     // The ring is the first `count` ordinal names that beat: a count of six over members 4-6.
     let desired = r#"{"count":6,"epoch":1,"reason":"seed","computed_at_ms":0}"#;
@@ -787,9 +791,12 @@ pub(super) async fn three_born_leaves_spread(back_ms: fn(i64, i64) -> i64) {
         ["streams-4"; 3].map(str::to_string),
         "born"
     );
-    // `0`, forgotten, past its stored window: return-home ranks every entry homed to `streams-6`,
-    // so it gives `streams-6` `0` (Addendum 83 §1). The second split's children by `back_ms`.
-    age_entries(&actor.state, &["0"], "streams-4", window_ms + 60_000).await;
+    // `0`, forgotten: past its stored window it is first in the return order to `streams-6`, and
+    // inside it not in the order at all (Addenda 83 §1, 157). The second split's children by
+    // `back_ms`.
+    if first_due {
+        age_entries(&actor.state, &["0"], "streams-4", window_ms + 60_000).await;
+    }
     let back = back_ms(move_ms, window_ms);
     age_entries(&actor.state, &["10", "11"], "streams-4", back).await;
     // Count balance paces itself on each rig's manual clock: its boot hold, and a move cooldown
@@ -809,6 +816,7 @@ pub(super) async fn three_born_leaves_spread(back_ms: fn(i64, i64) -> i64) {
         "the leaves spread within a move cooldown and one count-balance tick of the second split by \
          the rig's clock: {took:?}"
     );
+    let holders = ["0", "10", "11"].map(owner);
     for rig in &rigs {
         let report = rig.tasks.shutdown(Duration::from_secs(3)).await;
         assert!(report.aborted.is_empty(), "{report:?}");
@@ -816,6 +824,7 @@ pub(super) async fn three_born_leaves_spread(back_ms: fn(i64, i64) -> i64) {
     for rig in &rigs {
         engine_shutdown(&rig.state).await;
     }
+    holders
 }
 
 /// Step every rig's monotonic clock by `step` now and every 5 s of real time until the leaves
@@ -844,8 +853,10 @@ async fn spread_by_steps(rigs: &[HttpRig], names: [&str; 3], step: Duration) {
                 .iter()
                 .map(|e| serde_json::to_string(e).unwrap())
                 .collect();
+            let why = ["0", "10", "11"].map(|p| crate::fleet::return_held(&actor.state, p));
             panic!(
-                "every member holds one of the three leaves: {:?}; entries {entries:?}; events {events:?}",
+                "every member holds one of the three leaves: {:?}; return held {why:?}; entries \
+                 {entries:?}; events {events:?}",
                 ["0", "10", "11"].map(owner)
             );
         }

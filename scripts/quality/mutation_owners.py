@@ -538,7 +538,14 @@ OWNERS = (
     # A born entry's window on its bearer (Addendum 154 (a)): its units, the bearer DSTs (one spreads
     # three born children by count balance) and the birth's units (a merge's product, a restart).
     owner('fleet_bearer', 'src/fleet/repository/bearer.rs',
-          'fleet::repository::bearer:: dst_tests::fleet_bearer:: topology::split::birth'),
+          'fleet::repository::bearer:: dst_tests::fleet_bearer:: topology::split::birth '
+          # When an entry is due in the return order (Addendum 157 (a)): the order's units.
+          'fleet::moves::order::'),
+    # The return order to one home over due entries only (Addenda 83 §1, 157): its units, the moves
+    # units (Addendum 83's), Addendum 157's DST pin and Addendum 83's (two givers, one return).
+    owner('fleet_moves_order', 'src/fleet/moves/order.rs',
+          'fleet::moves:: dst_tests::fleet_bearer::an_entry_inside_its_window_ '
+          'dst_tests::fleet_record::the_returns_to_a_joiner_stop_at_its_share_'),
     # The planners' share inputs on their lines (Addendum 124).
     owner('fleet_count_balance_judged', 'src/fleet/count_balance/judged.rs', 'fleet::count_balance::judged::'),
     owner('fleet_share_line', 'src/fleet/share_line.rs', 'fleet::share_line:: fleet::moves::'),

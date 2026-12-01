@@ -102,5 +102,22 @@ async fn a_restarted_bearer_holds_its_children_the_return_window() {
 /// holds two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_born_override_pins_a_child_on_its_bearer_one_move_cooldown() {
-    three_born_leaves_spread(|move_ms, _| move_ms + 10_000).await;
+    three_born_leaves_spread(|move_ms, _| move_ms + 10_000, true).await;
+}
+
+/// **An entry inside its window does not hold the returns behind it** (Addendum 157 (c), its
+/// pin). The same three members, the setup unaged: `0`, an earlier entry for `streams-6` whose
+/// birth the actor forgot, stays inside its stored window; `10` and `11`, born behind it, are
+/// stamped back one move cooldown and 10 s. `0` is not in the return order to `streams-6`, so
+/// return-home gives `streams-6` a child and count balance moves the other to `streams-5`, within a
+/// cooldown and one count-balance tick of the second split; `0` has not moved. Red before the
+/// addendum (`0` first in the order, held by its window): `streams-6` empty, the children
+/// `over_share`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn an_entry_inside_its_window_does_not_hold_the_returns_behind_it() {
+    let holders = three_born_leaves_spread(|move_ms, _| move_ms + 10_000, false).await;
+    assert_eq!(
+        holders[0], "streams-4",
+        "the entry inside its window has not moved"
+    );
 }

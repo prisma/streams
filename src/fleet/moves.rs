@@ -15,6 +15,8 @@ use super::share_line::Inputs;
 use super::{AppState, FleetDocument, Overrides, pick_move_target, return_home_allowed};
 use crate::shard::now_ms;
 
+mod order;
+
 /// C6(b): the home of `prefix` over `active` with every ordinal within `count` and every member
 /// `overrides` lists (the join ruling, Addendum 6). Rendezvous over a superset of every reader's
 /// ring over that document: an entry whose holder wins here is a no-op over the document's own
@@ -211,8 +213,8 @@ impl Tick<'_> {
             } else if ring[crate::ownership::ring_pick(prefix, ring)] != home {
                 Some("join_pending") // the join moves it, once
             } else {
-                let rank = return_rank(overrides, ring, self.count, &home, prefix);
-                self.holds_back(&home, overrides, ring, rank)
+                let order = order::of(overrides, ring, self.count, &aged, &home);
+                self.holds_back(&home, overrides, ring, order::rank(&order, prefix))
             };
             held(why);
             if why.is_some() {
@@ -262,7 +264,7 @@ impl Tick<'_> {
         ring.filter(|_| holds)
     }
 
-    /// Why `home` may not take back the shard at `rank` in its return order (`return_rank`) over
+    /// Why `home` may not take back the shard at `rank` in its return order (`order`) over
     /// `ring`: `home_lag` unless it is healthy, `over_share` when its holdings and the `rank`
     /// candidates before it reach its fair share over `ring`; `None` when it may.
     fn holds_back(
@@ -422,37 +424,6 @@ fn within_share(owned: usize, gain: usize, leaves: usize, ring: &[String], count
     )
 }
 
-/// The return order to `home` (GATE-DECISION-s22-join-2026-11-20 Addendum 83 §1): `prefix`'s
-/// place among the entries of `overrides` whose leaf the ring `active` gives `home` and that name
-/// another holder, by leaf. Every giver reads the same document and ring, so every giver computes
-/// the same order and the returns to one home stop at its fair share however many givers hold its
-/// leaves. A void entry or a C6(b) no-op moves no leaf to `home` and takes no place; one held this
-/// pass keeps its place, so no later leaf jumps it, and the order is judged again each pass.
-fn return_rank(
-    overrides: &Overrides,
-    active: &[String],
-    count: u64,
-    home: &str,
-    prefix: &str,
-) -> usize {
-    let mut candidates: Vec<&String> = overrides
-        .entries
-        .iter()
-        .filter(|(leaf, entry)| {
-            active[crate::ownership::ring_pick(leaf, active)] == home
-                && entry.to != home
-                && !void(overrides.members.as_deref(), active, &entry.to)
-                && counted_home(active, overrides, count, leaf) != entry.to
-        })
-        .map(|(leaf, _)| leaf)
-        .collect();
-    candidates.sort();
-    candidates
-        .iter()
-        .position(|leaf| *leaf == prefix)
-        .unwrap_or(candidates.len())
-}
-
 /// The leaves of `leaves` that `home` serves over `overrides` and the ring `active`: an entry's
 /// holder while it is active, else the ring's pick (`OwnershipService::effective_owner`).
 fn owned_by(overrides: &Overrides, active: &[String], leaves: &[String], home: &str) -> usize {
@@ -524,9 +495,21 @@ fn returnable(home: &str, me: &str, count: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Held, counted_home, held_for, home_healthy, owned_by, return_rank, returnable, returned,
-        skipped, void, within_share,
+        Held, counted_home, held_for, home_healthy, owned_by, returnable, returned, skipped, void,
+        within_share,
     };
+
+    /// `prefix`'s place in the return order to `home` with every entry due (`order`).
+    fn return_rank(
+        doc: &Overrides,
+        active: &[String],
+        count: u64,
+        home: &str,
+        prefix: &str,
+    ) -> usize {
+        let aged = crate::fleet::repository::bearer::Aged::before(1);
+        super::order::rank(&super::order::of(doc, active, count, &aged, home), prefix)
+    }
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| (*name).to_string()).collect()

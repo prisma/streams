@@ -213,7 +213,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "e927cbb42665fd78231b008f494e6d3926168ee9f23a93c070b52e95a24d0a52",
+    "function_sha256": "846c79478beea447e0baf97349d5167fff5bac328286a78d01ee60ed492e4e52",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_birth.rs",
@@ -224,7 +224,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "1549ba44b5c62e57682ffcabefc77b30700aa4a18b8180e1d1ce52d9aafe81d1",
+    "function_sha256": "7ae0db153e54c8d477fa8e46ca01172b42db809ecdc68bf520567d68f830a702",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_bearer.rs",
@@ -7009,6 +7009,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/sse_delivery.rs",
+    "scenarios": []
+  },
+  {
+    "name": "an_entry_inside_its_window_does_not_hold_the_returns_behind_it",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "154b7a92bba4430b870149587ecdce08f5014e39cb521be6152e9af98a2b9905",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_bearer.rs",
     "scenarios": []
   },
   {

@@ -59,7 +59,7 @@ pub(super) const PIN_MS: i64 = 0;
 /// The clock skew between two members' hosts that C13's young bound allows (the join ruling §4).
 /// The tree bounds no skew elsewhere for beat ages (the watch caps' 30 s is another clock's), so
 /// the fleet judges beat ages across hosts' clocks with this allowance (NEXT-WORK records it).
-const SKEW_ALLOWANCE: Duration = Duration::from_secs(2);
+pub(super) const SKEW_ALLOWANCE: Duration = Duration::from_secs(2);
 
 /// Passes a listed member's beats may be live with its entry unstamped before it is logged and
 /// counted (the join ruling §2): one to read its previous beat, one to read its own first beat
