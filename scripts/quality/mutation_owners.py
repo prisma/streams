@@ -140,6 +140,11 @@ OWNERS = (
     owner('admission_forwards', 'src/admission/forwards.rs',
           'admission::forwards:: dst_tests::fleet_handoff_paced:: '
           'dst_tests::forward_to_owner::forwards_to_a_silent_owner_leave_the_non_owners_own_streams_served'),
+    # A split's and a merge's paced release (#261 amendment B4): its places, headroom and wake, by
+    # its unit tests and the release's hook and bound DSTs. Pin 1's load arms
+    # (`dst_tests::split_release::`, about 100 s each) are evidence, not a mutation filter.
+    owner('admission_release', 'src/admission/release.rs',
+          'admission::release:: dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
     # The pre-auth survival bound (edge change #239): four times the cap, at
     # most what two fifths of the RSS shed line holds.
     owner('admission_survival', 'src/admission/survival.rs',
@@ -178,7 +183,9 @@ OWNERS = (
     # A request write parked at a split's barrier takes a waiting place (Addendum 25): the barrier DSTs
     # at the cap, at the line, and for appends, queue sends and creates through a pause.
     owner('topology_gate_parked', 'src/topology/gate/parked.rs', 'dst_tests::parked_waits::writes_ dst_tests::parked_waits::other_leaves_ dst_tests::parked_waits::a_queues_sends_ dst_tests::parked_waits::creates_with_content_'),
-    owner('topology_gate', 'src/topology/gate.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'shard::seal::gc::gate_tests:: dst_tests::split_barrier:: shard::native_queue_tests::touched dst_tests::parked_waits::writes_parked_at'),
+    owner('topology_gate', 'src/topology/gate.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'shard::seal::gc::gate_tests:: dst_tests::split_barrier:: shard::native_queue_tests::touched dst_tests::parked_waits::writes_parked_at ' 'dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
+    owner('topology_gate_pace', 'src/topology/gate/pace.rs',
+          'dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
     owner('topology_intent', 'src/topology/intent.rs', 'topology::intent:: dst_tests::open_fence:: dst_tests::fleet_topology:: dst_tests::topology_reclaim::'),
     owner('topology_reclaim', 'src/topology/reclaim.rs', 'topology::reclaim:: dst_tests::topology_reclaim::'),
     owner('topology_fence', 'src/topology/fence.rs', 'topology::fence dst_tests::open_fence:: dst_tests::merge_claim_traffic:: shard::seal::gc::lineage_tests::the_open_path_fence'),
@@ -386,7 +393,9 @@ OWNERS = (
     owner('shard_lifecycle', 'src/shard/lifecycle.rs', 'shard::'),
     owner('transaction_finalize', 'src/shard/transaction/finalize.rs', 'shard::'),
     owner('transaction_maintenance', 'src/shard/transaction/maintenance.rs', 'shard::'),
-    owner('transaction_group', 'src/shard/transaction/mod.rs', 'shard:: dst_tests::split_barrier::'),
+    owner('transaction_group', 'src/shard/transaction/mod.rs', 'shard:: dst_tests::split_barrier:: ' 'dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
+    owner('transaction_pace', 'src/shard/transaction/pace.rs',
+          'dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
     owner('transaction_barrier', 'src/shard/transaction/barrier.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'dst_tests::split_barrier::'),
     owner('transaction_billing', 'src/shard/transaction/billing.rs', 'shard::'),
     owner('transaction_overlay', 'src/shard/transaction/overlay.rs', 'shard::'),

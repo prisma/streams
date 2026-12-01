@@ -30,6 +30,7 @@ pub(crate) mod in_flight_kinds;
 pub(crate) mod live_units;
 pub(crate) mod park;
 pub(crate) mod read_memory;
+mod release;
 mod rss_peak;
 mod survival;
 pub(crate) mod waiting;
@@ -137,6 +138,7 @@ struct Inner {
     parked: AtomicI64,
     /// Forwards to a stream's owner waiting for its answer (`forwards`).
     forwards: forwards::Places,
+    release: release::ReleaseState,
     /// Requests waiting on a move or a shard's open, out of the write gate (`waiting`).
     waiting: AtomicI64,
     judged: write_slots::Judged,
@@ -289,6 +291,7 @@ impl AdmissionController {
                 inflight_peak: AtomicI64::new(0),
                 parked: AtomicI64::new(0),
                 forwards: forwards::Places::default(),
+                release: release::ReleaseState::default(),
                 waiting: AtomicI64::new(0),
                 judged: write_slots::Judged::default(),
                 active_peak: AtomicI64::new(0),
@@ -367,6 +370,7 @@ impl AdmissionController {
             inner.parked.fetch_sub(1, Ordering::Relaxed);
             return None;
         }
+        self.lowered();
         Some(ParkedTicket { ctl: self.clone() })
     }
 

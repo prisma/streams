@@ -1,0 +1,182 @@
+#![cfg(test)]
+//! **A split's release waits while the write gate has no headroom** (#261 amendment E-pace, to be
+//! ratified; GATE-DECISION-s22-join-2026-11-20 Addendum 151, the red on the mechanism).
+//!
+//! A hook, not load: 48 appends to a stream outside `00` are parked mid-flight (after their
+//! resolve, counted by the write gate), so the judged count stays at the line, the cap less its
+//! places (64 - 16 = 48), while a split of `00` releases a pile of 30 held appends. Nothing else
+//! runs, and the store is in memory, so the case does not depend on store latency.
+//! - **Unfixed:** the pile is handed to the children at the publish and answered at once, while
+//!   the judged count is at the line.
+//! - **Fixed:** no held append is answered while the count is at or over the line. 300 ms after the
+//!   release one parked append's client goes away, the count falls under the line, and the pile is
+//!   released then, oldest first, well before its deadline (the release + 1 s).
+//!
+//! The pile is sent 2 ms apart, so its order of arrival at the barrier is its order of sending.
+
+use super::billing_closure_debts::{JSON, raw_put, stored};
+use super::fixture_requests::hreq;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// The in-flight cap: 16 places, a line of 48.
+const CAP: i64 = 64;
+/// The held appends.
+const PILE: usize = 30;
+/// The first pile record's `n`, above every record the cell's fixture appended.
+const FIRST: usize = 1_000;
+/// When, after the release, the hook lets the judged count fall under the line.
+const DROP_AFTER: Duration = Duration::from_millis(300);
+
+type State = Arc<crate::http::AppState>;
+type Addr = std::net::SocketAddr;
+
+/// A stream created outside the leaf `00`: its name.
+async fn stream_outside_00(state: &State, addr: Addr) -> String {
+    for n in 0..400 {
+        let name = format!("hook-{n}");
+        raw_put(addr, &name, &[JSON], b"").await;
+        let desc = stored(state, &state.deployment.raw_adapter_sref(&name)).await;
+        if state
+            .shards
+            .prefix_for(&desc.resolve_segment("").shard_route)
+            != "00"
+        {
+            return name;
+        }
+    }
+    panic!("no stream lands outside 00");
+}
+
+/// The pile: `PILE` appends to `streams` in turn, sent 2 ms apart, each answered: when it was
+/// sent, its status, and when it was answered.
+async fn pile(addr: Addr, streams: &[String]) -> Vec<(Instant, u16, Instant)> {
+    let sends = (0..PILE).map(|k| {
+        let path = format!("/v1/stream/{}", streams[k % streams.len()]);
+        async move {
+            tokio::time::sleep(Duration::from_millis(2 * u64::try_from(k).unwrap())).await;
+            let sent = Instant::now();
+            let body = format!(r#"[{{"n":{}}}]"#, FIRST + k);
+            let (status, _, _) = hreq(addr, "POST", &path, &[JSON], body.as_bytes()).await;
+            (sent, status, Instant::now())
+        }
+    });
+    futures_util::future::join_all(sends).await
+}
+
+/// The split of `00` let go once the pile waits on its barrier, and the hook's handle dropped
+/// `DROP_AFTER` the release: the pile's answers, and when the count was let fall.
+async fn split_under_the_hook(
+    cell: &super::fixture_split::Cell,
+    handles: &mut Vec<futures_util::future::AbortHandle>,
+) -> (Vec<(Instant, u16, Instant)>, Instant) {
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go) = tokio::sync::oneshot::channel();
+    cell.parent
+        .gc_state()
+        .gate
+        .pause_at_park(crate::topology::gate::PausePoint { reached, go });
+    let clock = cell.state.runtime.clock.clone();
+    let split =
+        crate::topology::split::split(&cell.state.shards, &cell.parent, "op-h", "inst-a", &*clock);
+    let streams = [cell.low.clone(), cell.high.clone()];
+    let control = async {
+        reached_rx.await.expect("the split parks");
+        let answers = pile(cell.addr, &streams);
+        let hook = async {
+            let began = Instant::now();
+            while cell.state.admission.waiting_places() < i64::try_from(PILE).unwrap() {
+                assert!(began.elapsed() < Duration::from_secs(2), "the pile parks");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert!(go_tx.send(()).is_ok(), "the split waits for go");
+            tokio::time::sleep(DROP_AFTER).await;
+            handles.pop().expect("a parked client").abort();
+            Instant::now()
+        };
+        futures_util::future::join(answers, hook).await
+    };
+    let (published, (answers, fell)) = futures_util::future::join(split, control).await;
+    published
+        .map_err(|r| r.to_string())
+        .expect("the split publishes");
+    (answers, fell)
+}
+
+/// **No held append joins a group while the judged count is at or over the line** (A151's red).
+/// Red on 4bc929eaf: the pile is answered at the publish, with the count at the line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn no_held_append_is_released_while_the_gate_has_no_headroom() {
+    let cell = super::fixture_split::cell().await;
+    cell.state.admission.set_max_inflight(CAP);
+    let line = CAP - CAP / 4;
+    let parked = stream_outside_00(&cell.state, cell.addr).await;
+    crate::failpoints::park_append_after_resolve(&parked);
+    let (sends, mut handles): (Vec<_>, Vec<_>) = (0..line)
+        .map(|k| {
+            let (addr, path) = (cell.addr, format!("/v1/stream/{parked}"));
+            futures_util::future::abortable(async move {
+                let body = format!(r#"[{{"n":{k}}}]"#);
+                hreq(addr, "POST", &path, &[JSON], body.as_bytes()).await.0
+            })
+        })
+        .unzip();
+    let run = async {
+        let began = Instant::now();
+        while cell.state.admission.judged() < line {
+            assert!(
+                began.elapsed() < Duration::from_secs(2),
+                "the hook's appends are counted"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let run = split_under_the_hook(&cell, &mut handles).await;
+        crate::failpoints::release_append_after_resolve(&parked);
+        run
+    };
+    let (_, (answers, fell)) =
+        futures_util::future::join(futures_util::future::join_all(sends), run).await;
+    let early = answers.iter().filter(|a| a.2 < fell).count();
+    let last = answers.iter().map(|a| a.2).max().unwrap();
+    println!(
+        "PACE_HOOK answered before the count fell {early} of {PILE}; the last {:?} after it",
+        last.saturating_duration_since(fell)
+    );
+    assert_eq!(
+        early, 0,
+        "held appends answered while the judged count was at or over the line"
+    );
+    assert!(
+        answers.iter().all(|a| a.1 == 204),
+        "every held append acked: {answers:?}"
+    );
+    assert!(
+        last.saturating_duration_since(fell) < DROP_AFTER,
+        "the pile was released when the count fell, before its deadline"
+    );
+    for name in [&cell.low, &cell.high] {
+        oldest_first(cell.addr, name).await;
+    }
+    super::fixture_http::engine_shutdown(&cell.state).await;
+}
+
+/// Each child's queue released its pile oldest first: `name`'s pile records are stored in the
+/// order they were sent.
+async fn oldest_first(addr: Addr, name: &str) {
+    let records = super::fixture_split::records(addr, name).await;
+    let ns: Vec<u64> = records
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["n"].as_u64())
+        .filter(|n| *n >= u64::try_from(FIRST).unwrap())
+        .collect();
+    let mut sorted = ns.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        ns, sorted,
+        "{name}: the pile stored in the order it was sent"
+    );
+    assert_eq!(ns.len(), PILE / 2, "{name}: its half of the pile stored");
+}

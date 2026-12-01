@@ -67,6 +67,30 @@
     {
       "category": "macro-dsl",
       "count": 1,
+      "owner": "crate::AdmissionController::headroom_by",
+      "path": "src/admission/release.rs",
+      "reason": "A pace waiting for headroom pins its Notified and enables it before it reads the judged count again, so a wake between the read and the wait is not lost; compiler checks expansion.",
+      "syntax": "tokio::pin"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::Pacer::idle",
+      "path": "src/shard/transaction/pace.rs",
+      "reason": "An idle pace's expression selection between its queue, a held append's answer, its deadline and the engine's close; compiler checks expansion.",
+      "syntax": "tokio::select"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 2,
+      "owner": "crate::Pacer::release_held",
+      "path": "src/shard/transaction/pace.rs",
+      "reason": "A pace's expression selection while held appends wait: for headroom (against an answer or a new operation) and for a place (against an answer, a new operation and the deadline); compiler checks expansion.",
+      "syntax": "tokio::select"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
       "owner": "crate::run",
       "path": "src/bootstrap/rss.rs",
       "reason": "Expression selection between supervised cancellation and timer; compiler checks expansion.",
@@ -1247,6 +1271,30 @@
       "path": "src/dst/dst_tests.rs",
       "reason": "The merge end-to-end DST (S6 §7): a split's two children merged back, read back byte-exact, the parent's counts and M's lists asserted.",
       "syntax": "path = \"tests/merge_k.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
+      "owner": "crate::split_release",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "A split's release under closed-loop appenders that read after each append (#261 amendment B4, A148 pin 1): the production store wrapper and its pool, the release's places pinned, the rest do-no-harm at the measured, halved, doubled and fitted latencies; compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/split_release.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
+      "owner": "crate::split_release_bound",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "A split's and a merge's paced release at its deadline and its places (#261 amendment B4, A150 and Fable's notes after it): with headroom or every place withheld the pile goes at the deadline, a pile reaching its pace late goes at once, and a released append returns its place answered or dropped; compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/split_release_bound.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
+      "owner": "crate::split_release_hold",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "A split's release waits while the write gate has no headroom (#261 amendment B4, A151's red on the mechanism): held requests keep the judged count at the line, no held append is released until it falls, then the pile goes oldest first; compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/split_release_hold.rs\""
     },
     {
       "category": "by-path-module",

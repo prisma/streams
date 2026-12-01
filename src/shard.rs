@@ -1079,15 +1079,15 @@ impl ShardEngine {
         } else {
             CommitOp::Append(req)
         };
-        self.try_command(command)
+        self.try_paced(command)
     }
 
     pub(crate) fn try_close(&self, req: CloseReq) -> Result<(), EnqueueError> {
-        self.try_command(CommitOp::Close(req))
+        self.try_paced(CommitOp::Close(req))
     }
 
     pub(crate) fn try_seal_fence(&self, req: SealFenceReq) -> Result<(), EnqueueError> {
-        self.try_command(CommitOp::SealFence(req))
+        self.try_paced(CommitOp::SealFence(req))
     }
 
     #[expect(

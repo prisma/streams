@@ -168,6 +168,12 @@ pub(crate) fn waits_on_owner() {
     });
 }
 
+/// The admission controller of the served request: the instance's (a split's paced release reads
+/// its headroom, `admission::release`); `None` outside a served request.
+pub(crate) fn controller() -> Option<super::AdmissionController> {
+    REQUEST.try_with(|request| request.ticket.ctl.clone()).ok()
+}
+
 /// The served request waits on the planned move holding `prefix` (Addendum 18 of
 /// GATE-DECISION-s22-join-2026-11-20): it takes a waiting place as `waits_on_owner` does, and, while
 /// it holds one, a forward it then needs waits for a place (`AdmissionController::forward_place`).

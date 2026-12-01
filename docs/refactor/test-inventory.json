@@ -3468,6 +3468,17 @@
     "scenarios": []
   },
   {
+    "name": "a_pile_reaching_its_pace_past_2_s_from_its_park_goes_at_once",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "b50512e28bb9cf6f7ff62466538ca578c4c056a279c3b65c29aacb95b41e1397",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_release_bound.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_plain_append_with_the_owed_finals_body_is_refused_during_sealing",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -4411,6 +4422,17 @@
       "crate::failpoints::release_release_after_epoch_check(\"frk15src\");"
     ],
     "file": "src/dst/tests/lifecycle_incarnation.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_released_append_returns_its_place_answered_or_dropped",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "ae81202ac92f53b75f474e7142da69496798f84a62591db37b8f74492b5033da",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_release_bound.rs",
     "scenarios": []
   },
   {
@@ -5484,6 +5506,18 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_start.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_split_under_closed_loop_appenders_releases_its_pile_through_the_places",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]",
+      "#[ignore = \"measurement, run alone under the machine's lock\"]"
+    ],
+    "function_sha256": "2105d913985d13467c115f13850c85d02cfb66d50e6cd7d76075cd05438eea08",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_release.rs",
     "scenarios": []
   },
   {
@@ -10007,6 +10041,20 @@
     "scenarios": []
   },
   {
+    "name": "no_held_append_is_released_while_the_gate_has_no_headroom",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "10284ed1d1f97a3db526135805e425526fc6795165309dd0a71aef58dc1e6395",
+    "mechanisms": [],
+    "configuration": [
+      "crate::failpoints::park_append_after_resolve(&parked);",
+      "crate::failpoints::release_append_after_resolve(&parked);"
+    ],
+    "file": "src/dst/tests/split_release_hold.rs",
+    "scenarios": []
+  },
+  {
     "name": "no_stream_create_makes_a_queue_descriptor",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
@@ -13597,6 +13645,42 @@
     "scenarios": []
   },
   {
+    "name": "the_release_holds_with_the_stores_latency_doubled",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]",
+      "#[ignore = \"measurement, run alone under the machine's lock\"]"
+    ],
+    "function_sha256": "0ef6d85d7854517f101af13013bf836d1cb9f5edeebd86f03ec8790eaaab156c",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_release.rs",
+    "scenarios": []
+  },
+  {
+    "name": "the_release_holds_with_the_stores_latency_halved",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]",
+      "#[ignore = \"measurement, run alone under the machine's lock\"]"
+    ],
+    "function_sha256": "b6cfcb700723dec5166d70f75ba4509f56ae2f882bd5ef77d763ec293167931a",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_release.rs",
+    "scenarios": []
+  },
+  {
+    "name": "the_release_under_a_store_whose_latency_grows_with_load",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]",
+      "#[ignore = \"measurement, run alone under the machine's lock\"]"
+    ],
+    "function_sha256": "22a2faf4bb11b9d3cc8b2ee064dd86822c8f09f73895fe18e090daeafbe932a5",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_release.rs",
+    "scenarios": []
+  },
+  {
     "name": "the_released_queue_is_waited_for_until_it_drains_or_its_bound",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -14215,6 +14299,39 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/quota_enforcement.rs",
+    "scenarios": []
+  },
+  {
+    "name": "with_no_headroom_a_merges_pile_waits_no_longer_than_2_s_from_the_park",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "6a04446880dbecf5277cbcc22965582ed8e88ab9d5482c8bf801fcc4cb7a44b9",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_release_bound.rs",
+    "scenarios": []
+  },
+  {
+    "name": "with_no_headroom_a_splits_pile_is_answered_within_2_s_of_the_park",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "fb74adab96831ecc742df333785125a0339b87e8c148ae7a0c63e1baec44f887",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_release_bound.rs",
+    "scenarios": []
+  },
+  {
+    "name": "with_no_place_free_a_splits_pile_proceeds_at_the_deadline_without_one",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "038e6b9f0506b15e650e070258de8d1a6dd027048eb4fe0e9a8fde4842ead1d8",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_release_bound.rs",
     "scenarios": []
   },
   {

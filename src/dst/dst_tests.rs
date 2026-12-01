@@ -111,6 +111,12 @@ mod split_override;
 mod split_pause;
 #[path = "tests/split_purged.rs"]
 mod split_purged;
+#[path = "tests/split_release.rs"]
+mod split_release;
+#[path = "tests/split_release_bound.rs"]
+mod split_release_bound;
+#[path = "tests/split_release_hold.rs"]
+mod split_release_hold;
 #[path = "tests/split_runs.rs"]
 mod split_runs;
 #[path = "tests/split_start.rs"]

@@ -43,6 +43,7 @@ use tokio::sync::{RwLock, RwLockReadGuard};
 
 use crate::shard::ShardEngine;
 
+pub(crate) mod pace;
 pub(crate) mod parked;
 
 /// Where a retired parent's operations go (S4-DESIGN §6.2 step 4): for a route hash, the child
@@ -63,6 +64,8 @@ pub(crate) struct MaintenanceGate {
     /// Woken at every park of the split's barrier (`parked::answered`).
     parks: tokio::sync::Notify,
     retired: Mutex<Option<Reroute>>,
+    /// A paced release: its source's side and its child's (`pace`).
+    pub(crate) release: pace::Release,
     /// A planned move claims the engine (F6, step 1): no split starts on it meanwhile.
     moving: AtomicBool,
     /// A planned move released the barrier (F6): a held operation that resolves here again is
@@ -269,6 +272,7 @@ impl MaintenanceGate {
     pub(crate) fn set_parked(&self, on: bool) {
         self.parked.store(on, Ordering::Release);
         if on {
+            self.release.note_parked();
             self.parks.notify_waiters();
         }
     }
@@ -290,6 +294,7 @@ impl MaintenanceGate {
     /// The split's barrier sets it: the parent retired, its operations rerouted from now on.
     pub(crate) fn set_retired(&self, reroute: Reroute) {
         *self.retired.lock().unwrap_or_else(PoisonError::into_inner) = Some(reroute);
+        self.release.note_retired();
         self.set_splitting(true);
     }
 

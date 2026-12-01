@@ -17,6 +17,10 @@
 //! places stay a quarter of the cap: a freed place is handed to the oldest waiter, never added to.
 //! Each hold whose released waiters needed a forward logs one `handoff_released` line once the last
 //! of them is answered or gone (`ReleaseTally`).
+//!
+//! A second set of places exists, a split's and a merge's release's (`admission::release`), with
+//! this count (`release::release_places`) and order; it is a fair semaphore, not this type, because
+//! under its headroom rule its places are a secondary limit (Fable, after Addendum 150).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -26,10 +30,6 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::AdmissionController;
-
-/// The forwards that may wait at once when no in-flight cap is set: a
-/// quarter of 512.
-const UNCAPPED: i64 = 128;
 
 /// How long a held waiter waits for a forward place once its forward is due, at the move's release:
 /// the move-release DST's pile of 667 drained through 128 places in 0.4 s (Addendum 18).
@@ -159,10 +159,7 @@ impl AdmissionController {
     /// when a quarter of the in-flight cap (at least one; 128 with no cap)
     /// already wait.
     pub(crate) fn enter_forward(&self) -> Option<ForwardTicket> {
-        let cap = match self.max_inflight() {
-            cap if cap > 0 => (cap / 4).max(1),
-            _ => UNCAPPED,
-        };
+        let cap = super::release::release_places(self.max_inflight());
         let waiting = &self.inner.forwards.waiting;
         if waiting.fetch_add(1, Ordering::Relaxed) >= cap {
             waiting.fetch_sub(1, Ordering::Relaxed);

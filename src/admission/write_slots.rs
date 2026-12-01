@@ -155,6 +155,7 @@ impl Slot {
                 .judged
                 .waiting
                 .fetch_add(1, Ordering::Relaxed);
+            self.ctl.lowered();
         }
     }
 }
@@ -173,6 +174,7 @@ impl Drop for Slot {
         if *self.waiting.get_mut() {
             judged.waiting.fetch_sub(1, Ordering::Relaxed);
         }
+        self.ctl.lowered();
     }
 }
 

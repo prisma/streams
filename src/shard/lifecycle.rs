@@ -44,6 +44,20 @@ impl EngineTasks {
         *self.failure.lock().unwrap()
     }
     /// Whether a task of `role` is registered and still running.
+    /// A worker that ends on its own (a split child's paced release, `transaction::pace`):
+    /// whether it started (the supervisor refuses one while it stops).
+    pub(super) fn transient(
+        &self,
+        role: &'static str,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) -> bool {
+        self.supervisor
+            .spawn(role, Policy::Noncritical, |_| async move {
+                future.await;
+                TaskResult::Done
+            })
+            .is_ok()
+    }
     pub(super) fn running(&self, role: &str) -> bool {
         self.supervisor
             .monitor()

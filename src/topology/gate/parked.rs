@@ -33,5 +33,8 @@ pub(crate) async fn answered<T>(
         }
     }
     crate::admission::park::waits_on_owner();
+    if let Some(admission) = crate::admission::park::controller() {
+        gate.release.note_admission(admission);
+    }
     rx.await
 }

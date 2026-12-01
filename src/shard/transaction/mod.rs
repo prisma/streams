@@ -17,6 +17,7 @@ mod ledger_check;
 mod maintenance;
 mod native_queue;
 mod overlay;
+mod pace;
 mod prepare;
 mod publish;
 mod queue;
@@ -212,7 +213,7 @@ impl ShardEngine {
         if gate.splitting() {
             let reroute = gate.reroute();
             for op in ops {
-                held(op, reroute.as_ref()).await;
+                held(self, op, reroute.as_ref()).await;
             }
             return;
         }
@@ -247,8 +248,13 @@ pub(in crate::shard) fn drain_closed(
 
 /// An operation a split holds past its pause: an append of a retired parent goes to the child
 /// engine its route names, unchanged (it was never offered to a group, so its child acks it with
-/// the child's offset); every other one is answered `Splitting`.
-async fn held(op: CommitOp, reroute: Option<&crate::topology::gate::Reroute>) {
+/// the child's offset), through the child's paced release while one runs (`pace`); every other
+/// one is answered `Splitting`.
+async fn held(
+    source: &ShardEngine,
+    op: CommitOp,
+    reroute: Option<&crate::topology::gate::Reroute>,
+) {
     let route = match (&op, reroute) {
         (CommitOp::Append(req), Some(reroute)) => Some(reroute(req.route)),
         _ => None,
@@ -259,6 +265,9 @@ async fn held(op: CommitOp, reroute: Option<&crate::topology::gate::Reroute>) {
     };
     let Some(child) = child else {
         return CommitTransaction::reject_op(op, AppendErr::Splitting);
+    };
+    let Some(op) = pace::held(source, &child, op) else {
+        return;
     };
     if let Err(mpsc::error::SendError(op)) = child.tx.send(op).await {
         CommitTransaction::reject_op(op, AppendErr::Splitting);
