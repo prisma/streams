@@ -1,3 +1,4 @@
+#![cfg(test)]
 use tokio::sync::mpsc;
 
 use super::queued;
