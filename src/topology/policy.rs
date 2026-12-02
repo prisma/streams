@@ -94,6 +94,9 @@ pub(crate) struct View {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Limits {
     pub split_line_pct: u64,
+    /// The split line while the cell has exactly one live member and can grow, on every axis the
+    /// line judges ([`SOLO_SPLIT_LINE_PCT`]; the owner's decision of 2026-12-02).
+    pub solo_split_line_pct: u64,
     pub split_sustain_ms: i64,
     pub emergency_line_pct: u64,
     pub emergency_sustain_ms: i64,
@@ -107,6 +110,12 @@ pub(crate) struct Limits {
     /// `FLEET_MAX`: the most instances the fleet grows to.
     pub fleet_max: u32,
 }
+
+/// The split line of a cell with exactly one live member that can grow (the owner's decision of
+/// 2026-12-02, "Yes, 50%", scoped by the lead's ruling to `FLEET_MAX` above one): its burst has no
+/// second member to take a leaf until one joins, so its split fires sooner. With two or more
+/// members, or at a fleet maximum of one, the line is `Limits::split_line_pct`.
+pub(crate) const SOLO_SPLIT_LINE_PCT: u64 = 50;
 
 /// The deepest prefix there is: a 24-bit leaf never splits.
 const MAX_DEPTH: usize = 24;
@@ -331,7 +340,7 @@ impl Policy {
             let sustain = self.leaves.entry(leaf.prefix.clone()).or_default();
             sustain.over = since(
                 sustain.over,
-                fresh && over(&leaf.load, at.split_line_pct),
+                fresh && over(&leaf.load, split_line(view, at)),
                 now,
             );
             sustain.emergency = since(
@@ -603,7 +612,7 @@ fn trigger_inputs(
     (sustain, fleet_since): (Sustain, Option<i64>),
 ) -> String {
     let line_pct = match plan.kind {
-        SplitKind::Normal => at.split_line_pct,
+        SplitKind::Normal => split_line(view, at),
         SplitKind::Emergency => at.emergency_line_pct,
     };
     let fired = if plan.fleet_axis > 0 {
@@ -630,7 +639,7 @@ fn trigger_inputs(
         plan.kind,
         fired.unwrap_or("none"),
         axes.join(" "),
-        at.split_line_pct,
+        split_line(view, at),
         at.emergency_line_pct,
         ms(sustain.over),
         ms(sustain.emergency),
@@ -641,6 +650,18 @@ fn trigger_inputs(
         plan.fleet_axis,
         ms(fleet_since),
     )
+}
+
+/// The split line `view`'s cell is judged by: [`Limits::solo_split_line_pct`] while it has exactly
+/// one live member and can grow (`FLEET_MAX` above one; the lead's ruling of 2026-12-02: a cell
+/// capped at one member cannot get a second one, and there the lower line would only add splits on
+/// the same instance), else [`Limits::split_line_pct`]. The emergency line is the same for both.
+fn split_line(view: &View, at: &Limits) -> u64 {
+    if view.live == 1 && at.fleet_max > 1 {
+        at.solo_split_line_pct
+    } else {
+        at.split_line_pct
+    }
 }
 
 /// An axis's name on a line.
@@ -868,3 +889,6 @@ mod trigger_tests;
 
 #[cfg(test)]
 mod doubling_tests;
+
+#[cfg(test)]
+mod solo_tests;

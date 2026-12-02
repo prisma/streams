@@ -494,7 +494,9 @@ pub struct CliArgs {
 
     /// A shard splits when it holds at least this percent of its safe capacity on any axis
     /// (appends, resident handles, the fleet's demand past the shards) for
-    /// `SHARD_SPLIT_SUSTAIN_SECS` (SCALING-DESIGN rev 4 §4.3, provisional).
+    /// `SHARD_SPLIT_SUSTAIN_SECS` (SCALING-DESIGN rev 4 §4.3, provisional). While the cell has
+    /// exactly one live member and `FLEET_MAX` is above one the line is 50% instead
+    /// (`topology::policy::SOLO_SPLIT_LINE_PCT`, the owner's decision of 2026-12-02).
     #[arg(long, env = "SHARD_SPLIT_LINE_PCT", default_value_t = 70)]
     pub(crate) shard_split_line_pct: u64,
 

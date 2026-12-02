@@ -587,6 +587,7 @@ pub(crate) fn limits(config: &crate::config::ServerConfig) -> Limits {
     let ms = |secs: u64| i64::try_from(secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
     Limits {
         split_line_pct: cli.shard_split_line_pct,
+        solo_split_line_pct: super::policy::SOLO_SPLIT_LINE_PCT,
         split_sustain_ms: ms(cli.shard_split_sustain_secs),
         emergency_line_pct: cli.shard_emergency_line_pct,
         emergency_sustain_ms: ms(cli.shard_emergency_sustain_secs),

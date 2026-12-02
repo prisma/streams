@@ -10,6 +10,7 @@ pub(super) const T0: i64 = 100_000_000_000;
 pub(super) fn limits() -> Limits {
     Limits {
         split_line_pct: 70,
+        solo_split_line_pct: 50,
         split_sustain_ms: 600_000,
         emergency_line_pct: 90,
         emergency_sustain_ms: 45_000,
