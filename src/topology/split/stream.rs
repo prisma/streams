@@ -388,8 +388,8 @@ impl<'a> Pass<'a> {
         next: &mut usize,
         hash: [u8; 16],
     ) -> Result<Vec<Chunk>, String> {
-        let held = object.runs.get(*next).filter(|r| r.hash == hash);
-        let Some(run) = held.filter(|_| *next < share.runs.end) else {
+        // `share.runs` ends at the first run past the segment, never `hash`'s: no bound beside it.
+        let Some(run) = object.runs.get(*next).filter(|r| r.hash == hash) else {
             return Ok(Vec::new());
         };
         *next += 1;
