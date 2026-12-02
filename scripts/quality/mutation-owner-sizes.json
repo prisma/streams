@@ -1,7 +1,7 @@
 {
   "command": "python3 scripts/quality/mutation_driver.py --measure-sizes",
-  "commit": "23e761ad6e7a5476d1320a1ccf3980d1c3744d91",
-  "measured_on": "2026-12-01",
+  "commit": "8932aa095c1c965c5076e1b89f3e81a417b3a8f6",
+  "measured_on": "2026-12-02",
   "owners": {
     "admission_body": 14,
     "admission_fair_shed": 53,
@@ -307,8 +307,8 @@
     "topology_mod": 0,
     "topology_model": 34,
     "topology_ops": 31,
-    "topology_policy": 176,
-    "topology_policy_loop": 86,
+    "topology_policy": 201,
+    "topology_policy_loop": 90,
     "topology_policy_loop_backoff": 17,
     "topology_policy_loop_room": 2,
     "topology_policy_reason": 4,

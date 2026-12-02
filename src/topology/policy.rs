@@ -209,6 +209,8 @@ pub(crate) struct Policy {
     merging: Option<String>,
     /// The leaf whose split the last decision held for its arrival: its line is written once.
     arriving: Option<String>,
+    /// The leaf and decision of the last `topology split trigger` line: one per change of either.
+    triggered: Option<(String, String)>,
 }
 
 /// What a tick would start, before the gates.
@@ -229,11 +231,15 @@ impl Policy {
         let held = match self.split_candidate(view, at) {
             Some(Ok(split)) => {
                 self.split = true;
-                let leaf = match &split {
-                    Candidate::Split(leaf, _) | Candidate::Merge(_, leaf) => *leaf,
+                let (leaf, plan) = match &split {
+                    Candidate::Split(leaf, plan) => (*leaf, Some(*plan)),
+                    Candidate::Merge(_, leaf) => (*leaf, None),
                 };
                 let decision = act(view, at, split);
                 self.arriving = arrival_line(&decision, leaf, held_arriving.as_deref());
+                if let Some(plan) = plan {
+                    self.note_trigger(view, at, (leaf, plan), &decision);
+                }
                 return decision;
             }
             Some(Err(held)) => held,
@@ -267,6 +273,27 @@ impl Policy {
     /// Addendum 13 (2)). `None` when the last decision had no merge candidate.
     pub(crate) fn merge_pair(&self) -> Option<&str> {
         self.merging.as_deref()
+    }
+
+    /// The `topology split trigger` line of `decision` on `leaf`'s split (Fable, after Addendum 159
+    /// (c)): which axis fired, every axis against its line, the sustains' starts, the fleet's count
+    /// and what the fleet axis read. Once per change of the leaf or the decision, not every tick.
+    fn note_trigger(
+        &mut self,
+        view: &View,
+        at: &Limits,
+        split: (&Leaf, Plan),
+        decision: &Decision,
+    ) {
+        let key = (split.0.prefix.clone(), decision.reason());
+        if self.triggered.as_ref() == Some(&key) {
+            return;
+        }
+        let sustain = self.leaves.get(&key.0).copied().unwrap_or_default();
+        let inputs = trigger_inputs(view, at, split, (sustain, self.fleet));
+        let line = format!("{inputs} decision={}", key.1);
+        tracing::info!(trigger = %line, "topology split trigger");
+        self.triggered = Some(key);
     }
 
     /// Whether the last decision's candidate was a split, not a merge or none: a hold it ended in
@@ -494,6 +521,66 @@ fn arrival_line(decision: &Decision, leaf: &Leaf, was: Option<&str>) -> Option<S
     Some(leaf.prefix.clone())
 }
 
+/// The inputs of a split's trigger line: the leaf, the kind, the axis that fired (one over the
+/// kind's line, or `fleet` when the fleet axis marked it), each axis's use against its capacity,
+/// both lines and sustains with when each sustain started, the live instances, the fleet's
+/// demand past the shards and what the plan took of it, and since when that demand has held.
+fn trigger_inputs(
+    view: &View,
+    at: &Limits,
+    (leaf, plan): (&Leaf, Plan),
+    (sustain, fleet_since): (Sustain, Option<i64>),
+) -> String {
+    let line_pct = match plan.kind {
+        SplitKind::Normal => at.split_line_pct,
+        SplitKind::Emergency => at.emergency_line_pct,
+    };
+    let fired = if plan.fleet_axis > 0 {
+        Some("fleet")
+    } else {
+        let fired = leaf.load.iter().find(|(_, u)| over_one(u, line_pct));
+        fired.map(|(axis, _)| axis_name(*axis))
+    };
+    let axes: Vec<String> = leaf
+        .load
+        .iter()
+        .map(|(axis, u)| format!("{}={}/{}", axis_name(*axis), u.used, u.safe))
+        .collect();
+    let ms = |at: Option<i64>| at.map_or_else(|| "none".to_owned(), |t| t.to_string());
+    let prefix = if leaf.prefix.is_empty() {
+        "root"
+    } else {
+        &leaf.prefix
+    };
+    format!(
+        "prefix={prefix} kind={:?} fired={} {} split_line_pct={} emergency_line_pct={} \
+         over_since_ms={} emergency_since_ms={} split_sustain_ms={} emergency_sustain_ms={} \
+         live={} split_demand={} fleet_axis={} fleet_since_ms={}",
+        plan.kind,
+        fired.unwrap_or("none"),
+        axes.join(" "),
+        at.split_line_pct,
+        at.emergency_line_pct,
+        ms(sustain.over),
+        ms(sustain.emergency),
+        at.split_sustain_ms,
+        at.emergency_sustain_ms,
+        view.live,
+        view.split_demand,
+        plan.fleet_axis,
+        ms(fleet_since),
+    )
+}
+
+/// An axis's name on a line.
+fn axis_name(axis: Axis) -> &'static str {
+    match axis {
+        Axis::Appends => "appends",
+        Axis::Streams => "streams",
+        Axis::Committer => "committer",
+    }
+}
+
 /// Whether `leaf` arrived here less than a move cooldown ago: a split does not start on it
 /// (Addendum 159 (b), the split's side of Addendum 148 §3; S4 §10.1 rule 1 for a move that left no
 /// override). A merge is not held by it: its co-location's arrival is the merge's own.
@@ -596,8 +683,12 @@ fn elapsed(start: Option<i64>, sustain_ms: i64, now: i64) -> bool {
 
 /// Whether any measured axis is at `pct` or more of its safe capacity.
 fn over(load: &BTreeMap<Axis, Usage>, pct: u64) -> bool {
-    load.values()
-        .any(|u| u.safe > 0 && u128::from(u.used) * 100 >= u128::from(pct) * u128::from(u.safe))
+    load.values().any(|u| over_one(u, pct))
+}
+
+/// Whether one measured axis is at `pct` or more of its safe capacity.
+fn over_one(u: &Usage, pct: u64) -> bool {
+    u.safe > 0 && u128::from(u.used) * 100 >= u128::from(pct) * u128::from(u.safe)
 }
 
 /// The binding axis: the measured one most used against its capacity.
@@ -690,3 +781,6 @@ mod room_tests;
 
 #[cfg(test)]
 mod arrival_tests;
+
+#[cfg(test)]
+mod trigger_tests;
