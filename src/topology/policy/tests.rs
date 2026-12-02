@@ -40,6 +40,7 @@ pub(super) fn leaf(prefix: &str, owner: &str, pct: u64) -> Leaf {
         owner: owner.to_owned(),
         beat_ms: Some(T0),
         load: BTreeMap::from([(Axis::Appends, usage(pct))]),
+        arrived_ms: None,
     }
 }
 

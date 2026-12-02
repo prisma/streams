@@ -24,6 +24,7 @@ fn leaf(prefix: &str, owner: &str) -> Leaf {
         owner: owner.into(),
         beat_ms: None,
         load: BTreeMap::new(),
+        arrived_ms: None,
     }
 }
 

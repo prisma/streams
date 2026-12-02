@@ -365,9 +365,9 @@ fn rolled_back_key(intent: &super::intent::Intent) -> Option<String> {
 }
 
 /// What this loop has seen of the topology, on the wall clock: when each leaf a split or merge
-/// made first appeared, and when the version changed (the last operation's end). A cell's first
-/// leaves were born with it, and the version it started with ended no operation it knows of, so
-/// a restart only delays a merge.
+/// made first appeared, when the version changed (the last operation's end), and when each leaf
+/// this member holds arrived here by a move. A cell's first leaves were born with it, and the
+/// version it started with ended no operation it knows of, so a restart only delays a merge.
 #[derive(Debug, Default)]
 pub(crate) struct Seen {
     // mt-lint: allow(name-keyed-map): shard prefix (a leaf) -> when it first appeared
@@ -376,6 +376,13 @@ pub(crate) struct Seen {
     changed_ms: Option<i64>,
     /// Rolled-back splits' waits, ended by a publish.
     backoff: Backoff,
+    /// When each leaf this member holds arrived here (`Leaf::arrived_ms`).
+    // mt-lint: allow(name-keyed-map): shard prefix (a leaf) -> when it arrived here
+    arrived: BTreeMap<String, i64>,
+    /// The leaves the last pass saw, each with whether this member held it; `None` before the
+    /// first pass.
+    // mt-lint: allow(name-keyed-map): shard prefix (a leaf) -> held here at the last pass
+    held: Option<BTreeMap<String, bool>>,
 }
 
 impl Seen {
@@ -402,6 +409,30 @@ impl Seen {
         }
         *self.born.entry(prefix.to_owned()).or_insert(now_ms)
     }
+
+    /// Notes which of `leaves` `me` holds at `now_ms` and sets each one's arrival (Addendum 159
+    /// (b)): a leaf the last pass saw another member hold arrives now; one held keeps its arrival.
+    /// A leaf the last pass did not see (born by a split or merge here) did not arrive by a move,
+    /// nor did what the first pass after a boot finds held: no split sustain survives a boot, so
+    /// none splits before its sustain has run again (`policy::arrival_tests::a_restarted_policy_*`).
+    fn arrive(&mut self, leaves: &mut [Leaf], me: &str, now_ms: i64) {
+        let last = self.held.take();
+        let mut arrived = BTreeMap::new();
+        for leaf in leaves.iter_mut().filter(|leaf| leaf.owner == me) {
+            let moved = last
+                .as_ref()
+                .and_then(|last| last.get(&leaf.prefix))
+                .is_some_and(|was_mine| !was_mine);
+            let at = self.arrived.get(&leaf.prefix).copied();
+            leaf.arrived_ms = at.or(moved.then_some(now_ms));
+            if let Some(at) = leaf.arrived_ms {
+                arrived.insert(leaf.prefix.clone(), at);
+            }
+        }
+        self.arrived = arrived;
+        let mine = |leaf: &Leaf| (leaf.prefix.clone(), leaf.owner == me);
+        self.held = Some(leaves.iter().map(mine).collect());
+    }
 }
 
 /// The cell as this pass sees it.
@@ -419,7 +450,7 @@ fn view(cell: &Cell, seen: &mut Seen, intent_live: bool) -> View {
         .iter()
         .map(|beat| (beat.instance.as_str(), beat))
         .collect();
-    let leaves: Vec<Leaf> = snapshot
+    let mut leaves: Vec<Leaf> = snapshot
         .iter()
         .map(|prefix| {
             let owner = cell
@@ -435,9 +466,11 @@ fn view(cell: &Cell, seen: &mut Seen, intent_live: bool) -> View {
                     .unwrap_or_default(),
                 beat_ms: beat.map(|beat| beat.ts_ms),
                 owner,
+                arrived_ms: None,
             }
         })
         .collect();
+    seen.arrive(&mut leaves, &cell.me, now_ms);
     let (stale, shed) = (cell.limits.beat_stale_ms, cell.rss_shed_mb);
     let instances = counted(instances(&leaves, &beats, now_ms, stale, shed), |id| {
         standing.within_count(id)
@@ -801,6 +834,56 @@ mod tests {
         assert_eq!(kept, ["01"], "the split leaf's first sight is dropped");
     }
 
+    /// `Seen` dates a leaf's arrival here from the first pass that saw this member hold a leaf the
+    /// last pass saw another member hold (Addendum 159 (b)), kept while it holds it. What the first
+    /// pass finds held, and a leaf the last pass did not see (born here), did not arrive by a move;
+    /// a leaf that leaves and comes back arrives again.
+    #[test]
+    fn seen_dates_an_arrival_from_the_pass_that_saw_a_moved_leaf_held_here() {
+        use crate::topology::policy::Leaf;
+        let leaf = |prefix: &str, owner: &str| Leaf {
+            prefix: prefix.into(),
+            born_ms: 0,
+            owner: owner.into(),
+            beat_ms: None,
+            load: std::collections::BTreeMap::new(),
+            arrived_ms: None,
+        };
+        let mut seen = Seen::default();
+        let mut pass = |leaves: &[(&str, &str)], now_ms: i64| {
+            let mut leaves: Vec<Leaf> = leaves.iter().map(|(p, o)| leaf(p, o)).collect();
+            seen.arrive(&mut leaves, "a", now_ms);
+            leaves
+                .iter()
+                .map(|leaf| leaf.arrived_ms)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pass(&[("0", "a"), ("1", "b")], 10),
+            [None, None],
+            "the first pass"
+        );
+        assert_eq!(
+            pass(&[("0", "a"), ("1", "a")], 20),
+            [None, Some(20)],
+            "1 moved here"
+        );
+        assert_eq!(
+            pass(&[("00", "a"), ("01", "a"), ("1", "a")], 30),
+            [None, None, Some(20)],
+            "born here; the arrival kept"
+        );
+        assert_eq!(
+            pass(&[("00", "a"), ("01", "a"), ("1", "b")], 40),
+            [None, None, None]
+        );
+        assert_eq!(
+            pass(&[("00", "a"), ("01", "a"), ("1", "a")], 50),
+            [None, None, Some(50)],
+            "back again: a new arrival"
+        );
+    }
+
     /// A beat at `ts_ms` from `instance` holding RSS `rss_mb`, with `extra` JSON fields.
     fn beat(instance: &str, ts_ms: i64, rss_mb: f64, extra: &str) -> Heartbeat {
         let document = format!(
@@ -860,6 +943,7 @@ mod tests {
             owner: owner.into(),
             beat_ms: None,
             load: std::collections::BTreeMap::new(),
+            arrived_ms: None,
         };
         let leaves = [leaf("00", "a"), leaf("01", "a"), leaf("1", "b")];
         let beats = [

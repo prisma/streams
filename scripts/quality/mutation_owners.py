@@ -245,7 +245,8 @@ OWNERS = (
     owner('topology_view', 'src/topology/view.rs', 'dst_tests::split_k:: dst_tests::never_leaf_k::'),
     # The policy (S5): its rules are unit tests per edge; the loop that feeds it the tick's
     # cached beats and acts on its decision is the policy DST.
-    owner('topology_policy', 'src/topology/policy.rs', 'topology::policy::'),
+    # A split waits out its leaf's arrival (Addendum 159 (b)): its units and its DST.
+    owner('topology_policy', 'src/topology/policy.rs', 'topology::policy:: dst_tests::topology_arrival::'),
     owner('topology_policy_reason', 'src/topology/policy/reason.rs',
           'topology::policy::reason dst_tests::topology_policy::'),
     # The loop's view, its tracker and its co-location pick are unit tests; the two policy DSTs
@@ -256,7 +257,9 @@ OWNERS = (
           'topology::policy:: topology::policy_loop:: '
           'dst_tests::topology_policy::one_stream_carrying_a_shards_appends_holds_hot_entity '
           'dst_tests::topology_policy::a_live_intent_holds_the_split_until_it_is_terminal dst_tests::fleet_handoff_drain:: '
-          'dst_tests::fleet_handoff_holds:: dst_tests::topology_colocation_shield::'),
+          'dst_tests::fleet_handoff_holds:: dst_tests::topology_colocation_shield:: '
+          # The arrival the view sets (Addendum 159 (b)).
+          'dst_tests::topology_arrival::'),
     # A rolled-back split's backoff (meas149-reshaping F1d): its waits are unit tests, exact to the
     # millisecond; the loop's use of it is topology_policy_loop's.
     # A split refused for room moves its shard to an instance with room

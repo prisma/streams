@@ -2294,6 +2294,17 @@
     "scenarios": []
   },
   {
+    "name": "a_leaf_held_longer_than_a_move_cooldown_splits_as_today",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "0d9ab542aeaa73c915dfd32a35ad4106cbdf6aa6a967cbcff7adb9bb77996302",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/topology_arrival.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_leaf_is_splitting_exactly_while_a_live_intent_names_its_prefix_and_home",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
@@ -2335,6 +2346,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_count_balance.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_leaf_that_arrived_by_a_return_splits_a_move_cooldown_after_its_arrival",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "e758189fe89ede313cfe133a191dd26059b2a893dcfb3a95de65b4c39fa8f76b",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/topology_arrival.rs",
     "scenarios": []
   },
   {

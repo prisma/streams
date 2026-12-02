@@ -72,6 +72,7 @@ fn leaf(prefix: &str, owner: &str) -> crate::topology::policy::Leaf {
         owner: owner.to_string(),
         beat_ms: None,
         load: std::collections::BTreeMap::new(),
+        arrived_ms: None,
     }
 }
 

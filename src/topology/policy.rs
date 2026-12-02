@@ -39,6 +39,11 @@ pub(crate) struct Leaf {
     /// The owner's latest beat carrying this leaf's load; `None` when no beat carried it.
     pub beat_ms: Option<i64>,
     pub load: BTreeMap<Axis, Usage>,
+    /// When this member's view first named it the owner of this leaf after another member held it:
+    /// a move's arrival here, a return's included, which may leave no override
+    /// (GATE-DECISION-s22-join-2026-11-20 Addendum 159 (b)). `None` for a leaf born here, one held
+    /// here since the loop's first pass, and another member's.
+    pub arrived_ms: Option<i64>,
 }
 
 /// An instance's room for shards, from its latest beat.
@@ -130,6 +135,8 @@ pub(crate) enum Hold {
     TopologyAtMax,
     Congested,
     BeatsStale,
+    /// A split of a leaf that arrived here less than a move cooldown ago (Addendum 159 (b)).
+    ArrivalCooldown,
     /// A room move that was not made, by how it ended.
     MoveNotStarted,
     MoveKept,
@@ -200,6 +207,8 @@ pub(crate) struct Policy {
     partner: Option<String>,
     /// The parent of the last decision's merge candidate, whatever held it (`merge_pair`).
     merging: Option<String>,
+    /// The leaf whose split the last decision held for its arrival: its line is written once.
+    arriving: Option<String>,
 }
 
 /// What a tick would start, before the gates.
@@ -212,6 +221,7 @@ enum Candidate<'a> {
 impl Policy {
     /// The decision for `view`, advancing the sustains to its clock.
     pub(crate) fn decide(&mut self, view: &View, at: &Limits) -> Decision {
+        let held_arriving = self.arriving.take();
         self.observe(view, at);
         self.split = false;
         self.partner = None;
@@ -219,7 +229,12 @@ impl Policy {
         let held = match self.split_candidate(view, at) {
             Some(Ok(split)) => {
                 self.split = true;
-                return act(view, at, split);
+                let leaf = match &split {
+                    Candidate::Split(leaf, _) | Candidate::Merge(_, leaf) => *leaf,
+                };
+                let decision = act(view, at, split);
+                self.arriving = arrival_line(&decision, leaf, held_arriving.as_deref());
+                return decision;
             }
             Some(Err(held)) => held,
             None => Hold::Steady,
@@ -413,6 +428,9 @@ fn act(view: &View, at: &Limits, candidate: Candidate<'_>) -> Decision {
         return Decision::Hold(held);
     }
     match candidate {
+        Candidate::Split(leaf, _) if arriving(view, at, leaf) => {
+            Decision::Hold(Hold::ArrivalCooldown)
+        }
         Candidate::Split(leaf, plan) => reserve(view, at).unwrap_or_else(|| Decision::Split {
             prefix: leaf.prefix.clone(),
             kind: plan.kind,
@@ -457,6 +475,31 @@ fn gate(view: &View, at: &Limits, actor: &Leaf) -> Option<Hold> {
     } else {
         None
     }
+}
+
+/// The leaf whose split `decision` holds for its arrival: its `split held` line is written when the
+/// last decision did not hold it so (`was`), once while the hold lasts.
+fn arrival_line(decision: &Decision, leaf: &Leaf, was: Option<&str>) -> Option<String> {
+    if *decision != Decision::Hold(Hold::ArrivalCooldown) {
+        return None;
+    }
+    if was != Some(leaf.prefix.as_str()) {
+        tracing::info!(
+            prefix = %leaf.prefix,
+            arrived_ms = leaf.arrived_ms,
+            why = "arrival_cooldown",
+            "split held"
+        );
+    }
+    Some(leaf.prefix.clone())
+}
+
+/// Whether `leaf` arrived here less than a move cooldown ago: a split does not start on it
+/// (Addendum 159 (b), the split's side of Addendum 148 §3; S4 §10.1 rule 1 for a move that left no
+/// override). A merge is not held by it: its co-location's arrival is the merge's own.
+fn arriving(view: &View, at: &Limits, leaf: &Leaf) -> bool {
+    leaf.arrived_ms
+        .is_some_and(|ms| view.now_ms - ms < at.override_cooldown_ms)
 }
 
 /// Reserve, then split: what holds a split this instance would start. It needs the leaf
@@ -644,3 +687,6 @@ mod merge_tests;
 
 #[cfg(test)]
 mod room_tests;
+
+#[cfg(test)]
+mod arrival_tests;

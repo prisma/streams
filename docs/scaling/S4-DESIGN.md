@@ -657,6 +657,13 @@ The lead carries these into SCALING-DESIGN §4.3's serialisation row and SCALING
    - no override anywhere is younger than `REBALANCE_MOVE_COOLDOWN_SECS`.
    The override rule already applied to merges; it now applies to a split's start too. The emergency
    split waits the same 60 s.
+   **Restated (GATE-DECISION-s22-join-2026-11-20 Addendum 159 (b), #261 amendment B5):** a topology
+   operation does not follow a move within a move cooldown, and that includes a move that left no
+   override. A return-home deletes its entry, so the override rule cannot see it; so a split also
+   waits until the leaf it splits has been on its member a move cooldown, from the first pass of that
+   member's policy loop that saw it arrive (`hold=arrival_cooldown`). A leaf born there, and one held
+   at the loop's first pass after a boot, did not arrive by a move. A merge's co-location is the
+   merge's own move and does not hold it.
 2. **No fleet scale-in while a topology intent is live.**
    - The fleet's publish decision (`fleet::hysteresis::Publisher::decide`, the queue session's work)
      refuses a shrink while the intent is non-terminal. It reads the intent once per tick, cached by
