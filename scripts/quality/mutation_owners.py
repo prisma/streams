@@ -400,7 +400,17 @@ OWNERS = (
     owner('commit_handoff_loom_tests', 'src/shard/commit_handoff/loom_tests.rs',
           'shard::commit_handoff::'),
     owner('commit_plan', 'src/shard/commit_plan.rs', 'shard::'),
-    owner('shard_lifecycle', 'src/shard/lifecycle.rs', 'shard:: dst_tests::split_release_hold::'),
+    # Narrowed from `shard::` (the lead, under the owner's delegation of 2026-12-01): `shard::` ran past CI's
+    # 90 s limit as each failing test waited out its bounded close wait on 4 threads. Its lifecycle unit
+    # tests, the paced release's hook DST and three seal tests kill every mutant by assertion; the seal
+    # tests are named exactly (a rename fails the driver's real-test check): the registry answers
+    # `running` (62:9, 66:29, 66:37), readiness without a sealer (62:9), a dispatch failure (44:9, 73:9).
+    owner('shard_lifecycle', 'src/shard/lifecycle.rs',
+          'shard::task_lifecycle_tests:: '
+          'shard::seal::lifecycle_tests::the_task_registry_answers_by_role_and_state '
+          'shard::seal::lifecycle_tests::readiness_without_a_sealer_task_fails_at_once '
+          'shard::seal::dispatch_tests::a_dispatch_that_leaves_a_durable_group_pending_retires_the_engine '
+          'dst_tests::split_release_hold::'),
     owner('transaction_finalize', 'src/shard/transaction/finalize.rs', 'shard::'),
     owner('transaction_maintenance', 'src/shard/transaction/maintenance.rs', 'shard::'),
     owner('transaction_group', 'src/shard/transaction/mod.rs', 'shard:: dst_tests::split_barrier:: ' 'dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
