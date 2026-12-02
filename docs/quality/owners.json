@@ -211,6 +211,14 @@
     {
       "category": "macro-dsl",
       "count": 1,
+      "owner": "crate::a_doubling_queue_of_a_peers_quiet_leaf_does_not_starve_the_doublers_own_leaf",
+      "path": "src/dst/tests/topology_doubling.rs",
+      "reason": "The load on the doubler's own leaf and the doubler's passes run concurrently in one test task, so the passes stop the load at the first ask (primitive spawning is owner-only); the compiler checks the join's expansion and both futures borrow the test's stop flag, cell and asks.",
+      "syntax": "tokio::join"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
       "owner": "crate::returned_up_the_sawtooth",
       "path": "src/dst/tests/fleet_record.rs",
       "reason": "The home's stall on the seal's sawtooth and the return scenario run concurrently in one test task so the sawtooth stays published while the giver judges the return (primitive spawning is owner-only); the compiler checks the join's expansion and both futures borrow the test's engine and rigs.",
@@ -767,6 +775,14 @@
       "path": "src/dst/dst_tests.rs",
       "reason": "A co-location's moves under writes (GATE-DECISION-f6-addendum-2026-11-17 C3, GATE-DECISION-s22-join-2026-11-20 Addendum 7 (3)): a quiet pair with one paced appender per half, both halves handed giver first to a third instance and merged, with nothing refused, nothing fenced and every acked append stored once; three real instances on topology_colocation's rigs; compiler and the full DST suite exercise the module.",
       "syntax": "path = \"tests/topology_colocation_load.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
+      "owner": "crate::topology_doubling",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "A member's doubling splits only its own leaves (the lead's ruling L1 on GATE-DECISION-s22-join-2026-11-20): two real instances whose doubling heads are each other's leaves, each driven pass by pass through the policy loop's own pass, each splitting its own next leaf; compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/topology_doubling.rs\""
     },
     {
       "category": "by-path-module",

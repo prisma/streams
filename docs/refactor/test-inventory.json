@@ -1157,6 +1157,17 @@
     "scenarios": []
   },
   {
+    "name": "a_doubling_queue_of_a_peers_quiet_leaf_does_not_starve_the_doublers_own_leaf",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "35c55b19276f3f5e48ab98b14c9439cb5b9983a8ce044501a6908d8ffcf6946e",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/topology_doubling.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_drain_a_live_peer_never_reads_times_out_and_names_it",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -5478,7 +5489,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "2a9bc84f0727d9b3b62b0387d074fb95e3d55f0c92b273c197b34a009e6b9c96",
+    "function_sha256": "a5eb214f12847fe54ab8ada7c4e7664bdf3c08b5a0191fa9b514b2ad7886d87b",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/topology_colocation.rs",
@@ -10036,6 +10047,17 @@
       "\"re-enabled limit must seed from the real count: {st} {}\","
     ],
     "file": "src/dst/tests/quota_enforcement.rs",
+    "scenarios": []
+  },
+  {
+    "name": "members_whose_doubling_heads_are_each_others_leaves_each_split_their_own",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "9d02d723c163041f82ccdc9f39de4cb38b6ec81ec957b7763257aa8144ddf5e1",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/topology_doubling.rs",
     "scenarios": []
   },
   {

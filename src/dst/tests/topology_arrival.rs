@@ -26,7 +26,7 @@ const COOLDOWN_MS: i64 = MOVE_COOLDOWN_SECS as i64 * 1_000;
 
 /// The split entry's recorder: each ask as `prefix@wall-ms`, refused (`unavailable`, a steady
 /// hold), so the topology does not change.
-fn asks(_: &Arc<crate::http::AppState>, asked: Arc<Mutex<Vec<String>>>) -> SplitFn {
+pub(super) fn asks(_: &Arc<crate::http::AppState>, asked: Arc<Mutex<Vec<String>>>) -> SplitFn {
     Arc::new(move |prefix: String| {
         let asked = asked.clone();
         Box::pin(async move {
@@ -57,23 +57,23 @@ async fn member(
     policy_rig_on(fleet.clone(), on, lines, asks, leaves).await
 }
 
-/// Forty stream names the cell routes to the leaf `1`.
-fn names_on_one(rig: &HttpRig) -> Vec<String> {
+/// Forty stream names the cell routes to the leaf `leaf`.
+pub(super) fn names_on(rig: &HttpRig, leaf: &str) -> Vec<String> {
     let prefixes = rig.state.shards.prefixes();
     (0..2_000)
         .map(|n| format!("arr-{n}"))
         .filter(|name| {
             let sref = rig.state.deployment.raw_adapter_sref(name);
             let route = crate::crypto::RouteHash::for_stream(&sref).0;
-            crate::registry::shard_for_hash(&prefixes, &route) == "1"
+            crate::registry::shard_for_hash(&prefixes, &route) == leaf
         })
         .take(40)
         .collect()
 }
 
 /// Appends through `rig_addr` to `names` in turn, about 20 a second, until `stop`: each stream is
-/// created first (a refusal while another member holds `1` is ignored).
-async fn load(rig_addr: std::net::SocketAddr, names: &[String], stop: &AtomicBool) {
+/// created first (a refusal while another member holds its leaf is ignored).
+pub(super) async fn load(rig_addr: std::net::SocketAddr, names: &[String], stop: &AtomicBool) {
     let json = [("content-type", "application/json")];
     for name in names.iter().cycle() {
         if stop.load(Ordering::Relaxed) {
@@ -175,7 +175,7 @@ async fn watch(
 async fn moved_then_loaded(load_after: Duration, within: Duration) -> Seen {
     let (fleet, [a, b], to, asked) = laid_out().await;
     let receiver = if to == 0 { &a } else { &b };
-    let names = names_on_one(receiver);
+    let names = names_on(receiver, "1");
     let overrides = Path::from("fleet/overrides.json");
     fleet
         .put(&overrides, PutPayload::from(r#"{"entries":{}}"#))

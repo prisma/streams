@@ -763,6 +763,13 @@ fn full_and_held(cli: &mut crate::config::CliArgs) {
     cli.scale_in_secs = 3_600;
 }
 
+/// The room DST's rigs: `full_and_held` at four shards an instance (three leaves on one member,
+/// below its ceiling; the loaded one's split does not fit beside them, 3 + 2 > 4).
+fn room_held(cli: &mut crate::config::CliArgs) {
+    full_and_held(cli);
+    cli.shards_per_instance_max = 4;
+}
+
 /// `n` streams whose routes land in the leaf `0` of `rig`'s cell, each created: their names.
 async fn streams_in_0(rig: &super::fixture_http::HttpRig, n: usize) -> Vec<String> {
     use super::billing_closure_debts::{JSON, raw_put, stored};
@@ -804,14 +811,14 @@ async fn room_cell() -> (
         .await
         .unwrap();
     let pinned = format!(
-        r#"{{"entries":{{"0":{{"to":"streams-1","ms":{settled}}},"1":{{"to":"streams-1","ms":{settled}}}}}}}"#
+        r#"{{"entries":{{"0":{{"to":"streams-1","ms":{settled}}},"10":{{"to":"streams-1","ms":{settled}}},"11":{{"to":"streams-1","ms":{settled}}}}}}}"#
     );
     let overrides_path = Path::from("fleet/overrides.json");
     fleet
         .put(&overrides_path, PutPayload::from(pinned))
         .await
         .unwrap();
-    let halves = vec!["0".to_string(), "1".to_string()];
+    let halves = ["0", "10", "11"].map(str::to_string).to_vec();
     let on = |instance, runtime| On {
         data: data.clone(),
         instance,
@@ -820,17 +827,10 @@ async fn room_cell() -> (
         fleet: colocating,
     };
     let one = on("streams-1", RigRuntime::first());
-    let (a, _) = policy_rig_on(
-        fleet.clone(),
-        one,
-        full_and_held,
-        real_split,
-        halves.clone(),
-    )
-    .await;
+    let (a, _) = policy_rig_on(fleet.clone(), one, room_held, real_split, halves.clone()).await;
     store_topology(&a).await;
     let two = on("streams-2", RigRuntime::incarnation(1));
-    let (b, _) = policy_rig_on(fleet.clone(), two, full_and_held, real_split, halves).await;
+    let (b, _) = policy_rig_on(fleet.clone(), two, room_held, real_split, halves).await;
     for rig in [&a, &b] {
         rig.state
             .peer
@@ -840,20 +840,23 @@ async fn room_cell() -> (
             .set_peer("streams-2", &format!("http://{}", b.addr));
     }
     super::fixture_members::joined(&fleet, &[&a, &b], Duration::from_secs(60)).await;
-    laid_out(&a, &[("0", "streams-1"), ("1", "streams-1")]).await;
+    let held = [("0", "streams-1"), ("10", "streams-1"), ("11", "streams-1")];
+    laid_out(&a, &held).await;
     (fleet, data, a, b)
 }
 
-/// What the room DST saw while it loaded `0` until the stored leaves were `00`, `01`, `1`: the
-/// records acked per stream, the entries of `0` and `1` when `0` was first seen moved to
+/// What the room DST saw while it loaded `0` until the stored leaves were `00`, `01`, `10`, `11`:
+/// the records acked per stream, the entries of `0`, `10` and `11` when `0` was first seen moved to
 /// `streams-2` (read then: once `0` splits it is no leaf, and a stale prune may drop its entry), the
-/// `instance_full` beats after the move, each desired count in turn, and the appends acked once the
-/// move was seen.
+/// `instance_full` beats after the move, each desired count in turn, each desired count's reason
+/// that names a split waiting for an instance (`shards_per_instance=`), and the appends acked once
+/// the move was seen.
 struct Loaded {
     acked: std::collections::BTreeMap<String, u64>,
-    moved_entries: Option<(serde_json::Value, serde_json::Value)>,
+    moved_entries: Option<[serde_json::Value; 3]>,
     asked_after: usize,
     counts: Vec<Option<u64>>,
+    waiting: Vec<String>,
     acked_after: u64,
 }
 
@@ -882,9 +885,10 @@ async fn load_until_split(
     let names = streams_in_0(a, 8).await;
     let mut acked: std::collections::BTreeMap<String, u64> = Default::default();
     let (mut n, mut moved, mut asked_after, mut counts) = (0_u64, false, Vec::new(), Vec::new());
+    let mut waiting: Vec<String> = Vec::new();
     let (mut moved_entries, mut acked_after) = (None, 0_u64);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
-    while stored_leaves(data).await != ["00", "01", "1"] {
+    while stored_leaves(data).await != ["00", "01", "10", "11"] {
         assert!(
             tokio::time::Instant::now() < deadline,
             "leaves {:?}, moved {moved}, desired counts {counts:?}, decision {}",
@@ -898,14 +902,19 @@ async fn load_until_split(
             acked_after += u64::from(moved);
         }
         n += 1;
-        let count = document(fleet, "desired").await["count"].as_u64();
+        let desired = document(fleet, "desired").await;
+        let count = desired["count"].as_u64();
         if counts.last() != Some(&count) {
             counts.push(count);
+        }
+        let reason = desired["reason"].as_str().unwrap_or_default();
+        if reason.contains("shards_per_instance=") && !waiting.iter().any(|r| r == reason) {
+            waiting.push(reason.to_string());
         }
         let entries = document(fleet, "overrides").await["entries"].clone();
         if !moved && entries["0"]["to"] == "streams-2" {
             moved = true;
-            moved_entries = Some((entries["0"]["to"].clone(), entries["1"]["to"].clone()));
+            moved_entries = Some(["0", "10", "11"].map(|leaf| entries[leaf]["to"].clone()));
         }
         let refused = document(fleet, "streams-1").await["split_refused"].clone();
         if moved && refused == "instance_full" {
@@ -918,21 +927,25 @@ async fn load_until_split(
         moved_entries,
         asked_after: asked_after.len(),
         counts,
+        waiting,
         acked_after,
     }
 }
 
 /// **A split refused for room moves its shard to an instance with room**
-/// (GATE-DECISION-f2-convergence-2026-11-17). Two members, three shards an instance at most:
-/// `streams-1` holds both leaves `0` and `1` by entries older than the move cooldown, `streams-2`
-/// none, and only `0` takes load over the split line. `streams-1`'s split of `0` is refused
-/// `instance_full` (2 + 2 > 3); since `streams-2` has room for `0` and its two children, the policy
+/// (GATE-DECISION-f2-convergence-2026-11-17). Two members, four shards an instance at most:
+/// `streams-1` holds the leaves `0`, `10` and `11` by entries older than the move cooldown,
+/// `streams-2` none, and only `0` takes load over the split line (one ready leaf of three: no
+/// doubling, which is `topology_doubling`'s subject). `streams-1`'s split of `0` is refused
+/// `instance_full` (3 + 2 > 4); since `streams-2` has room for `0` and its two children, the policy
 /// moves `0` there by one overrides CAS instead of asking for an instance. Exactly: when the move is
-/// first seen, the entry of `0` names `streams-2` and `1`'s still names `streams-1`; the desired count stays two throughout;
+/// first seen, the entry of `0` names `streams-2` and those of `10` and `11` still name `streams-1`;
+/// no desired count is published for a split waiting for an instance (`shards_per_instance=` in its
+/// reason; the count follows host load once the cell has three shards, clamped at them);
 /// no beat of `streams-1` says `instance_full` after the move; the load follows `0` to `streams-2`
 /// (an append `streams-1` refuses for it is replayed there, as a client does), so appends are acked
 /// after the move; once the move's cooldown has passed `streams-2` splits `0` on that load, so the
-/// stored leaves are `00`, `01` and `1` with `00` and `01` on `streams-2`; and every acked record
+/// stored leaves are `00`, `01`, `10` and `11` with `00` and `01` on `streams-2`; and every acked record
 /// reads back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_split_refused_for_room_moves_its_shard_to_an_instance_with_room() {
@@ -942,15 +955,17 @@ async fn a_split_refused_for_room_moves_its_shard_to_an_instance_with_room() {
         moved_entries,
         asked_after,
         counts,
+        waiting,
         acked_after,
     } = load_until_split(&fleet, &data, &a, &b).await;
-    let (to_0, to_1) = moved_entries.expect("0 moved to streams-2");
+    let [to_0, to_10, to_11] = moved_entries.expect("0 moved to streams-2");
     let owner = |p: &str| b.state.ownership.effective_owner(p).unwrap_or_default();
     assert_eq!(
         (
             to_0.as_str(),
-            to_1.as_str(),
-            counts,
+            to_10.as_str(),
+            to_11.as_str(),
+            waiting,
             asked_after,
             acked_after > 0,
             [owner("00"), owner("01")]
@@ -958,12 +973,14 @@ async fn a_split_refused_for_room_moves_its_shard_to_an_instance_with_room() {
         (
             Some("streams-2"),
             Some("streams-1"),
-            vec![Some(2)],
+            Some("streams-1"),
+            Vec::<String>::new(),
             0,
             true,
             ["streams-2", "streams-2"].map(str::to_string)
         ),
-        "the move, the count, no ask after it, the load acked after it, and the children's owner"
+        "the move, no count for a waiting split, no ask after it, the load acked after it, and the \
+         children's owner (desired counts {counts:?})"
     );
     for (name, count) in &acked {
         let read = served(b.addr, name).await;

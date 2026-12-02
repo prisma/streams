@@ -246,7 +246,9 @@ OWNERS = (
     # The policy (S5): its rules are unit tests per edge; the loop that feeds it the tick's
     # cached beats and acts on its decision is the policy DST.
     # A split waits out its leaf's arrival (Addendum 159 (b)): its units and its DST.
-    owner('topology_policy', 'src/topology/policy.rs', 'topology::policy:: dst_tests::topology_arrival::'),
+    # A doubling splits only this member's own leaves (the lead's ruling L1): its units and its DST.
+    owner('topology_policy', 'src/topology/policy.rs', 'topology::policy:: dst_tests::topology_arrival:: '
+          'dst_tests::topology_doubling::'),
     owner('topology_policy_reason', 'src/topology/policy/reason.rs',
           'topology::policy::reason dst_tests::topology_policy::'),
     # The loop's view, its tracker and its co-location pick are unit tests; the two policy DSTs

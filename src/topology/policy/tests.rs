@@ -654,10 +654,11 @@ fn at_the_fleet_maximum_a_split_without_room_holds_at_the_topologys_maximum() {
 }
 
 /// A doubling passes over a leaf whose owner is full at `FLEET_MAX`, whose split would hold
-/// forever, and goes on to the next; below the maximum it waits for that owner's split.
+/// forever, and goes on to the next; below the maximum it no longer waits for that owner's split
+/// either, since a member's doubling splits only its own leaves (the lead's ruling L1).
 #[test]
 fn a_doubling_passes_over_a_leaf_whose_owner_is_full_at_the_fleet_maximum() {
-    for (live, decision) in [(4, doubling("001")), (3, Decision::Hold(Hold::PeerActs))] {
+    for (live, decision) in [(4, doubling("001")), (3, doubling("001"))] {
         let mut view = cell(vec![
             leaf("000", "b", 0),
             leaf("001", "a", 0),

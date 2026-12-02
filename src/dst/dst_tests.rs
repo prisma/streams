@@ -457,6 +457,9 @@ mod topology_colocation_shield;
 #[path = "tests/topology_convergence.rs"]
 mod topology_convergence;
 
+#[path = "tests/topology_doubling.rs"]
+mod topology_doubling;
+
 #[path = "tests/topology_policy.rs"]
 mod topology_policy;
 

@@ -221,6 +221,25 @@ enum Candidate<'a> {
 }
 
 impl Policy {
+    /// Tests: a policy in the middle of a doubling on the 70% line that still splits `remaining`,
+    /// in order, as it would have kept it from its start.
+    #[cfg(test)]
+    pub(crate) fn doubling(remaining: &[&str]) -> Self {
+        let plan = Plan {
+            kind: SplitKind::Normal,
+            doubling: true,
+            fleet_axis: 0,
+        };
+        let remaining = remaining
+            .iter()
+            .map(|prefix| (*prefix).to_owned())
+            .collect();
+        Self {
+            doubling: Some(Doubling { plan, remaining }),
+            ..Self::default()
+        }
+    }
+
     /// The decision for `view`, advancing the sustains to its clock.
     pub(crate) fn decide(&mut self, view: &View, at: &Limits) -> Decision {
         let held_arriving = self.arriving.take();
@@ -341,12 +360,23 @@ impl Policy {
             }
         }
         if let Some(doubling) = &mut self.doubling {
+            let gone: Vec<String> = doubling
+                .remaining
+                .iter()
+                .filter(|p| !present(p))
+                .cloned()
+                .collect();
             doubling.remaining.retain(|prefix| present(prefix));
+            if !gone.is_empty() {
+                let line = format!("gone prefixes={gone:?} remaining={:?}", doubling.remaining);
+                tracing::info!(doubling = %line, "topology doubling");
+            }
         }
     }
 
     /// The leaf to split, or why a leaf ready to split does not. A doubling in progress goes
-    /// on; half or more of the leaves ready starts one; otherwise the readiest leaf splits.
+    /// on with this member's own next leaf (`doubling_step`); half or more of the leaves ready
+    /// starts one; otherwise the readiest leaf splits.
     /// A leaf is ready on its own line's sustain, or as one of the fleet axis's `d` busiest.
     fn split_candidate<'a>(
         &mut self,
@@ -358,11 +388,8 @@ impl Policy {
                 .remaining
                 .retain(|prefix| !held_at_max(view, at, prefix));
         }
-        if let Some(doubling) = &self.doubling
-            && let Some(next) = doubling.remaining.first()
-        {
-            let leaf = view.leaves.iter().find(|leaf| leaf.prefix == *next)?;
-            return Some(Ok(Candidate::Split(leaf, doubling.plan)));
+        if let Some(step) = self.doubling_step(view) {
+            return Some(Ok(step));
         }
         let d = if elapsed(self.fleet, at.split_sustain_ms, view.now_ms) {
             view.split_demand
@@ -403,14 +430,9 @@ impl Policy {
                 doubling: true,
                 fleet_axis: d,
             };
-            let mut remaining = deepest_first(&view.leaves);
-            remaining.retain(|prefix| !held_at_max(view, at, prefix));
-            let leaf = view
-                .leaves
-                .iter()
-                .find(|leaf| Some(&leaf.prefix) == remaining.first())?;
-            self.doubling = Some(Doubling { plan, remaining });
-            return Some(Ok(Candidate::Split(leaf, plan)));
+            if let Some(step) = self.start_doubling(view, at, plan) {
+                return Some(Ok(step));
+            }
         }
         let fleet_axis = if marked.contains(&first.prefix.as_str()) {
             d
@@ -425,6 +447,55 @@ impl Policy {
                 fleet_axis,
             },
         )))
+    }
+
+    /// Starts a doubling of every leaf, deepest first, and gives its first step on this member. A
+    /// doubling of none of this member's own leaves is not started (the lead's ruling L1): the
+    /// ordinary path decides, as it does once a doubling ends.
+    fn start_doubling<'a>(
+        &mut self,
+        view: &'a View,
+        at: &Limits,
+        plan: Plan,
+    ) -> Option<Candidate<'a>> {
+        let mut remaining = deepest_first(&view.leaves);
+        remaining.retain(|prefix| !held_at_max(view, at, prefix));
+        let own = owned(view, &remaining);
+        if own.is_empty() {
+            return None;
+        }
+        let line = format!("start remaining={remaining:?} own={own:?}");
+        tracing::info!(doubling = %line, "topology doubling");
+        self.doubling = Some(Doubling { plan, remaining });
+        self.doubling_step(view)
+    }
+
+    /// The doubling's next step on this member: the first leaf of its `remaining` that this member
+    /// owns, deepest first as `remaining` is. When it owns none of them its doubling ends and the
+    /// pass goes on to the ordinary split path: a member never waits on another member's doubling
+    /// step (the lead's ruling L1 on GATE-DECISION-s22-join-2026-11-20, #261 amendment B6). Each
+    /// member's `remaining` is its own snapshot from when it started, so heads that were each
+    /// other's leaves held every member at `peer_acts`. One operation at a time is still the live
+    /// intent's, the cooldowns' and the override gate's.
+    fn doubling_step<'a>(&mut self, view: &'a View) -> Option<Candidate<'a>> {
+        let doubling = self.doubling.as_ref()?;
+        let plan = doubling.plan;
+        let own = doubling.remaining.iter().find_map(|prefix| {
+            view.leaves
+                .iter()
+                .find(|leaf| leaf.prefix == *prefix && leaf.owner == view.me)
+        });
+        if own.is_none() {
+            let why = if doubling.remaining.is_empty() {
+                "done"
+            } else {
+                "no_own_leaf"
+            };
+            let line = format!("end why={why} remaining={:?}", doubling.remaining);
+            tracing::info!(doubling = %line, "topology doubling");
+            self.doubling = None;
+        }
+        own.map(|leaf| Candidate::Split(leaf, plan))
     }
 
     /// The deepest sibling pair quiet for the full sustain whose leaves are both past the
@@ -758,6 +829,16 @@ fn pairs(leaves: &[Leaf]) -> Vec<(String, &Leaf, &Leaf)> {
 }
 
 /// The prefixes of the leaves a doubling splits, deepest first, then in prefix order.
+/// The prefixes of `remaining` whose leaf `view.me` owns, in `remaining`'s order.
+fn owned(view: &View, remaining: &[String]) -> Vec<String> {
+    let mine = |prefix: &&String| {
+        view.leaves
+            .iter()
+            .any(|leaf| leaf.prefix == **prefix && leaf.owner == view.me)
+    };
+    remaining.iter().filter(mine).cloned().collect()
+}
+
 fn deepest_first(leaves: &[Leaf]) -> Vec<String> {
     let mut prefixes: Vec<String> = leaves
         .iter()
@@ -784,3 +865,6 @@ mod arrival_tests;
 
 #[cfg(test)]
 mod trigger_tests;
+
+#[cfg(test)]
+mod doubling_tests;
