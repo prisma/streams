@@ -139,6 +139,9 @@ fn queued(rx: &mut mpsc::Receiver<Paced>, left: &mut Vec<Paced>) -> bool {
 impl Pacer {
     async fn run(mut self, mut rx: mpsc::Receiver<Paced>) {
         loop {
+            // Each turn spends the task's cooperative budget, so a turn that waits on nothing still
+            // yields to the runtime: the pace never holds a worker, nor its engine's close.
+            tokio::task::consume_budget().await;
             while let Ok(paced) = rx.try_recv() {
                 self.queue.push_back(paced);
             }
