@@ -3996,6 +3996,31 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** ratified by the owner, 2026-12-01 ("accept both"): low, as written in this record (Addendum 95's grade).
 - **Check against commit:** written with the change.
 
+### #277 (this record's commit) — A heartbeat's per-shard `resident_streams` is the most stream handles the shard held since the previous beat
+
+- **Program item:** prisma/streams#149. The lead's ruling L3 on GATE-DECISION-s22-join-2026-11-20, under the owner's delegation of 2026-12-01 (fix A of package 1's pkg1-70k-owner-steady-2026-12-02.md). On confirm-020827982 at 40k, leaf 0's published resident count sawed between about 50% and 89% of its 8,192 handles, under the rig's 10 s idle window (`HANDLE_IDLE_EVICT_SECS=10`, the ramp's compression of time; RULES.md item 2) and the sealer's sweep every 5 s. Its owner's 20 s split sustain never saw three passes over its line, while two peers judging older copies of its beat did; only the owner acts, so leaf 0 split only in 70k's burst and its member shed 42,653.
+- **Surface:** fleet-internal (the heartbeat document), shown to operators by `GET /operator/data.json`'s `fleet.heartbeats`.
+- **Endpoint:** each member's heartbeat, `shard_loads[].resident_streams` (#261), read by every member's topology policy as the `streams` axis.
+- **Condition:** Every beat with open shards.
+- **Before:** The field was the shard's resident handle count when the beat was built (`ShardEngine::resident_streams`), so a beat built just after the sealer's idle sweep read the count the sweep left.
+- **After:**
+  - The field is the most handles the shard held since the previous beat: the count the sealer's idle sweep found before it evicted (noted by `ShardEngine::evict_idle_noting`), or the count when the beat is built, whichever is more (`ShardEngine::resident_streams_peak`, `shard::resident::peak`).
+  - Each beat resets the mark to the count then, so the next beat after a quiet interval reads that count.
+  - With the product's 600 s idle window the count does not saw at this load, and the two readings are the same. The value changes only where the count oscillates between beats.
+  - The instance-level `resident_streams` and `resident_streams_max_shard` (the sum and the largest of the current counts) are unchanged.
+  - The field keeps its name, type and place.
+- **Retry semantics:** None.
+- **Who is affected:** The topology policy of every member, whose split line now judges the shard's peak on the `streams` axis: a shard filling again between sweeps is seen over its line on every pass. Operators and tools reading `shard_loads` see the peak. In the repository, the ramp rig's watch keeps the field by name.
+- **Given up:** One atomic `fetch_max` per idle sweep (every 5 s per engine) and one swap per beat. Nothing on a request path.
+- **Deployment comparison:** Not applicable: no setting changes.
+- **Pinning tests:**
+  - src/fleet/heartbeat/shard_load.rs::tests::a_beat_reports_the_most_handles_its_shard_held_since_the_previous_beat. New: a real engine at a 300 ms idle window holds 12 handles, the sealer's sweep drops them, the next beat reports 12 and the one after it 0. Red before: 0.
+  - src/shard/resident/peak.rs::tests::a_take_reads_the_most_noted_since_the_last_and_floors_the_next_at_the_count_now. New.
+  - src/topology/policy/sawtooth_tests.rs: the leg's samples with a sweep's dip every third pass hold steady, and the same shard's peaks complete the 20 s sustain and split it.
+- **Risk reason:** low. One fleet-internal field reads the interval's peak instead of the instant, so a split can come sooner, and only where the resident count oscillates between beats. No wire shape, status or name changes.
+- **Status:** to be ratified (the lead, under the owner's delegation of 2026-12-01).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

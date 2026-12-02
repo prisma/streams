@@ -1,6 +1,6 @@
 {
   "command": "python3 scripts/quality/mutation_driver.py --measure-sizes",
-  "commit": "1b3f484f27cf94f66fe990f9218e99a531354794",
+  "commit": "40c6690b2acec34162ef6d41e69296aaa146137c",
   "measured_on": "2026-12-02",
   "owners": {
     "admission_body": 14,
@@ -216,6 +216,7 @@
     "shard_open_index": 148,
     "shard_queue_gauges": 145,
     "shard_resident": 15,
+    "shard_resident_peak": 7,
     "shard_rows": 66,
     "shard_seal": 97,
     "shard_seal_consolidate": 55,

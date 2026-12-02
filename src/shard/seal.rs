@@ -371,6 +371,9 @@ pub(crate) struct SealState {
     pub(crate) fold: fold::FoldState,
     /// Physical reclamation (`gc`).
     pub(crate) gc: gc::GcState,
+    /// The most stream handles the shard held since the last beat (`resident::peak`): the idle
+    /// sweep notes the count it finds.
+    pub(crate) resident_peak: super::resident::peak::ResidentPeak,
     #[cfg(test)]
     pub(crate) hooks: test_hooks::SealHooks,
 }
@@ -724,7 +727,7 @@ impl ShardEngine {
         }
         // The rings of idle handles first: a ring's batch pins its handle (`ring_release_idle`).
         self.ring_release_idle(idle);
-        let evicted = self.evict_idle_handles(idle, self.handle_max_resident);
+        let evicted = self.evict_idle_noting(idle, self.handle_max_resident);
         if let Some(evicted) = std::num::NonZeroUsize::new(evicted) {
             tracing::debug!(shard = %self.prefix, "evicted {evicted} idle stream handles");
         }

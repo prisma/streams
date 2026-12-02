@@ -24,7 +24,9 @@ pub(crate) struct ShardLoad {
     /// The committer's serial work (encode and write) as a percent of the span: its occupancy.
     #[serde(default)]
     pub committer_busy_pct: u64,
-    /// Stream handles resident, of the shard's `HANDLE_MAX_RESIDENT` (0: eviction off).
+    /// The most stream handles the shard held since the previous beat, of its
+    /// `HANDLE_MAX_RESIDENT` (0: eviction off): an idle sweep between two beats cannot hide a shard
+    /// that is filling again (the lead's ruling L3, edge change #277).
     #[serde(default)]
     pub resident_streams: u64,
     #[serde(default)]
@@ -141,7 +143,7 @@ pub(super) fn of_engines(
                 appends_per_s,
                 append_bytes_per_s,
                 committer_busy_pct,
-                resident_streams: engine.resident_streams() as u64,
+                resident_streams: engine.resident_streams_peak() as u64,
                 handle_max_resident: handle_max_resident as u64,
                 top_stream_appends_per_s: top.top_of(prefix, appends_per_s),
             }
@@ -224,6 +226,14 @@ mod tests {
 
     /// A real engine over an in-memory store.
     async fn open_engine(prefix: &str) -> Arc<crate::shard::ShardEngine> {
+        open_engine_with(prefix, crate::shard::ShardConfig::default()).await
+    }
+
+    /// A real engine over an in-memory store, under `config`.
+    async fn open_engine_with(
+        prefix: &str,
+        config: crate::shard::ShardConfig,
+    ) -> Arc<crate::shard::ShardEngine> {
         let store: Arc<dyn object_store::ObjectStore> =
             Arc::new(object_store::memory::InMemory::new());
         let db = crate::keyspace::db_builder(prefix, store.clone())
@@ -233,7 +243,6 @@ mod tests {
         let maintenance = crate::shard::load_or_rebuild_maintenance(&db)
             .await
             .expect("load maintenance");
-        let config = crate::shard::ShardConfig::default();
         crate::shard::ShardEngine::start(
             prefix.into(),
             Arc::new(db),
@@ -268,5 +277,47 @@ mod tests {
             top_stream_appends_per_s: 50,
         };
         assert_eq!(loads, [load]);
+    }
+
+    /// **A beat reports the most handles its shard held since the previous beat** (the lead's
+    /// ruling L3, edge change #277). On confirm-020827982 at 40k, leaf 0's beat read 50-89% of its
+    /// 8,192 handles under the rig's 10 s idle window, as the sealer's sweep (every 5 s) emptied and
+    /// the load refilled it, and its owner's split sustain never completed. Here an engine whose
+    /// idle window is 300 ms holds 12 handles; the sealer's sweep drops them; the next beat reports
+    /// 12, not the 0 left, and the beat after it the count then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+    async fn a_beat_reports_the_most_handles_its_shard_held_since_the_previous_beat() {
+        let config = crate::shard::ShardConfig {
+            handle_idle_evict: std::time::Duration::from_millis(300),
+            ..crate::shard::ShardConfig::default()
+        };
+        let engine = open_engine_with("01", config).await;
+        let top = TopStreams {
+            tails: BTreeMap::new(),
+            shares: BTreeMap::new(),
+        };
+        let beat = || {
+            of_engines(&[("01".to_owned(), engine.clone())], 9, NOW, 15_000, &top)[0]
+                .resident_streams
+        };
+        assert_eq!(beat(), 0, "a first beat");
+        for n in 0..12_u8 {
+            engine.stream_handle([n; 16]).await.unwrap();
+        }
+        assert_eq!(engine.resident_streams(), 12);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while engine.resident_streams() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the sealer's sweep drops them"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            beat(),
+            12,
+            "the most the shard held since the previous beat"
+        );
+        assert_eq!(beat(), 0, "then the count");
     }
 }

@@ -422,6 +422,10 @@ OWNERS = (
     owner('transaction_prepare', 'src/shard/transaction/prepare.rs', 'shard::'),
     owner('transaction_hot', 'src/shard/transaction/hot.rs', 'shard::resident_tests::'),
     # applied_tails feeds the beat's hot-entity share, which the policy DST pins (S5).
+    # The most handles a shard held between two beats (the lead's ruling L3): its unit and the
+    # beat's shard-load units (a real engine whose sweep empties it, read by the next beat).
+    owner('shard_resident_peak', 'src/shard/resident/peak.rs',
+          'shard::resident::peak:: fleet::heartbeat::shard_load::'),
     owner('shard_resident', 'src/shard/resident.rs',
           'shard:: dst_tests::topology_policy::one_stream_carrying'),
     owner('transaction_publish', 'src/shard/transaction/publish.rs', 'shard::'),

@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 use super::{ShardEngine, StreamHandle, StreamState, TailFields, TailRing, now_ms};
+
+/// The most handles a shard held between two beats (`peak`, the lead's ruling L3).
+pub(super) mod peak;
 use crate::queue::{ConsumerLifecycle, ConsumerRecord};
 
 /// The rows a resident handle holds for the committer.

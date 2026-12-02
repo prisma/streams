@@ -892,3 +892,6 @@ mod doubling_tests;
 
 #[cfg(test)]
 mod solo_tests;
+
+#[cfg(test)]
+mod sawtooth_tests;
