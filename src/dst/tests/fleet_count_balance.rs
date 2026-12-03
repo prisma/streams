@@ -12,7 +12,7 @@
 //! monotonic clock, which only the scenario advances; every wait is bounded.
 //! A read that finds no move holds the next for a cooldown, and an instance
 //! within the share reads nothing. The spread scenarios at the end (ruling
-//! L5, #236 amendment S1, to be ratified) build cells of three and four seen
+//! L5, #236 amendment S1, ratified) build cells of three and four seen
 //! from `streams-2` (`spread_cell`).
 use super::super::fixture_http::{HttpRig, HttpRigOptions, engine_shutdown, http_rig_build};
 use super::super::fixture_runtime::RigRuntime;
@@ -24,6 +24,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+#[path = "fleet_spread_returns.rs"]
+mod spread_returns;
 
 const PREFIXES: [&str; 4] = ["00", "01", "10", "11"];
 /// The seeded overrides' age: past the 60 s move cooldown, short of
@@ -774,18 +777,41 @@ fn homes_over<'a>(prefixes: &[&str], ring: &[&'a str]) -> Vec<&'a str> {
     prefixes.iter().map(home).collect()
 }
 
+/// A spread scenario's cell, seen from `me` (the rig).
+struct Cell<'a> {
+    me: &'a str,
+    ring: &'a [&'a str],
+    prefixes: &'a [&'a str],
+    /// (prefix, to, age in ms) in the overrides document.
+    placed: &'a [(&'a str, &'a str, i64)],
+    /// (member, shards) a peer's beat reserves for a split of its own.
+    reserved: &'a [(&'a str, u32)],
+    cli: fn(&mut crate::config::CliArgs),
+}
+
+/// A live beat for `instance` at no lag that reserves `reserved` shards, stamped 60 s ahead.
+async fn reserving_beat(store: &Arc<dyn ObjectStore>, instance: &str, reserved: u32) {
+    let ts_ms = now_ms() + 60_000;
+    let body = format!(
+        r#"{{"instance":"{instance}","ts_ms":{ts_ms},"rps":0.0,"absorb_lag_max_secs":0,"owned_shards":[],"draining":false,"reserved_shards":{reserved},"url":"https://{instance}.invalid"}}"#
+    );
+    put(store, &format!("fleet/{instance}.json"), body.into_bytes()).await;
+}
+
 /// A cell of `ring` seen from `me` (the rig): the count at the ring's size, every member listed,
 /// `me` with the rig's boot (setup only, listed as its join would have listed it, so the scenario
 /// is the spread's, not the join's), every other member a beat at no lag with no process behind
-/// it, and `placed` (prefix, to, age in ms) in the overrides document. Returns once the tick has
-/// published `ring`.
-async fn spread_cell(
-    me: &str,
-    ring: &[&str],
-    prefixes: &[&str],
-    placed: &[(&str, &str, i64)],
-    cli: fn(&mut crate::config::CliArgs),
-) -> HttpRig {
+/// it (reserving its `reserved` shards), and `placed` in the overrides document. Returns once the
+/// tick has published `ring`.
+async fn spread_cell(cell: Cell<'_>) -> HttpRig {
+    let Cell {
+        me,
+        ring,
+        prefixes,
+        placed,
+        reserved,
+        cli,
+    } = cell;
     let inner = mem();
     let runtime = RigRuntime::first();
     let boot = runtime.caps.identity.boot_id.clone();
@@ -808,7 +834,8 @@ async fn spread_cell(
     let body = serde_json::to_vec(&overrides).unwrap();
     put(&inner, "fleet/overrides.json", body).await;
     for peer in ring.iter().filter(|member| **member != me) {
-        beat(&inner, peer, 0).await;
+        let shards = reserved.iter().find(|(member, _)| member == peer);
+        reserving_beat(&inner, peer, shards.map_or(0, |(_, n)| *n)).await;
     }
     let options = HttpRigOptions {
         fleet_store: Some(inner),
@@ -836,7 +863,7 @@ async fn spread_cell(
 }
 
 /// **Return-home lands no leaf on a member it would leave two past another** (the lead's ruling L5,
-/// edge change #236 amendment S1, to be ratified). confirm-26dcd1f7b's 40k settle: over
+/// edge change #236 amendment S1, ratified). confirm-26dcd1f7b's 40k settle: over
 /// `streams-1` to `streams-3` the ring homes both of leaf 0's children, 00 and 01, on
 /// `streams-1`; `streams-2` (this rig) holds 01 by an override past the return window and
 /// `streams-3` holds 10 and 11 (11 by a young override). Returning 01 would leave `streams-1` two
@@ -852,7 +879,15 @@ async fn return_home_lands_no_leaf_where_it_opens_a_gap_of_two() {
         "the ring's homes the scenario assumes"
     );
     let placed = [("01", "streams-2", 400_000), ("11", "streams-3", 30_000)];
-    let rig = spread_cell("streams-2", &ring, &PREFIXES, &placed, held_at_three).await;
+    let rig = spread_cell(Cell {
+        me: "streams-2",
+        ring: &ring,
+        prefixes: &PREFIXES,
+        placed: &placed,
+        reserved: &[],
+        cli: held_at_three,
+    })
+    .await;
     tokio::time::sleep(QUIET).await;
     let stored = entries(&rig).await;
     let kept = stored.get("01").map(|(to, _)| to.as_str());
@@ -866,7 +901,7 @@ async fn return_home_lands_no_leaf_where_it_opens_a_gap_of_two() {
 }
 
 /// **A member two past a healthy member gives it one while nobody is past the share** (the lead's
-/// ruling L5, edge change #236 amendment S1, to be ratified). confirm-26dcd1f7b's 70k burst 2 in
+/// ruling L5, edge change #236 amendment S1, ratified). confirm-26dcd1f7b's 70k burst 2 in
 /// small: five leaves over four members, the bare ring placing 01 on `streams-1`, 101 and 11 on
 /// `streams-2` (this rig), none on `streams-3`, and 00 and 100 on `streams-4`: 1-2-0-2 against a
 /// share of two. Nobody is past it, so before the spread rule nothing moved and `streams-3` idled.
@@ -887,7 +922,15 @@ async fn a_member_two_past_an_empty_member_gives_it_one_within_the_share() {
         ],
         "the ring's homes the scenario assumes"
     );
-    let rig = spread_cell("streams-2", &ring, &prefixes, &[], held_at_four).await;
+    let rig = spread_cell(Cell {
+        me: "streams-2",
+        ring: &ring,
+        prefixes: &prefixes,
+        placed: &[],
+        reserved: &[],
+        cli: held_at_four,
+    })
+    .await;
     // Two count-balance passes (a 2 s tick) note the leaves the ring gives `streams-2` at boot.
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(

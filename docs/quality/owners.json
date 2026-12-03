@@ -5059,6 +5059,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::spread_returns",
+      "path": "src/dst/tests/fleet_count_balance.rs",
+      "reason": "Return-home's spread hold through the tick (edge change #236 amendment S1): a giver's second return in one pass counts its first as given, and a peer's reserved shards count as held, the two tests that kill the fleet_moves survivors of PR #209's rust-quality (Tick::returns' giving count, Tick::holdings' reserved sum). A submodule of the count-balance scenarios so it uses their spread_cell and the fleet_moves owner's filter (dst_tests::fleet_controller::) selects it; fleet_count_balance.rs had 43 lines of headroom. Compiled and executed with DST.",
+      "syntax": "path = \"fleet_spread_returns.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::wait",
       "path": "src/dst/tests/fleet_handoff.rs",
       "reason": "The handoff DSTs' wait for a planned move (MoveWait), which gives up as soon as the move cannot land and names why: its moves that ended (Moved or Kept) on a line of 3, those that did not start on their own line of 8 with the last one's step, every attempt it sees printed, 30 s the backstop (GATE-DECISION-s22-join-2026-11-20 Addendum 28), and its own test of the moves that did not start; a submodule of fleet_handoff so the handoff owners' filters select it, since that file had 1 line of headroom. Compiled and executed with DST.",

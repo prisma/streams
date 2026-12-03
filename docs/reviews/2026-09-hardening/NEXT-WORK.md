@@ -3368,3 +3368,11 @@ delegation):
   the paced release should count that backlog toward its headroom. Option 5 (the L5 write-up in
   `pkg6-70k-handoff-2026-12-03.md`) stays deferred until a leg shows a hot shard's moves missing
   on a saturated giver.
+- **The overrides' entries are walked in a random order** (the lead, 2026-12-03, from the fixup
+  for PR #209's `fleet_moves` survivors). `Overrides.entries` is a `std::collections::HashMap`
+  (`src/fleet.rs`), so `Tick::returns` and every other pass that walks it decide in an order
+  random per process. Both orders are correct today: of two returns that would together open a
+  gap of two, whichever the pass judges first goes and the other is held as `spread`. But a DST
+  run is not reproducible, and two members' planners can choose differently from one document.
+  The candidate fix is a `BTreeMap`, or a sorted walk where order decides. First measure what it
+  changes (formal receipts, the wire form of `fleet/overrides.json`), and land it on its own.

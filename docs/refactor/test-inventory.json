@@ -1864,6 +1864,17 @@
     "scenarios": []
   },
   {
+    "name": "a_givers_second_return_in_a_pass_counts_its_first_as_given",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "6a2b29e19f52ea432bd6423b1f58eddce16a8d936133b7b0974b7811bbd80578",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_spread_returns.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_graceful_stop_cuts_a_wedged_terminal_round_at_five_seconds",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -2665,7 +2676,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7ba448dcd9d33a7201109ba729eec236573cf82b9c314d958780738f2b2b59a6",
+    "function_sha256": "b1b931e44ee5691836471e92d8302f310c4b8b0938141bf30c55555184f74cb0",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_count_balance.rs",
@@ -12239,6 +12250,17 @@
     "scenarios": []
   },
   {
+    "name": "return_home_counts_a_peers_reserved_shards_as_held",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "25fc9f2fdc9edfc139c9f333558bee33bcff2c1cbd27042053a5fb5c733df73c",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_spread_returns.rs",
+    "scenarios": []
+  },
+  {
     "name": "return_home_counts_its_homes_reserved_shards",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -12267,7 +12289,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "88f7d3d81ce0699aa82fc60b47bdca8e13e5c0db94e65ef20f5377e6538de13b",
+    "function_sha256": "d93d91b4192df2e5f9ce46c7a39672dfc26b77cedb2fc26dc6d2696c591fe4e5",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_count_balance.rs",
