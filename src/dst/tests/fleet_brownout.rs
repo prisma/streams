@@ -2,8 +2,9 @@
 //! Addendum 26): a slow store stretches every fleet pass to several tick periods, and that is not a
 //! stuck controller. The heartbeat keeps its own cadence, the progress deadline is derived from the
 //! budgets a pass may use, so neither instance ever leaves the other's ring. Its window starts once
-//! §22's join has listed both and every pin has returned: at 600 ms an operation a planned move's
-//! commit fits its hold (Addendum 26 (a)), so the pin the first boot wrote is returned.
+//! §22's join has listed both and every pin has returned or stands as the tie rule keeps it (the
+//! lead's ruling L12 C, item 6): the cell has one leaf, so a pin of it, 1-0, stands. A planned
+//! move's commit under a slow store is pinned by `fleet_handoff_bound` (Addendum 26 (a)).
 
 use super::super::fixture_http::{HttpRig, HttpRigOptions, engine_shutdown, http_rig_build};
 use super::super::fixture_runtime::RigRuntime;
@@ -159,10 +160,10 @@ async fn a_store_brownout_slows_the_tick_without_churning_the_ring_streams_1_fir
 }
 
 /// The brownout with `streams-2` booted first: it holds `""`, which the ring of two gives
-/// `streams-1`, so it pins it; `streams-1` joins covered, and the pin's return, a planned move,
-/// commits within its hold at 600 ms an operation. Red with the commit bounded by a fixed 400 ms
-/// (the handoff as on d9d60b947): every return ends `Kept` (`release_ms=40x end=Kept`) and the
-/// join's wait runs out.
+/// `streams-1`, so it pins it; `streams-1` joins covered, and the pin stands: returning the only
+/// leaf would leave `streams-2` none against `streams-1`'s one, a 1-0 move the tie rule holds (L12
+/// C, item 6). Until that ruling the pin's return committed here within its hold at 600 ms an
+/// operation; `fleet_handoff_bound` pins that commit bound (Addendum 26 (a)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_store_brownout_slows_the_tick_without_churning_the_ring_streams_2_first() {
     browned_out("streams-2").await;

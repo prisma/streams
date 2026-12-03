@@ -9,6 +9,7 @@
 
 use super::fixture_http::HttpRig;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, path::Path};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,11 +35,49 @@ fn listed(document: &crate::fleet::Overrides, rigs: &[&HttpRig]) -> bool {
     rigs.iter().all(listed)
 }
 
-/// Whether `document` lists each of `rigs` with its own boot id, and holds no pin (an entry
-/// stamped 0, `fleet::join::PIN_MS`): the join has converged and its pins have returned.
+/// Whether `document` lists each of `rigs` with its own boot id, and holds no pin but one the tie
+/// rule keeps on its holder ([`pending_pin`]): the join has converged and its pins have returned or
+/// stand as placements.
 fn converged(document: &crate::fleet::Overrides, rigs: &[&HttpRig]) -> bool {
-    let pinned = document.entries.values().any(|entry| entry.ms == 0);
-    listed(document, rigs) && !pinned
+    let pending = rigs.first().map_or_else(
+        || pending_pin(document, &[], &HashMap::new()),
+        |rig| pending_pin(document, &rig.state.ownership.ring_active(), &counts(rig)),
+    );
+    listed(document, rigs) && !pending
+}
+
+/// Each member's leaves over `rig`'s view: the effective owner of each of the cell's leaves.
+fn counts(rig: &HttpRig) -> HashMap<String, usize> {
+    let view = &rig.state.ownership;
+    let mut counts = HashMap::new();
+    for leaf in rig.state.shards.prefixes().iter() {
+        if let Some(owner) = view.effective_owner(leaf) {
+            *counts.entry(owner).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// Whether `document` holds a pin (an entry stamped 0, `fleet::join::PIN_MS`) that `joined` still
+/// waits on over `ring`, with each member's leaves in `counts`: any pin but one the tie rule keeps
+/// on its holder (the lead's ruling L12 C, item 6), that is a pin whose home over the ring is
+/// another member and whose return spread's own predicate, [`crate::fleet::tie_holds`], holds.
+fn pending_pin(
+    document: &crate::fleet::Overrides,
+    ring: &[String],
+    counts: &HashMap<String, usize>,
+) -> bool {
+    let owned = |name: &str| counts.get(name).copied().unwrap_or(0);
+    let kept = |leaf: &str, holder: &str| {
+        let home = ring.get(crate::ownership::ring_pick(leaf, ring));
+        home.is_some_and(|home| {
+            home != holder && crate::fleet::tie_holds(owned(home) + 1, owned(holder), 0)
+        })
+    };
+    document
+        .entries
+        .iter()
+        .any(|(leaf, entry)| entry.ms == 0 && !kept(leaf, &entry.to))
 }
 
 /// Whether every one of `rigs` has published a view, with `document`'s entries as its overrides: a
@@ -85,21 +124,21 @@ fn report(document: &crate::fleet::Overrides, rigs: &[&HttpRig]) -> String {
 /// The pins of `document` that `fleet::return_home_allowed` would release over `rig`'s view (the
 /// join ruling, Addendum 25 (i)): an entry stamped 0 whose home over the ring is another member,
 /// where that member's leaves and this one stay within the fair share of the cell's leaves over
-/// the ring. A cell is settled when there is none: a pin the fair share keeps on its holder is a
+/// the ring, and the home would not then hold more than the giver keeps (the tie rule, L12 C). A
+/// cell is settled when there is none: a pin the fair share or the tie keeps on its holder is a
 /// placement, not a pending move.
 fn releasable(document: &crate::fleet::Overrides, rig: &HttpRig) -> Vec<String> {
     let view = &rig.state.ownership;
     let ring = view.ring_active();
     let leaves = rig.state.shards.prefixes();
-    let owned = |name: &str| {
-        let held = |leaf: &&String| view.effective_owner(leaf).as_deref() == Some(name);
-        leaves.iter().filter(held).count()
-    };
+    let counts = counts(rig);
+    let owned = |name: &str| counts.get(name).copied().unwrap_or(0);
     let released = |(leaf, entry): &(&String, &crate::fleet::OverrideEntry)| {
         let home = &ring[crate::ownership::ring_pick(leaf, &ring)];
         entry.ms == 0
             && *home != entry.to
             && crate::fleet::return_home_allowed(owned(home), 1, leaves.len(), ring.len())
+            && !crate::fleet::tie_holds(owned(home) + 1, owned(&entry.to), 0)
     };
     let mut pins: Vec<String> = document
         .entries
@@ -321,4 +360,42 @@ fn ordinal_index(name: &str) -> u64 {
         .strip_prefix("streams-")
         .and_then(|index| index.parse().ok());
     index.unwrap_or(u64::MAX)
+}
+
+/// **A pin at two over its empty home still blocks `joined`.** Over `streams-1` to `streams-3`
+/// leaf 1's home is `streams-3`. Its pin on `streams-1` holding only it (1/0) is one the tie rule
+/// keeps, so `joined` does not wait on it; with a second leaf on `streams-1` (2/0) its return is
+/// allowed, so `joined` waits on it; so does a pin on its own home, and every pin with no ring.
+#[test]
+fn a_pin_at_two_over_its_empty_home_still_blocks_joined_while_one_at_one_does_not() {
+    let ring: Vec<String> = ["streams-1", "streams-2", "streams-3"]
+        .map(String::from)
+        .into();
+    assert_eq!(ring[crate::ownership::ring_pick("1", &ring)], "streams-3");
+    let pinned = |holder: &str| crate::fleet::Overrides {
+        entries: HashMap::from([(
+            "1".to_string(),
+            crate::fleet::OverrideEntry {
+                to: holder.to_string(),
+                ms: 0,
+            },
+        )]),
+        ..crate::fleet::Overrides::default()
+    };
+    let counts = |held: &[(&str, usize)]| -> HashMap<String, usize> {
+        held.iter().map(|(m, n)| ((*m).to_string(), *n)).collect()
+    };
+    let one = counts(&[("streams-1", 1), ("streams-2", 1)]);
+    let two = counts(&[("streams-1", 2), ("streams-2", 1)]);
+    let home = counts(&[("streams-3", 1), ("streams-2", 1)]);
+    assert_eq!(
+        (
+            pending_pin(&pinned("streams-1"), &ring, &one),
+            pending_pin(&pinned("streams-1"), &ring, &two),
+            pending_pin(&pinned("streams-3"), &ring, &home),
+            pending_pin(&pinned("streams-1"), &[], &one),
+        ),
+        (false, true, true, true),
+        "(a 1/0 pin, a 2/0 pin, a pin on its home, a pin with no ring) blocks joined"
+    );
 }

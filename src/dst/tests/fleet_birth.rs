@@ -736,14 +736,8 @@ pub(super) async fn three_born_leaves_spread(
         .put(&Path::from("fleet/desired.json"), PutPayload::from(desired))
         .await
         .unwrap();
-    let data = mem();
     let names = ["streams-4", "streams-5", "streams-6"];
-    let mut rigs = Vec::new();
-    for (n, name) in names.iter().enumerate() {
-        let runtime = RigRuntime::incarnation(u64::try_from(n).unwrap());
-        let cell: CellOf<'_> = (&data, two_members, RigShard::default);
-        rigs.push(member(&fleet, cell, (*name, &[""]), runtime, true).await);
-    }
+    let rigs = booted_in_order(&fleet, &mem(), names).await;
     store_topology(&rigs[0]).await;
     for rig in &rigs {
         for (name, peer) in names.iter().zip(&rigs) {
@@ -760,8 +754,8 @@ pub(super) async fn three_born_leaves_spread(
         assert!(t0.elapsed() < BOUND, "every view names the three members");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Setup only (the join ruling, Addendum 23 §2 (a)): the cold boot's pin of `""` returns to
-    // its ring home, the actor, before the actor splits it.
+    // Setup only (the join ruling, Addendum 23 §2 (a)): every member is listed and no pin is
+    // pending before the actor splits `""`, which it holds as its ring home ([`booted_in_order`]).
     let members: Vec<&HttpRig> = rigs.iter().collect();
     super::fixture_members::joined(&fleet, &members, Duration::from_secs(60)).await;
     let actor = &rigs[0];
@@ -825,6 +819,41 @@ pub(super) async fn three_born_leaves_spread(
         engine_shutdown(&rig.state).await;
     }
     holders
+}
+
+/// The members `names` over `fleet` and `data`, each with the one leaf `""`, booted in order, the
+/// first listed with its own boot id before the others boot. Setup only: `streams-4`, the ring's
+/// owner of `""` over any ring it is in, lists first, so no other member's cold boot pins `""` to
+/// itself. A sole leaf's pin stands under the tie rule (the lead's ruling L12 C, item 6), and the
+/// actor must hold `""` to split it: with `streams-5` listed first under load, the split was
+/// refused `NotOwner("streams-5")`.
+async fn booted_in_order(
+    fleet: &Arc<dyn ObjectStore>,
+    data: &Arc<dyn ObjectStore>,
+    names: [&str; 3],
+) -> Vec<HttpRig> {
+    let mut rigs = Vec::new();
+    for (n, name) in names.iter().enumerate() {
+        let runtime = RigRuntime::incarnation(u64::try_from(n).unwrap());
+        let cell: CellOf<'_> = (data, two_members, RigShard::default);
+        rigs.push(member(fleet, cell, (*name, &[""]), runtime, true).await);
+        if n == 0 {
+            listed_with_its_boot(&rigs[0]).await;
+        }
+    }
+    rigs
+}
+
+/// Waits, bounded by [`BOUND`], until the overrides document lists `rig` with its own boot id.
+async fn listed_with_its_boot(rig: &HttpRig) {
+    let name = rig.state.config.cli.instance_name.as_str();
+    let boot = rig.state.runtime.identity.boot_id.as_str();
+    let mine = |m: &crate::fleet::Member| m.name == name && m.boot_id.as_deref() == Some(boot);
+    let t0 = tokio::time::Instant::now();
+    while !overrides_of(rig).await.members.iter().flatten().any(mine) {
+        assert!(t0.elapsed() < BOUND, "{name} is listed with its boot id");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Step every rig's monotonic clock by `step` now and every 5 s of real time until the leaves

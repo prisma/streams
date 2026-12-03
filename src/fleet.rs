@@ -211,6 +211,15 @@ pub(crate) fn return_home_allowed(
     owned + gain <= total.div_ceil(active_n)
 }
 
+/// The tie rule (the lead's ruling L12 C): a return is held when its home, at `home_after` leaves
+/// once it and the returns before it to that home land, would hold more than its giver keeps:
+/// `giver_held` less this return and the `giving` it already returns this pass. A return thus moves
+/// a leaf only from a giver holding at least two more than its home. Return-home's spread hold
+/// (`moves::spread::holds`) holds by it; the join fixtures judge a pin by it.
+pub(crate) fn tie_holds(home_after: usize, giver_held: usize, giving: usize) -> bool {
+    home_after > giver_held.saturating_sub(giving.saturating_add(1))
+}
+
 /// Rebalance victim: the laggiest shard THIS instance actually serves.
 /// Possession, not the ring, is the truth here — and the lag must be
 /// keyed by shard prefix, never re-derived from a stream hash (records

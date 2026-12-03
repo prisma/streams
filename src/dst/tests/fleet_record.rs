@@ -432,22 +432,28 @@ fn fences(rigs: &[&HttpRig]) -> Vec<(u64, u64)> {
     rigs.iter().map(fenced).collect()
 }
 
-/// **A join's pin at the fair share stands, and the next ring change lifts it** (the join ruling,
-/// Addendum 25 (i)-(iii)). Settled at two with one pin standing ([`at_the_fair_share`]), the pin
-/// is judged again every pass and kept for three more. The count then rises to three and
-/// `streams-3` boots: over three `0` is `streams-2`'s and `1` is `streams-3`'s. Until `streams-3`
-/// is listed the pin stands as C7 has it (its holder's, the prospective ring another's); then the
-/// shares change and it is lifted by a return, giver first: every view gives each leaf its home
-/// over three, no pin is left and nothing is fenced.
+/// **A join's pin at the fair share stands through the next ring change while its giver holds only
+/// one more** (the join ruling, Addendum 25 (i)-(ii); the tie rule, the lead's ruling L12 C, which
+/// narrows (iii)). Settled at two with one pin standing ([`at_the_fair_share`]), the pin is judged
+/// again every pass and kept for three more. The count then rises to three and `streams-3` boots:
+/// over three `0` is `streams-2`'s and `1` is `streams-3`'s. Until `streams-3` is listed the pin
+/// stands as C7 has it (its holder's, the prospective ring another's). Once it is listed, lifting
+/// the pin would return `1` from `streams-1` holding one to `streams-3` holding none: 1-1-0 to
+/// 0-1-1, the same spread (record-72a4c7392's 11.02 move). It is held as `spread` through three
+/// more passes: every view keeps `0` on `streams-2` and `1` on `streams-1`, and nothing is fenced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_join_pin_at_the_fair_share_stands_until_the_next_ring_change_lifts_it() {
+async fn a_join_pin_at_the_fair_share_stands_through_the_next_ring_change_at_a_tie() {
     let (data, fleet) = (mem(), mem());
     let (a, b, pin) = at_the_fair_share(&data, &fleet).await;
     let stood = super::fixture_members::pins(&fleet).await;
     tokio::time::sleep(Duration::from_millis(6_500)).await;
     let kept = super::fixture_members::settled(&fleet, &[&a, &b], BOUND).await;
     let one = vec![pin.clone()];
-    assert_eq!((stood, kept), (one.clone(), one), "three passes keep it");
+    assert_eq!(
+        (stood, kept),
+        (one.clone(), one.clone()),
+        "three passes keep it"
+    );
     desired(&fleet, 3, 3).await;
     let c = member(
         &data,
@@ -464,25 +470,34 @@ async fn a_join_pin_at_the_fair_share_stands_until_the_next_ring_change_lifts_it
             .unwrap_or_default()
             .iter()
             .any(|name| name == "streams-3");
-        let pins = super::fixture_members::pins(&fleet).await;
         if !listed {
-            held_until_listed &= pins.contains(&pin);
+            held_until_listed &= super::fixture_members::pins(&fleet).await.contains(&pin);
         }
-        // Every view gives each leaf its home over three.
-        let homed = |rig: &&HttpRig| {
-            let owner = |leaf: &str| rig.state.ownership.effective_owner(leaf);
-            (owner("0"), owner("1")) == (Some("streams-2".into()), Some("streams-3".into()))
-        };
-        if listed && pins.is_empty() && [&a, &b, &c].iter().all(homed) {
+        let rings_three = |rig: &&HttpRig| rig.state.ownership.ring_active().len() == 3;
+        if listed && [&a, &b, &c].iter().all(rings_three) {
             break;
         }
-        assert!(t0.elapsed() < BOUND, "{pin:?} is lifted: {pins:?}");
+        assert!(t0.elapsed() < BOUND, "streams-3 is listed and ringed");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    tokio::time::sleep(Duration::from_millis(6_500)).await;
+    let placed = |rig: &HttpRig| {
+        let owner = |leaf: &str| rig.state.ownership.effective_owner(leaf);
+        (owner("0"), owner("1"))
+    };
+    let views: Vec<_> = [&a, &b, &c].into_iter().map(placed).collect();
+    let kept_on = (Some("streams-2".to_string()), Some("streams-1".to_string()));
     assert_eq!(
-        (held_until_listed, fences(&[&a, &b, &c])),
-        (true, vec![(0, 0); 3]),
-        "(the pin stood until streams-3 was listed, fences)"
+        (
+            held_until_listed,
+            super::fixture_members::pins(&fleet).await,
+            views,
+            crate::fleet::return_held(&a.state, "1"),
+            fences(&[&a, &b, &c])
+        ),
+        (true, one, vec![kept_on; 3], Some("spread"), vec![(0, 0); 3]),
+        "(the pin stood until streams-3 was listed, the pins, each view's owners of 0 and 1, 1's \
+         return hold, fences)"
     );
     for rig in [a, b, c] {
         stop(rig).await;

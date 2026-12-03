@@ -1868,7 +1868,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "6a2b29e19f52ea432bd6423b1f58eddce16a8d936133b7b0974b7811bbd80578",
+    "function_sha256": "20ff40a883bee0bb963c4c2b5ec5a4644a401a02ece7f5a85c176f7ea04bd5ca",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_spread_returns.rs",
@@ -2089,11 +2089,11 @@
     ]
   },
   {
-    "name": "a_join_pin_at_the_fair_share_stands_until_the_next_ring_change_lifts_it",
+    "name": "a_join_pin_at_the_fair_share_stands_through_the_next_ring_change_at_a_tie",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "efcbade83bcce4ac1cae40ac3c661d725460f9834eab774998756be6c25e71ee",
+    "function_sha256": "e53a561eea423bfc326b732680a16d86ffb0f100714d14b0b4537b754e4e9732",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_record.rs",
@@ -3554,6 +3554,17 @@
     "scenarios": []
   },
   {
+    "name": "a_pin_at_two_over_its_empty_home_still_blocks_joined_while_one_at_one_does_not",
+    "attributes": [
+      "#[test]"
+    ],
+    "function_sha256": "9e834993d13f8a179d2e0d8995e263427cd232975e91a5ef6b6f2b60eb899e1a",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fixture_members.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_plain_append_with_the_owed_finals_body_is_refused_during_sealing",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -4803,6 +4814,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_pending_join.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_return_that_only_swaps_which_member_holds_more_is_held",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "d3820c0d272cbed6665f8420e02a21c0fe3895edc785060213c054228dce1b57",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_spread_returns.rs",
     "scenarios": []
   },
   {
@@ -12287,7 +12309,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "25fc9f2fdc9edfc139c9f333558bee33bcff2c1cbd27042053a5fb5c733df73c",
+    "function_sha256": "62bddaee974257efa3f6393dd4e8a609201e38ca3f0b010d7898aaa25ecf3452",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_spread_returns.rs",
