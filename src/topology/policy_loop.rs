@@ -9,7 +9,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 
 use super::model::Snapshot;
-use super::policy::{Axis, Decision, Instance, Leaf, Limits, Policy, Usage, View};
+use super::policy::{Axis, Decision, Leaf, Limits, Policy, Usage, View};
 use crate::fleet::{FleetRepository, Heartbeat};
 use crate::ownership::OwnershipService;
 use crate::shard_directory::ShardDirectory;
@@ -17,9 +17,12 @@ use crate::tasks::{Cancellation, TaskResult, TaskSupervisor};
 
 // A rolled-back split's backoff (meas149-reshaping F1d).
 mod backoff;
+// The cell's members from the tick's cached beats.
+mod members;
 pub(crate) mod room;
 
 use backoff::{Backoff, merge_key};
+use members::{congested, counted, instances, live};
 
 /// The heartbeat's `split_refused` while a split waits for an instance (Q4).
 pub(crate) const INSTANCE_FULL: &str = "instance_full";
@@ -314,7 +317,10 @@ fn shield(cell: &Cell, parent: &str) {
 /// Tests: `instances` with `skew`, when given, not accepting: a view of the cell that lags its
 /// peers' (`Standing::skew_view`).
 #[cfg(test)]
-fn skewed(mut instances: Vec<Instance>, skew: Option<&str>) -> Vec<Instance> {
+fn skewed(
+    mut instances: Vec<super::policy::Instance>,
+    skew: Option<&str>,
+) -> Vec<super::policy::Instance> {
     for instance in &mut instances {
         instance.accepting &= skew != Some(instance.id.as_str());
     }
@@ -498,25 +504,6 @@ fn view(cell: &Cell, seen: &mut Seen, intent_live: bool) -> View {
     }
 }
 
-/// Whether a beat no older than `stale_ms` counted a refusal more instances could relieve.
-fn congested(beats: &[Heartbeat], now_ms: i64, stale_ms: i64) -> bool {
-    beats
-        .iter()
-        .any(|beat| beat.refusals > 0 && now_ms - beat.ts_ms <= stale_ms)
-}
-
-/// Whether `beat` is from a member the fleet's planner folds: no older than `stale_ms`, not
-/// draining, not withdrawn.
-fn member(beat: &Heartbeat, now_ms: i64, stale_ms: i64) -> bool {
-    now_ms - beat.ts_ms <= stale_ms && !beat.draining && beat.withdrawn.is_none()
-}
-
-/// The live instances in `beats`: the members (`member`).
-fn live(beats: &[Heartbeat], now_ms: i64, stale_ms: i64) -> u32 {
-    let live = beats.iter().filter(|beat| member(beat, now_ms, stale_ms));
-    u32::try_from(live.count()).unwrap_or(u32::MAX)
-}
-
 /// `prefix`'s load as its owner's beat reports it, by axis against its safe capacity (appends
 /// against `appends_ceiling`).
 fn load(appends_ceiling: u64, beat: &Heartbeat, prefix: &str) -> BTreeMap<Axis, Usage> {
@@ -543,42 +530,6 @@ fn load(appends_ceiling: u64, beat: &Heartbeat, prefix: &str) -> BTreeMap<Axis, 
         ),
         (Axis::Committer, usage(shard.committer_busy_pct, 100)),
     ])
-}
-
-/// Each beating instance's room: the leaves the ring gives it, and whether it accepts a shard:
-/// a member (`member`) whose RSS is below the shed line `rss_shed_mb` (0: none).
-fn instances(
-    leaves: &[Leaf],
-    beats: &[Heartbeat],
-    now_ms: i64,
-    stale_ms: i64,
-    rss_shed_mb: u64,
-) -> Vec<Instance> {
-    beats
-        .iter()
-        .map(|beat| {
-            let held = leaves
-                .iter()
-                .filter(|leaf| leaf.owner == beat.instance)
-                .count();
-            let below_shed = rss_shed_mb == 0 || beat.rss_mb < rss_shed_mb as f64;
-            Instance {
-                id: beat.instance.clone(),
-                resident_shards: u32::try_from(held).unwrap_or(u32::MAX),
-                accepting: member(beat, now_ms, stale_ms) && below_shed,
-                within_count: true,
-            }
-        })
-        .collect()
-}
-
-/// `instances` with whether each is within the desired count the fleet's last pass read, `within`
-/// (C11; `Instance::within_count`).
-fn counted(mut instances: Vec<Instance>, within: impl Fn(&str) -> bool) -> Vec<Instance> {
-    for instance in &mut instances {
-        instance.within_count = within(&instance.id);
-    }
-    instances
 }
 
 /// The policy's limits from the configuration (rev 4 §4.3, Q4, S4 §10.1).
@@ -773,7 +724,8 @@ mod tests {
         );
     }
 
-    use super::{Seen, congested, instances, live, load, member};
+    use super::members::{congested, instances, live, member};
+    use super::{Seen, load};
     use crate::fleet::Heartbeat;
     use crate::topology::model::{Snapshot, Topology};
     use crate::topology::policy::{Axis, Usage};
