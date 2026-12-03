@@ -3340,3 +3340,31 @@ delegation):
   On the scout that is 700 to 1,140 a second on each instance in steady state (1,085,168 answers of
   `304` over the leg); at an hourly touch every touch is such a read. It is not billed as a `200`,
   but it is a store round trip on the request path of every write. Not for #149.
+
+## 32. Follow-ups from confirm-94c92b22c, the combined L5 leg (2026-12-03)
+
+- **The Retired-verdict open loop** (the lead's verdict L6 on GATE-DECISION-s22-join-2026-11-20).
+  A request for a merged-away shard is held 10 s and answered `503`. In the drain of
+  confirm-94c92b22c, the merge of `01` published on streams-3 at 04:16:24.10 and retired `010`
+  and `011` (topology version 6). At 04:16:24.50, streams-4 opened `010` for a request
+  (`open_reason="request"`). Its fence read answered
+  `a split holds the open shard=010 verdict=Retired` once a second, 59 times, until 04:17:24.68,
+  and the engine terminated at 04:17:25.87. Three requests (GET ramp-100, POST ramp-101, GET
+  ramp-102) waited the full 10 s and got `503`; their retries succeeded in 0.07-0.2 s on other
+  members, and the read-back lost nothing. The loop predates the L5 stack: ramp-20261201T125012Z
+  has the same 59 reads and one 10 s `503`. A Retired verdict is final, unlike a split's hold:
+  the open should re-read the topology and redirect the request to the merged leaf's owner, not
+  wait as if a split held it. Pin it with a DST that opens a merged-away leaf on a member with a
+  stale topology and asserts the request is answered by the product's owner within one fence read.
+- **The 2.5x post-publish burst at a split** (verdict L6; A159 (d)). At 40k, streams-3's split of
+  leaf `1` published at 04:02:55.12 (pause 868 ms). Between 04:02:55.1 and 04:02:55.5, 632 requests
+  arrived at streams-3: 1,642 a second, against 651 a second before the split. They stayed in
+  flight for p50 465 ms (max 777 ms) behind the paced release (`split_released` shard 10,
+  `headroom_waits=165`). At the 26 `shed_by.inflight` sheds, 574 requests were in flight, and
+  only 24-70 of them were appends held across the pause; before the split the member held 61-109.
+  The rig's driver is open-loop by design (`bench/ramp/ramp.py`), so the burst means requests
+  were buffered somewhere upstream of the router during the pause, but where has not been
+  established. Find where (driver, router keepalive, client connection pool), then decide whether
+  the paced release should count that backlog toward its headroom. Option 5 (the L5 write-up in
+  `pkg6-70k-handoff-2026-12-03.md`) stays deferred until a leg shows a hot shard's moves missing
+  on a saturated giver.
