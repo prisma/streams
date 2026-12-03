@@ -3480,3 +3480,47 @@ the items it left:
   evacuable after N misses, `pkg6-70k-handoff-2026-12-03.md`). Its trigger in this leg, a flush
   miss on a saturated giver, came from the churn C and B remove. Reopen it only if a confirming
   leg shows such misses without churn.
+
+## 36. Follow-ups from the record leg's 100k split cycle (L13, L14; 2026-12-03)
+
+The record leg on 72a4c7392 went red at 100k (`pkg6-record-72a4c73-100k-L13-2026-12-03.md`).
+Ruling L14 has package 6 build fix 1 (heat-ordered split arbitration, #261 amendment B7) and
+fix 2 (a shorter serial cycle), and package 1 build C+B (L12). Fix 3 (concurrent splits, a
+doubling round) is the owner's call, and only if the rerun on the combined top still fails 100k.
+Fix 4 (stop carrying a hot leaf to each joiner) is package 1's to check against C+B. These items
+wait:
+
+- **A split pause longer than the barrier's hold on a saturated parent** (L13 fix 5). At 100k
+  `streams-7` split leaf `10` at about 97% CPU:
+  - prepared in 10.07 s (`fold=5009`, `plan=1201`, `warm=964`, `barrier=310`);
+  - published with `pause_ms=4641` (`sentinel=1093`, `clones=1813`, `checkpoint=414`).
+
+  The committer's barrier holds a parked queue at most `HOLD` = 2 s
+  (`src/shard/transaction/barrier.rs`), then answers it `Splitting`, which the append maps to
+  503 `temporarily_unavailable`. The router counted 5,027 503s in 17:24:41-17:24:44: 3,471 at
+  `streams-7`, the rest relayed. All were retried and served. The leaf's late close took
+  13,587 ms (`split_released` `longest_from_park` 5,727 ms). The mapping from the barrier to these
+  503s comes from the code and the timing; the server does not log the code per request.
+
+  Two options:
+  - (a) tie the hold to the pause in progress, e.g. hold while the pause's own stages advance, up
+    to a bound;
+  - (b) have the policy prefer moving a leaf off a parent past its admission cap before it splits
+    it there (the room move's path, `policy_loop::room`).
+
+  First find which pause stage grows with CPU (the sentinel's 1,093 ms and the clones' 1,813 ms
+  are 3-5x the other splits'). Pin either option with a DST that saturates the parent. Effect
+  small (one burst of retried 503s per saturated split); cost low to medium. (b) is a #261
+  amendment; (a) changes when a client sees 503, so it is an edge change.
+- **The scaler at a scale-out** (L13 item 6, asked by the lead; no change proposed).
+  - (a) Growing straight to need: already so. `fleet::hysteresis::Gate::decide` publishes `need`,
+    not one more.
+  - (b) H6 (the settle after a publish) blinding the headroom or refusal term: they read 0 for
+    only 10 s after a publish. At every grow of the 100k step the clamp to the shard count bound
+    first (`need = wanted.min(shards)`, S4 §10.1 rule 4), so H6 alone changed nothing.
+  - (c) Lifting the shard clamp: the first grow would have asked 24 (capped at 12) unclamped. An
+    instance past the leaf count gets no leaf until a split makes one, so lifting the clamp saves
+    only the boot and join, about 5 s per split cycle. It changes S4 §10.1 rule 4.
+
+  Revisit (c) only if the rerun on the combined top shows joins on the critical path once fixes 1
+  and 2 have shortened the cycle.
