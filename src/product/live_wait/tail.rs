@@ -373,7 +373,7 @@ async fn live_handle(state: &Arc<AppState>, desc: &StreamDesc, routing_key: &str
     let route = desc.segment_route(span);
     let engine = match state
         .shards
-        .resolve(&route, crate::shard_directory::Adoption::External)
+        .resolve_routed(&route, crate::shard_directory::Adoption::External)
         .await
     {
         Ok(engine) => engine,

@@ -706,6 +706,7 @@ mod handoff;
 #[cfg(test)]
 mod install_tests;
 mod retired;
+mod routed;
 #[cfg(test)]
 mod view_tests;
 

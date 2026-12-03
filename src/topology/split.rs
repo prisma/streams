@@ -921,19 +921,17 @@ async fn publish(
             if !ours {
                 return None;
             }
-            dir.resolve(&route, Adoption::Internal).await.ok()
+            dir.resolve_routed(&route, Adoption::Internal).await.ok()
         })
     });
     retire(reroute);
     let opens = children.iter().map(|child| async move {
-        let bits = u128::from_str_radix(&child.prefix, 2).unwrap_or(0);
-        let route = (bits << (128 - child.prefix.len())).to_be_bytes();
         let _reason = dir.open_reason(
             &child.prefix,
             crate::sharddir::open_reason::OpenReason::SplitChild,
         );
         let opening = std::time::Instant::now();
-        let engine = dir.resolve(&route, Adoption::Internal).await;
+        let engine = dir.resolve_leaf(&child.prefix, Adoption::Internal).await;
         phases.record(&format!("open {}", child.prefix), opening.elapsed());
         let engine = engine.map_err(|e| format!("open {}: {e:?}", child.prefix))?;
         Ok::<_, String>((child.prefix.clone(), child.home, engine))

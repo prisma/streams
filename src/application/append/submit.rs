@@ -17,7 +17,7 @@ pub(super) async fn submit(
     let close_only = matches!(req.finish, crate::shard::AppendFinish::Close) && !has_entries;
     let engine = match state
         .shards
-        .resolve(&seg.shard_route, crate::shard_directory::Adoption::External)
+        .resolve_routed(&seg.shard_route, crate::shard_directory::Adoption::External)
         .await
     {
         Ok(e) => e,
@@ -122,7 +122,7 @@ async fn held_by_a_split(
 ) -> Result<Result<AppendAck, AppendErr>, AppendFailure> {
     let resolved = state
         .shards
-        .resolve(&seg.shard_route, crate::shard_directory::Adoption::External)
+        .resolve_routed(&seg.shard_route, crate::shard_directory::Adoption::External)
         .await;
     match resolved {
         Ok(_) if held.gc_state().gate.handed_off() => fail(

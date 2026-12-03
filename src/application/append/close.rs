@@ -135,7 +135,7 @@ async fn closed_tail_failure(state: &AppendService, desc: &StreamDesc) -> Append
     let seg = desc.resolve_segment("");
     let engine = match state
         .shards
-        .resolve(&seg.shard_route, crate::shard_directory::Adoption::External)
+        .resolve_routed(&seg.shard_route, crate::shard_directory::Adoption::External)
         .await
     {
         Ok(engine) => engine,

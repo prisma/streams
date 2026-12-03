@@ -54,6 +54,17 @@ mod tests {
         )
     }
 
+    impl ShardDirectory {
+        /// The most specific reason waiting on `prefix`'s open and how many callers wait: a DST
+        /// learns from it which caller an open it parked is serving.
+        pub(crate) fn waiting_on(
+            &self,
+            prefix: &str,
+        ) -> (Option<crate::sharddir::open_reason::OpenReason>, usize) {
+            self.inner.waiters.reason(prefix)
+        }
+    }
+
     fn answer(outcome: &OpenOutcome) -> (&'static str, u64, String) {
         match outcome {
             OpenOutcome::Ready(_) => ("ready", 0, String::new()),

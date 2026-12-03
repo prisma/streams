@@ -346,7 +346,7 @@ impl LineageSource {
                 // The LIVE tail must be LOCAL (locked architecture).
                 match state
                     .shards
-                    .resolve(&route, crate::shard_directory::Adoption::External)
+                    .resolve_routed(&route, crate::shard_directory::Adoption::External)
                     .await
                 {
                     Ok(engine) => {
@@ -434,7 +434,7 @@ impl LineageSource {
             match self
                 .state
                 .shards
-                .resolve(route, crate::shard_directory::Adoption::External)
+                .resolve_routed(route, crate::shard_directory::Adoption::External)
                 .await
             {
                 Ok(engine) => {

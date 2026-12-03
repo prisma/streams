@@ -248,7 +248,7 @@ impl QueueService {
         let seg = desc.resolve_segment("");
         let engine = self
             .shards
-            .resolve(&seg.shard_route, crate::shard_directory::Adoption::External)
+            .resolve_routed(&seg.shard_route, crate::shard_directory::Adoption::External)
             .await
             .map_err(ownership)?;
         Ok(QueueTarget {

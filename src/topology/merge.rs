@@ -843,16 +843,15 @@ async fn publish(
             if !ours {
                 return None;
             }
-            open_merged(&dir, &route, &prefix).await.ok()
+            open_merged(&dir, &prefix).await.ok()
         })
     });
     retire(reroute);
     phases.released();
-    let route = super::ops::route_of(&pair.prefix);
     let opening = std::time::Instant::now();
     // The merge is published: `M` failing to open here opens on its next request, and the merge
     // goes on to retire its sources.
-    let engine = match open_merged(dir, &route, &pair.prefix).await {
+    let engine = match open_merged(dir, &pair.prefix).await {
         Ok(engine) => Some(engine),
         Err(error) => {
             tracing::warn!(op_id, "a published merge's leaf did not open: {error}");
@@ -915,19 +914,16 @@ async fn drain(pair: &Pair, wait: Duration) {
 }
 
 /// `M` opened here. Its prefix is the one the split retired, so the directory may still be
-/// closing that incarnation: an open it holds off (`Opening`) is retried within `OPEN_WAIT`.
-async fn open_merged(
-    dir: &ShardDirectory,
-    route: &[u8; 16],
-    prefix: &str,
-) -> Result<Arc<ShardEngine>, String> {
+/// closing that incarnation: an open it holds off (`Opening`) is retried within `OPEN_WAIT`. It
+/// opens the leaf `M` names and no other (`ShardDirectory::resolve_leaf`).
+async fn open_merged(dir: &ShardDirectory, prefix: &str) -> Result<Arc<ShardEngine>, String> {
     let _reason = dir.open_reason(
         prefix,
         crate::sharddir::open_reason::OpenReason::MergeProduct,
     );
     let opening = async {
         loop {
-            match dir.resolve(route, Adoption::Internal).await {
+            match dir.resolve_leaf(prefix, Adoption::Internal).await {
                 Ok(engine) => return Ok(engine),
                 Err(crate::shard_directory::ResolveError::Opening { .. }) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;

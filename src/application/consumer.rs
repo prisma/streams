@@ -26,7 +26,7 @@ impl ConsumerService {
         route: &[u8; 16],
     ) -> Result<Arc<crate::shard::ShardEngine>, ConsumerFailure> {
         self.shards
-            .resolve(route, crate::shard_directory::Adoption::External)
+            .resolve_routed(route, crate::shard_directory::Adoption::External)
             .await
             .map_err(ConsumerFailure::ownership)
     }

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::{Accepted, Parts, route_of};
+use super::{Accepted, Parts};
 use crate::runtime::Clock;
 use crate::shard_directory::{Adoption, ResolveError};
 use crate::tasks::{Policy, TaskResult, TaskSupervisor};
@@ -46,7 +46,7 @@ impl Parts {
                 .open_reason(half, crate::sharddir::open_reason::OpenReason::MergeSource);
             let engine = self
                 .dir
-                .resolve(&route_of(half), Adoption::Internal)
+                .resolve_leaf(half, Adoption::Internal)
                 .await
                 .map_err(|error| match error {
                     ResolveError::NotOwner { owner, .. } => Refused::NotOwner(owner),

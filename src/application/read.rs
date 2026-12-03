@@ -356,7 +356,7 @@ impl ReadService {
         let ro = desc.resolve_segment("");
         let engine = self
             .shards
-            .resolve(&ro.shard_route, crate::shard_directory::Adoption::Internal)
+            .resolve_routed(&ro.shard_route, crate::shard_directory::Adoption::Internal)
             .await
             .map_err(|e| format!("engine unavailable: {e:?}"))?;
         let handle = engine.read_handle(ro.identity).await?;

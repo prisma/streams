@@ -156,7 +156,7 @@ impl CreationService {
     ) -> Result<Arc<ShardEngine>, CreationError> {
         use crate::shard_directory::ResolveError;
         self.shards
-            .resolve(route, crate::shard_directory::Adoption::External)
+            .resolve_routed(route, crate::shard_directory::Adoption::External)
             .await
             .map_err(|e| match e {
                 ResolveError::NotOwner { prefix, owner } => CreationError {

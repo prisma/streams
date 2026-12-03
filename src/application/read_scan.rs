@@ -107,7 +107,7 @@ impl ReadService {
                 Some(end) => end,
                 None => match self
                     .shards
-                    .resolve(&desc.segment_route(&span), Adoption::External)
+                    .resolve_routed(&desc.segment_route(&span), Adoption::External)
                     .await
                 {
                     Ok(engine) => {
@@ -161,7 +161,7 @@ impl ReadService {
         let route = desc
             .segment_route_by_id(segment)
             .ok_or(ReadFailure::InvalidCursor)?;
-        let engine = match self.shards.resolve(&route, Adoption::External).await {
+        let engine = match self.shards.resolve_routed(&route, Adoption::External).await {
             Ok(engine) => engine,
             Err(ResolveError::NotOwner { owner, .. }) => {
                 return self

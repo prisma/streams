@@ -337,7 +337,7 @@ impl ReadService {
             let route = desc.segment_route(span);
             let engine = match self
                 .shards
-                .resolve(&route, crate::shard_directory::Adoption::External)
+                .resolve_routed(&route, crate::shard_directory::Adoption::External)
                 .await
             {
                 Ok(engine) => engine,
@@ -906,7 +906,7 @@ impl ReadService {
             .ok_or(ReadFailure::InvalidCursor)?;
         let engine = self
             .shards
-            .resolve(&route, crate::shard_directory::Adoption::External)
+            .resolve_routed(&route, crate::shard_directory::Adoption::External)
             .await
             .map_err(ReadFailure::Resolve)?;
         let handle = engine

@@ -605,7 +605,7 @@ pub(crate) async fn serve_read_sse(
         let route = desc.resolve_segment(command.selector.as_deref().unwrap_or(""));
         let engine = match state
             .shards
-            .resolve(
+            .resolve_routed(
                 &route.shard_route,
                 crate::shard_directory::Adoption::External,
             )

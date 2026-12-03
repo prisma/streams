@@ -877,7 +877,7 @@ pub(crate) async fn fence_segment_for_key(
     let engine = match state
         .topology
         .shards
-        .resolve(&route, crate::shard_directory::Adoption::Internal)
+        .resolve_routed(&route, crate::shard_directory::Adoption::Internal)
         .await
     {
         Ok(engine) => engine,

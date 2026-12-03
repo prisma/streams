@@ -78,7 +78,7 @@ pub(crate) async fn seal_segment_identity(
     // whole collection seal.
     match state
         .shards
-        .resolve(&route, crate::shard_directory::Adoption::Internal)
+        .resolve_routed(&route, crate::shard_directory::Adoption::Internal)
         .await
     {
         Ok(engine) => close_segment_on_engine(&engine, identity, &route, seg_id, seal_gen).await,

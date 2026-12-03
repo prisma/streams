@@ -207,7 +207,7 @@ impl Parts {
         );
         let parent = self
             .dir
-            .resolve(&route_of(prefix), Adoption::Internal)
+            .resolve_leaf(prefix, Adoption::Internal)
             .await
             .map_err(|error| match error {
                 ResolveError::NotOwner { owner, .. } => Refused::NotOwner(owner),

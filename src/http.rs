@@ -518,7 +518,7 @@ impl AppState {
         hash: &[u8; 16],
     ) -> Result<Arc<ShardEngine>, Response> {
         self.shards
-            .resolve(hash, crate::shard_directory::Adoption::Internal)
+            .resolve_routed(hash, crate::shard_directory::Adoption::Internal)
             .await
             .map_err(resolve_error_response)
     }
@@ -532,7 +532,7 @@ impl AppState {
     )]
     pub(crate) async fn engine_for(&self, hash: &[u8; 16]) -> Result<Arc<ShardEngine>, Response> {
         self.shards
-            .resolve(hash, crate::shard_directory::Adoption::External)
+            .resolve_routed(hash, crate::shard_directory::Adoption::External)
             .await
             .map_err(resolve_error_response)
     }

@@ -530,7 +530,7 @@ impl WatchService {
         // this journal and wakes the waiter the moment the ring moves.
         let stream_route = descriptor.route_hash();
         self.shards
-            .resolve(&stream_route.0, crate::shard_directory::Adoption::External)
+            .resolve_routed(&stream_route.0, crate::shard_directory::Adoption::External)
             .await
             .map_err(WatchFailure::Resolve)?;
         if let Some(key) = verified.key.clone() {

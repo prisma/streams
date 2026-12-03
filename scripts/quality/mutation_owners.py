@@ -204,7 +204,7 @@ OWNERS = (
     # policy's. Its lineage lists' DSTs (Addendum 143: Preparing's lists, the pause's diff and its
     # guard) are merge_lists'.
     owner('topology_merge', 'src/topology/merge.rs',
-          'topology::merge::tests:: dst_tests::merge_finish_k:: dst_tests::merge_lists:: '
+          'topology::merge::tests:: dst_tests::merge_finish_k:: dst_tests::merge_retired_open:: dst_tests::merge_lists:: '
           'dst_tests::merge_k::a_merge_of '
           'dst_tests::merge_k::the_merge_route dst_tests::merge_k::a_merge_on_an_instance_past_its_ceiling_starts '
           'dst_tests::merge_k::a_merge_waits dst_tests::merge_k::a_merge_past '
@@ -247,7 +247,7 @@ OWNERS = (
           'topology::split::warm:: dst_tests::split_compacting:: dst_tests::split_start::a_published_split_carries'),
     owner('topology_split_birth', 'src/topology/split/birth.rs',
           'topology::split::birth dst_tests::fleet_birth::'),
-    owner('topology_ops', 'src/topology/ops.rs', 'topology::ops dst_tests::split_k:: dst_tests::split_override:: dst_tests::merge_k::the_merge_route dst_tests::merge_k::a_merge_on_an_instance_past_its_ceiling_starts dst_tests::merge_k::a_merge_waits'),
+    owner('topology_ops', 'src/topology/ops.rs', 'topology::ops dst_tests::split_k:: dst_tests::split_override:: dst_tests::merge_k::the_merge_route dst_tests::merge_k::a_merge_on_an_instance_past_its_ceiling_starts dst_tests::merge_k::a_merge_waits dst_tests::merge_retired_open::'),
     owner('topology_actor', 'src/topology/actor.rs', 'topology::actor dst_tests::split_k::'),
     owner('topology_view', 'src/topology/view.rs', 'dst_tests::split_k:: dst_tests::never_leaf_k::'),
     # The policy (S5): its rules are unit tests per edge; the loop that feeds it the tick's
@@ -544,6 +544,7 @@ OWNERS = (
     owner('sharddir_handoff', 'src/sharddir/handoff.rs', 'sharddir::handoff:: shard::task_lifecycle_tests::a_retirement_because_ownership_moved_is_counted_as_a_tick_yield dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: dst_tests::fleet_handoff_drain:: dst_tests::fleet_handoff_paced::'),
     owner('shard_directory_handoff', 'src/shard_directory/handoff.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: dst_tests::fleet_handoff_drain:: dst_tests::fleet_handoff_paced:: dst_tests::parked_waits::writes_ dst_tests::fleet_leave::'),
     owner('shard_directory_retired', 'src/shard_directory/retired.rs', 'shard_directory::retired:: dst_tests::merge_retired_open::'),
+    owner('shard_directory_routed', 'src/shard_directory/routed.rs', 'shard_directory::routed:: dst_tests::merge_retired_open:: topology::ops::tests:: dst_tests::merge_k::'),
     owner('fleet_moves', 'src/fleet/moves.rs',
           'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'fleet::moves:: dst_tests::fleet_moves:: dst_tests::fleet_controller:: '
           'dst_tests::fleet_birth::exactly_one_child_returns_home_after_the_window '

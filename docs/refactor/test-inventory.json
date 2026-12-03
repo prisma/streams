@@ -4220,6 +4220,17 @@
     "scenarios": []
   },
   {
+    "name": "a_read_of_a_shard_merged_away_while_it_opens_is_served_by_the_merged_owner",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "427f00491ff2369b0ac4fb8d93ba2c60c64afc27fcaf8b092fe6572b20a26650",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/merge_retired_open.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_read_under_pressure_is_served_a_shorter_page_and_continues_from_its_cursor",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -4533,15 +4544,13 @@
     "scenarios": []
   },
   {
-    "name": "a_request_for_a_shard_merged_away_while_it_opens_answers_shard_retired_at_once",
+    "name": "a_request_for_a_shard_merged_away_while_it_opens_is_served_by_the_merged_owner",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "e788de79c2f7851b8d34dc1d5d75d0bba99495d46e7441e28cf4c9fd530f4693",
+    "function_sha256": "2a23a4d7af62436c5d51d2f88a90412015259777bfe28798d03c87d87e77be76",
     "mechanisms": [],
-    "configuration": [
-      "let faults = FaultStore::uniform(super::fixture_storage::mem(), 0x6a1e, FaultPlan::CLEAN);"
-    ],
+    "configuration": [],
     "file": "src/dst/tests/merge_retired_open.rs",
     "scenarios": []
   },
@@ -5484,6 +5493,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_route_refusals.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_split_of_a_leaf_merged_away_while_it_opens_refuses_and_splits_nothing",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "fb5ca55f0a4fc6cce8b57e92191f2b59154cfe2534781eeb6b2db9a952596f1a",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/merge_retired_open.rs",
     "scenarios": []
   },
   {
