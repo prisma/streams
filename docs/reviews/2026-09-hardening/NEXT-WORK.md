@@ -3412,3 +3412,59 @@ delegation):
   The trail records entries and topology decisions, not which pass moved `00` or why, so
   return-home and count balance are both open. The test now never merges (its fix), so it no
   longer reaches this path.
+
+## 35. Follow-ups from the lead's ruling L12, the 40k double move (2026-12-04)
+
+The ruling built the tie rule (C: a return lands no leaf on a home that would then hold more
+than the giver keeps) and count balance's premise re-check at its commit (B). On
+record-72a4c7392's 40k settle, shard `1` moved four times in 27 s, and the receiver of the
+second move went to 3/4 of the keyspace on one vCPU. C and B prevent that sequence. These are
+the items it left:
+
+- **A, the arrival hold for return-home.** Return-home holds a leaf for one move cooldown after
+  it arrives here. This is count balance's rule (Addendum 148 §3, `count_balance::arrivals`),
+  shared through `Standing` so the tick and count balance read one record. In the leg it cuts
+  five moves to three: `1` stays on its receiver until about 22 s, count balance moves `01`
+  (warm, smaller) to the joiner, and then return-home holds `1` as `over_share`. It also covers
+  a re-move after a legitimate, count-improving arrival, which C does not. About 40 lines; it
+  stales TLA-049 (`moves.rs`). The lead's call when opened.
+- **d2, a load-aware receive check.** A planned move is held when the receiver's beat CPU plus
+  the leaf's share of the giver's load would cross the scale-out line (80%). This is the
+  general guard for unequal leaves, where the count-optimal placement is not the load-optimal
+  one. In the leg, a 1/2 leaf onto a member at 75-80% CPU took it to 92-106%, and its store
+  GET p50 doubled from CPU wait (`pkg1-L11-fix-options-2026-12-04.md`). Beats carry
+  per-member `cpu_pct` but per-shard only appends (`ShardLoad`), so the leaf's read share needs a
+  new field or an estimate. It is a design item and needs a ruling.
+- **A joiner may stay empty** (the lead's ruling on L12 item 6, option (i)). Under the tie rule a
+  join's pin of its holder's only leaf stands (a 1/0 move adds no capacity and costs a cold open),
+  so a joiner is fed only by a split's children (a 2/0 return is allowed) or by count balance from
+  a member holding two. At 100k most members hold one leaf, so a joiner may idle until the next
+  split. Watch for idle joiners in the record rerun, and judge them against the scale-in rule.
+- **A join pin on its own home that is never dropped (predates C).** Seen in a four-leaf
+  version of the brownout cell (`fleet_brownout`, 00/01/10/11 over `streams-1` and `streams-2`)
+  run under the focused-set load. It reproduced 2/2 on 72a4c7392 and 2/2 with C (leg
+  place-l12-ab, 2026-12-03). In every run, in both boot orders, the document ends with
+  `"10": {"to": "streams-2", "ms": 0}`, both views ring [s1,s2], and `joined` waits until its
+  bound.
+  - Run alone, the cell passes on both trees.
+  - The outbox holds only `rebalance_return` events, so the entry is not a count, lag or room
+    move. The only writer of ms 0 is the join's member pin (`join.rs`, `Planned::of_member`,
+    `Write::Pinned`, `to: me`).
+  - With `streams-2` booted first nobody else ever pins 10, and no `return/10` event is ever
+    written, so C6(b) never drops the entry although `counted_home` names its holder.
+  - With `streams-1` booted first, 10's return comes 131 s after 11's in all four runs.
+  - Likely mechanism, unconfirmed: `pins` judges ownership over the member's own ring, where an
+    entry counts only while it names a ring member. A pass in which `streams-2` rings only itself
+    under load sees 10 as its own, while the prospective [s1,s2] gives it to another member
+    (`streams-1`'s pin, or the ring), so it pins 10 to itself.
+  - It cannot stop or delay the leaf's split, checked from the code. `gate()`'s OverrideRecent
+    and `fleet_settled` read entry ms, and 0 is never recent. The split route refuses only an
+    override placing the leaf elsewhere, while this one names its ring home. Arrival follows
+    effective-owner changes. Birth writes only the children's entries, and the stale prune drops
+    the parent's.
+  - Next: trace `of_member` and the C6(b) drop on that cell under load. The one-leaf brownout
+    stays as the committed case.
+- **L5 option 5 stays deferred** (a planned move off a giver at admission capacity becomes
+  evacuable after N misses, `pkg6-70k-handoff-2026-12-03.md`). Its trigger in this leg, a flush
+  miss on a saturated giver, came from the churn C and B remove. Reopen it only if a confirming
+  leg shows such misses without churn.
