@@ -4021,6 +4021,32 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** ratified (the lead, under the owner's delegation of 2026-12-01, 2026-12-03).
 - **Check against commit:** written with the change.
 
+### #278 (this record's commit) — A request whose shard a merge or a split retired while it opened answers 503 `shard_retired` with `Retry-After: 0` at once
+
+- **Program item:** prisma/streams#149. The lead's ruling L6, part 1 and option B, under the owner's delegation of 2026-12-01 (the drain of confirm-94c92b22c, 2026-12-03). On streams-4 a request resolved leaf `010` under topology version 5 and started its open. Version 6 (a merge retiring `010`) was installed before the open's first fence read. The fence read `Retired` 59 times, once a second, as if a split held the open. The request waited out its `open_wait` (10 s) and got 503 `shard_opening`.
+- **Surface:** raw HTTP and product HTTP, every request that resolves a shard (appends, reads, SSE, long polls, queue and consumer operations). Each renders the new code wherever it renders 503 `shard_opening` today.
+- **Endpoint:** every route that resolves a stream's shard through `ShardDirectory::resolve`, and the fleet's and billing's by-prefix opens (`open_or_wait`).
+- **Condition:** The request's open (started or joined) does not serve, and by the time it ends the installed topology no longer has the prefix as a leaf: a merge or a split retired it while the open ran. A request whose open fails or times out while its prefix is still a leaf is unchanged.
+- **Before:**
+  - The open-path fence treated a `Retired` verdict like a split's hold: it re-read the verdict every second for `FENCE_WAIT` (60 s), then failed the open.
+  - Every request waiting on that open got 503 `shard_opening` with `retry-after: 3` after `shard.open_wait_ms` (10 s in the rig).
+  - Its retry resolved the key again, against the new topology, only after those 3 s.
+- **After:**
+  - The open fails at the fence's first `Retired` verdict, closing its engine: the fence is not read again (`topology::fence::HoldEnd::Retired`).
+  - A request whose open did not serve, on a prefix that is no longer a leaf of the installed topology, answers raw 503 `shard_retired`, "shard not currently serving here; retry", `retry-after: 0`, at once (`shard_directory::retired`). Nothing is written.
+  - The product surface renders an append as 503 `temporarily_unavailable`, retryable, `retry-after: 0`; a read as 503 `temporarily_unavailable` with `retry-after: 1`, as every product read refusal (#178).
+  - The by-prefix opens (`open_or_wait`) get `Wait{shard_retired, 0}` in place of the open's failure.
+- **Retry semantics:** Retryable at once. The retry resolves the key against the topology that retired the prefix, so it reaches the merged or split leaf, or its owner's 409 `not_ring_owner` + `Streams-Replay-To`, which the forward takes.
+- **Who is affected:** Clients whose requests land on an instance in the window between its open of a leaf and its install of the operation that retires that leaf. They now retry at once instead of waiting about 10 s plus 3 s. A client that keys on the code sees `shard_retired` where it saw `shard_opening`.
+- **Given up:** One read of the installed topology's leaves when an open does not serve. Nothing on the served path.
+- **Deployment comparison:** Not applicable: no setting changes.
+- **Pinning tests:**
+  - src/dst/tests/merge_retired_open.rs::a_request_for_a_shard_merged_away_while_it_opens_answers_shard_retired_at_once. New: `inst-b`, a version behind, opens `001` for an append; its first manifest read is parked; it installs the merge and the read goes on. The append answers 503 `shard_retired`, `retry-after: 0`, within 1 s; nothing is stored; no engine of `001` is published. Red before: 503 `shard_opening` after about 10 s.
+  - src/shard_directory/retired.rs::tests::an_unserved_open_answers_shard_retired_only_off_the_leaves. New: a failed or slow open of a leaf keeps its own answer; the same outcomes off the leaves answer `Wait{shard_retired, 0}`.
+- **Risk reason:** low. A retired prefix never serves again under the topology that retired it, so failing its open at once loses nothing. The new code replaces a 10 s wait with an immediate retryable 503; status, retryability and the product code are unchanged.
+- **Status:** to be ratified (the lead, under the owner's delegation of 2026-12-01).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

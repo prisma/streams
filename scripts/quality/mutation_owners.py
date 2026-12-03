@@ -189,7 +189,7 @@ OWNERS = (
           'topology::gate::pace:: dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
     owner('topology_intent', 'src/topology/intent.rs', 'topology::intent:: dst_tests::open_fence:: dst_tests::fleet_topology:: dst_tests::topology_reclaim::'),
     owner('topology_reclaim', 'src/topology/reclaim.rs', 'topology::reclaim:: dst_tests::topology_reclaim::'),
-    owner('topology_fence', 'src/topology/fence.rs', 'topology::fence dst_tests::open_fence:: dst_tests::merge_claim_traffic:: shard::seal::gc::lineage_tests::the_open_path_fence'),
+    owner('topology_fence', 'src/topology/fence.rs', 'topology::fence dst_tests::open_fence:: dst_tests::merge_claim_traffic:: dst_tests::merge_retired_open:: shard::seal::gc::lineage_tests::the_open_path_fence'),
     owner('topology_sentinel', 'src/topology/sentinel.rs', 'topology::sentinel'),
     owner('topology_store', 'src/topology/store.rs', 'topology::store'),
     # The paced release's hook DST too: the split's park, retirement and reroute drive its pile. Not
@@ -543,6 +543,7 @@ OWNERS = (
     owner('sharddir_leave', 'src/sharddir/leave.rs', 'sharddir::leave:: sharddir::open_gate_tests:: dst_tests::fleet_handoff_drain::'),
     owner('sharddir_handoff', 'src/sharddir/handoff.rs', 'sharddir::handoff:: shard::task_lifecycle_tests::a_retirement_because_ownership_moved_is_counted_as_a_tick_yield dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: dst_tests::fleet_handoff_drain:: dst_tests::fleet_handoff_paced::'),
     owner('shard_directory_handoff', 'src/shard_directory/handoff.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: dst_tests::fleet_handoff_drain:: dst_tests::fleet_handoff_paced:: dst_tests::parked_waits::writes_ dst_tests::fleet_leave::'),
+    owner('shard_directory_retired', 'src/shard_directory/retired.rs', 'shard_directory::retired:: dst_tests::merge_retired_open::'),
     owner('fleet_moves', 'src/fleet/moves.rs',
           'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'fleet::moves:: dst_tests::fleet_moves:: dst_tests::fleet_controller:: '
           'dst_tests::fleet_birth::exactly_one_child_returns_home_after_the_window '

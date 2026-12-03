@@ -1667,6 +1667,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::merge_retired_open",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "A request for a shard merged away while another instance opens it (the lead's ruling L6): the open's fence answers Retired at once and the request is answered by the merged leaf's owner within the 2 s hold, never 503; compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/merge_retired_open.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::topology_clone_clock",
       "path": "src/dst/dst_tests.rs",
       "reason": "A split's or a merge's seeded clone whose clock runs behind its sources' (topology::clone): the fork's L0 ULID cutoff refuses the seed, and the clone is built again past the skew so the operation publishes; compiler and the full DST suite exercise the module.",

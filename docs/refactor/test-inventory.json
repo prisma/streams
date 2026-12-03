@@ -4533,6 +4533,19 @@
     "scenarios": []
   },
   {
+    "name": "a_request_for_a_shard_merged_away_while_it_opens_answers_shard_retired_at_once",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "e788de79c2f7851b8d34dc1d5d75d0bba99495d46e7441e28cf4c9fd530f4693",
+    "mechanisms": [],
+    "configuration": [
+      "let faults = FaultStore::uniform(super::fixture_storage::mem(), 0x6a1e, FaultPlan::CLEAN);"
+    ],
+    "file": "src/dst/tests/merge_retired_open.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_request_for_a_shard_with_no_engine_waits_out_the_moves_hold",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

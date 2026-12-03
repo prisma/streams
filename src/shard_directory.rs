@@ -491,7 +491,8 @@ impl ShardDirectory {
             OpenReason::Internal
         };
         let _waiting = self.open_reason(prefix, adopted);
-        self.inner.gate.get_or_open_as(prefix, wait, external).await
+        let outcome = self.inner.gate.get_or_open_as(prefix, wait, external).await;
+        self.unless_retired(prefix, outcome)
     }
 
     /// The directory hides its gate; the operator surfaces need exactly one
@@ -704,6 +705,7 @@ async fn settle_engines(
 mod handoff;
 #[cfg(test)]
 mod install_tests;
+mod retired;
 #[cfg(test)]
 mod view_tests;
 

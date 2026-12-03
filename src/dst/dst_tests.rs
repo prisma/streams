@@ -83,6 +83,8 @@ mod merge_k;
 mod merge_lists;
 #[path = "tests/merge_pause.rs"]
 mod merge_pause;
+#[path = "tests/merge_retired_open.rs"]
+mod merge_retired_open;
 #[path = "tests/move_release.rs"]
 mod move_release;
 #[path = "tests/never_leaf_k.rs"]

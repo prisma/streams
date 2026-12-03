@@ -21,7 +21,8 @@
 //! **A held open waits inside the open** ([`fenced`]): it re-reads the fence every [`RECHECK`] with
 //! its collection passes off, and the engine is published only once it may serve. A request meanwhile
 //! meets the open gate's retryable `503 shard_opening`, reads included. Past [`FENCE_WAIT`] the open
-//! fails and the gate holds the shard off. A store failure on either read holds (fail closed).
+//! fails and the gate holds the shard off. A store failure on either read holds (fail closed). A
+//! retired verdict is final: the open fails at the first read that finds it.
 //!
 //! **The opener is the claimant** (S4-DESIGN §4.3): its open fenced the actor's writer before the
 //! first read, so no `'T'` lands after it. A live intent is lapsed once its ETag stayed unchanged
@@ -178,12 +179,14 @@ enum ReadFailure {
     Other(String),
 }
 
-/// How a held open ended without failing: the engine may serve, or a newer writer fenced it
-/// (`ReadFailure::Fenced`) and it was closed, so the open re-enters the hold before the open.
+/// How a held open ended without failing: the engine may serve; or a newer writer fenced it
+/// (`ReadFailure::Fenced`) and it was closed, so the open re-enters the hold before the open; or
+/// the fence read `Retired` and it was closed, so the open fails at once (the lead's ruling L6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HoldEnd {
     Served,
     Fenced,
+    Retired,
 }
 
 /// Whether `intent` is live and names `prefix`, at its leaf home in `snapshot`, as a source.
@@ -276,6 +279,10 @@ async fn open_held(
         intents.get_or_init(|| engine.data_store().clone());
         match hold_until_served(&engine, snapshot, lapse).await? {
             HoldEnd::Served => return Ok(engine),
+            HoldEnd::Retired => {
+                drop(engine.shutdown_handle().wait(FENCE_WAIT).await);
+                anyhow::bail!("retired: the installed topology retired {prefix}");
+            }
             HoldEnd::Fenced => {
                 drop(engine.shutdown_handle().wait(FENCE_WAIT).await);
                 if started.elapsed() >= HELD_OPEN_BOUND {
@@ -386,6 +393,12 @@ pub(crate) async fn hold_until_served(
             // The directory is gone: no open is served from it.
             None => Verdict::Hold,
         };
+        if verdict == Verdict::Retired {
+            // The table: a retired parent never serves again, so the fence is not read again.
+            tracing::info!(shard = %engine.prefix, "the installed topology retired the shard: the open fails");
+            engine.begin_close();
+            return Ok(HoldEnd::Retired);
+        }
         if verdict == Verdict::Serve {
             // S6 §3.3 (L5): a shard holding an ancestor's rows without its reference list there
             // must not serve, and nothing heals it, so the open fails at once.

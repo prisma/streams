@@ -1,6 +1,6 @@
 {
   "command": "python3 scripts/quality/mutation_driver.py --measure-sizes",
-  "commit": "26dcd1f7b9d956ed96fafdd888e4432810c9060a",
+  "commit": "94c92b22cf04c40057c141d5c0c79793103dd3b0",
   "measured_on": "2026-12-03",
   "owners": {
     "admission_body": 14,
@@ -211,6 +211,7 @@
     "shard_billing_ops": 58,
     "shard_directory": 76,
     "shard_directory_handoff": 25,
+    "shard_directory_retired": 2,
     "shard_handle_load": 5,
     "shard_l0_watermark": 45,
     "shard_layout": 22,
@@ -300,7 +301,7 @@
     "telemetry_batch": 26,
     "topology": 84,
     "topology_actor": 27,
-    "topology_fence": 37,
+    "topology_fence": 38,
     "topology_gate": 44,
     "topology_gate_pace": 19,
     "topology_gate_parked": 2,
