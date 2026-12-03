@@ -200,7 +200,7 @@ impl Parts {
         if !snapshot.shards.leaves.contains_key(prefix) {
             return Err(Refused::UnknownPrefix);
         }
-        self.fleet_settled().await?;
+        self.fleet_settled(true).await?;
         let _reason = self.dir.open_reason(
             prefix,
             crate::sharddir::open_reason::OpenReason::SplitParent,
@@ -232,9 +232,12 @@ impl Parts {
 impl Parts {
     /// Whether the fleet settled (S4-DESIGN §10.1): its published count at least `settle_ms`
     /// old and no override younger than the move cooldown, both by the wall
-    /// clock the fleet's documents are stamped in; else `topology_busy {reason: "fleet"}`. A cell
-    /// without the fleet has nothing to wait for; an unreadable document is `Unavailable`.
-    async fn fleet_settled(&self) -> Result<(), Refused> {
+    /// clock the fleet's documents are stamped in; else `topology_busy {reason: "fleet"}`. For a
+    /// split (`split`), a young count and young overrides that come only from its scale-out's own
+    /// rise do not hold it (`fleet::rise::own_rise`, §10.1 rule 1 as amended by the lead's ruling
+    /// L14 fix 2'): a pending join still does. A cell without the fleet has nothing to wait for; an
+    /// unreadable document is `Unavailable`.
+    async fn fleet_settled(&self, split: bool) -> Result<(), Refused> {
         if !self.fleet.enabled() {
             return Ok(());
         }
@@ -242,19 +245,30 @@ impl Parts {
         let now = crate::shard::now_ms();
         let (desired, _) = self.fleet.read_desired_state().await.map_err(unread)?;
         let (overrides, _) = self.fleet.read_overrides().await.map_err(unread)?;
-        let counted_at = desired.map(|d| d.computed_at_ms);
+        let counted_at = desired.as_ref().map(|d| d.computed_at_ms);
         let moved_at = overrides.entries.values().map(|entry| entry.ms);
-        if settled(
-            now,
-            counted_at,
-            moved_at,
-            self.settle_ms,
-            self.move_cooldown_ms,
-        ) {
+        let timing = (self.settle_ms, self.move_cooldown_ms);
+        if settled(now, counted_at, moved_at, timing.0, timing.1)
+            || split && self.own_rise(desired.as_ref(), &overrides, now)
+        {
             Ok(())
         } else {
             Err(Refused::Busy("fleet"))
         }
+    }
+
+    /// Whether the fleet's young count and overrides at `now` come only from a split's own rise,
+    /// over this instance's topology and the split demand its fleet tick read last.
+    fn own_rise(
+        &self,
+        desired: Option<&crate::fleet::Desired>,
+        overrides: &crate::fleet::Overrides,
+        now: i64,
+    ) -> bool {
+        let snapshot = self.dir.prefixes();
+        let demand = self.fleet.standing().split_demand();
+        let clocks = (now, self.move_cooldown_ms);
+        crate::fleet::rise::own_rise(&snapshot.shards, demand, desired, overrides, clocks)
     }
 }
 

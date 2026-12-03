@@ -62,6 +62,7 @@ fn room_view(instances: &[(&str, u32, bool)]) -> View {
         beats_fresh: true,
         intent_live: false,
         last_op_end_ms: None,
+        published_split: None,
         desired_computed_ms: None,
         youngest_override_ms: None,
         congested: false,

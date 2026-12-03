@@ -85,6 +85,8 @@ pub(crate) struct View {
     pub intent_live: bool,
     /// When the last topology operation ended.
     pub last_op_end_ms: Option<i64>,
+    /// The topology's latest version, when it is a split's publish (`fleet::rise::split_published`).
+    pub published_split: Option<u64>,
     /// `fleet/desired.json`'s `computed_at_ms`; `None` when the fleet has published none.
     pub desired_computed_ms: Option<i64>,
     /// When the youngest ownership override anywhere on the cell was made.
@@ -559,7 +561,8 @@ fn act(view: &View, at: &Limits, candidate: Candidate<'_>) -> Decision {
     let actor = match &candidate {
         Candidate::Split(leaf, _) | Candidate::Merge(_, leaf) => leaf,
     };
-    if let Some(held) = gate(view, at, actor) {
+    let split = matches!(candidate, Candidate::Split(..));
+    if let Some(held) = gate(view, at, actor, split) {
         return Decision::Hold(held);
     }
     match candidate {
@@ -589,23 +592,29 @@ fn partner_of(view: &View, at: &Limits, candidate: &Candidate<'_>) -> Option<Str
         .leaves
         .iter()
         .find(|leaf| leaf.prefix == one && leaf.owner == view.me)?;
-    let free = zero.owner != view.me && !view.congested && gate(view, at, held).is_none();
+    let free = zero.owner != view.me && !view.congested && gate(view, at, held, false).is_none();
     free.then(|| parent.clone())
 }
 
-/// Why `actor`'s operation may not start this tick (S4 §10.1 rule 1, rev 4's serialisation).
-fn gate(view: &View, at: &Limits, actor: &Leaf) -> Option<Hold> {
+/// Why `actor`'s operation, a split when `split`, may not start this tick (S4 §10.1 rule 1, rev
+/// 4's serialisation). A split in its scale-out's own rise, the latest version a split's publish
+/// and the split demand above 0, is not held for the fleet's settle or a young override (rule 1 as
+/// amended by the lead's ruling L14 fix 2'): the split route judges the rise in full
+/// (`fleet::rise::own_rise`) and refuses any other `fleet`, which the loop holds as
+/// `fleet_settling`.
+fn gate(view: &View, at: &Limits, actor: &Leaf, split: bool) -> Option<Hold> {
     let recent =
         |at_ms: Option<i64>, window_ms: i64| at_ms.is_some_and(|t| view.now_ms - t < window_ms);
+    let rise = split && view.published_split.is_some() && view.split_demand > 0;
     if actor.owner != view.me {
         Some(Hold::PeerActs)
     } else if view.intent_live {
         Some(Hold::IntentLive)
     } else if recent(view.last_op_end_ms, at.cooldown_ms) {
         Some(Hold::Cooldown)
-    } else if recent(view.desired_computed_ms, at.cooldown_ms) {
+    } else if !rise && recent(view.desired_computed_ms, at.cooldown_ms) {
         Some(Hold::FleetSettling)
-    } else if recent(view.youngest_override_ms, at.override_cooldown_ms) {
+    } else if !rise && recent(view.youngest_override_ms, at.override_cooldown_ms) {
         Some(Hold::OverrideRecent)
     } else {
         None
@@ -862,7 +871,8 @@ fn peer_first(view: &View, at: &Limits, own: &Leaf) -> bool {
             .map(|t| t + at.override_cooldown_ms),
     ];
     let cleared = cleared.into_iter().flatten().max();
-    gate(view, at, own).is_none() && cleared.is_some_and(|t| view.now_ms - t < PEER_FIRST_GRACE_MS)
+    gate(view, at, own, true).is_none()
+        && cleared.is_some_and(|t| view.now_ms - t < PEER_FIRST_GRACE_MS)
 }
 
 /// The prefixes of the `d` busiest leaves: the fleet axis's share of the split line.
@@ -955,3 +965,6 @@ mod sawtooth_tests;
 
 #[cfg(test)]
 mod rank_tests;
+
+#[cfg(test)]
+mod rise_tests;

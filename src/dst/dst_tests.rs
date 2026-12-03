@@ -465,6 +465,9 @@ mod topology_doubling;
 #[path = "tests/topology_policy.rs"]
 mod topology_policy;
 
+#[path = "tests/topology_rise.rs"]
+mod topology_rise;
+
 #[path = "tests/topology_scaling.rs"]
 mod topology_scaling;
 

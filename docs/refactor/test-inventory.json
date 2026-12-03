@@ -5395,6 +5395,17 @@
     "scenarios": []
   },
   {
+    "name": "a_split_after_its_own_rise_with_its_join_landed_proceeds_without_the_fleet_tail",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "4c83cc948e08365e7b313ec81fb61952980019b027d362bbfd16e1172f3dbb83",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/topology_rise.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_split_childs_first_reads_find_the_parents_cached_objects",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -5471,6 +5482,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/queue_split.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_split_during_a_pending_join_is_held_fleet_settling_as_02d5fb83c_requires",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "58fff9d2538c540806a8f6ca11641ffcd0d5289b95cc8a6d60a130f79db6944a",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/topology_rise.rs",
     "scenarios": []
   },
   {

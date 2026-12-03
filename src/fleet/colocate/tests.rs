@@ -45,6 +45,7 @@ fn view(me: &str, (na, nb): (u32, u32), c: Option<(u32, bool)>, b_accepting: boo
         beats_fresh: true,
         intent_live: false,
         last_op_end_ms: None,
+        published_split: None,
         desired_computed_ms: None,
         youngest_override_ms: None,
         congested: false,

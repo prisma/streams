@@ -33,7 +33,7 @@ impl Parts {
         {
             return Err(Refused::UnknownPrefix);
         }
-        self.fleet_settled()
+        self.fleet_settled(false)
             .await
             .map_err(|refused| match refused {
                 split::Refused::Busy(reason) => Refused::Busy(reason),

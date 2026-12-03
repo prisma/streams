@@ -787,6 +787,54 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::topology_rise",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "A split in the fleet's own rise (the lead's ruling L14 fix 2', S4-DESIGN section 10.1 rule 1 as amended, edge #261 B8): the split route on a real instance with the fleet documents written directly, a split after its own grow with its join landed proceeding without the settle or override tail, and a split during a pending join still held fleet_settling (02d5fb83c's protection); compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/topology_rise.rs\""
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::post_split",
+      "path": "src/dst/tests/topology_rise.rs",
+      "reason": "The split route's request body ({prefix}) the rise DSTs post; serde macro output is compiled and read by the route.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 2,
+      "owner": "crate::after_split",
+      "path": "src/dst/tests/topology_rise.rs",
+      "reason": "The rise DSTs' cell: the first split's request body ({prefix: 00}) and the fleet's count after the split's grow (fleet/desired.json, as the fleet stores it); serde macro output is compiled and read by the route.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 2,
+      "owner": "crate::listing",
+      "path": "src/dst/tests/topology_rise.rs",
+      "reason": "The overrides document the rise DSTs write (fleet/overrides.json: the members listed and the entries), as the fleet stores it; serde macro output is compiled and read by the route.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::a_split_after_its_own_rise_with_its_join_landed_proceeds_without_the_fleet_tail",
+      "path": "src/dst/tests/topology_rise.rs",
+      "reason": "The joiner's landing move (an override of 10 to streams-5, 1 s after the rise) as fleet/overrides.json stores it; serde macro output is compiled and read by the route.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::a_split_during_a_pending_join_is_held_fleet_settling_as_02d5fb83c_requires",
+      "path": "src/dst/tests/topology_rise.rs",
+      "reason": "The pin a member holds for an unlisted joiner (01 at ms 0) as fleet/overrides.json stores it; serde macro output is compiled and read by the route.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::topology_arrival",
       "path": "src/dst/dst_tests.rs",
       "reason": "A split waits out its leaf's arrival (GATE-DECISION-s22-join-2026-11-20 Addendum 159 (b)): two real instances over one cell, a leaf moved by a return (no override left) and loaded past the split line, split a move cooldown after its arrival, and a leaf held longer split as before; compiler and the full DST suite exercise the module.",

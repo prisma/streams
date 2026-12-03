@@ -67,6 +67,7 @@ pub(super) fn cell(leaves: Vec<Leaf>) -> View {
         beats_fresh: true,
         intent_live: false,
         last_op_end_ms: None,
+        published_split: None,
         desired_computed_ms: Some(0),
         youngest_override_ms: None,
         congested: false,

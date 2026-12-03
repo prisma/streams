@@ -247,7 +247,9 @@ OWNERS = (
           'topology::split::warm:: dst_tests::split_compacting:: dst_tests::split_start::a_published_split_carries'),
     owner('topology_split_birth', 'src/topology/split/birth.rs',
           'topology::split::birth dst_tests::fleet_birth::'),
-    owner('topology_ops', 'src/topology/ops.rs', 'topology::ops dst_tests::split_k:: dst_tests::split_override:: dst_tests::merge_k::the_merge_route dst_tests::merge_k::a_merge_on_an_instance_past_its_ceiling_starts dst_tests::merge_k::a_merge_waits dst_tests::merge_retired_open::'),
+    owner('topology_ops', 'src/topology/ops.rs', 'topology::ops dst_tests::split_k:: dst_tests::split_override:: dst_tests::merge_k::the_merge_route dst_tests::merge_k::a_merge_on_an_instance_past_its_ceiling_starts dst_tests::merge_k::a_merge_waits dst_tests::merge_retired_open:: '
+          # The route's rise exemption (L14 fix 2'): the speed-up and the pending-join guard.
+          'dst_tests::topology_rise::'),
     owner('topology_actor', 'src/topology/actor.rs', 'topology::actor dst_tests::split_k::'),
     owner('topology_view', 'src/topology/view.rs', 'dst_tests::split_k:: dst_tests::never_leaf_k::'),
     # The policy (S5): its rules are unit tests per edge; the loop that feeds it the tick's
@@ -255,7 +257,7 @@ OWNERS = (
     # A split waits out its leaf's arrival (Addendum 159 (b)): its units and its DST.
     # A doubling splits only this member's own leaves (the lead's ruling L1): its units and its DST.
     owner('topology_policy', 'src/topology/policy.rs', 'topology::policy:: dst_tests::topology_arrival:: '
-          'dst_tests::topology_doubling::'),
+          'dst_tests::topology_doubling:: dst_tests::topology_rise::'),
     owner('topology_policy_reason', 'src/topology/policy/reason.rs',
           'topology::policy::reason dst_tests::topology_policy::'),
     # The loop's view, its tracker and its co-location pick are unit tests; the two policy DSTs
@@ -267,8 +269,8 @@ OWNERS = (
           'dst_tests::topology_policy::one_stream_carrying_a_shards_appends_holds_hot_entity '
           'dst_tests::topology_policy::a_live_intent_holds_the_split_until_it_is_terminal dst_tests::fleet_handoff_drain:: '
           'dst_tests::fleet_handoff_holds:: dst_tests::topology_colocation_shield:: '
-          # The arrival the view sets (Addendum 159 (b)).
-          'dst_tests::topology_arrival::'),
+          # The arrival the view sets (Addendum 159 (b)), and the published split it reads (L14 fix 2').
+          'dst_tests::topology_arrival:: dst_tests::topology_rise::'),
     # A rolled-back split's backoff (meas149-reshaping F1d): its waits are unit tests, exact to the
     # millisecond; the loop's use of it is topology_policy_loop's.
     # A split refused for room moves its shard to an instance with room
@@ -285,6 +287,9 @@ OWNERS = (
           'dst_tests::topology_policy::a_live_intent_holds_the_split_until_it_is_terminal dst_tests::fleet_handoff_drain:: '
           'dst_tests::fleet_handoff_holds:: dst_tests::topology_colocation_shield:: '
           'dst_tests::topology_arrival::'),
+    # A split in the fleet's own rise (L14 fix 2', S4 §10.1 rule 1 as amended): its rules (a) to (e)
+    # are unit tests per edge, the gate's exemption the policy's, the route's the rise DST.
+    owner('fleet_rise', 'src/fleet/rise.rs', 'fleet::rise:: topology::policy::rise_tests dst_tests::topology_rise::'),
     # Its own unit tests (topology::recover::merge::tests, push 4's fix: every claimant witness,
     # the roll forward's act and the publish) beside the recovery table and the two claimant DSTs.
     owner('topology_recover_merge', 'src/topology/recover/merge.rs', 'topology::recover::merge::tests:: topology::merge::tests:: dst_tests::merge_k::a_lapsed dst_tests::merge_k::a_merge_claimant'),

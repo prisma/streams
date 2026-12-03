@@ -49,6 +49,8 @@ mod outbox;
 mod planning;
 // The membership of record and its ring (§22 C1-C4, C17; R1).
 mod record;
+// A split's own rise: what the fleet's settle does not hold (S4 §10.1 rule 1 as amended, L14).
+pub(crate) mod rise;
 // The inputs a planner judged a share by, on its line (Addendum 124).
 /// PR 6.1.1-C: the coordination store lives in its own module; this file is
 /// the fleet loop's home and must not also be the storage layer.

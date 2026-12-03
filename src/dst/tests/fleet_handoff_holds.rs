@@ -111,6 +111,7 @@ fn two_instances(leaves: Vec<crate::topology::policy::Leaf>) -> crate::topology:
         leaves,
         instances: vec![instance("streams-1", 2), instance("streams-2", 0)],
         split_demand: 0,
+        published_split: None,
         live: 0,
         beats_fresh: true,
         intent_live: false,

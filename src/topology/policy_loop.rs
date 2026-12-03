@@ -497,6 +497,8 @@ fn view(cell: &Cell, seen: &mut Seen, intent_live: bool) -> View {
         beats_fresh,
         intent_live,
         last_op_end_ms: seen.changed_ms,
+        published_split: crate::fleet::rise::split_published(&snapshot.shards)
+            .then_some(snapshot.shards.version),
         desired_computed_ms: unseen(docs.desired_computed_ms),
         youngest_override_ms: unseen(docs.youngest_override_ms),
         congested: congested(&beats, now_ms, cell.limits.beat_stale_ms),

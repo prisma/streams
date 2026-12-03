@@ -4051,6 +4051,31 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** ratified (the lead, under the owner's delegation of 2026-12-01, 2026-12-03).
 - **Check against commit:** written with the change.
 
+### #279 (this record's commit) — The operator's split route starts a split in its scale-out's own rise, its join landed, where it answered 409 `topology_busy {reason: "fleet"}` until the fleet's settle and the override cooldown ran out; a split during a pending join is still refused
+
+- **Program item:** prisma/streams#149. The lead's ruling L14 fix 2' on the record leg's 100k red (`pkg6-record-72a4c73-100k-L13-2026-12-03.md`), under the owner's delegation of 2026-12-01; S4-DESIGN §10.1 rule 1 as amended; the policy's side is #261 amendment B8.
+- **Surface:** operator HTTP: `POST /operator/topology/split` (#251), on a fleet cell. The topology policy's own splits take the same route.
+- **Endpoint:** `POST /operator/topology/split` `{"prefix"}`; `src/topology/ops.rs` (`Parts::fleet_settled(split)`, `Parts::own_rise`), `src/fleet/rise.rs` (`split_published`, `own_rise`). `POST /operator/topology/merge` is unchanged (`fleet_settled(false)`).
+- **Condition:** a fleet cell scaling out on split demand, after a split's publish and the grow it made room for, with its joiner landed. All five hold:
+  - (a) the topology's latest version is a split's publish (two homes born at it, each of one parent);
+  - (b) the fleet's split demand, as this instance's fleet tick read it last, is above 0;
+  - (c) `fleet/desired.json`'s count is the topology's leaf count;
+  - (d) `fleet/overrides.json` lists exactly the ordinals within the count, and no entry is a pin (`ms` 0, a leaf held for a joiner until it lands);
+  - (e) every override younger than the move cooldown was made at or after the count's publish and names the newest ordinal within the count.
+- **Before:** the route answered 409 `topology_busy {reason: "fleet"}` while `fleet/desired.json` was younger than the topology cooldown (`SHARD_TOPOLOGY_COOLDOWN_SECS`, 60 s by default) by its `computed_at_ms`, or any override was younger than the move cooldown, wherever they came from.
+- **After:** under the condition, the route does not answer `fleet` for those young documents: the split goes on to its other checks (the live intent, the parent's open and room) and starts, 202. Outside it (no split publish last, no split demand, a count not at the leaf count, a pending join or leave, an override that is not the rise's) the route answers `fleet` exactly as before. The body, status and retry semantics of `topology_busy` are unchanged.
+- **Retry semantics:** unchanged. `topology_busy` stays retryable; fewer splits meet it during a scale-out.
+- **Who is affected:** operators, and the topology policy's own splits, during a split-driven scale-out: the next split of a cycle starts when its join lands, not a topology cooldown after the count's publish and a move cooldown after the join's move (34-43 s per split at 100k on the record leg). No data-plane request changes.
+- **Given up:** one read of this instance's topology snapshot and its standing split demand on a refused split's path; both are in memory.
+- **Deployment comparison:** not applicable: no setting changes.
+- **Pinning tests:**
+  - `dst::dst_tests::topology_rise::a_split_after_its_own_rise_with_its_join_landed_proceeds_without_the_fleet_tail`. New: after a split of `00`, the count grown to the leaf count, the joiner listed and its move 1 s old, the route answers `(202, None)`. Red before: `(409, Some("fleet"))`.
+  - `dst::dst_tests::topology_rise::a_split_during_a_pending_join_is_held_fleet_settling_as_02d5fb83c_requires`. New: with `01` pinned for the joiner, not yet listed, the route answers `(409, "fleet")` and the policy's split entry `fleet_settling`, on both trees (02d5fb83c's protection, GATE-DECISION-s22-join-2026-11-20 Addendum 94 §2).
+  - `fleet::rise::tests` (each of (a)-(e) by its edge) and `dst::dst_tests::split_k::a_split_waits_for_the_fleet_to_settle` (unchanged: a split with no rise still waits).
+- **Risk reason:** low. The exemption covers only the documents a split's own rise writes; a pending join keeps the refusal, and the live intent, the topology cooldown after the last operation, a move's claim and the arrival cooldown still hold a split. No wire shape changes.
+- **Status:** ratified by the lead under the owner's delegation of 2026-12-01 (2026-12-04).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).
@@ -5754,6 +5779,7 @@ One record has verified=false: its commit did not match the recorded text.
   - Pinning: `shard::open_index::tests::a_log_at_an_operation_born_home_opens_only_with_its_identity_row` (renamed from `a_log_at_an_operation_born_home_takes_the_home_its_path_names`, which asserted the open of a new born log) and `dst::dst_tests::split_t_outcome::a_born_home_whose_log_is_missing_is_refused_not_served_empty`.
   - Risk: low; fails closed.
 - **Amendment (fleet settle, GATE-DECISION-s22-join-2026-11-20 Addendum 5, low, ratified by Fable under the owner's delegation):** the fleet's settle before a split or a merge (`{reason: "fleet"}` above) is the configured `SHARD_TOPOLOGY_COOLDOWN_SECS` (`topology::ops::settle_ms`), not a fixed 60 s: `fleet/desired.json` younger than that cooldown by its `computed_at_ms` answers `topology_busy {reason: "fleet"}`. At the default (60 s) nothing changes; on a cell that sets another cooldown the operator's split and merge routes answer `topology_busy` for that cooldown and not for 60 s. The override arm (the move cooldown) is unchanged. Pinned by `dst::dst_tests::split_route_refusals::a_split_waits_for_the_fleet_only_its_configured_topology_cooldown` (a 10 s cooldown, the count 11 s old: the split starts, 202; red with the fixed 60 s: `topology_busy`) and `topology::ops::tests::the_fleet_settles_at_its_settle_time_and_its_move_cooldown_exactly`.
+- **Cross-note (edge change #279 and #261 amendment B8, 2026-12-03; ratified by the lead under the owner's delegation of 2026-12-01 (2026-12-04)):** the split route no longer answers `topology_busy {reason: "fleet"}` for a split in its scale-out's own rise: the topology's latest version a split's publish, split demand above 0, the published count the leaf count, no join or leave pending (no pin, the overrides document listing exactly the ordinals within the count), and every override younger than the move cooldown the rise's own (S4-DESIGN §10.1 rule 1 as amended; `topology::ops`, `Parts::fleet_settled`; `fleet::rise::own_rise`). A merge's `fleet` refusal is unchanged. Pinned by `dst::dst_tests::topology_rise::{a_split_after_its_own_rise_with_its_join_landed_proceeds_without_the_fleet_tail, a_split_during_a_pending_join_is_held_fleet_settling_as_02d5fb83c_requires}`.
 - **Check against commit:** written with the change.
 
 ### #250 (this record's commit) — A request through a split reaches its owner in at most two hops, each to a newer topology, and every 409 `not_ring_owner` names the answering instance's topology version
@@ -5945,6 +5971,44 @@ One record has verified=false: its commit did not match the recorded text.
   **Risk:** low. No wire shape, status or request path changes. The wait it adds is bounded by one grace per operation, and the order only decides which ready leaf goes first.
 
   **Status:** to be ratified (the lead, under the owner's delegation of 2026-12-01).
+- **Amendment B8 (2026-12-03; the lead's ruling L14 fix 2' on the record leg's 100k red, `pkg6-record-72a4c73-100k-L13-2026-12-03.md`; S4-DESIGN §10.1 rule 1 as amended; graded low; ratified by the lead under the owner's delegation of 2026-12-01 (2026-12-04)): a split in its scale-out's own rise is not held for the fleet's settle or the override cooldown.**
+
+  **Edge change:** the split route's side is edge change #279 (ratified by the lead under the owner's delegation of 2026-12-01 (2026-12-04)); this amendment is the policy's.
+
+  **Surface:** operator only:
+  - the heartbeat's `topology_decision` (fewer `hold=fleet_settling` and `hold=override_recent` during a scale-out);
+  - the split route's `409 topology_busy {reason: "fleet"}` (#251), which it no longer answers in such a rise;
+  - when splits happen.
+
+  **Endpoint:** the topology policy's gate (`src/topology/policy.rs`, `gate`; the view's `published_split` (the version, when the latest is a split's publish) from `src/topology/policy_loop.rs`) and the split route's fleet check (`src/topology/ops.rs`, `Parts::fleet_settled`). Both use one rule, `src/fleet/rise.rs` (`split_published`, `own_rise`).
+
+  **Condition:** a fleet-mode cell scaling out on split demand, where a split published, the fleet grew to the new leaf count, and the joiner landed.
+
+  **Before:** every split waited out the topology cooldown after the count's publish (60 s by default, 20 s on the rig) and the move cooldown after any override, wherever they came from. On the record leg at 100k each split cycle was the previous split's publish, its grow, its join and its join's move, then a pass that won the next slot: 34-43 s per split. The hottest leaf waited 3 min 15 s.
+
+  **After:** a split is not held by the young count or the young overrides when all of these hold:
+  - (a) the latest version is a split's publish;
+  - (b) the split demand is above 0;
+  - (c) the count is the leaf count;
+  - (d) no join or leave is pending and no pin is left;
+  - (e) every young override is a landing move to the newest member, made after the count's publish.
+
+  The live intent, the topology cooldown, the per-leaf holds (a move's claim on its engine, the arrival cooldown, B5) and a merge's waits are unchanged. A pending join still holds every split: the route answers `topology_busy {reason: "fleet"}` and the policy holds `fleet_settling` (02d5fb83c).
+
+  **Retry semantics:** an operator who sent a split during such a rise gets `202` where before they got `409 topology_busy {reason: "fleet"}`. Nothing else changes.
+
+  **Who is affected:** operators and the topology policy during a scale-out. Splits follow one another at the topology cooldown once each join has landed.
+
+  **Pinning tests:**
+  - `dst::dst_tests::topology_rise::a_split_after_its_own_rise_with_its_join_landed_proceeds_without_the_fleet_tail`. Red before: `409 fleet`.
+  - `dst::dst_tests::topology_rise::a_split_during_a_pending_join_is_held_fleet_settling_as_02d5fb83c_requires`. Green on both trees.
+  - `fleet::rise::tests` (each condition's edge).
+  - `topology::policy::rise_tests` (the gate's red, its holds that stay, and a merge).
+  - `dst::dst_tests::split_k::a_split_waits_for_the_fleet_to_settle`, unchanged: no split's rise.
+
+  **Risk:** medium. It narrows S4 §10.1 rule 1's serialisation. The one case it protected that no per-leaf rule does, a pending join, stays held, pinned by its own test.
+
+  **Status:** ratified by the lead under the owner's delegation of 2026-12-01 (2026-12-04).
 - **Note B2-a (2026-11-11; ratified in DESIGN-DECISION-grow-shrink-gap-2026-11-11.md §4, Fable 5.2).** B2 keeps the count through the settle. It does not make a `SCALE_IN_SECS` below the fleet's observation safe. Planners re-read their peers' beats every 6 s and the policy decides every 10 s, so a window under about 30 s can shrink on a view older than itself: a grow undone within two ticks by a planner that has not read the ask, or the instance dropped between the pass that starts a split and the next. That is thrash, not a livelock, and no boot refuses it. The default is 300 s. The convergence DST runs at 30 s.
 - **Note (#243 amendment A1, 2026-11-11):** the fleet axis reads `split_demand` as #243 A1 defines it, so CPU no request explains and a split's own wait for an instance no longer make a fleet-axis split.
 - **Note (#236 amendment S2; ratified by the lead under the owner's delegation of 2026-12-01 (2026-12-04)):** the tie rule, the return order after it and the count premise change neither the policy's own moves (a merge's co-location, a refused split's room move, both `Change::To`) nor what it reads. A split's children follow the narrowed return-home and count balance afterwards. The return order's input now also includes the cell's leaves (`shards.prefixes()`).

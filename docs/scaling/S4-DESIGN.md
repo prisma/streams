@@ -664,6 +664,23 @@ The lead carries these into SCALING-DESIGN §4.3's serialisation row and SCALING
    member's policy loop that saw it arrive (`hold=arrival_cooldown`). A leaf born there, and one held
    at the loop's first pass after a boot, did not arrive by a move. A merge's co-location is the
    merge's own move and does not hold it.
+   **Amended (the lead's ruling L14 fix 2', 2026-12-03; ratified by the lead under the owner's delegation of 2026-12-01 (2026-12-04)): a split in its scale-out's own rise.** While a scale-out goes on, the young count and the young overrides that hold a split come from the previous split's own grow and the move that lands its joiner. A split is not held by either when all five hold (`fleet::rise::own_rise`):
+   - (a) the topology's latest version is a split's publish (two homes born at it, each of one parent);
+   - (b) the fleet's split demand is above 0;
+   - (c) the published count is the topology's leaf count: the grow that split made room for, since the count never passes the shards (rule 4);
+   - (d) no join or leave is pending: the overrides document lists exactly the ordinals within the count, and no pin is left (a leaf a member holds for a joiner until it lands);
+   - (e) every override younger than the move cooldown was made at or after the count's publish and names the newest ordinal within the count.
+
+   The split route judges all five (`topology::ops`, `fleet_settled`), so a pending join still answers `topology_busy {reason: "fleet"}`, which the policy holds as `fleet_settling`. That is 02d5fb83c's protection (GATE-DECISION-s22-join-2026-11-20 Addendum 94 §2). The policy's gate skips its two holds on the facts it reads without a store read, (a) and (b), and leaves the rest to the route.
+
+   Not exempted:
+   - the live intent and the topology cooldown after the last operation (one operation at a time);
+   - every per-leaf hold: a move's claim on its engine, and the arrival cooldown restated above;
+   - a merge, which waits for the fleet as before.
+
+   Why G1-G10 and this rule's purpose hold:
+   - The rule's two purposes are no split while its own sources are moving, and one topology operation at a time. Neither rests on the count's age once the join has landed: a leaf being moved is excluded per engine by the move's claim, a leaf that just arrived by the arrival cooldown, and a second operation by the intent and the topology cooldown.
+   - A pending join is the one case the count's age protected that nothing per-leaf did (its pins are entries stamped 0, never a young override). (d) keeps it held.
 2. **No fleet scale-in while a topology intent is live.**
    - The fleet's publish decision (`fleet::hysteresis::Publisher::decide`, the queue session's work)
      refuses a shrink while the intent is non-terminal. It reads the intent once per tick, cached by
