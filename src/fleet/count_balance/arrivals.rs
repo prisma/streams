@@ -57,24 +57,40 @@ impl Arrivals {
     }
 }
 
-/// Whether this instance owns more than the fair share in its mirror of the ring: the cheap test
-/// that spares a balanced fleet every read. It notes the arrivals the mirror shows on every pass,
-/// read or not, so a shard's arrival is the first pass that saw it held; a view that names no
-/// member is not known (`OwnershipService::awaits_view`), so it notes nothing.
-pub(super) fn past_share_in_mirror(state: &AppState, me: &str, arrivals: &mut Arrivals) -> bool {
+/// Whether this instance owes a shard by either rule in its mirror of the ring: more than the fair
+/// share, or a whole gap more than another member within the count (the spread rule, `pick`). The
+/// cheap test that spares a balanced fleet every read; the plan judges health and movability. It
+/// notes the arrivals the mirror shows on every pass, read or not, so a shard's arrival is the first
+/// pass that saw it held; a view that names no member is not known
+/// (`OwnershipService::awaits_view`), so it notes nothing.
+pub(super) fn uneven_in_mirror(state: &AppState, me: &str, arrivals: &mut Arrivals) -> bool {
     let active = state.ownership.ring_active();
     let prefixes = state.shards.prefixes();
-    let mine = |prefix: &&String| state.ownership.effective_owner(prefix).as_deref() == Some(me);
+    let owners: Vec<Option<String>> = prefixes
+        .iter()
+        .map(|prefix| state.ownership.effective_owner(prefix))
+        .collect();
+    let held_by = |member: &str| {
+        owners
+            .iter()
+            .filter(|o| o.as_deref() == Some(member))
+            .count()
+    };
     if !active.is_empty() {
         let now = state.runtime.clock.monotonic();
-        arrivals.observe(prefixes.iter().filter(mine).map(String::as_str), now);
+        let mine = prefixes.iter().zip(&owners);
+        let mine = mine.filter(|(_, owner)| owner.as_deref() == Some(me));
+        arrivals.observe(mine.map(|(prefix, _)| prefix.as_str()), now);
     }
-    let owned = prefixes.iter().filter(mine).count();
+    let owned = held_by(me);
     // The share over the members within the count the tick's last pass read, as the plan's
     // (Addendum 60 §2); before the first pass, every member.
     let count = state.fleet.standing().pass_count().unwrap_or(u64::MAX);
-    let sharing = crate::fleet::record::sharing(&active, count).len();
-    super::past_share(owned, prefixes.len(), sharing)
+    let sharing = crate::fleet::record::sharing(&active, count);
+    let fewest = sharing.iter().filter(|m| m.as_str() != me);
+    let fewest = fewest.map(|member| held_by(member)).min();
+    super::past_share(owned, prefixes.len(), sharing.len())
+        || fewest.is_some_and(|fewest| super::gapped(owned, fewest))
 }
 
 #[cfg(test)]

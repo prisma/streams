@@ -11,7 +11,9 @@
 //! a share of two. The cooldown is the default 60 s on the runtime's
 //! monotonic clock, which only the scenario advances; every wait is bounded.
 //! A read that finds no move holds the next for a cooldown, and an instance
-//! within the share reads nothing.
+//! within the share reads nothing. The spread scenarios at the end (ruling
+//! L5, #236 amendment S1, to be ratified) build cells of three and four seen
+//! from `streams-2` (`spread_cell`).
 use super::super::fixture_http::{HttpRig, HttpRigOptions, engine_shutdown, http_rig_build};
 use super::super::fixture_runtime::RigRuntime;
 use super::super::fixture_storage::mem;
@@ -748,6 +750,165 @@ async fn a_leaf_resident_a_cooldown_moves_beside_one_just_returned() {
         moved,
         [(&want, "streams-2")],
         "the resident 01 moves, the returned 00 stays"
+    );
+    stop(rig).await;
+}
+
+/// Only the test moves the count: the ring of `streams-1` to `streams-3`, no growth on the test
+/// host's cores and no shrink before an hour.
+fn held_at_three(cli: &mut crate::config::CliArgs) {
+    cli.fleet_max = 3;
+    cli.scale_in_secs = 3_600;
+}
+
+/// [`held_at_three`] for the ring of four.
+fn held_at_four(cli: &mut crate::config::CliArgs) {
+    cli.fleet_max = 4;
+    cli.scale_in_secs = 3_600;
+}
+
+/// Each of `prefixes`' ring homes over `ring`.
+fn homes_over<'a>(prefixes: &[&str], ring: &[&'a str]) -> Vec<&'a str> {
+    let members: Vec<String> = ring.iter().map(|member| (*member).to_string()).collect();
+    let home = |prefix: &&str| ring[crate::ownership::ring_pick(prefix, &members)];
+    prefixes.iter().map(home).collect()
+}
+
+/// A cell of `ring` seen from `me` (the rig): the count at the ring's size, every member listed,
+/// `me` with the rig's boot (setup only, listed as its join would have listed it, so the scenario
+/// is the spread's, not the join's), every other member a beat at no lag with no process behind
+/// it, and `placed` (prefix, to, age in ms) in the overrides document. Returns once the tick has
+/// published `ring`.
+async fn spread_cell(
+    me: &str,
+    ring: &[&str],
+    prefixes: &[&str],
+    placed: &[(&str, &str, i64)],
+    cli: fn(&mut crate::config::CliArgs),
+) -> HttpRig {
+    let inner = mem();
+    let runtime = RigRuntime::first();
+    let boot = runtime.caps.identity.boot_id.clone();
+    seed_count(&inner, u64::try_from(ring.len()).unwrap(), 1).await;
+    let now = now_ms();
+    let member = |name: &&str| crate::fleet::Member {
+        name: (*name).to_string(),
+        boot_id: (*name == me).then(|| boot.clone()),
+    };
+    let entry = |(prefix, to, age): &(&str, &str, i64)| {
+        let to = (*to).to_string();
+        let entry = crate::fleet::OverrideEntry { to, ms: now - age };
+        ((*prefix).to_string(), entry)
+    };
+    let overrides = crate::fleet::Overrides {
+        entries: placed.iter().map(entry).collect(),
+        members: Some(ring.iter().map(member).collect()),
+        ..Default::default()
+    };
+    let body = serde_json::to_vec(&overrides).unwrap();
+    put(&inner, "fleet/overrides.json", body).await;
+    for peer in ring.iter().filter(|member| **member != me) {
+        beat(&inner, peer, 0).await;
+    }
+    let options = HttpRigOptions {
+        fleet_store: Some(inner),
+        instance: Some(me.to_string()),
+        prefixes: prefixes
+            .iter()
+            .map(|prefix| (*prefix).to_string())
+            .collect(),
+        cli,
+        ..Default::default()
+    };
+    let rig = http_rig_build(mem(), runtime, options).await;
+    launched(&rig);
+    let want: Vec<String> = ring.iter().map(|member| (*member).to_string()).collect();
+    settled(Duration::from_secs(12), || {
+        rig.state.ownership.ring_active() == want
+    })
+    .await;
+    assert_eq!(
+        rig.state.ownership.ring_active(),
+        want,
+        "the tick publishes the ring"
+    );
+    rig
+}
+
+/// **Return-home lands no leaf on a member it would leave two past another** (the lead's ruling L5,
+/// edge change #236 amendment S1, to be ratified). confirm-26dcd1f7b's 40k settle: over
+/// `streams-1` to `streams-3` the ring homes both of leaf 0's children, 00 and 01, on
+/// `streams-1`; `streams-2` (this rig) holds 01 by an override past the return window and
+/// `streams-3` holds 10 and 11 (11 by a young override). Returning 01 would leave `streams-1` two
+/// and `streams-2` none; before the hold it did (within `streams-1`'s share of two), and at 70k
+/// `streams-1` ran out of admission while its peers held fewer. Through four ticks 01 stays,
+/// held as `spread`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn return_home_lands_no_leaf_where_it_opens_a_gap_of_two() {
+    let ring = ["streams-1", "streams-2", "streams-3"];
+    assert_eq!(
+        homes_over(&PREFIXES, &ring),
+        ["streams-1", "streams-1", "streams-3", "streams-2"],
+        "the ring's homes the scenario assumes"
+    );
+    let placed = [("01", "streams-2", 400_000), ("11", "streams-3", 30_000)];
+    let rig = spread_cell("streams-2", &ring, &PREFIXES, &placed, held_at_three).await;
+    tokio::time::sleep(QUIET).await;
+    let stored = entries(&rig).await;
+    let kept = stored.get("01").map(|(to, _)| to.as_str());
+    assert_eq!(kept, Some("streams-2"), "01 stays on streams-2: {stored:?}");
+    assert_eq!(
+        crate::fleet::return_held(&rig.state, "01"),
+        Some("spread"),
+        "01's return is held as opening a gap of two"
+    );
+    stop(rig).await;
+}
+
+/// **A member two past a healthy member gives it one while nobody is past the share** (the lead's
+/// ruling L5, edge change #236 amendment S1, to be ratified). confirm-26dcd1f7b's 70k burst 2 in
+/// small: five leaves over four members, the bare ring placing 01 on `streams-1`, 101 and 11 on
+/// `streams-2` (this rig), none on `streams-3`, and 00 and 100 on `streams-4`: 1-2-0-2 against a
+/// share of two. Nobody is past it, so before the spread rule nothing moved and `streams-3` idled.
+/// Now, once the boot cooldown has run, `streams-2` (the first by name of the two holding two)
+/// moves 101, the first of its leaves by name, to `streams-3`, and nothing else moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_member_two_past_an_empty_member_gives_it_one_within_the_share() {
+    let ring = ["streams-1", "streams-2", "streams-3", "streams-4"];
+    let prefixes = ["00", "01", "100", "101", "11"];
+    assert_eq!(
+        homes_over(&prefixes, &ring),
+        [
+            "streams-4",
+            "streams-1",
+            "streams-4",
+            "streams-2",
+            "streams-2"
+        ],
+        "the ring's homes the scenario assumes"
+    );
+    let rig = spread_cell("streams-2", &ring, &prefixes, &[], held_at_four).await;
+    // Two count-balance passes (a 2 s tick) note the leaves the ring gives `streams-2` at boot.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        entries(&rig).await.is_empty(),
+        "no move within the boot cooldown"
+    );
+    rig.clock.advance_monotonic(Duration::from_secs(61));
+    let deadline = tokio::time::Instant::now() + MOVE_BUDGET;
+    let mut stored = entries(&rig).await;
+    while stored.is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stored = entries(&rig).await;
+    }
+    let moved: Vec<(&str, &str)> = stored
+        .iter()
+        .map(|(prefix, (to, _))| (prefix.as_str(), to.as_str()))
+        .collect();
+    assert_eq!(
+        moved,
+        [("101", "streams-3")],
+        "101 moves to streams-3, alone"
     );
     stop(rig).await;
 }

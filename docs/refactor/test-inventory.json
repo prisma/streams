@@ -2661,6 +2661,17 @@
     "scenarios": []
   },
   {
+    "name": "a_member_two_past_an_empty_member_gives_it_one_within_the_share",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "7ba448dcd9d33a7201109ba729eec236573cf82b9c314d958780738f2b2b59a6",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_count_balance.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_member_with_no_view_installs_a_split_and_still_opens_nothing",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -12249,6 +12260,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_handoff_cases.rs",
+    "scenarios": []
+  },
+  {
+    "name": "return_home_lands_no_leaf_where_it_opens_a_gap_of_two",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "88f7d3d81ce0699aa82fc60b47bdca8e13e5c0db94e65ef20f5377e6538de13b",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_count_balance.rs",
     "scenarios": []
   },
   {

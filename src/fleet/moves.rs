@@ -16,6 +16,7 @@ use super::{AppState, FleetDocument, Overrides, pick_move_target, return_home_al
 use crate::shard::now_ms;
 
 mod order;
+mod spread;
 
 /// C6(b): the home of `prefix` over `active` with every ordinal within `count` and every member
 /// `overrides` lists (the join ruling, Addendum 6). Rendezvous over a superset of every reader's
@@ -46,10 +47,10 @@ const MAX_PENDING_EVENTS: usize = 64;
 
 /// Why return-home last held back each shard an entry names this instance for
 /// (GATE-DECISION-s22-join-2026-11-20 Addendum 77 §1), by prefix: a diagnosis line, `return held
-/// shard=.. home=.. why=home_lag|over_share|join_pending|skips|shield|not_returnable`, logged once
-/// per change of reason and not every pass. No stable-key promise beyond that (RUNBOOK §3.5b).
-/// Beside it, this instance's first sight of a pending join (Addendum 95), which count balance
-/// reads too.
+/// shard=.. home=.. why=home_lag|over_share|spread|join_pending|skips|shield|not_returnable`, logged
+/// once per change of reason and not every pass. No stable-key promise beyond that (RUNBOOK
+/// §3.5b). Beside it, this instance's first sight of a pending join (Addendum 95), which count
+/// balance reads too.
 #[derive(Debug, Default)]
 pub(crate) struct Held(
     // mt-lint: allow(name-keyed-map): keys are shard prefixes (layout-4 leaves), never stream or tenant names.
@@ -170,6 +171,8 @@ impl Tick<'_> {
             .bearer()
             .aged(&self.state.config.fleet, self.me, now_ms());
         let mut drop_keys: Vec<String> = Vec::new();
+        // The leaves this pass already returns from here, which the spread hold counts as given.
+        let mut giving = 0;
         // While a join is pending a return is judged on the prospective ring (Addenda 94 §2, 95).
         let prospective = self.prospective(overrides);
         let ring = prospective.as_deref().unwrap_or(&self.active);
@@ -214,7 +217,8 @@ impl Tick<'_> {
                 Some("join_pending") // the join moves it, once
             } else {
                 let order = order::of(overrides, ring, self.count, &aged, &home);
-                self.holds_back(&home, overrides, ring, order::rank(&order, prefix))
+                let place = (order::rank(&order, prefix), giving);
+                self.holds_back(&home, overrides, ring, place)
             };
             held(why);
             if why.is_some() {
@@ -223,6 +227,7 @@ impl Tick<'_> {
             let inputs = inputs();
             tracing::info!(shard = %prefix, %home, %inputs, "return-home returns");
             drop_keys.push(prefix.clone());
+            giving += 1;
         }
         drop_keys
     }
@@ -265,18 +270,23 @@ impl Tick<'_> {
     }
 
     /// Why `home` may not take back the shard at `rank` in its return order (`order`) over
-    /// `ring`: `home_lag` unless it is healthy, `over_share` when its holdings and the `rank`
-    /// candidates before it reach its fair share over `ring`; `None` when it may.
+    /// `ring`, while this instance already returns `giving` others this pass: `home_lag` unless it
+    /// is healthy, `over_share` when its holdings and the `rank` candidates before it reach its
+    /// fair share over `ring`, `spread` when they would leave it a gap more than another member
+    /// ([`spread::holds`]); `None` when it may.
     fn holds_back(
         &self,
         home: &str,
         overrides: &Overrides,
         ring: &[String],
-        rank: usize,
+        (rank, giving): (usize, usize),
     ) -> Option<&'static str> {
         let shards = &self.state.shards;
-        let peer_lag = self.peer_load.get(home).map(|(_, lag)| *lag);
-        if !home_healthy(peer_lag, home, self.me, shards.stall_max_secs()) {
+        let healthy = |member: &str| {
+            let peer_lag = self.peer_load.get(member).map(|(_, lag)| *lag);
+            home_healthy(peer_lag, member, self.me, shards.stall_max_secs())
+        };
+        if !healthy(home) {
             return Some("home_lag");
         }
         // Load-aware return: giving the shard back must not push the home above its fair
@@ -289,7 +299,32 @@ impl Tick<'_> {
         let owned = owned_by(overrides, ring, &shards.prefixes(), home);
         let gain = rank + 1 + self.candidacies.reserved_of(home);
         let leaves = shards.prefixes().len();
-        (!within_share(owned, gain, leaves, ring, self.count)).then_some("over_share")
+        if !within_share(owned, gain, leaves, ring, self.count) {
+            return Some("over_share");
+        }
+        let candidate = spread::Candidate {
+            home,
+            home_after: owned + gain,
+            giver: self.me,
+            giving,
+        };
+        let holdings = self.holdings(overrides, ring);
+        spread::holds(&candidate, &holdings, healthy).then_some("spread")
+    }
+
+    /// Each member of `ring` within the count with the leaves it holds by `overrides`, its
+    /// reserved shards included (S4-DESIGN §4.4), as return-home reads a home's.
+    fn holdings(&self, overrides: &Overrides, ring: &[String]) -> Vec<(String, usize)> {
+        let leaves = self.state.shards.prefixes();
+        let held = |member: String| {
+            let owned = owned_by(overrides, ring, &leaves, &member);
+            let reserved = self.candidacies.reserved_of(&member);
+            (member, owned + reserved)
+        };
+        super::record::sharing(ring, self.count)
+            .into_iter()
+            .map(held)
+            .collect()
     }
 
     /// The lag move's plan: this instance's laggiest shard (`AppState::lag_victim`, over the

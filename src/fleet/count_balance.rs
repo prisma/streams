@@ -5,7 +5,8 @@
 //! shard stalls. An instance that owns more than the fair share
 //! ceil(shards / members) moves one shard to a member below the share,
 //! through the same override, retirement and eager handoff a lag move uses,
-//! until every member is within the share.
+//! until every member is within the share; then one that owns two more than a healthy member
+//! gives it one ([`pick()`], the spread rule, edge change #236 amendment S1).
 //!
 //! It runs as its own supervised task beside the fleet tick, on the tick's
 //! period, and reads the coordination documents itself: owners come from
@@ -14,11 +15,12 @@
 //! move cooldown (counted from its boot), any override younger than the
 //! cooldown anywhere in the fleet (lag moves included: the fleet makes at
 //! most one count move per cooldown, and none within a cooldown of any
-//! move), and an imbalance seen by two consecutive reads. It reads nothing while its mirror of the ring keeps it within the
-//! share, and a read that finds no move holds the next for a cooldown. No shard moves within a
-//! cooldown of its arrival here ([`arrivals`]), which a return-home's deleted override cannot show.
-//! Return-home admits a return only within the same share
-//! ([`super::return_home_allowed`]), so the two passes never undo each other.
+//! move), and an imbalance seen by two consecutive reads. It reads nothing while its mirror of the
+//! ring keeps it within the share and short of the spread rule's gap, and a read that finds no move
+//! holds the next for a cooldown. No shard moves within a cooldown of its arrival here
+//! ([`arrivals`]), which a return-home's deleted override cannot show. Return-home admits a return
+//! only within the same share ([`super::return_home_allowed`]) and short of the same gap
+//! (`moves::Tick::holds_back`'s `spread`), so the two passes never undo each other.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -40,64 +42,6 @@ const SETTLED_PASSES: u32 = 2;
 const LOAD_FRESH_MS: i64 = 10_000;
 /// The outbox bound the fleet tick keeps on the overrides document.
 const MAX_PENDING_EVENTS: usize = 64;
-
-/// The fair share of `shards` over `members`: ceil(shards / members), and
-/// every shard while there is no member.
-fn fair_share(shards: usize, members: usize) -> usize {
-    shards.div_ceil(members.max(1))
-}
-
-/// Whether a member owning `owned` of `shards` is past the fair share over
-/// `members`.
-fn past_share(owned: usize, shards: usize, members: usize) -> bool {
-    owned > fair_share(shards, members)
-}
-
-/// The move that brings `me` one shard closer to the fair share, given each
-/// shard's owner: the first by name of `me`'s shards, to a healthy active
-/// member below the share. Members past
-/// the share move at the same ticks, so each takes a different target: the
-/// one at its own rank, by name, among the members past the share, of the
-/// members below it ordered by fewest shards. Only a shard `movable` admits moves: one here a move
-/// cooldown (A148 §3) with no override naming a member, or one past the return window (F2 A5), so a
-/// count move never undoes a recent lag, count or return move. None when `me` is within the share, or no member
-/// is below it, or none of its shards may move.
-pub(crate) fn pick(
-    owners: &[(String, String)],
-    active: &[String],
-    me: &str,
-    healthy: impl Fn(&str) -> bool,
-    movable: impl Fn(&str) -> bool,
-) -> Option<(String, String)> {
-    let share = fair_share(owners.len(), active.len());
-    let mut counts: HashMap<&str, usize> = active.iter().map(|m| (m.as_str(), 0)).collect();
-    for (_, owner) in owners {
-        if let Some(count) = counts.get_mut(owner.as_str()) {
-            *count += 1;
-        }
-    }
-    let count = |member: &str| counts.get(member).copied().unwrap_or(0);
-    let mut over: Vec<&str> = active
-        .iter()
-        .map(String::as_str)
-        .filter(|m| count(m) > share)
-        .collect();
-    over.sort_unstable();
-    // A member within the share, or none of the ring, has no rank.
-    let rank = over.iter().position(|m| *m == me)?;
-    let mut below: Vec<&String> = active
-        .iter()
-        .filter(|m| m.as_str() != me && healthy(m) && count(m) < share)
-        .collect();
-    below.sort_unstable_by_key(|m| (count(m), m.as_str()));
-    let to = *below.get(rank % below.len().max(1))?;
-    let prefix = owners
-        .iter()
-        .filter(|(prefix, owner)| owner == me && movable(prefix))
-        .map(|(prefix, _)| prefix)
-        .min()?;
-    Some((prefix.clone(), to.clone()))
-}
 
 /// Whether this instance may give a shard away: it is not lagging. The fleet
 /// tick counts a lag over the threshold towards a lag move instead.
@@ -320,9 +264,9 @@ impl FleetRead {
         })
     }
 
-    /// The move `me` would make over `prefixes` (see [`pick`]). A member's reserved shards count as
-    /// shards it holds, and neither they nor what `Standing::unmovable` names (a source of the live
-    /// topology intent, a shielded half) ever move (S4-DESIGN §4.4; Addendum 13 (2)).
+    /// The move `me` would make over `prefixes` (see [`pick()`]). A member's reserved shards count
+    /// as shards it holds, and neither they nor what `Standing::unmovable` names (a source of the
+    /// live topology intent, a shielded half) ever move (S4-DESIGN §4.4; Addendum 13 (2)).
     fn plan(
         &self,
         prefixes: &[String],
@@ -368,14 +312,14 @@ impl FleetRead {
     }
 }
 
-/// One pass: read the fleet when this instance may be past the share, and
+/// One pass: read the fleet when this instance may owe a shard by either rule, and
 /// move one shard when the pacing allows.
 async fn pass(state: &AppState, me: &str, pacing: &mut Pacing) {
     let threshold = state.config.fleet.rebalance_lag_secs;
     let (_, _, my_lag) = state.fleet_pressure();
     let now = state.runtime.clock.monotonic();
-    let past = arrivals::past_share_in_mirror(state, me, &mut pacing.arrivals);
-    if !pacing.may_read(now) || !may_shed(my_lag, threshold) || !past {
+    let uneven = arrivals::uneven_in_mirror(state, me, &mut pacing.arrivals);
+    if !pacing.may_read(now) || !may_shed(my_lag, threshold) || !uneven {
         return pacing.idle();
     }
     let Some(read) = FleetRead::read(state, me).await else {
@@ -438,14 +382,20 @@ async fn run(state: Arc<AppState>, instance: String, cancel: Cancellation) -> Ta
 
 mod arrivals;
 mod judged;
+mod pick;
 #[cfg(test)]
 mod share_tests;
+#[cfg(test)]
+mod spread_tests;
+
+use pick::{gapped, past_share, pick};
 
 #[cfg(test)]
 mod tests {
+    use super::pick::fair_share;
     use super::{
-        FleetRead, Heartbeat, OverrideEntry, Overrides, Pacing, document_owners, fair_share, fold,
-        may_receive, may_shed, moved_document, past_share, pick, reserved_by_member,
+        FleetRead, Heartbeat, OverrideEntry, Overrides, Pacing, document_owners, fold, may_receive,
+        may_shed, moved_document, past_share, pick, reserved_by_member,
     };
     use crate::fleet::repository::bearer::Aged;
     use crate::runtime::{Clock, ManualClock};

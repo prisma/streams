@@ -575,6 +575,14 @@ OWNERS = (
     owner('fleet_moves_order', 'src/fleet/moves/order.rs',
           'fleet::moves:: dst_tests::fleet_bearer::an_entry_inside_its_window_ '
           'dst_tests::fleet_record::the_returns_to_a_joiner_stop_at_its_share_'),
+    # Count balance's pick by the share and by the spread (the lead's ruling L5, #236 amendment S1):
+    # its units, the spread units, and the count balance DSTs (the spread's end to end among them).
+    owner('fleet_count_balance_pick', 'src/fleet/count_balance/pick.rs',
+          'fleet::count_balance:: dst_tests::fleet_controller::count_balance::'),
+    # Return-home's spread hold (ruling L5): its units and the 40k settle's DST pin.
+    owner('fleet_moves_spread', 'src/fleet/moves/spread.rs',
+          'fleet::moves::spread:: '
+          'dst_tests::fleet_controller::count_balance::return_home_lands_no_leaf_where_it_opens_a_gap_of_two'),
     # The planners' share inputs on their lines (Addendum 124).
     owner('fleet_count_balance_judged', 'src/fleet/count_balance/judged.rs', 'fleet::count_balance::judged::'),
     owner('fleet_share_line', 'src/fleet/share_line.rs', 'fleet::share_line:: fleet::moves::'),
