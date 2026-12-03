@@ -4048,7 +4048,7 @@ None of these changes alters a status or code on a path that worked before, and 
   - src/dst/tests/merge_retired_open.rs::a_split_of_a_leaf_merged_away_while_it_opens_refuses_and_splits_nothing. New: `inst-b`, holding both `001` and `00` by its view, takes a split of `001`; its open of the parent is parked, it installs the merge and the read goes on. The split route answers 503 `topology_unavailable` naming `shard_retired`; the stored topology (its version, `00` a leaf, no leaf under it) and the cell's intent stay the merge's; `inst-b` opens neither `00` nor `001`. Red with the split's open on `resolve_routed`: the split is accepted (`202`), a split intent is written and `inst-b` opens `00`, so re-routing an operation that names a leaf splits the merged parent.
   - src/shard_directory/routed.rs::tests::only_the_directory_calls_resolve_itself. New: no production code outside the directory calls `resolve` itself, so every request takes the second resolution.
 - **Risk reason:** low. A retired prefix never serves again under the topology that retired it, so failing its open at once loses nothing. The second resolution runs only after the first answered `shard_retired`, once, under the newer topology, through the same ownership checks as the first; an operation that names its leaf never takes it. No status, retryability or product code changes.
-- **Status:** to be ratified (the lead, under the owner's delegation of 2026-12-01).
+- **Status:** ratified (the lead, under the owner's delegation of 2026-12-01, 2026-12-03).
 - **Check against commit:** written with the change.
 
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping

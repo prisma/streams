@@ -3376,3 +3376,24 @@ delegation):
   run is not reproducible, and two members' planners can choose differently from one document.
   The candidate fix is a `BTreeMap`, or a sorted walk where order decides. First measure what it
   changes (formal receipts, the wire form of `fleet/overrides.json`), and land it on its own.
+
+## 33. Follow-ups from the lead's ruling L8, the 40k capacity case (2026-12-03)
+
+- **Chunk and run-index cache sizing** (the lead's ruling L8 on GATE-DECISION-s22-join-2026-11-20,
+  from pkg1-40k-burst, pkg1-40k-reads and pkg1-chunk-cache). The 40k sheds were accepted as
+  admission control under a synthetic post-publish burst. The cap filled because the rig's
+  deferred reads (append, then read) arrived at once at publish and ran slowly (p50 473 ms) on a
+  saturated `GENERAL_PERMITS` = 256 pool. Behind them, the chunk cache (`CHUNK_CACHE_BYTES`,
+  8 MiB, `src/spill/cache.rs`) hits 0% on the rig's once-a-minute re-read, whose working set is
+  51-55 MiB per member. At 64 MiB or more:
+  - it hits 85%;
+  - GETs per read fall from 11.3 to 5.5;
+  - it saves about $2.86 per million reads;
+  - each member's RSS grows by about 56 MiB.
+
+  The chunk cache alone leaves no margin under the cap (peak 396-538 in flight against 512), so
+  the item also adds a run-index cache (about 343 with both). Judge the sizes against the RSS line
+  (with the item "The scaler and admission count the chunk cache's evictable bytes as committed
+  memory", section 10) and a 40k leg's peak in-flight. The performance acceptance stays the
+  owner's, as a cache-policy change. Fold in the post-publish burst question from section 32: why
+  the driver arrives at 2.5x its steady rate after a publish.
