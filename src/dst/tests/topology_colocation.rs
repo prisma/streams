@@ -763,11 +763,12 @@ fn full_and_held(cli: &mut crate::config::CliArgs) {
     cli.scale_in_secs = 3_600;
 }
 
-/// The room DST's rigs: `full_and_held` at four shards an instance (three leaves on one member,
-/// below its ceiling; the loaded one's split does not fit beside them, 3 + 2 > 4).
+/// The room DST's rigs: `full_and_held` at four shards an instance (3 + 2 > 4 refuses `0`'s split),
+/// never merging: the move's cooldown would free a merge of `10` and `11` with `0`'s split.
 fn room_held(cli: &mut crate::config::CliArgs) {
     full_and_held(cli);
     cli.shards_per_instance_max = 4;
+    cli.shard_merge_sustain_secs = 86_400;
 }
 
 /// `n` streams whose routes land in the leaf `0` of `rig`'s cell, each created: their names.
@@ -945,8 +946,7 @@ async fn load_until_split(
 /// no beat of `streams-1` says `instance_full` after the move; the load follows `0` to `streams-2`
 /// (an append `streams-1` refuses for it is replayed there, as a client does), so appends are acked
 /// after the move; once the move's cooldown has passed `streams-2` splits `0` on that load, so the
-/// stored leaves are `00`, `01`, `10` and `11` with `00` and `01` on `streams-2`; and every acked record
-/// reads back.
+/// leaves are `00`, `01`, `10`, `11` (`00`, `01` on `streams-2`); every acked record reads back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_split_refused_for_room_moves_its_shard_to_an_instance_with_room() {
     let (fleet, data, a, b) = room_cell().await;

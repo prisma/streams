@@ -3397,3 +3397,18 @@ delegation):
   memory", section 10) and a 40k leg's peak in-flight. The performance acceptance stays the
   owner's, as a cache-policy change. Fold in the post-publish burst question from section 32: why
   the driver arrives at 2.5x its steady rate after a publish.
+
+## 34. Follow-ups from the room DST's merge race (2026-12-03)
+
+- **A room-moved parent's children may go back to the ring home** (the lead's ruling on the room
+  DST race, 2026-12-03). After a room move's split, return-home or count balance may move a child
+  back to its ring home (`streams-1`) while the room move's reason still holds. Decide whether a
+  child of a room-moved parent inherits the parent's placement hold. Seen once, in the race count
+  on 8b9ff48f8 (L5 run 7 of `a_split_refused_for_room_moves_its_shard_to_an_instance_with_room`,
+  with the test's old 20 s merge sustain):
+  - the leaves were [00, 01, 1] at 52033 ms;
+  - at 72048 ms the entry of `00` was dropped, so `00` went back to its ring home;
+  - the test then found `00` on `streams-1`.
+  The trail records entries and topology decisions, not which pass moved `00` or why, so
+  return-home and count balance are both open. The test now never merges (its fix), so it no
+  longer reaches this path.
