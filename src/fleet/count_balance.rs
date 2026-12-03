@@ -275,11 +275,7 @@ impl FleetRead {
     ) -> Option<(String, String)> {
         let mut owners = document_owners(prefixes, &self.active, &self.overrides);
         let held = owners.len();
-        for (member, reserved) in &self.reserved {
-            let phantoms =
-                (0..*reserved).map(|n| (format!("{RESERVED}{member}/{n}"), member.clone()));
-            owners.extend(phantoms);
-        }
+        owners.extend(self.phantoms());
         // The share divides by the members within the count, and only they are targets (Addendum
         // 41 B item 2, C11): a leaver beyond it stays in the ring until it releases, and its
         // shards are its own leave's to move.
@@ -337,8 +333,9 @@ async fn pass(state: &AppState, me: &str, pacing: &mut Pacing) {
     if !pacing.due(now, read.newest_override_age_ms()) {
         return;
     }
-    // Giver first (F6): parked, flushed and closed here before the overrides name `to`.
-    let change = super::handoff::Change::To(to.clone());
+    // Giver first (F6): parked, flushed and closed here before the overrides name `to`, and only
+    // while the document read at the commit still has this instance owing `to` (L12 B).
+    let change = super::handoff::Change::Balance(read.premise(&state.shards.prefixes(), &to));
     let outcome = super::handoff::hand_off_paced(&state.fleet, &prefix, change, false).await;
     let inputs = read.judged(&state.shards.prefixes(), me, &prefix, now_ms());
     tracing::info!(shard = %prefix, %to, ?outcome, %inputs, "count balance: a shard past the fair share");
@@ -383,12 +380,14 @@ async fn run(state: Arc<AppState>, instance: String, cancel: Cancellation) -> Ta
 mod arrivals;
 mod judged;
 mod pick;
+mod premise;
 #[cfg(test)]
 mod share_tests;
 #[cfg(test)]
 mod spread_tests;
 
 use pick::{gapped, past_share, pick};
+pub(super) use premise::Balance;
 
 #[cfg(test)]
 mod tests {

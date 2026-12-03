@@ -5075,6 +5075,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::count_premise",
+      "path": "src/dst/tests/fleet_count_balance.rs",
+      "reason": "Count balance's premise at its commit (the lead's ruling L12 B): a count move whose giver no longer owes its target a leaf on the document its commit reads (another mover's commit landed between count balance's plan and its own) writes nothing and ends Kept. A submodule of the count-balance scenarios so it uses their spread_cell_on and the count-balance and handoff owners' filters (dst_tests::fleet_controller::) select it; fleet_count_balance.rs had 32 lines of headroom. Compiled and executed with DST.",
+      "syntax": "path = \"fleet_count_premise.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::wait",
       "path": "src/dst/tests/fleet_handoff.rs",
       "reason": "The handoff DSTs' wait for a planned move (MoveWait), which gives up as soon as the move cannot land and names why: its moves that ended (Moved or Kept) on a line of 3, those that did not start on their own line of 8 with the last one's step, every attempt it sees printed, 30 s the backstop (GATE-DECISION-s22-join-2026-11-20 Addendum 28), and its own test of the moves that did not start; a submodule of fleet_handoff so the handoff owners' filters select it, since that file had 1 line of headroom. Compiled and executed with DST.",

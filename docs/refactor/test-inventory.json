@@ -860,6 +860,17 @@
     "scenarios": []
   },
   {
+    "name": "a_count_move_whose_premise_is_gone_at_its_commit_writes_nothing",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "13c55bcafcedd828a2de732f535c011663c02a45cbe57818e5dd5365f756ff71",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_count_premise.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_count_that_comes_back_mid_leave_ends_it_and_the_leaver_keeps_serving",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

@@ -537,7 +537,8 @@ OWNERS = (
     # F6, a planned move hands off giver first: the runner, the hold and the overrides version
     # are reached through the handoff DSTs; the tags' decisions have their own unit tests. The
     # commit's bound and the back-off (Addendum 26) by fleet_handoff_bound and the back-off's units.
-    owner('fleet_handoff', 'src/fleet/handoff.rs', 'fleet::handoff:: dst_tests::fleet_handoff:: dst_tests::fleet_handoff_bound:: dst_tests::fleet_handoff_cases:: dst_tests::fleet_handoff_reads::'),
+    # Count balance's premise at its commit (the lead's ruling L12 B): its DST.
+    owner('fleet_handoff', 'src/fleet/handoff.rs', 'fleet::handoff:: dst_tests::fleet_handoff:: dst_tests::fleet_handoff_bound:: dst_tests::fleet_handoff_cases:: dst_tests::fleet_handoff_reads:: dst_tests::fleet_controller::count_balance::count_premise::'),
     owner('fleet_tags', 'src/fleet/tags.rs', 'fleet::tags:: dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: dst_tests::fleet_handoff_reads::'),
     owner('sharddir_drain', 'src/sharddir/drain.rs', 'dst_tests::fleet_handoff_drain:: sharddir::open_gate_tests::a_drain_'),
     owner('sharddir_leave', 'src/sharddir/leave.rs', 'sharddir::leave:: sharddir::open_gate_tests:: dst_tests::fleet_handoff_drain::'),
@@ -590,6 +591,9 @@ OWNERS = (
           'dst_tests::fleet_controller::count_balance::return_home_lands_no_leaf_where_it_opens_a_gap_of_two '
           'dst_tests::fleet_controller::count_balance::spread_returns:: '
           'dst_tests::fleet_record::a_join_pin_at_the_fair_share_stands_through_'),
+    # Count balance's premise, re-checked at its commit (the lead's ruling L12 B): its units and DST.
+    owner('fleet_count_balance_premise', 'src/fleet/count_balance/premise.rs',
+          'fleet::count_balance::premise:: dst_tests::fleet_controller::count_balance::count_premise::'),
     # The planners' share inputs on their lines (Addendum 124).
     owner('fleet_count_balance_judged', 'src/fleet/count_balance/judged.rs', 'fleet::count_balance::judged::'),
     owner('fleet_share_line', 'src/fleet/share_line.rs', 'fleet::share_line:: fleet::moves::'),

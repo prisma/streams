@@ -25,6 +25,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+#[path = "fleet_count_premise.rs"]
+mod count_premise;
 #[path = "fleet_spread_returns.rs"]
 mod spread_returns;
 
@@ -804,6 +806,16 @@ async fn reserving_beat(store: &Arc<dyn ObjectStore>, instance: &str, reserved: 
 /// it (reserving its `reserved` shards), and `placed` in the overrides document. Returns once the
 /// tick has published `ring`.
 async fn spread_cell(cell: Cell<'_>) -> HttpRig {
+    let inner = mem();
+    spread_cell_on(inner.clone(), inner, cell).await
+}
+
+/// [`spread_cell`] seeded on `inner`, the rig's fleet store `fleet` (`inner` behind a fault store).
+async fn spread_cell_on(
+    inner: Arc<dyn ObjectStore>,
+    fleet: Arc<dyn ObjectStore>,
+    cell: Cell<'_>,
+) -> HttpRig {
     let Cell {
         me,
         ring,
@@ -812,7 +824,6 @@ async fn spread_cell(cell: Cell<'_>) -> HttpRig {
         reserved,
         cli,
     } = cell;
-    let inner = mem();
     let runtime = RigRuntime::first();
     let boot = runtime.caps.identity.boot_id.clone();
     seed_count(&inner, u64::try_from(ring.len()).unwrap(), 1).await;
@@ -838,7 +849,7 @@ async fn spread_cell(cell: Cell<'_>) -> HttpRig {
         reserving_beat(&inner, peer, shards.map_or(0, |(_, n)| *n)).await;
     }
     let options = HttpRigOptions {
-        fleet_store: Some(inner),
+        fleet_store: Some(fleet),
         instance: Some(me.to_string()),
         prefixes: prefixes
             .iter()

@@ -53,6 +53,9 @@ pub(crate) enum Change {
     To(String),
     /// The entry dropped: the shard returns to its ring home (return-home).
     Return,
+    /// Count balance's entry naming its target, written only while the document read at the
+    /// commit still has the giver owing it a leaf (ruling L12 B).
+    Balance(super::count_balance::Balance),
 }
 
 /// How a planned move ended.
@@ -401,7 +404,8 @@ async fn close(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Committed {
     Moved,
-    /// Three tries lost to another writer, or the document unreadable: the move is `Kept`.
+    /// Three tries lost to another writer, the document unreadable, or count balance's premise
+    /// gone from the document read (L12 B): the move is `Kept`.
     Kept,
     /// The commit's bound ran out first: the move is `Kept`, and backed off (Addendum 26 (c)).
     Bound,
@@ -432,6 +436,9 @@ enum Try {
     Written(Overrides),
     /// H1: the document gives the shard to no listed other instance; nothing was written.
     KeptByH1,
+    /// The document no longer has count balance's giver owing its target a leaf (L12 B); nothing
+    /// was written.
+    Unowed,
     /// An unreadable document, or a CAS another writer won.
     Again,
 }
@@ -453,7 +460,7 @@ async fn commit(state: &AppState, prefix: &str, change: &Change, deadline: Insta
     };
     match timeout_at(deadline, tries).await {
         Err(_) => Committed::Bound,
-        Ok(Try::Again) => Committed::Kept,
+        Ok(Try::Again | Try::Unowed) => Committed::Kept,
         Ok(Try::Placed) => Committed::Moved,
         Ok(Try::KeptByH1) => Committed::KeptByH1,
         Ok(Try::Written(next)) => {
@@ -485,6 +492,13 @@ async fn try_once(state: &AppState, prefix: &str, change: &Change) -> Try {
         state.fleet.standing().note_h1_kept();
         return Try::KeptByH1;
     }
+    if let Change::Balance(balance) = change
+        && !balance.owed(&doc, state.config.cli.instance_name.as_str())
+    {
+        let why = "handoff: count balance's premise is gone from the document; nothing written";
+        tracing::info!(shard = %prefix, ?change, "{why}");
+        return Try::Unowed;
+    }
     let next = changed(state, doc, prefix, change).await;
     let Ok(body) = serde_json::to_vec(&next) else {
         return Try::Again;
@@ -511,6 +525,7 @@ fn gives_to_a_listed_other(doc: &Overrides, prefix: &str, change: &Change, me: &
     let names: Vec<String> = listed.iter().map(|member| member.name.clone()).collect();
     match change {
         Change::To(to) => to != me && names.contains(to),
+        Change::Balance(balance) => balance.to() != me && names.iter().any(|n| n == balance.to()),
         Change::Return => {
             !names.is_empty() && names[crate::ownership::ring_pick(prefix, &names)] != me
         }
@@ -523,6 +538,9 @@ async fn changed(state: &AppState, doc: Overrides, prefix: &str, change: &Change
     let now = crate::shard::now_ms();
     match change {
         Change::To(to) => super::count_balance::moved_document(doc, prefix, to, now),
+        Change::Balance(balance) => {
+            super::count_balance::moved_document(doc, prefix, balance.to(), now)
+        }
         Change::Return => super::moves::returned(doc, &[prefix.to_string()], now),
     }
 }
