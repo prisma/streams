@@ -3440,6 +3440,18 @@ the items it left:
   so a joiner is fed only by a split's children (a 2/0 return is allowed) or by count balance from
   a member holding two. At 100k most members hold one leaf, so a joiner may idle until the next
   split. Watch for idle joiners in the record rerun, and judge them against the scale-in rule.
+- **A joiner idles up to one count-balance cooldown when the returns leave it empty** (the lead's
+  ruling L15, mode A of the record red). Settled 1-2-1 with 01 pinned on `streams-2`, a rise to
+  four gives `streams-4` the homes 00 and 10, each its giver's only leaf (a 1-0 return the tie
+  rule holds), while `streams-2`'s two leaves are not its homes. No return feeds it; count balance
+  on `streams-2` does, after `rebalance_move_cooldown_secs` (60 s): its boot's hold, or (from the code) the hold
+  after a read that lands while the join is pending (`nothing_to_move`), and then two consecutive
+  reads (two 2 s passes). Measured in the DST with the clocks stepped (place-l15-step2): fed at
+  72 s simulated after the giver's boot; the exact test
+  (`fleet_count_premise::count_balance_gives_a_joiner_*`) pins nothing a second short of the
+  cooldown and the leaf a second past it. At scale-out this is up to a minute of a booted member
+  serving nothing. Watch for it in the record leg (the lead); shortening it is a design item
+  (e.g. a pending join's end releasing count balance's hold), not built.
 - **A join pin on its own home that is never dropped (predates C).** Seen in a four-leaf
   version of the brownout cell (`fleet_brownout`, 00/01/10/11 over `streams-1` and `streams-2`)
   run under the focused-set load. It reproduced 2/2 on 72a4c7392 and 2/2 with C (leg

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// How long a fleet step (a write, a view) may take: several 2 s ticks.
-const BOUND: Duration = Duration::from_secs(20);
+pub(super) const BOUND: Duration = Duration::from_secs(20);
 
 /// Only the test moves the count: no shrink is published before an hour, and with a fleet
 /// maximum of one the tick plans no growth either (in a busy suite the shared process's CPU in
@@ -54,14 +54,14 @@ async fn member(
     rig
 }
 
-async fn stop(rig: HttpRig) {
+pub(super) async fn stop(rig: HttpRig) {
     let report = rig.tasks.shutdown(Duration::from_secs(3)).await;
     assert!(report.aborted.is_empty(), "{report:?}");
     engine_shutdown(&rig.state).await;
 }
 
 /// Publish desired.json with `count` at `epoch`, as another member's tick would.
-async fn desired(fleet: &Arc<dyn ObjectStore>, count: u64, epoch: u64) {
+pub(super) async fn desired(fleet: &Arc<dyn ObjectStore>, count: u64, epoch: u64) {
     let body = format!(r#"{{"count":{count},"epoch":{epoch},"reason":"test","computed_at_ms":0}}"#);
     let path = Path::from("fleet/desired.json");
     fleet.put(&path, PutPayload::from(body)).await.unwrap();
@@ -424,7 +424,7 @@ async fn at_the_fair_share(
 }
 
 /// Fenced engines and handoffs ended by a fence, per rig: none in either scenario below.
-fn fences(rigs: &[&HttpRig]) -> Vec<(u64, u64)> {
+pub(super) fn fences(rigs: &[&HttpRig]) -> Vec<(u64, u64)> {
     let fenced = |rig: &&HttpRig| {
         let handoffs = rig.state.fleet.standing().handoffs_fenced();
         (rig.state.shards.fenced_ahead(), handoffs)
@@ -579,7 +579,7 @@ async fn a_join_pin_is_dropped_when_its_holder_becomes_the_rings_home() {
 }
 
 /// Member `name` of a four-leaf cell (`00`, `01`, `10`, `11`) over `data` and `fleet`, its fleet started.
-async fn member_of_four(
+pub(super) async fn member_of_four(
     data: &Arc<dyn ObjectStore>,
     fleet: Arc<dyn ObjectStore>,
     name: &str,
@@ -622,20 +622,29 @@ async fn the_returns_to_a_joiner_stop_at_its_share_whoever_holds_its_leaves() {
     let held = FaultStore::uniform(mem(), 0x83, crate::dst::fault_store::FaultPlan::CLEAN);
     let fleet: Arc<dyn ObjectStore> = held.clone();
     desired(&fleet, 3, 1).await;
+    // Setup (the lead's ruling L15): each member is listed before the next starts, so the layout at
+    // the count's rise is the ring's homes over three, 00 and 01 on `streams-1`, 11 on `streams-2`
+    // and 10 on `streams-3`. Under the tie rule a count-neutral layout stays as the listing order
+    // left it (#236 amendment S2), and in another order `streams-3` can end up holding 01.
     let mut rigs = Vec::new();
     for (n, name) in ["streams-1", "streams-2", "streams-3"].iter().enumerate() {
-        rigs.push(
-            member_of_four(
-                &data,
-                fleet.clone(),
-                name,
-                RigRuntime::incarnation(n as u64),
-            )
-            .await,
+        let rig = member_of_four(
+            &data,
+            fleet.clone(),
+            name,
+            RigRuntime::incarnation(n as u64),
         );
+        rigs.push(rig.await);
+        super::fixture_members::listed_with_its_boot(&rigs[n], BOUND).await;
     }
     let three: Vec<&HttpRig> = rigs.iter().collect();
     super::fixture_members::settled(&fleet, &three, BOUND * 2).await;
+    let layout = ["00", "01", "10", "11"].map(|leaf| rigs[0].state.ownership.effective_owner(leaf));
+    let homes = ["streams-1", "streams-1", "streams-3", "streams-2"].map(|m| Some(m.to_string()));
+    assert_eq!(
+        layout, homes,
+        "setup: the layout at the count's rise is the ring's homes"
+    );
     desired(&fleet, 4, 2).await;
     let joiner = member_of_four(
         &data,

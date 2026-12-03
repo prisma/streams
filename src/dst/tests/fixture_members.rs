@@ -134,7 +134,10 @@ fn releasable(document: &crate::fleet::Overrides, rig: &HttpRig) -> Vec<String> 
     let counts = counts(rig);
     let owned = |name: &str| counts.get(name).copied().unwrap_or(0);
     let released = |(leaf, entry): &(&String, &crate::fleet::OverrideEntry)| {
-        let home = &ring[crate::ownership::ring_pick(leaf, &ring)];
+        // A view with no ring yet leaves every pin open, as `pending_pin` has it.
+        let Some(home) = ring.get(crate::ownership::ring_pick(leaf, &ring)) else {
+            return entry.ms == 0;
+        };
         entry.ms == 0
             && *home != entry.to
             && crate::fleet::return_home_allowed(owned(home), 1, leaves.len(), ring.len())

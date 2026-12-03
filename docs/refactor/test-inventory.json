@@ -8095,6 +8095,17 @@
     "scenarios": []
   },
   {
+    "name": "count_balance_gives_a_joiner_the_returns_leave_empty_its_leaf_one_cooldown_after_the_givers_boot",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "909f7c8666968aa99ea2f9e5b65e956afb488fb8fd3e14cfc8c1600d6f1ee1ec",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_count_premise.rs",
+    "scenarios": []
+  },
+  {
     "name": "create_replay_never_loses_the_initial_body",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -13925,7 +13936,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "dbb43368d6dc4df78fc9604c59b66181258457bf58dd1e51ffcefb2239e9508e",
+    "function_sha256": "fa1a31c749bc419f35b28c2a24194faf700dea8b2514df4055f3c61025de338a",
     "mechanisms": [],
     "configuration": [
       "let held = FaultStore::uniform(mem(), 0x83, crate::dst::fault_store::FaultPlan::CLEAN);"
