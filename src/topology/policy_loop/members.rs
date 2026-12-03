@@ -22,8 +22,9 @@ pub(super) fn live(beats: &[Heartbeat], now_ms: i64, stale_ms: i64) -> u32 {
     u32::try_from(live.count()).unwrap_or(u32::MAX)
 }
 
-/// Each beating instance's room: the leaves the ring gives it, and whether it accepts a shard:
-/// a member (`member`) whose RSS is below the shed line `rss_shed_mb` (0: none).
+/// Each beating instance's room: the leaves the ring gives it, whether it accepts a shard (a
+/// member (`member`) whose RSS is below the shed line `rss_shed_mb`, 0: none), and whether it is
+/// shedding (a member whose beat counted a refusal).
 pub(super) fn instances(
     leaves: &[Leaf],
     beats: &[Heartbeat],
@@ -39,10 +40,12 @@ pub(super) fn instances(
                 .filter(|leaf| leaf.owner == beat.instance)
                 .count();
             let below_shed = rss_shed_mb == 0 || beat.rss_mb < rss_shed_mb as f64;
+            let member = member(beat, now_ms, stale_ms);
             Instance {
                 id: beat.instance.clone(),
                 resident_shards: u32::try_from(held).unwrap_or(u32::MAX),
-                accepting: member(beat, now_ms, stale_ms) && below_shed,
+                accepting: member && below_shed,
+                shedding: member && beat.refusals > 0,
                 within_count: true,
             }
         })

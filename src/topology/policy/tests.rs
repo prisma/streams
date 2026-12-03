@@ -50,6 +50,7 @@ fn instance(id: &str, resident_shards: u32) -> Instance {
         id: id.to_owned(),
         resident_shards,
         accepting: true,
+        shedding: false,
         within_count: true,
     }
 }
@@ -424,8 +425,10 @@ fn a_split_to_the_64th_leaf_goes_ahead_and_one_past_64_leaves_is_refused() {
     }
 }
 
+/// Half the leaves over the line double every leaf, the larger share first (#261 amendment B7),
+/// and never the children a step makes.
 #[test]
-fn half_of_the_leaves_over_the_line_doubles_every_leaf_deepest_first() {
+fn half_of_the_leaves_over_the_line_doubles_every_leaf_largest_first() {
     let mut view = cell(vec![
         leaf("000", "a", 0),
         leaf("001", "a", 0),
@@ -437,20 +440,20 @@ fn half_of_the_leaves_over_the_line_doubles_every_leaf_deepest_first() {
         tick(&mut policy, &mut view, T0),
         Decision::Hold(Hold::Steady)
     );
-    assert_eq!(tick(&mut policy, &mut view, READY), doubling("000"));
+    assert_eq!(tick(&mut policy, &mut view, READY), doubling("1"));
 
     // The split published: the children are leaves, and the doubling does not split them.
     view.leaves
+        .splice(3..4, [leaf("10", "a", 0), leaf("11", "a", 0)]);
+    assert_eq!(tick(&mut policy, &mut view, READY + 1), doubling("01"));
+    view.leaves
+        .splice(2..3, [leaf("010", "a", 0), leaf("011", "a", 0)]);
+    assert_eq!(tick(&mut policy, &mut view, READY + 2), doubling("000"));
+    view.leaves
         .splice(0..1, [leaf("0000", "a", 0), leaf("0001", "a", 0)]);
-    assert_eq!(tick(&mut policy, &mut view, READY + 1), doubling("001"));
+    assert_eq!(tick(&mut policy, &mut view, READY + 3), doubling("001"));
     view.leaves
         .splice(2..3, [leaf("0010", "a", 0), leaf("0011", "a", 0)]);
-    assert_eq!(tick(&mut policy, &mut view, READY + 2), doubling("01"));
-    view.leaves
-        .splice(4..5, [leaf("010", "a", 0), leaf("011", "a", 0)]);
-    assert_eq!(tick(&mut policy, &mut view, READY + 3), doubling("1"));
-    view.leaves
-        .splice(6..7, [leaf("10", "a", 0), leaf("11", "a", 0)]);
     assert_eq!(
         tick(&mut policy, &mut view, READY + 4),
         Decision::Hold(Hold::Steady)
@@ -656,15 +659,16 @@ fn at_the_fleet_maximum_a_split_without_room_holds_at_the_topologys_maximum() {
 
 /// A doubling passes over a leaf whose owner is full at `FLEET_MAX`, whose split would hold
 /// forever, and goes on to the next; below the maximum it no longer waits for that owner's split
-/// either, since a member's doubling splits only its own leaves (the lead's ruling L1).
+/// either, since a member's doubling splits only its own leaves (the lead's ruling L1), and no
+/// gate cleared lately for a peer's leaf first in the split order to be waited for (B7).
 #[test]
 fn a_doubling_passes_over_a_leaf_whose_owner_is_full_at_the_fleet_maximum() {
     for (live, decision) in [(4, doubling("001")), (3, doubling("001"))] {
         let mut view = cell(vec![
             leaf("000", "b", 0),
             leaf("001", "a", 0),
-            leaf("01", "a", 70),
-            leaf("1", "a", 70),
+            leaf("01", "b", 70),
+            leaf("1", "b", 70),
         ]);
         view.instances[1].resident_shards = 6;
         view.live = live;
@@ -840,10 +844,12 @@ fn fleet_marked(d: u64) -> Decision {
     tick(&mut policy, &mut view, READY)
 }
 
+/// One busiest leaf is a local split; two of four start a doubling, whose first step among leaves
+/// of one share is the readier (#261 amendment B7).
 #[test]
 fn the_fleet_axis_marks_its_demands_worth_of_the_busiest_leaves() {
     assert_eq!(fleet_marked(1), fleet("01", false, 1));
-    assert_eq!(fleet_marked(2), fleet("00", true, 2));
+    assert_eq!(fleet_marked(2), fleet("01", true, 2));
 }
 
 #[test]

@@ -53,6 +53,7 @@ fn room_view(instances: &[(&str, u32, bool)]) -> View {
                 id: (*id).to_owned(),
                 resident_shards: *resident_shards,
                 accepting: *accepting,
+                shedding: false,
                 within_count: true,
             })
             .collect(),

@@ -11,7 +11,8 @@
 //!   of `streams-1` under its own line: `streams-2` held `peer_acts` for 84 passes and split none of
 //!   its own leaves (package 6's reading).
 
-use super::fixture_http::{HttpRig, engine_shutdown};
+use super::fixture_http::{HttpRig, engine_shutdown, two_bit};
+use super::fixture_requests::hreq;
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::mem;
 use super::topology_arrival::{asks, load, names_on};
@@ -24,8 +25,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The passes each member is given when nothing waits on load.
-const PASSES: usize = 5;
 /// The passes, 500 ms apart, the doubler is given to split its own loaded leaf: its beats carry the
 /// load and its sustain (a second here) runs within them.
 const LOADED_PASSES: usize = 40;
@@ -122,9 +121,67 @@ async fn laid_out(leaves: &[&str], layout: &[(&str, &str)]) -> [HttpRig; 2] {
 
 /// The leaf of `asked`'s first ask.
 fn first_ask(asked: &Mutex<Vec<String>>) -> Option<String> {
+    first_ask_at(asked).map(|(leaf, _)| leaf)
+}
+
+/// The leaf of `asked`'s first ask and when it was made.
+fn first_ask_at(asked: &Mutex<Vec<String>>) -> Option<(String, i64)> {
     let asked = asked.lock().unwrap();
-    let ask = asked.first()?;
-    ask.split('@').next().map(str::to_string)
+    let (leaf, at) = asked.first()?.split_once('@')?;
+    Some((leaf.to_string(), at.parse().ok()?))
+}
+
+/// The two-bit leaf of each append in [`skewed_load`]'s cycle, interleaved: 14 of every 24 under
+/// `1` (seven to each of `10` and `11`) and 10 under `0` (five to each of `00` and `01`).
+const SKEW: [&str; 24] = [
+    "11", "10", "01", "00", "11", "10", "01", "00", "11", "10", "01", "11", //
+    "10", "00", "11", "10", "01", "00", "11", "10", "01", "00", "11", "10",
+];
+
+/// The pace of [`skewed_load`]'s appends: about 20.4 a second.
+const SKEW_PERIOD: Duration = Duration::from_millis(49);
+
+/// The next fresh stream name, `tp-<n>` past `*n`, whose route falls under the two-bit leaf `leaf`
+/// whatever the cell's leaves are now: the load that leaf carries once the cell has split to it.
+fn fresh_under(state: &crate::http::AppState, leaf: &str, n: &mut u64) -> String {
+    let leaves = two_bit();
+    loop {
+        *n += 1;
+        let name = format!("tp-{n}");
+        let sref = state.deployment.raw_adapter_sref(&name);
+        let route = crate::crypto::RouteHash::for_stream(&sref).0;
+        if crate::registry::shard_for_hash(&leaves, &route) == leaf {
+            return name;
+        }
+    }
+}
+
+/// Appends to `rig`, each to a fresh stream ([`fresh_under`]: the cell's split double carries no
+/// data to a child), on a fixed schedule of [`SKEW_PERIOD`] until `stop`, the leaves in [`SKEW`]'s
+/// order. At about 20.4 a second `1` carries about 11.9 and `0` about 8.5, both over a 7-a-second
+/// split line, and each two-bit leaf at most about 6, under it: once the root splits, `1` is the
+/// readier half on every pass, and four leaves hold.
+pub(super) fn skewed_load(
+    rig: &HttpRig,
+    stop: Arc<AtomicBool>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let (state, addr) = (rig.state.clone(), rig.addr);
+    async move {
+        let json = [("content-type", "application/json")];
+        let start = tokio::time::Instant::now();
+        let mut n = 0_u64;
+        for (k, leaf) in (1_u32..).zip(SKEW.iter().cycle()) {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let path = format!("/v1/stream/{}", fresh_under(&state, leaf, &mut n));
+            let (created, _, _) = hreq(addr, "PUT", &path, &json, b"").await;
+            if created == 200 || created == 201 {
+                hreq(addr, "POST", &path, &json, br#"{"n":1}"#).await;
+            }
+            tokio::time::sleep_until(start + SKEW_PERIOD * k).await;
+        }
+    }
 }
 
 async fn shut(rigs: [HttpRig; 2]) {
@@ -139,9 +196,11 @@ async fn shut(rigs: [HttpRig; 2]) {
 
 /// **Two members whose doubling heads are each other's leaves each split their own next leaf**
 /// (the lead's ruling L1). The cell `00` + `01` + `1`: `00` and `01` on `streams-1`, `1` on
-/// `streams-2`; `streams-1`'s doubling order is `1`, `00`, `streams-2`'s `00`, `1`. Within five
-/// passes each, `streams-1` asks to split `00` and `streams-2` to split `1`. Red before the ruling:
-/// every pass of both holds `hold=peer_acts`, and nothing is asked.
+/// `streams-2`; `streams-1`'s doubling order is `1`, `00`, `streams-2`'s `00`, `1`. `streams-2` asks
+/// to split its half `1` at once; `streams-1`'s own `00` comes after that half in the split order
+/// (#261 amendment B7), so it waits `peer_first` while the gates have been clear for less than the
+/// grace, then asks to split `00`, within the grace and a margin, never later. Red before the
+/// ruling: every pass of both holds `hold=peer_acts`, and nothing is asked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn members_whose_doubling_heads_are_each_others_leaves_each_split_their_own() {
     let layout = [("00", "streams-1"), ("01", "streams-1"), ("1", "streams-2")];
@@ -157,18 +216,25 @@ async fn members_whose_doubling_heads_are_each_others_leaves_each_split_their_ow
     ];
     let mut seen = [Seen::default(), Seen::default()];
     let mut decisions: Vec<String> = Vec::new();
-    for _ in 0..PASSES {
+    let grace = crate::topology::policy::PEER_FIRST_GRACE_MS;
+    let bound = Duration::from_millis(u64::try_from(grace).unwrap()) + Duration::from_secs(3);
+    let t0 = tokio::time::Instant::now();
+    while (first_ask(&asked[0]).is_none() || first_ask(&asked[1]).is_none()) && t0.elapsed() < bound
+    {
         for n in 0..2 {
             let decision = pass(&cells[n], &mut policies[n], &mut seen[n]).await;
             decisions.push(format!("{}: {}", cells[n].me, decision.reason()));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let (ask_a, ask_b) = (first_ask(&asked[0]), first_ask(&asked[1]));
+    decisions.dedup();
+    let (ask_a, ask_b) = (first_ask_at(&asked[0]), first_ask_at(&asked[1]));
+    let leaves = (ask_a.clone().map(|a| a.0), ask_b.clone().map(|b| b.0));
+    let half_first = ask_a.zip(ask_b).is_some_and(|(a, b)| b.1 <= a.1);
     assert!(
-        ask_a.as_deref() == Some("00") && ask_b.as_deref() == Some("1"),
-        "each member splits its own remaining leaf within {PASSES} passes: streams-1 asked \
-         {ask_a:?}, streams-2 asked {ask_b:?}; decisions {decisions:?}"
+        leaves == (Some("00".into()), Some("1".into())) && half_first,
+        "each member splits its own remaining leaf within the grace and 3 s, streams-2's half \
+         first: streams-1 asked {leaves:?}; half first {half_first}; decisions {decisions:?}"
     );
     shut([a, b]).await;
 }

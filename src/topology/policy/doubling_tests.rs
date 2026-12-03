@@ -1,7 +1,8 @@
 #![cfg(test)]
 //! A doubling splits only this member's own leaves (the lead's ruling L1 on
 //! GATE-DECISION-s22-join-2026-11-20, #261 amendment B6): its next step is its first own leaf of
-//! `remaining`, deepest first; with none, the doubling ends and the ordinary path decides.
+//! `remaining` in the split order (#261 amendment B7, `rank_tests`); with none, the doubling ends
+//! and the ordinary path decides.
 
 use super::tests::{READY, T0, cell, leaf, split, tick};
 use super::{Decision, Hold, Policy, SplitKind};
@@ -17,20 +18,21 @@ fn doubling(prefix: &str) -> Decision {
 }
 
 /// **A doubling's step is this member's first own leaf**: three leaves over the line start a
-/// doubling whose order is `00`, `01`, `1`; `00` is `b`'s, so `a` splits `01`.
+/// doubling whose split order is `0`, `10`, `11`; `0` is `b`'s, so `a` splits `10` (no gate cleared
+/// lately, so it does not wait for `b`).
 #[test]
 fn a_doubling_steps_to_this_members_first_own_leaf() {
     let mut view = cell(vec![
-        leaf("00", "b", 70),
-        leaf("01", "a", 70),
-        leaf("1", "a", 70),
+        leaf("0", "b", 70),
+        leaf("10", "a", 70),
+        leaf("11", "a", 70),
     ]);
     let mut policy = Policy::default();
     assert_eq!(
         tick(&mut policy, &mut view, T0),
         Decision::Hold(Hold::Steady)
     );
-    assert_eq!(tick(&mut policy, &mut view, READY), doubling("01"));
+    assert_eq!(tick(&mut policy, &mut view, READY), doubling("10"));
 }
 
 /// **With no own leaf left in it, a doubling ends and the ordinary path decides**: `a`'s doubling
@@ -55,21 +57,6 @@ fn a_doubling_with_no_own_leaf_ends_and_the_ordinary_path_decides() {
     );
 }
 
-/// **A doubling still splits deepest first among this member's own leaves**: the order is `000`,
-/// `001`, `01`, `1`; `000` is `b`'s, so `a` splits `001`, not the shallower `01` or `1`.
-#[test]
-fn a_doubling_splits_deepest_first_among_this_members_own_leaves() {
-    let mut view = cell(vec![
-        leaf("000", "b", 70),
-        leaf("001", "a", 70),
-        leaf("01", "a", 70),
-        leaf("1", "a", 70),
-    ]);
-    let mut policy = Policy::default();
-    tick(&mut policy, &mut view, T0);
-    assert_eq!(tick(&mut policy, &mut view, READY), doubling("001"));
-}
-
 /// **A live intent still holds a second member's doubling step**: `a`'s own next leaf is `01`, but
 /// another member's operation is live, so `a` holds `intent_live` and its doubling goes on.
 #[test]
@@ -90,8 +77,8 @@ fn a_live_intent_still_holds_a_second_members_doubling_step() {
 
 /// **A doubling logs its queue when it starts, the leaves that leave it, and why it ends** (the
 /// lead, after ruling L1: the next leg reads the queues instead of inferring them). `a` starts a
-/// doubling of `00`, `01`, `1`, owning `01` and `1`; then every one of those leaves is gone (split
-/// into children), and the doubling ends `done`. A second doubling, of `00` and `1` with both
+/// doubling of `00`, `01`, `1`, owning `01` and `1`, and splits the half `1` first; then every one
+/// of those leaves is gone (split into children), and the doubling ends `done`. A second doubling, of `00` and `1` with both
 /// `b`'s, ends `no_own_leaf`.
 #[test]
 fn a_doubling_logs_its_queue_at_its_start_what_leaves_it_and_why_it_ends() {
@@ -103,7 +90,7 @@ fn a_doubling_logs_its_queue_at_its_start_what_leaves_it_and_why_it_ends() {
     ]);
     let mut policy = Policy::default();
     tick(&mut policy, &mut view, T0);
-    assert_eq!(tick(&mut policy, &mut view, READY), doubling("01"));
+    assert_eq!(tick(&mut policy, &mut view, READY), doubling("1"));
     let mut split = cell(vec![
         leaf("000", "b", 10),
         leaf("001", "b", 10),

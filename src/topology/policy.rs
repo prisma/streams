@@ -54,6 +54,9 @@ pub(crate) struct Instance {
     /// Fresh, not draining, not withdrawn and below its RSS shed line: one that may take a
     /// shard.
     pub accepting: bool,
+    /// A member whose latest beat counted a refusal more instances could relieve (`View::congested`
+    /// for this member alone): its leaves split first (#261 amendment B7).
+    pub shedding: bool,
     /// Its ordinal is within the desired count this instance's last pass read (true before the
     /// first pass). One beyond it is leaving: no planned move names it, as the room move's or a
     /// co-location's target, and it starts no co-location (C11; GATE-DECISION-s22-join-2026-11-20
@@ -117,6 +120,12 @@ pub(crate) struct Limits {
 /// members, or at a fleet maximum of one, the line is `Limits::split_line_pct`.
 pub(crate) const SOLO_SPLIT_LINE_PCT: u64 = 50;
 
+/// How long a doubling's step waits, once the gates clear, for a peer's leaf the split order puts
+/// first (#261 amendment B7): one of the policy loop's periods (`policy_loop::PERIOD`), in which
+/// every member's pass falls once. Past it the member splits its own leaf, so no member waits on a
+/// peer for longer (B6).
+pub(crate) const PEER_FIRST_GRACE_MS: i64 = 10_000;
+
 /// The deepest prefix there is: a 24-bit leaf never splits.
 const MAX_DEPTH: usize = 24;
 /// The most leaves a cell has: a split that would make more is refused.
@@ -146,6 +155,9 @@ pub(crate) enum Hold {
     BeatsStale,
     /// A split of a leaf that arrived here less than a move cooldown ago (Addendum 159 (b)).
     ArrivalCooldown,
+    /// A doubling's step that waits one grace for a peer's leaf the order puts first (#261
+    /// amendment B7).
+    PeerFirst,
     /// A room move that was not made, by how it ended.
     MoveNotStarted,
     MoveKept,
@@ -385,7 +397,7 @@ impl Policy {
 
     /// The leaf to split, or why a leaf ready to split does not. A doubling in progress goes
     /// on with this member's own next leaf (`doubling_step`); half or more of the leaves ready
-    /// starts one; otherwise the readiest leaf splits.
+    /// starts one; otherwise the first ready leaf in the split order (`sooner`) splits.
     /// A leaf is ready on its own line's sustain, or as one of the fleet axis's `d` busiest.
     fn split_candidate<'a>(
         &mut self,
@@ -397,8 +409,8 @@ impl Policy {
                 .remaining
                 .retain(|prefix| !held_at_max(view, at, prefix));
         }
-        if let Some(step) = self.doubling_step(view) {
-            return Some(Ok(step));
+        if let Some(step) = self.doubling_step(view, at) {
+            return Some(step);
         }
         let d = if elapsed(self.fleet, at.split_sustain_ms, view.now_ms) {
             view.split_demand
@@ -424,7 +436,7 @@ impl Policy {
                 ready.push((leaf, emergency));
             }
         }
-        ready.sort_by(|(a, ae), (b, be)| be.cmp(ae).then(readiest(b, a)));
+        ready.sort_by(|&(a, _), &(b, _)| sooner(view, a, b));
         let Some(&(first, emergency)) = ready.first() else {
             return held.map(Err);
         };
@@ -440,7 +452,7 @@ impl Policy {
                 fleet_axis: d,
             };
             if let Some(step) = self.start_doubling(view, at, plan) {
-                return Some(Ok(step));
+                return Some(step);
             }
         }
         let fleet_axis = if marked.contains(&first.prefix.as_str()) {
@@ -466,7 +478,7 @@ impl Policy {
         view: &'a View,
         at: &Limits,
         plan: Plan,
-    ) -> Option<Candidate<'a>> {
+    ) -> Option<Result<Candidate<'a>, Hold>> {
         let mut remaining = deepest_first(&view.leaves);
         remaining.retain(|prefix| !held_at_max(view, at, prefix));
         let own = owned(view, &remaining);
@@ -476,25 +488,36 @@ impl Policy {
         let line = format!("start remaining={remaining:?} own={own:?}");
         tracing::info!(doubling = %line, "topology doubling");
         self.doubling = Some(Doubling { plan, remaining });
-        self.doubling_step(view)
+        self.doubling_step(view, at)
     }
 
     /// The doubling's next step on this member: the first leaf of its `remaining` that this member
-    /// owns, deepest first as `remaining` is. When it owns none of them its doubling ends and the
-    /// pass goes on to the ordinary split path: a member never waits on another member's doubling
-    /// step (the lead's ruling L1 on GATE-DECISION-s22-join-2026-11-20, #261 amendment B6). Each
-    /// member's `remaining` is its own snapshot from when it started, so heads that were each
-    /// other's leaves held every member at `peer_acts`. One operation at a time is still the live
-    /// intent's, the cooldowns' and the override gate's.
-    fn doubling_step<'a>(&mut self, view: &'a View) -> Option<Candidate<'a>> {
+    /// owns in the split order (`sooner`; #261 amendment B7). When it owns none of them its doubling
+    /// ends and the pass goes on to the ordinary split path: a member never waits on another
+    /// member's doubling step past one grace (the lead's ruling L1 on
+    /// GATE-DECISION-s22-join-2026-11-20, #261 amendment B6). Each member's `remaining` is its own
+    /// snapshot from when it started, so heads that were each other's leaves held every member at
+    /// `peer_acts`. A peer's leaf in `remaining` that the order puts first holds the step
+    /// `peer_first` while the gates have been clear for less than [`PEER_FIRST_GRACE_MS`]
+    /// (`peer_first`, the function). One operation at a time is still the live intent's, the
+    /// cooldowns' and the override gate's.
+    fn doubling_step<'a>(
+        &mut self,
+        view: &'a View,
+        at: &Limits,
+    ) -> Option<Result<Candidate<'a>, Hold>> {
         let doubling = self.doubling.as_ref()?;
         let plan = doubling.plan;
-        let own = doubling.remaining.iter().find_map(|prefix| {
-            view.leaves
-                .iter()
-                .find(|leaf| leaf.prefix == *prefix && leaf.owner == view.me)
-        });
-        if own.is_none() {
+        let leaves: Vec<&Leaf> = doubling
+            .remaining
+            .iter()
+            .filter_map(|prefix| view.leaves.iter().find(|leaf| leaf.prefix == *prefix))
+            .collect();
+        let first = |own: bool| {
+            let whose = leaves.iter().filter(|leaf| (leaf.owner == view.me) == own);
+            whose.min_by(|a, b| sooner(view, a, b)).copied()
+        };
+        let Some(own) = first(true) else {
             let why = if doubling.remaining.is_empty() {
                 "done"
             } else {
@@ -503,8 +526,13 @@ impl Policy {
             let line = format!("end why={why} remaining={:?}", doubling.remaining);
             tracing::info!(doubling = %line, "topology doubling");
             self.doubling = None;
+            return None;
+        };
+        let before = first(false).is_some_and(|peer| sooner(view, peer, own).is_lt());
+        if before && peer_first(view, at, own) {
+            return Some(Err(Hold::PeerFirst));
         }
-        own.map(|leaf| Candidate::Split(leaf, plan))
+        Some(Ok(Candidate::Split(own, plan)))
     }
 
     /// The deepest sibling pair quiet for the full sustain whose leaves are both past the
@@ -808,6 +836,35 @@ fn readiest(a: &Leaf, b: &Leaf) -> std::cmp::Ordering {
         .then(b.prefix.cmp(&a.prefix))
 }
 
+/// `a` against `b` by the order a split is granted in (the lead's ruling L14 fix 1, #261
+/// amendment B7): a leaf on a shedding member first, then the larger keyspace share (the shorter
+/// prefix), then the readier (`readiest`).
+fn sooner(view: &View, a: &Leaf, b: &Leaf) -> std::cmp::Ordering {
+    let shedding = |leaf: &Leaf| {
+        let owner = view.instances.iter().find(|i| i.id == leaf.owner);
+        owner.is_some_and(|i| i.shedding)
+    };
+    shedding(b)
+        .cmp(&shedding(a))
+        .then(a.prefix.len().cmp(&b.prefix.len()))
+        .then(readiest(b, a))
+}
+
+/// Whether `own`'s doubling step waits for a peer's leaf the order puts first: no gate holds it,
+/// and the gates cleared less than [`PEER_FIRST_GRACE_MS`] ago (the latest of the last
+/// operation's end, the desired count's publish and the youngest override, each plus its
+/// cooldown).
+fn peer_first(view: &View, at: &Limits, own: &Leaf) -> bool {
+    let cleared = [
+        view.last_op_end_ms.map(|t| t + at.cooldown_ms),
+        view.desired_computed_ms.map(|t| t + at.cooldown_ms),
+        view.youngest_override_ms
+            .map(|t| t + at.override_cooldown_ms),
+    ];
+    let cleared = cleared.into_iter().flatten().max();
+    gate(view, at, own).is_none() && cleared.is_some_and(|t| view.now_ms - t < PEER_FIRST_GRACE_MS)
+}
+
 /// The prefixes of the `d` busiest leaves: the fleet axis's share of the split line.
 fn busiest(leaves: &[Leaf], d: u64) -> Vec<&str> {
     let mut by_readiness: Vec<&Leaf> = leaves.iter().collect();
@@ -895,3 +952,6 @@ mod solo_tests;
 
 #[cfg(test)]
 mod sawtooth_tests;
+
+#[cfg(test)]
+mod rank_tests;

@@ -102,6 +102,7 @@ fn two_instances(leaves: Vec<crate::topology::policy::Leaf>) -> crate::topology:
         id: id.to_string(),
         resident_shards,
         accepting: true,
+        shedding: false,
         within_count: true,
     };
     crate::topology::policy::View {

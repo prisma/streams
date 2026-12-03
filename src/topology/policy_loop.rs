@@ -886,7 +886,8 @@ mod tests {
     }
 
     /// An instance's room is the leaves it owns; it accepts a shard as a member whose RSS is below
-    /// the shed line, and with no shed line (0) at any RSS.
+    /// the shed line, and with no shed line (0) at any RSS; it is shedding as a member whose beat
+    /// counted a refusal (a stale beat's refusals are not).
     #[test]
     fn an_instance_accepts_as_a_member_below_its_shed_line() {
         use crate::topology::policy::{Instance, Leaf};
@@ -900,24 +901,25 @@ mod tests {
         };
         let leaves = [leaf("00", "a"), leaf("01", "a"), leaf("1", "b")];
         let beats = [
-            beat("a", NOW, 499.0, ""),
+            beat("a", NOW, 499.0, r#","refusals":2"#),
             beat("b", NOW, 500.0, ""),
-            beat("c", NOW - STALE - 1, 0.0, ""),
+            beat("c", NOW - STALE - 1, 0.0, r#","refusals":2"#),
             draining("d", NOW),
         ];
-        let instance = |id: &str, resident_shards: u32, accepting: bool| Instance {
+        let instance = |id: &str, resident_shards: u32, (accepting, shedding)| Instance {
             id: id.into(),
             resident_shards,
             accepting,
+            shedding,
             within_count: true,
         };
         assert_eq!(
             instances(&leaves, &beats, NOW, STALE, 500),
             [
-                instance("a", 2, true),
-                instance("b", 1, false),
-                instance("c", 0, false),
-                instance("d", 0, false),
+                instance("a", 2, (true, true)),
+                instance("b", 1, (false, false)),
+                instance("c", 0, (false, false)),
+                instance("d", 0, (false, false)),
             ]
         );
         let accepting: Vec<bool> = instances(&leaves, &beats, NOW, STALE, 0)

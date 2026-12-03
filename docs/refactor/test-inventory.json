@@ -3294,7 +3294,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d8665ffa2ecfbd770497a819d8f9899f2988022be4daa462f38e5a8f1d16bc01",
+    "function_sha256": "89ba1d796d33fe87d58a6e40f96554cb1459c5195942967420731c4f64dcc40a",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/topology_policy.rs",
@@ -10175,7 +10175,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "9d02d723c163041f82ccdc9f39de4cb38b6ec81ec957b7763257aa8144ddf5e1",
+    "function_sha256": "f07a3b235557cc999ccfba762b73fec126d89b7c49a5b5b4081959e216ff4f78",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/topology_doubling.rs",

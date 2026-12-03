@@ -13,6 +13,7 @@ fn instance(id: &str, resident_shards: u32, accepting: bool) -> Instance {
         id: id.into(),
         resident_shards,
         accepting,
+        shedding: false,
         within_count: true,
     }
 }

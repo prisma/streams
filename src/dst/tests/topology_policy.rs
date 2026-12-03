@@ -6,7 +6,7 @@
 use super::fixture_http::{HttpRigOptions, engine_shutdown, http_rig_build};
 use super::fixture_requests::hreq;
 use super::fixture_runtime::RigRuntime;
-use super::fixture_storage::mem;
+use super::{fixture_storage::mem, topology_doubling::skewed_load};
 use crate::topology::model::{Home, ShardSet};
 use crate::topology::policy_loop::{Cell, SplitFn};
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, path::Path};
@@ -110,9 +110,9 @@ pub(super) fn leaves(state: &crate::http::AppState) -> Vec<String> {
 }
 
 /// A one-shard cell whose appends run past the split line doubles to two shards and, both still
-/// over it, to four, one split at a time and deepest first; at four the load is under the line
-/// on every leaf and nothing more splits. The operations are exactly the three it takes, all on
-/// the one instance a fleet of at most one has.
+/// over it, to four, one split at a time in #261 amendment B7's order (a shedding owner's leaf,
+/// then the shorter prefix, then the readier): `1`, given 14 of every 24 appends, before `0`. At
+/// four every leaf is under the line and nothing more splits; all on the fleet's one instance.
 #[expect(
     clippy::disallowed_methods,
     reason = "policy DST; the load generator is stopped through the shared flag and joined before the topology is checked; it must run while the policy loop decides"
@@ -134,7 +134,7 @@ async fn a_one_shard_cell_over_the_split_line_doubles_to_four_shards_and_stops()
     .await;
 
     let stop = Arc::new(AtomicBool::new(false));
-    let generator = tokio::spawn(load(rig.addr, 20, stop.clone()));
+    let generator = tokio::spawn(skewed_load(&rig, stop.clone()));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     while leaves(&rig.state).len() < 4 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -149,7 +149,7 @@ async fn a_one_shard_cell_over_the_split_line_doubles_to_four_shards_and_stops()
     tokio::time::sleep(Duration::from_secs(20)).await;
     stop.store(true, Ordering::Relaxed);
     generator.await.unwrap();
-    assert_eq!(*asked.lock().unwrap(), ["", "0", "1"]);
+    assert_eq!(*asked.lock().unwrap(), ["", "1", "0"]);
     assert_eq!(leaves(&rig.state), ["00", "01", "10", "11"]);
     let report = rig.tasks.shutdown(Duration::from_secs(3)).await;
     assert!(report.aborted.is_empty(), "{report:?}");
