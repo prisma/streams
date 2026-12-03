@@ -103,6 +103,12 @@ async fn a_planned_drain_hands_every_shard_to_its_peer_before_the_stop() {
     let (data, fleet) = (mem(), mem());
     seed_ring(&fleet, 2).await;
     let draining = start(&data, &fleet, 0, "streams-1").await;
+    // Setup (the lead's ruling L15): the ring of two gives `""`, the cell's only leaf, to
+    // `streams-1`, which is listed before its peer starts, so it holds `""` by ring and no pin is
+    // written. Had `streams-2` listed first, it would hold `""`, pin it when `streams-1` lists and
+    // keep it, a 1-0 return the tie rule holds
+    // (`fleet_record::a_lone_members_pin_on_the_only_leaf_stands_when_its_home_lists_second`).
+    super::fixture_members::listed_with_its_boot(&draining, Duration::from_secs(20)).await;
     let peer = start(&data, &fleet, 1, "streams-2").await;
     let both = ["streams-1".to_string(), "streams-2".to_string()];
     let converged = settled(Duration::from_secs(20), || {

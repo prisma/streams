@@ -504,6 +504,51 @@ async fn a_join_pin_at_the_fair_share_stands_through_the_next_ring_change_at_a_t
     }
 }
 
+/// **A lone member's pin on a one-leaf cell's only leaf stands when the leaf's home lists second**
+/// (the tie rule, the lead's ruling L12 C item 6, option (i); L15). The ring of two gives `""` to
+/// `streams-1`. `streams-2` boots and is listed first, so it holds `""`; when `streams-1` lists,
+/// `streams-2` pins `""`, and returning it would leave `streams-2` none against `streams-1`'s one,
+/// a 1-0 move the tie rule holds. Three passes later the pin stands, both views keep `""` on
+/// `streams-2`, its return is held as `spread`, and nothing is fenced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_lone_members_pin_on_the_only_leaf_stands_when_its_home_lists_second() {
+    let (data, fleet) = (mem(), mem());
+    desired(&fleet, 2, 1).await;
+    let one_leaf = |name: &str| HttpRigOptions {
+        fleet_store: Some(fleet.clone()),
+        instance: Some(name.to_string()),
+        cli: held_count,
+        ..Default::default()
+    };
+    let b = started(&data, RigRuntime::incarnation(1), one_leaf("streams-2")).await;
+    super::fixture_members::listed_with_its_boot(&b, BOUND).await;
+    let a = started(&data, RigRuntime::first(), one_leaf("streams-1")).await;
+    super::fixture_members::joined(&fleet, &[&a, &b], BOUND).await;
+    tokio::time::sleep(Duration::from_millis(6_500)).await;
+    let owners: Vec<_> = [&a, &b]
+        .iter()
+        .map(|rig| rig.state.ownership.effective_owner(""))
+        .collect();
+    assert_eq!(
+        (
+            super::fixture_members::pins(&fleet).await,
+            owners,
+            crate::fleet::return_held(&b.state, ""),
+            fences(&[&a, &b])
+        ),
+        (
+            vec![(String::new(), "streams-2".to_string())],
+            vec![Some("streams-2".to_string()); 2],
+            Some("spread"),
+            vec![(0, 0); 2]
+        ),
+        "(the pins, each view's owner of \"\", its return hold, fences)"
+    );
+    for rig in [a, b] {
+        stop(rig).await;
+    }
+}
+
 /// **A join's pin is dropped when its holder becomes the ring's home** (the join ruling,
 /// Addendum 25 (iii); C6(b)). Settled at two with one pin standing on `streams-1`
 /// ([`at_the_fair_share`]); the count drops to one. Over the counted ring of one the pinned leaf's

@@ -838,22 +838,10 @@ async fn booted_in_order(
         let cell: CellOf<'_> = (data, two_members, RigShard::default);
         rigs.push(member(fleet, cell, (*name, &[""]), runtime, true).await);
         if n == 0 {
-            listed_with_its_boot(&rigs[0]).await;
+            super::fixture_members::listed_with_its_boot(&rigs[0], BOUND).await;
         }
     }
     rigs
-}
-
-/// Waits, bounded by [`BOUND`], until the overrides document lists `rig` with its own boot id.
-async fn listed_with_its_boot(rig: &HttpRig) {
-    let name = rig.state.config.cli.instance_name.as_str();
-    let boot = rig.state.runtime.identity.boot_id.as_str();
-    let mine = |m: &crate::fleet::Member| m.name == name && m.boot_id.as_deref() == Some(boot);
-    let t0 = tokio::time::Instant::now();
-    while !overrides_of(rig).await.members.iter().flatten().any(mine) {
-        assert!(t0.elapsed() < BOUND, "{name} is listed with its boot id");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 /// Step every rig's monotonic clock by `step` now and every 5 s of real time until the leaves

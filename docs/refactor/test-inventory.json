@@ -2547,6 +2547,17 @@
     "scenarios": []
   },
   {
+    "name": "a_lone_members_pin_on_the_only_leaf_stands_when_its_home_lists_second",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "10bd7a6be573a4a5f61a6d641e7ac2330d8c4db5c90d9ef58dfb93a2ae42b275",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_record.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_lost_applied_suffix_rewinds_to_the_durable_frontier",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -3608,7 +3619,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "37840c575a38c25ec00147a042c711168471fae3fd869f0d544da2bd25fecfda",
+    "function_sha256": "a016b71f10ed60393c088b9ec0bde6762436a724b2f01a14741ac57c40d9daa4",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_drain.rs",

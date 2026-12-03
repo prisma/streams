@@ -270,6 +270,25 @@ pub(super) async fn joined(fleet: &Arc<dyn ObjectStore>, rigs: &[&HttpRig], boun
     }
 }
 
+/// Waits, bounded by `bound`, until the overrides document lists `rig` with its own boot id: its
+/// listing has committed, so a member started after it joins a ring that already holds it, and a
+/// leaf the ring gives `rig` is its own with no pin (the tie rule keeps a 1-0 pin standing, so the
+/// order the members list in decides a one-leaf cell's holder; the lead's ruling L15).
+pub(super) async fn listed_with_its_boot(rig: &HttpRig, bound: Duration) {
+    let name = rig.state.config.cli.instance_name.as_str();
+    let boot = rig.state.runtime.identity.boot_id.as_str();
+    let mine = |m: &crate::fleet::Member| m.name == name && m.boot_id.as_deref() == Some(boot);
+    let t0 = tokio::time::Instant::now();
+    loop {
+        let (document, _) = rig.state.fleet.read_overrides().await.unwrap();
+        if document.members.iter().flatten().any(mine) {
+            return;
+        }
+        assert!(t0.elapsed() < bound, "{name} is listed with its boot id");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// A beat `state`'s runtime published is stamped with its own clock less its tests' skew, within
 /// the ring's liveness (GATE-DECISION-s22-join-2026-11-20 Addendum 65): a beat dated anywhere else
 /// (at the epoch, say) leaves every view unformed, so a wait on one fails at once, by name, rather
