@@ -153,9 +153,9 @@ async fn return_home_counts_a_peers_reserved_shards_as_held() {
 /// 01 on `streams-1` and 1 on `streams-2`. `streams-2` (this rig) holds 00 and 01 by entries past
 /// the return window, and `streams-1` holds 1 by one: 1-2, within the share of two. Returning
 /// either would leave 2-1, the same spread, and on the leg `streams-1` then returned 1, putting
-/// three quarters of the keyspace on `streams-2`. Through four passes nothing moves: 00 is held as
-/// `spread`, and 01, judged after it to the same home, as `over_share` (it would be the home's
-/// third of a share of two).
+/// three quarters of the keyspace on `streams-2`. Through four passes nothing moves: both are held
+/// as `spread` (neither takes a place in the order to `streams-1`, so each is judged as its first
+/// return).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_return_that_only_swaps_which_member_holds_more_is_held() {
     let ring = ["streams-1", "streams-2"];
@@ -191,9 +191,59 @@ async fn a_return_that_only_swaps_which_member_holds_more_is_held() {
         (
             vec![("00", "streams-2"), ("01", "streams-2"), ("1", "streams-1")],
             Some("spread"),
-            Some("over_share")
+            Some("spread")
         ),
         "(the entries, 00's hold, 01's hold)"
+    );
+    stop(rig).await;
+}
+
+/// **A return the tie rule holds keeps no place in the order to a joiner** (the lead's ruling L12,
+/// the return order, Addendum 83 §1 as amended). Over a ring of four the ring homes 00 and 10 on
+/// `streams-4`, 01 on `streams-1` and 11 on `streams-2`. `streams-1` holds 00, `streams-3` (this
+/// rig) holds 01 and 10, all by entries past the return window, and `streams-2` holds 11: 1-1-2-0,
+/// share one. Returning 00 would leave its giver none against the home's one, which the tie rule
+/// holds, so the order to `streams-4` ranks 10 first and `streams-3` returns it; 01 stays, its
+/// home already at its share. Ranked by leaf, 00 would keep the home's one place, 10 would be held
+/// `over_share`, and the joiner would wait for count balance (`fleet_record`'s returns to a joiner
+/// stalled so in 1 of 2 runs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_return_the_tie_rule_holds_keeps_no_place_in_the_order_to_a_joiner() {
+    assert_eq!(
+        homes_over(&PREFIXES, &RING_OF_FOUR),
+        ["streams-4", "streams-1", "streams-4", "streams-2"],
+        "the ring's homes the scenario assumes"
+    );
+    let placed = [
+        ("00", "streams-1", 400_000),
+        ("01", "streams-3", 400_000),
+        ("10", "streams-3", 400_000),
+    ];
+    let rig = spread_cell(Cell {
+        me: "streams-3",
+        ring: &RING_OF_FOUR,
+        prefixes: &PREFIXES,
+        placed: &placed,
+        reserved: &[],
+        cli: unmerged_at_four,
+    })
+    .await;
+    returned(&rig, "10").await;
+    tokio::time::sleep(QUIET).await;
+    let stored = entries(&rig).await;
+    let targets: Vec<(&str, &str)> = stored
+        .iter()
+        .map(|(leaf, (to, _))| (leaf.as_str(), to.as_str()))
+        .collect();
+    let held = |leaf| crate::fleet::return_held(&rig.state, leaf);
+    assert_eq!(
+        (targets, held("01"), held("10")),
+        (
+            vec![("00", "streams-1"), ("01", "streams-3")],
+            Some("over_share"),
+            None
+        ),
+        "(the entries, 01's hold, 10's hold)"
     );
     stop(rig).await;
 }

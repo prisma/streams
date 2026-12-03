@@ -216,7 +216,8 @@ impl Tick<'_> {
             } else if ring[crate::ownership::ring_pick(prefix, ring)] != home {
                 Some("join_pending") // the join moves it, once
             } else {
-                let order = order::of(overrides, ring, self.count, &aged, &home);
+                let leaves = self.state.shards.prefixes();
+                let order = order::of(overrides, ring, self.count, &aged, (&home, &leaves));
                 let place = (order::rank(&order, prefix), giving);
                 self.holds_back(&home, overrides, ring, place)
             };
@@ -543,7 +544,9 @@ mod tests {
         prefix: &str,
     ) -> usize {
         let aged = crate::fleet::repository::bearer::Aged::before(1);
-        super::order::rank(&super::order::of(doc, active, count, &aged, home), prefix)
+        let leaves: Vec<String> = (0..4).map(|n| format!("{n:02b}")).collect();
+        let order = super::order::of(doc, active, count, &aged, (home, &leaves));
+        super::order::rank(&order, prefix)
     }
 
     fn names(list: &[&str]) -> Vec<String> {

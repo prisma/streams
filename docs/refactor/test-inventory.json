@@ -4821,7 +4821,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d3820c0d272cbed6665f8420e02a21c0fe3895edc785060213c054228dce1b57",
+    "function_sha256": "dd13661091acf3fce26cbaa322a90cdc1a3f6cab75100e92f4c72f343ff6773a",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_spread_returns.rs",
@@ -4836,6 +4836,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_pending_join.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_return_the_tie_rule_holds_keeps_no_place_in_the_order_to_a_joiner",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "7a6f86b227a83ac461ee084a5531d6bd7fdeeac8ddc2129d263154cbd00c3ebc",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_spread_returns.rs",
     "scenarios": []
   },
   {

@@ -9,6 +9,12 @@
 //! waiting. A candidate held this pass by something the document does not show (the home's lag,
 //! a shield, a live intent's sources) keeps its place, so no later leaf jumps it.
 //!
+//! A candidate the tie rule holds (the lead's ruling L12; `fleet::tie_holds`) is no candidate
+//! either: judged as the first return to the home, from the document's holdings over the ring and
+//! the cell's leaves, so every giver still computes the same order. Ranked, a return from a giver
+//! holding one leaf would keep the place a two-leaf giver's return behind it needs, and a joiner
+//! would wait for count balance (Addendum 83 §1 as amended by #236 amendment S2).
+//!
 //! Two refinements, both towards yielding (Addendum 157 and the note after it):
 //! - a giver counts **another giver's** entry due one skew allowance before its window, and its
 //!   own at the window: near the edge it yields rather than races;
@@ -26,23 +32,27 @@ fn early_ms() -> i64 {
     i64::try_from(crate::fleet::join::SKEW_ALLOWANCE.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// The return order to `home` as `aged`'s member reads `overrides` over the ring `active`: the
-/// entries whose leaf the ring gives `home`, that name another holder (not void, not a C6(b)
-/// no-op) and that are due; those due by the document by leaf, then this member's early-due
-/// children by leaf.
+/// The return order to `home` as `aged`'s member reads `overrides` over the ring `active` and the
+/// cell's `leaves`: the entries whose leaf the ring gives `home`, that name another holder (not
+/// void, not a C6(b) no-op), whose return as the first to `home` the tie rule would not hold
+/// ([`crate::fleet::tie_holds`], holdings by the document) and that are due; those due by the
+/// document by leaf, then this member's early-due children by leaf.
 pub(super) fn of<'a>(
     overrides: &'a Overrides,
     active: &[String],
     count: u64,
     aged: &Aged,
-    home: &str,
+    (home, leaves): (&str, &[String]),
 ) -> Vec<&'a String> {
     let (mut document, mut born) = (Vec::new(), Vec::new());
+    // Holdings by the document over the ring and the cell's `leaves`, as return-home reads them.
+    let owned = |member: &str| super::owned_by(overrides, active, leaves, member);
     for (leaf, entry) in &overrides.entries {
         let candidate = active[crate::ownership::ring_pick(leaf, active)] == home
             && entry.to != home
             && !super::void(overrides.members.as_deref(), active, &entry.to)
-            && super::counted_home(active, overrides, count, leaf) != entry.to;
+            && super::counted_home(active, overrides, count, leaf) != entry.to
+            && !crate::fleet::tie_holds(owned(home) + 1, owned(&entry.to), 0);
         match aged.due(leaf, entry, early_ms()).filter(|_| candidate) {
             Some(Due::Document) => document.push(leaf),
             Some(Due::Bearer) => born.push(leaf),
@@ -110,18 +120,77 @@ mod tests {
         }
     }
 
-    /// The order `me` computes at `now_ms`, `bearer` its record of births.
+    /// Every prefix of two to five bits, in leaf order.
+    fn prefixes() -> impl Iterator<Item = String> {
+        (2..6).flat_map(|len| (0..1_u32 << len).map(move |n| format!("{n:0len$b}")))
+    }
+
+    /// [`homed`]'s leaves and the first two the ring gives each other member: each giver then
+    /// holds at least two more than the home, so the tie rule holds none of these orders' returns.
+    fn leaves() -> Vec<String> {
+        let active = active();
+        let mut leaves = homed().to_vec();
+        for member in &MEMBERS[..3] {
+            let theirs =
+                |leaf: &String| active[crate::ownership::ring_pick(leaf, &active)] == *member;
+            leaves.extend(prefixes().filter(theirs).take(2));
+        }
+        leaves
+    }
+
+    /// The order `me` computes at `now_ms` over [`leaves`], `bearer` its record of births.
     fn order_of(doc: &Overrides, bearer: &Bearer, me: &str, now_ms: i64) -> Vec<String> {
+        order_over(doc, bearer, (me, now_ms), &leaves())
+    }
+
+    /// The order `me` computes at `now_ms` over the cell's `leaves`, `bearer` its record of births.
+    fn order_over(
+        doc: &Overrides,
+        bearer: &Bearer,
+        (me, now_ms): (&str, i64),
+        leaves: &[String],
+    ) -> Vec<String> {
         let fleet = crate::config::FleetConfig {
             rebalance_move_cooldown_secs: 60,
             rebalance_return_secs: 300,
             ..Default::default()
         };
         let aged = bearer.aged(&fleet, me, now_ms);
-        of(doc, &active(), 4, &aged, HOME)
+        of(doc, &active(), 4, &aged, (HOME, leaves))
             .into_iter()
             .cloned()
             .collect()
+    }
+
+    /// **A return the tie rule holds takes no place in the order** (the lead's ruling L12, the
+    /// order after the tie rule). `streams-1` holds `a` and nothing else, `streams-2` holds `b` and
+    /// one leaf more, and the home holds none (share one over four members). Returning `a` would
+    /// leave the home one against its giver's none, a return the tie rule holds
+    /// (`fleet::tie_holds`), so `a` is not ranked and `b` is first: the home takes it. Ranked by
+    /// leaf, held `a` would keep the share's only place, `b` would be held `over_share`, and the
+    /// joiner would wait for count balance (`fleet_record`'s returns to a joiner, 1 of 2 runs).
+    #[test]
+    fn a_return_the_tie_rule_holds_takes_no_place_in_the_order() {
+        let [a, b, _] = homed();
+        let active = active();
+        let elsewhere = |leaf: &String| {
+            active[crate::ownership::ring_pick(leaf, &active)] != HOME && *leaf != a && *leaf != b
+        };
+        let other = prefixes()
+            .find(elsewhere)
+            .expect("a leaf the ring gives another member");
+        let doc = document(&[
+            (&a, "streams-1", -WINDOW_MS),
+            (&b, "streams-2", -WINDOW_MS),
+            (&other, "streams-2", -WINDOW_MS),
+        ]);
+        let cell = [a, b.clone(), other];
+        let order = order_over(&doc, &Bearer::default(), ("streams-3", WINDOW_MS), &cell);
+        assert_eq!(
+            order,
+            [b],
+            "a's return would leave its giver none against its home's one"
+        );
     }
 
     /// **An entry inside its window takes no place in the order** (Addendum 157 (a)). `a`, first

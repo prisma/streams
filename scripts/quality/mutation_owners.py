@@ -572,11 +572,13 @@ OWNERS = (
           'fleet::repository::bearer:: dst_tests::fleet_bearer:: topology::split::birth '
           # When an entry is due in the return order (Addendum 157 (a)): the order's units.
           'fleet::moves::order::'),
-    # The return order to one home over due entries only (Addenda 83 §1, 157): its units, the moves
-    # units (Addendum 83's), Addendum 157's DST pin and Addendum 83's (two givers, one return).
+    # The return order to one home over due entries only (Addenda 83 §1, 157), with no candidate the
+    # tie rule holds (ruling L12): its units, the moves units (Addendum 83's), Addendum 157's DST
+    # pin, Addendum 83's (two givers, one return) and the tie rule's order DST.
     owner('fleet_moves_order', 'src/fleet/moves/order.rs',
           'fleet::moves:: dst_tests::fleet_bearer::an_entry_inside_its_window_ '
-          'dst_tests::fleet_record::the_returns_to_a_joiner_stop_at_its_share_'),
+          'dst_tests::fleet_record::the_returns_to_a_joiner_stop_at_its_share_ '
+          'dst_tests::fleet_controller::count_balance::spread_returns::a_return_the_tie_rule_holds_'),
     # Count balance's pick by the share and by the spread (the lead's ruling L5, #236 amendment S1):
     # its units, the spread units, and the count balance DSTs (the spread's end to end among them).
     owner('fleet_count_balance_pick', 'src/fleet/count_balance/pick.rs',
