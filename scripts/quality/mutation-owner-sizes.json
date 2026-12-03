@@ -1,7 +1,7 @@
 {
   "command": "python3 scripts/quality/mutation_driver.py --measure-sizes",
-  "commit": "40c6690b2acec34162ef6d41e69296aaa146137c",
-  "measured_on": "2026-12-02",
+  "commit": "48c09c9919f3ccc3bdbdb4ef65f546ec951cec9f",
+  "measured_on": "2026-12-03",
   "owners": {
     "admission_body": 14,
     "admission_fair_shed": 53,
@@ -323,6 +323,7 @@
     "topology_split_birth": 12,
     "topology_split_phases": 13,
     "topology_split_reads": 2,
+    "topology_split_stream": 100,
     "topology_split_warm": 12,
     "topology_store": 5,
     "topology_view": 20,

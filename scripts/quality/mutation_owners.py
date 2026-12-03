@@ -234,6 +234,13 @@ OWNERS = (
     owner('topology_settle', 'src/topology/settle.rs',
           'topology::settle dst_tests::split_compacting:: dst_tests::merge_compacting:: '
           'dst_tests::split_start::a_published_split_carries'),
+    # The split's streamed refcount plan (Addendum 133): its unit tests (the streamed counts equal
+    # the whole-map plan's, the boundaries' reuse, the mid-pass delete, a segment filled exactly, a run
+    # that differs from its footer), the run-index DSTs and the pin that the pause reads each run
+    # index object once.
+    owner('topology_split_stream', 'src/topology/split/stream.rs',
+          'topology::split::stream dst_tests::split_runs:: '
+          'dst_tests::split_k::the_pause_streams_each_run_index_object_once'),
     # The split's warm check after its parent settled (F5 part 1b): the compacting-parent DSTs and
     # the split_start DST that pins its warm_reads.
     owner('topology_split_warm', 'src/topology/split/warm.rs',
