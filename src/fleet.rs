@@ -406,6 +406,9 @@ struct FleetCfg {
     rss_shed_mb: u64,
     /// `SHARDS_PER_INSTANCE_MAX` (Q4): the ceiling a waiting split's reason names.
     shards_per_instance_max: u32,
+    /// This instance's `ADMIT_MAX_INFLIGHT`: a member whose in-flight peak reaches target_util of
+    /// it wants one more instance (the headroom term; 0 = none).
+    admit_cap: u64,
 }
 
 impl FleetCfg {
@@ -425,6 +428,7 @@ impl FleetCfg {
             cache_capacity: crate::registry::cache::REGISTRY_CACHE_MAX as u64,
             tracker_capacity: crate::quota::MAX_TRACKED_PROJECTS as u64,
             shards_per_instance_max: self.shards_per_instance_max,
+            admit_cap: self.admit_cap,
         }
     }
 }
@@ -478,6 +482,7 @@ pub(crate) fn start_configured(state: Arc<AppState>, tasks: &crate::tasks::TaskS
             max: cli.fleet_max,
             rss_shed_mb: state.admission.rss_shed_mb(),
             shards_per_instance_max: cli.shards_per_instance_max,
+            admit_cap: u64::try_from(state.admission.max_inflight()).unwrap_or(0),
         }
     };
     state.fleet.standing().mark_progress();

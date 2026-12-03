@@ -82,8 +82,10 @@ impl Gate {
     /// Hold the in-flight the tick plans with (`Loads::inflight`) at the
     /// least the members reported over the trailing window (H1), sampled
     /// only from the settle after the published count's change (H6): 0
-    /// until a full window holds. Utilization, occupancy and the sustained
-    /// dimensions read the fold as it is.
+    /// until a full window holds. The headroom term's one-member peak
+    /// (`Loads::max_inflight_peak`) is not windowed, but it too reads 0 for
+    /// the settle (the lead's ruling L5). Utilization, occupancy and the
+    /// sustained dimensions read the fold as it is.
     pub(super) fn hold(&mut self, loads: &mut Loads, cur: Option<&Desired>, now: Now) {
         let from = cur.map(|d| d.computed_at_ms.saturating_add(self.settle_ms));
         if from != self.window_from_ms {
@@ -91,11 +93,12 @@ impl Gate {
             self.first_ms = None;
             self.samples.clear();
         }
-        loads.inflight = if from.is_some_and(|from| now.ms < from) {
-            0.0
+        if from.is_some_and(|from| now.ms < from) {
+            loads.inflight = 0.0;
+            loads.max_inflight_peak = 0.0;
         } else {
-            self.sustained(loads.inflight, now.ms)
-        };
+            loads.inflight = self.sustained(loads.inflight, now.ms);
+        }
     }
 
     /// The least in-flight over the trailing window, with this tick's
@@ -224,6 +227,79 @@ mod tests {
         assert_eq!(read, Some(&(290, 500.0)), "200 s + 60 s + 30 s");
     }
 
+    /// **The headroom term's peak is not windowed, but the settle holds it too** (the lead's ruling
+    /// L5): one member's peak of 500 reads 0 through the 60 s after a published change, and 500 on
+    /// the first tick after it, while the summed in-flight still waits for a full 30 s window.
+    #[test]
+    fn the_settle_holds_the_headroom_peak_and_the_window_does_not() {
+        let base = Instant::now();
+        let mut gate = Gate::new(Duration::from_secs(300), 60);
+        let document = Desired {
+            count: 2,
+            reason: String::new(),
+            epoch: 1,
+            computed_at_ms: EPOCH_MS,
+            pending_events: Vec::new(),
+        };
+        let mut held = |t: i64| {
+            let mut loads = Loads {
+                inflight: 500.0,
+                max_inflight_peak: 500.0,
+                ..Loads::default()
+            };
+            gate.hold(&mut loads, Some(&document), at(base, t));
+            (loads.inflight, loads.max_inflight_peak)
+        };
+        assert_eq!(held(10), (0.0, 0.0));
+        assert_eq!(held(59), (0.0, 0.0));
+        assert_eq!(held(60), (0.0, 500.0));
+        assert_eq!(held(90), (500.0, 500.0));
+    }
+
+    /// **A move's hold under the headroom line grows nothing; one over it grows once** (the lead's
+    /// ruling L5 (2), its accepted residual): three quiet members at the rig's cap of 512, a count
+    /// of 3 published at 0 s. Past the settle and a full window, one giver's hold peaks at 360 in
+    /// flight for one tick (a 600 rps giver holding ~0.6 s): the slot sum stays at the window's
+    /// least (30) and 360 is under the line (384), so nothing publishes. At 400 that tick
+    /// publishes 4, one instance more, and the next tick, the hold gone, asks for nothing.
+    #[test]
+    fn a_moves_hold_under_the_headroom_line_grows_nothing_and_over_it_grows_once() {
+        let cap = Thresholds {
+            admit_cap: 512,
+            ..thresholds()
+        };
+        let base = Instant::now();
+        let three = Desired {
+            count: 3,
+            reason: String::new(),
+            epoch: 1,
+            computed_at_ms: EPOCH_MS,
+            pending_events: Vec::new(),
+        };
+        let mut gate = Gate::new(Duration::from_secs(300), 60);
+        let mut demand = Demand::default();
+        let mut tick = |t: i64, peak: f64| {
+            let mut loads = Loads {
+                cores_used: 0.9,
+                loaded_cores: 0.9,
+                rps: 300.0,
+                live: 3,
+                shards: SHARDS,
+                inflight: 30.0 + peak,
+                max_inflight_peak: peak.max(10.0),
+                ..Loads::default()
+            };
+            gate.hold(&mut loads, Some(&three), at(base, t));
+            let plan = demand.plan(&loads, &cap, at(base, t).at);
+            gate.decide((plan.need, plan.shrink), Some(&three), at(base, t))
+        };
+        let quiet: Vec<_> = (60..=150).step_by(2).filter_map(|t| tick(t, 0.0)).collect();
+        assert_eq!(quiet, Vec::<u64>::new());
+        assert_eq!(tick(152, 360.0), None, "a hold under the line");
+        assert_eq!(tick(154, 400.0), Some(4), "a hold over it: one instance");
+        assert_eq!(tick(156, 0.0), None);
+    }
+
     /// A tick's clock `t` seconds into the test.
     fn at(base: Instant, t: i64) -> Now {
         Now {
@@ -308,6 +384,7 @@ mod tests {
             cache_capacity: crate::registry::cache::REGISTRY_CACHE_MAX as u64,
             tracker_capacity: crate::quota::MAX_TRACKED_PROJECTS as u64,
             shards_per_instance_max: cli.shards_per_instance_max,
+            admit_cap: u64::try_from(cli.admit_max_inflight).unwrap_or(0),
         }
     }
 

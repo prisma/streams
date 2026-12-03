@@ -192,7 +192,11 @@ pub(super) struct Loads {
     /// The cores of the members doing real work (≥ 5 rps): what the split demand's utilization
     /// reads (#243 as amended), so CPU no request explains asks for no split.
     pub(super) loaded_cores: f64,
+    /// The members' in-flight requests, each beat's most since its previous beat (`inflight_peak`,
+    /// or `inflight` where that is more), summed; the fleet tick's gate holds it (`hysteresis`).
     pub(super) inflight: f64,
+    /// The most in flight any one member reported since its previous beat: the headroom term.
+    pub(super) max_inflight_peak: f64,
     pub(super) rps: f64,
     pub(super) live: u64,
     /// The highest latency (ack p50, or the touch path's store-read p50)
@@ -228,7 +232,9 @@ impl Loads {
         self.live += 1;
         self.rps += beat.rps;
         self.cores_used += beat.cpu_pct / 100.0;
-        self.inflight += beat.inflight.max(0) as f64;
+        let peak = beat.inflight_peak.max(beat.inflight).max(0) as f64;
+        self.inflight += peak;
+        self.max_inflight_peak = self.max_inflight_peak.max(peak);
         self.max_refusal_beats = self.max_refusal_beats.max(beat.refusal_beats);
         self.max_rss_mb = self.max_rss_mb.max(beat.rss_mb);
         self.cached_streams = self.cached_streams.saturating_add(beat.cached_streams);
@@ -291,6 +297,8 @@ pub(super) struct Thresholds {
     pub(super) tracker_capacity: u64,
     /// `SHARDS_PER_INSTANCE_MAX` (Q4), for the reason a waiting split publishes.
     pub(super) shards_per_instance_max: u32,
+    /// `ADMIT_MAX_INFLIGHT`, the in-flight cap admission refuses past; 0 = no headroom term.
+    pub(super) admit_cap: u64,
 }
 
 /// A pass's plan: the count to grow to, the conservative count to shrink
@@ -321,8 +329,12 @@ impl Demand {
     /// The pass's plan at `now`, the maximum over the dimensions (§4.1/§4.2):
     /// - utilization (primary): ceil(cores in use / target_util), so scale-out
     ///   begins when the fleet nears 75 % of its maximum;
-    /// - edge slots: in-flight requests against the per-instance admission
-    ///   budget at target_util of it, before the edge queue forms;
+    /// - edge slots: in-flight requests (each member's peak since its previous
+    ///   beat, summed and held by the tick's gate) against the per-instance
+    ///   admission budget at target_util of it, before the edge queue forms;
+    /// - headroom: one member whose in-flight peak reached target_util of the
+    ///   admission cap wants one more at once (the lead's ruling L5); it is
+    ///   not in the split demand;
     /// - latency: a sustained ack-p50 or store-read-p50 breach of a loaded
     ///   member wants one more (congestion that does not show as CPU, and a
     ///   slow or refused read is not an ack);
@@ -371,6 +383,7 @@ impl Demand {
             0
         };
         let need_slots = slots(at.target_util);
+        let need_headroom = headroom(loads, at);
         let need_occupancy = occupancy(loads, at, at.target_util);
         let need_instance = if loads.instance_full.is_some() {
             live_plus_one
@@ -379,6 +392,7 @@ impl Demand {
         };
         let wanted = need_util
             .max(need_slots)
+            .max(need_headroom)
             .max(need_latency)
             .max(need_hot)
             .max(need_edge)
@@ -416,9 +430,10 @@ impl Demand {
         let split_demand = split_wanted.min(at.max).saturating_sub(shards);
         let l = loads;
         let mut reason = format!(
-            "cores_used={:.2} util->{need_util} inflight={:.0} slots->{need_slots} hot_cpu={:.0}% refusal_beats={} rss_max={:.0}MB ({need_hot}) ack_p50={:.0}ms ({need_latency}) edge_p50={:.0}ms ({need_edge}) cached={} projects={} ({need_occupancy}) shards={} split->{split_demand} rps={:.0} live={}",
+            "cores_used={:.2} util->{need_util} inflight={:.0} slots->{need_slots} peak_max={:.0} headroom->{need_headroom} hot_cpu={:.0}% refusal_beats={} rss_max={:.0}MB ({need_hot}) ack_p50={:.0}ms ({need_latency}) edge_p50={:.0}ms ({need_edge}) cached={} projects={} ({need_occupancy}) shards={} split->{split_demand} rps={:.0} live={}",
             l.cores_used,
             l.inflight,
+            l.max_inflight_peak,
             l.max_loaded_cpu,
             l.max_refusal_beats,
             l.max_rss_mb,
@@ -458,6 +473,18 @@ fn occupancy(loads: &Loads, at: &Thresholds, util: f64) -> u64 {
     };
     over(loads.cached_streams, at.cache_capacity)
         .max(over(loads.tracked_projects, at.tracker_capacity))
+}
+
+/// One more than the live members once one member's in-flight peak reached target_util of the
+/// admission cap, else 0 (the lead's ruling L5): the refusals it predicts arrive within seconds,
+/// so it is not sustained.
+fn headroom(loads: &Loads, at: &Thresholds) -> u64 {
+    let line = at.target_util * at.admit_cap as f64;
+    if at.admit_cap > 0 && loads.max_inflight_peak >= line {
+        loads.live + 1
+    } else {
+        0
+    }
 }
 
 /// A desired count from a non-negative ratio: its ceiling.
@@ -700,297 +727,4 @@ mod waiting_tests;
 mod split_demand_tests;
 
 #[cfg(test)]
-mod demand_tests {
-    use super::{Demand, Loads, Need, REFUSAL_BEATS_HOT, Thresholds};
-    use std::time::{Duration, Instant};
-
-    pub(super) fn thresholds() -> Thresholds {
-        Thresholds {
-            target_util: 0.75,
-            scale_in_util: 0.5,
-            edge_slots: 0,
-            latency_ms: 250,
-            latency_sustain: Duration::from_secs(20),
-            edge_latency_ms: 400,
-            hot_cpu_pct: 75.0,
-            cpu_sustain: Duration::from_secs(20),
-            max: 64,
-            rss_shed_mb: 500,
-            cache_capacity: 65_536,
-            tracker_capacity: 32_768,
-            shards_per_instance_max: 7,
-        }
-    }
-
-    /// Four members at 30 % CPU: utilization alone wants two, and shrinks
-    /// to three.
-    pub(super) fn quiet(shards: u64) -> Loads {
-        Loads {
-            cores_used: 1.2,
-            loaded_cores: 1.2,
-            rps: 400.0,
-            live: 4,
-            max_loaded_cpu: 30.0,
-            max_rss_mb: 200.0,
-            shards,
-            ..Loads::default()
-        }
-    }
-
-    /// A plan's numbers: (need, shrink, split demand).
-    pub(super) type Numbers = (u64, u64, u64);
-
-    pub(super) fn n(plan: &Need) -> Numbers {
-        (plan.need, plan.shrink, plan.split_demand)
-    }
-
-    /// `loads` planned at the start and once the sustain has passed.
-    fn sustained(loads: &Loads) -> (Numbers, Numbers) {
-        let at = thresholds();
-        let start = Instant::now();
-        let mut demand = Demand::default();
-        let first = n(&demand.plan(loads, &at, start));
-        (first, n(&demand.plan(loads, &at, start + at.cpu_sustain)))
-    }
-
-    /// A member refusing work on three beats in a row, or one whose RSS is
-    /// at 80 % of its shed line, counts as hot like a cpu-hot one: once
-    /// sustained the fleet wants one more than it has and will not shrink,
-    /// though its CPU is at 30 %. Just under either line, nothing moves.
-    #[test]
-    fn refusals_or_rss_near_its_shed_line_count_as_hot_once_sustained() {
-        let refusing = Loads {
-            max_refusal_beats: REFUSAL_BEATS_HOT,
-            ..quiet(64)
-        };
-        let full = Loads {
-            max_rss_mb: 400.0,
-            ..quiet(64)
-        };
-        for hot in [refusing, full] {
-            assert_eq!(sustained(&hot), ((2, 3, 0), (5, 5, 0)));
-        }
-        let near = Loads {
-            max_refusal_beats: REFUSAL_BEATS_HOT - 1,
-            max_rss_mb: 399.0,
-            ..quiet(64)
-        };
-        assert_eq!(sustained(&near), ((2, 3, 0), (2, 3, 0)));
-        let unbounded = Thresholds {
-            rss_shed_mb: 0,
-            ..thresholds()
-        };
-        let mut demand = Demand::default();
-        let start = Instant::now();
-        demand.plan(&full, &unbounded, start);
-        assert_eq!(
-            n(&demand.plan(&full, &unbounded, start + unbounded.cpu_sustain)),
-            (2, 3, 0)
-        );
-    }
-
-    /// A fleet of idle members at 40 % of the shed line each is not full: RSS
-    /// is judged per member, never summed.
-    #[test]
-    fn idle_members_rss_is_never_summed() {
-        let idle = Loads {
-            max_rss_mb: 200.0,
-            live: 8,
-            ..quiet(64)
-        };
-        assert_eq!(sustained(&idle).1, (2, 3, 0));
-    }
-
-    /// The fleet's descriptor-cache entries and tracked projects ask for
-    /// ceil(total / (target × capacity)) whatever the rate, and shrink only
-    /// below ceil(total / (scale-in × capacity)).
-    #[test]
-    fn filling_resources_ask_for_their_occupancy() {
-        let caching = Loads {
-            cached_streams: 180_000,
-            rps: 0.0,
-            ..quiet(64)
-        };
-        // 180,000 / (0.75 × 65,536) = 3.7; / (0.5 × 65,536) = 5.5.
-        assert_eq!(sustained(&caching).0, (4, 6, 0));
-        let tracking = Loads {
-            tracked_projects: 100_000,
-            ..quiet(64)
-        };
-        // 100,000 / (0.75 × 32,768) = 4.1; / (0.5 × 32,768) = 6.1.
-        assert_eq!(sustained(&tracking).0, (5, 7, 0));
-    }
-
-    /// A loaded member whose touch-path store reads wait past the latency
-    /// line, sustained, wants one more: a slow read is not an ack.
-    #[test]
-    fn a_sustained_store_wait_wants_one_more() {
-        let mut slow = quiet(64);
-        let mut beat: crate::fleet::Heartbeat = serde_json::from_str(
-            r#"{"instance":"streams-2","ts_ms":0,"rps":40.0,"cpu_pct":30.0,"owned_shards":[],"draining":false,"store_read_p50_ms":300}"#,
-        )
-        .unwrap();
-        slow.fold(&beat);
-        assert_eq!(slow.max_loaded_p50, 300.0);
-        assert_eq!(sustained(&slow), ((2, 3, 0), (6, 6, 0)));
-        beat.rps = 1.0;
-        let mut idle = quiet(64);
-        idle.fold(&beat);
-        assert_eq!(
-            idle.max_loaded_p50, 0.0,
-            "an idle member's reads are compaction's"
-        );
-    }
-
-    /// A beat folds into the fleet's rate and in-flight sums exactly; a
-    /// negative in-flight reading (a racing decrement) counts as none.
-    #[test]
-    fn the_fold_sums_each_members_rate_and_in_flight() {
-        let beat = |rps: f64, inflight: i64| -> crate::fleet::Heartbeat {
-            serde_json::from_str(&format!(
-                r#"{{"instance":"streams-2","ts_ms":0,"rps":{rps},"cpu_pct":30.0,"inflight":{inflight},"owned_shards":[],"draining":false}}"#
-            ))
-            .unwrap()
-        };
-        let mut loads = Loads::default();
-        for (rps, inflight) in [(40.0, 6), (2.0, 3), (3.0, -1)] {
-            loads.fold(&beat(rps, inflight));
-        }
-        assert_eq!((loads.live, loads.rps, loads.inflight), (3, 45.0, 9.0));
-    }
-
-    /// In-flight requests ask for their share of the edge slots:
-    /// ceil(in flight / (util × slots)), and a build with no slot budget has
-    /// no such dimension.
-    #[test]
-    fn in_flight_asks_for_its_share_of_the_edge_slots() {
-        let busy = Loads {
-            inflight: 300.0,
-            ..quiet(64)
-        };
-        let slotted = Thresholds {
-            edge_slots: 64,
-            ..thresholds()
-        };
-        let now = Instant::now();
-        // 300 / (0.75 × 64) = 6.25; / (0.5 × 64) = 9.4.
-        assert_eq!(n(&Demand::default().plan(&busy, &slotted, now)), (7, 10, 0));
-        assert_eq!(
-            n(&Demand::default().plan(&busy, &thresholds(), now)),
-            (2, 3, 0)
-        );
-    }
-
-    /// The latency line is breached only past it: a loaded p50 of exactly
-    /// the line wants nothing, however long it lasts.
-    #[test]
-    fn the_latency_line_is_breached_only_past_it() {
-        let on_the_line = Loads {
-            max_loaded_p50: 250.0,
-            ..quiet(64)
-        };
-        assert_eq!(sustained(&on_the_line), ((2, 3, 0), (2, 3, 0)));
-        let past = Loads {
-            max_loaded_p50: 251.0,
-            ..quiet(64)
-        };
-        assert_eq!(sustained(&past), ((2, 3, 0), (5, 5, 0)));
-    }
-
-    /// The router's p50 past its line wants one more at once and blocks a
-    /// shrink, at a rate of 5 rps or more; on the line, or at a lower rate
-    /// (a blip), it does nothing.
-    #[test]
-    fn the_edge_line_is_breached_past_it_at_a_real_rate() {
-        let at = thresholds();
-        let now = Instant::now();
-        let plan = |edge_p50: f64, rps: f64| {
-            let loads = Loads {
-                edge_p50,
-                rps,
-                ..quiet(64)
-            };
-            n(&Demand::default().plan(&loads, &at, now))
-        };
-        assert_eq!(plan(401.0, 5.0), (5, 64, 0));
-        assert_eq!(plan(400.0, 5.0), (2, 3, 0));
-        assert_eq!(plan(401.0, 4.9), (2, 3, 0));
-    }
-
-    /// **A live topology intent blocks a shrink, never a grow** (S4-DESIGN
-    /// §10.1). Four quiet members want two and would shrink to three; with
-    /// a fifth, idle member's beat naming a live intent, the shrink target is
-    /// the sentinel that is never below the count (64), and the grow target
-    /// stays two. The same beat naming none leaves the shrink at three.
-    #[test]
-    fn a_live_topology_intent_blocks_a_shrink_never_a_grow() {
-        let beat = |intent: &str| -> crate::fleet::Heartbeat {
-            serde_json::from_str(&format!(
-                r#"{{"instance":"streams-5","ts_ms":0,"rps":0.0,"owned_shards":[],"draining":false{intent}}}"#
-            ))
-            .unwrap()
-        };
-        let plan = |intent: &str| {
-            let mut loads = quiet(64);
-            loads.fold(&beat(intent));
-            n(&Demand::default().plan(&loads, &thresholds(), Instant::now()))
-        };
-        assert_eq!(plan(r#","topology_intent":"op-s""#), (2, 64, 0));
-        assert_eq!(plan(""), (2, 3, 0));
-    }
-
-    /// A pass that finds no breach restarts the sustain.
-    #[test]
-    fn a_pass_without_the_breach_restarts_its_sustain() {
-        let at = thresholds();
-        let start = Instant::now();
-        let mut demand = Demand::default();
-        let hot = Loads {
-            max_refusal_beats: 3,
-            ..quiet(64)
-        };
-        demand.plan(&hot, &at, start);
-        demand.plan(&quiet(64), &at, start + Duration::from_secs(10));
-        let resumed = start + Duration::from_secs(11);
-        assert_eq!(demand.plan(&hot, &at, resumed).need, 2);
-        assert_eq!(demand.plan(&hot, &at, resumed + at.cpu_sustain).need, 5);
-    }
-
-    /// A fleet past its shards adds nothing: the count is clamped to the
-    /// topology's shards, and what the demand runs past them, within the
-    /// fleet's maximum, is the split demand.
-    #[test]
-    fn the_count_is_clamped_to_the_shards_and_the_rest_is_split_demand() {
-        let hot = Loads {
-            max_refusal_beats: 3,
-            ..quiet(4)
-        };
-        assert_eq!(sustained(&hot).1, (4, 4, 1));
-        let at = thresholds();
-        let mut demand = Demand::default();
-        let now = Instant::now();
-        let busy = Loads {
-            cores_used: 6.0,
-            loaded_cores: 6.0,
-            ..quiet(4)
-        };
-        assert_eq!(
-            n(&demand.plan(&busy, &at, now)),
-            (4, 4, 4),
-            "8 wanted, 4 shards"
-        );
-        let one_shard = Loads {
-            cached_streams: 10_000_000,
-            shards: 1,
-            ..quiet(1)
-        };
-        // 10M / 49,152 = 204 instances wanted; FLEET_MAX 64 bounds the split.
-        assert_eq!(n(&demand.plan(&one_shard, &at, now)), (1, 1, 63));
-        let unknown = Loads { shards: 0, ..busy };
-        assert_eq!(
-            n(&demand.plan(&unknown, &at, now)),
-            (8, 12, 0),
-            "no topology: no clamp"
-        );
-    }
-}
+mod demand_tests;
