@@ -12,7 +12,9 @@ use super::billing_closure_debts::{
     JSON, ROW, assert_billed, closed, debts as closure_debts, engine_of, expected_close, expire,
     raw_put, settled, single_debt, stored,
 };
-use super::fixture_billing::{DrainWait, billing_clock_past};
+use super::fixture_billing::{
+    DRAINED_WITHIN, DrainWait, Rows, billing_clock_past, past_ack_window,
+};
 use super::fixture_failpoints::sweep_lock;
 use super::fixture_http::{
     HttpRig, HttpRigOptions, engine_shutdown, http_rig_build, http_rig_opts,
@@ -74,16 +76,35 @@ fn names_past_discovery(state: &State, stems: [&str; 3]) -> [(String, String); 3
     })
 }
 
-/// Whether any open shard carries (billing, maintenance) debt: what the
+/// What any open shard carries of (billing, maintenance) debt: what the
 /// sweep keeps a resident for (dirty rows or month finals; unsealed
 /// frames).
-async fn debts(state: &State) -> (bool, bool) {
-    let (mut billing, mut maintenance) = (false, false);
+async fn debts(state: &State) -> (Rows, bool) {
+    let maintenance = state
+        .shards
+        .engines()
+        .iter()
+        .any(|engine| engine.maintenance_snapshot().unabsorbed_frame_bytes > 0);
+    (billing_debt(state).await, maintenance)
+}
+
+/// The open shards' billing debt: a row in any shard's drain dirty set is
+/// work for the drain (as is a shard that cannot answer); a stored debt
+/// index row on shards whose sets are all clear is an ack still landing.
+async fn billing_debt(state: &State) -> Rows {
+    let mut rows = Rows::Clean;
     for engine in state.shards.engines() {
-        billing |= engine.has_billing_debt().await.unwrap_or(true);
-        maintenance |= engine.maintenance_snapshot().unabsorbed_frame_bytes > 0;
+        match engine.usage_dirty_scan().await {
+            Ok(dirty) if dirty.is_empty() => {}
+            _ => return Rows::Dirty,
+        }
+        match engine.has_billing_debt().await {
+            Ok(false) => {}
+            Ok(true) => rows = Rows::Staged,
+            Err(_) => return Rows::Dirty,
+        }
     }
-    (billing, maintenance)
+    rows
 }
 
 /// Drains billing and waits for the sealer until no shard carries any debt,
@@ -92,14 +113,21 @@ async fn debts(state: &State) -> (bool, bool) {
 /// that shard's dirty index again (`DrainWait::still_dirty`), so billing debt
 /// still standing after twice the open shards' rounds (plus two) is a drain
 /// that re-emits without ever acknowledging, which fails here at once rather
-/// than after the 200 polls (a healthy quiesce takes one round).
+/// than after the 200 polls (a healthy quiesce takes one round). Rounds run
+/// only while a dirty set holds the debt; once acks have cleared them, the
+/// wait is for their writes to delete the debt index rows (`past_ack_window`).
 async fn quiesce(state: &State) {
     let mut wait = DrainWait::default();
     let (mut rounds, limit) = (0, 2 * state.shards.engines().len() + 2);
+    let deadline = tokio::time::Instant::now() + DRAINED_WITHIN;
     for _ in 0..200 {
         match debts(state).await {
-            (false, false) => return,
-            (true, _) => {
+            (Rows::Clean, false) => return,
+            (Rows::Staged, _) => {
+                past_ack_window(deadline, "the billing debt index", || billing_debt(state)).await;
+                continue;
+            }
+            (Rows::Dirty, _) => {
                 wait.still_dirty(state, "billing debt");
                 assert!(
                     rounds < limit,
@@ -108,7 +136,7 @@ async fn quiesce(state: &State) {
                 rounds += 1;
                 wait.round(state).await;
             }
-            (false, true) => {}
+            (Rows::Clean, true) => {}
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

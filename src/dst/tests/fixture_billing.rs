@@ -5,7 +5,11 @@
 //! drain that misreports its rounds (answering a constant 0 or 1, as
 //! cargo-mutants' replacements of `drain_once` do) fails the waiting scenario
 //! within a few rounds instead of polling out the wait's whole budget, so the
-//! billing filter ends long before its mutation timeout. A wait on the
+//! billing filter ends long before its mutation timeout. Rounds count only
+//! while the drain's in-memory dirty set holds the rows: an acknowledgement
+//! clears that set as it is staged, before its write deletes the rows, and
+//! a wait inside that window waits for the write instead of counting rounds
+//! (`past_ack_window`). A wait on the
 //! billing clock is bounded by the wall clock the same way: a clock that
 //! stands still (cargo-mutants' constant `billing_now_ms`) fails the scenario
 //! 2 s past the instant it waits for, releasing the locks it holds.
@@ -73,6 +77,54 @@ impl DrainWait {
             "{what} stayed dirty through {} drain rounds in a row that appended nothing to `_usage`",
             self.empty
         );
+    }
+}
+
+/// How long a drain wait gives the rows it drains for to clear, and an
+/// acknowledgement's write to land, by the wall clock.
+pub(super) const DRAINED_WITHIN: Duration = Duration::from_secs(30);
+
+/// What a drain wait's probe reads of the rows it drains for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Rows {
+    /// Neither the drain's in-memory dirty set nor the stored rows hold them.
+    Clean,
+    /// The in-memory dirty set holds them: the drain has work, so a round
+    /// that emits nothing counts against `DrainWait::still_dirty`.
+    Dirty,
+    /// The set is clear and the stored rows still read back: an
+    /// acknowledgement is staged and its group's write has not landed.
+    Staged,
+}
+
+/// Waits out an acknowledgement's staging window and answers the first
+/// reading of `probe` that is not `Rows::Staged`. The ack clears the drain's
+/// in-memory dirty set as it is staged, and the rows it deletes (month
+/// finals, the dirty and debt index rows) go with its group's write, so
+/// until the write lands the drain has nothing to emit while those rows
+/// still read back: a round there proves nothing about the drain. The probe
+/// is read every 10 ms, and a delete that never lands fails by `deadline`
+/// with that state named.
+pub(super) async fn past_ack_window<F, Fut>(
+    deadline: tokio::time::Instant,
+    what: &str,
+    mut probe: F,
+) -> Rows
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Rows>,
+{
+    loop {
+        let rows = probe().await;
+        if rows != Rows::Staged {
+            return rows;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the ack cleared the drain's set but the delete of {what} never landed within {} s",
+            DRAINED_WITHIN.as_secs()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 

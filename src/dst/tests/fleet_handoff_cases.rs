@@ -751,21 +751,38 @@ async fn a_month_final_the_giver_left_is_written_by_the_next_owner() {
     stop(target).await;
 }
 
-/// Drain `rig`'s usage until `engine` holds no final and no dirty row, bounded.
+/// Drain `rig`'s usage until `engine` holds no final and no dirty row, bounded. A round counts only
+/// while the row is in the drain's dirty set; once an ack has cleared it, the wait is for the ack's
+/// write to delete the final (`past_ack_window`).
 async fn drained(rig: &HttpRig, engine: &crate::shard::ShardEngine) {
-    let mut wait = super::fixture_billing::DrainWait::default();
-    let t0 = tokio::time::Instant::now();
+    use super::fixture_billing::{DRAINED_WITHIN, DrainWait, Rows, past_ack_window};
+    let mut wait = DrainWait::default();
+    let deadline = tokio::time::Instant::now() + DRAINED_WITHIN;
     loop {
         wait.round(&rig.state).await;
-        let finals = engine.usage_month_finals().await.unwrap();
-        if finals.is_empty() && engine.usage_dirty_scan().await.unwrap().is_empty() {
+        let rows = past_ack_window(deadline, "September's final", || final_rows(engine)).await;
+        if rows == Rows::Clean {
             return;
         }
         wait.still_dirty(&rig.state, "September's final");
         assert!(
-            t0.elapsed() < Duration::from_secs(30),
+            tokio::time::Instant::now() < deadline,
             "the next owner drains the final"
         );
+    }
+}
+
+/// Where `engine`'s September final stands: its row in the drain's dirty set, or the final stored
+/// with the row cleared (an ack staged, its delete not yet landed), or neither.
+async fn final_rows(engine: &crate::shard::ShardEngine) -> super::fixture_billing::Rows {
+    use super::fixture_billing::Rows;
+    if !engine.usage_dirty_scan().await.unwrap().is_empty() {
+        return Rows::Dirty;
+    }
+    if engine.usage_month_finals().await.unwrap().is_empty() {
+        Rows::Clean
+    } else {
+        Rows::Staged
     }
 }
 
