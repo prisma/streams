@@ -123,9 +123,9 @@ fn no_rise_is_own_after_a_merge() {
     assert!(!exempt(&merged, 1, &desired(4), &overrides_of(4)));
 }
 
-/// **(d), the pending join 02d5fb83c protects**: with the joiner unlisted, or listed with a pin
-/// left, or with a member beyond the count still listed (a leave), or with no listing, no rise is
-/// a split's own.
+/// **(d), the pending join 02d5fb83c protects**: with the joiner unlisted (a leaf pinned for it),
+/// or with a member beyond the count still listed (a leave), or with no listing, no rise is a
+/// split's own.
 #[test]
 fn a_pending_join_or_leave_keeps_the_rise_held() {
     let topology = after_split();
@@ -135,14 +135,22 @@ fn a_pending_join_or_leave_keeps_the_rise_held() {
         !exempt(&topology, 1, &desired, &unlisted),
         "the joiner unlisted"
     );
-    let pinned = overrides(&FIVE, &[("01", "streams-1", 0)]);
-    assert!(!exempt(&topology, 1, &desired, &pinned), "a pin left");
     let mut six = FIVE.to_vec();
     six.push("streams-6");
     let leaving = overrides(&six, &[]);
     assert!(!exempt(&topology, 1, &desired, &leaving), "a leave pending");
     let older = Overrides::default();
     assert!(!exempt(&topology, 1, &desired, &older), "no listing");
+}
+
+/// **(d) reads a pin as a join only while its joiner is unlisted** (the lead's ruling L17): with
+/// every ordinal within the count listed and the joiner's landing move made, a pin a member still
+/// keeps on another leaf (return-home holding its return) leaves the rise a split's own.
+#[test]
+fn a_pin_kept_after_its_joiner_is_listed_leaves_the_rise_its_own() {
+    let topology = after_split();
+    let kept = [("10", "streams-5", ROSE + 1_000), ("01", "streams-1", 0)];
+    assert!(exempt(&topology, 1, &desired(5), &overrides(&FIVE, &kept)));
 }
 
 /// **(e)**: a young override that is not the joiner's landing, by its target or by being older

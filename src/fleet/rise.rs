@@ -7,7 +7,9 @@
 //! - (c) the published count is the topology's leaf count: the grow the split made room for, since
 //!   the count never passes the shards (S4 §10.1 rule 4);
 //! - (d) no join or leave is pending: the overrides document lists exactly the ordinals within the
-//!   count, and no pin is left (`join::PIN_MS`: a leaf a member holds for a joiner until it lands);
+//!   count. A join is in flight while its joiner is unlisted, and its pins (`join::PIN_MS`: a leaf a
+//!   member holds for the joiner) with it; a pin a member keeps once the joiner is listed is the
+//!   placement return-home holds, no join, and does not hold the split (the lead's ruling L17);
 //! - (e) every override younger than the move cooldown was made at or after the count's publish
 //!   and names the newest ordinal within the count: the moves that land the joiner.
 //!
@@ -16,7 +18,6 @@
 //! still holds every split for the full settle (GATE-DECISION-s22-join-2026-11-20 Addendum 94 §2,
 //! 02d5fb83c).
 
-use super::join::PIN_MS;
 use super::record::ordinal;
 use super::{Desired, Overrides};
 use crate::topology::model::ShardSet;
@@ -56,16 +57,15 @@ pub(crate) fn own_rise(
         })
 }
 
-/// Whether the overrides document lists exactly the ordinals within `count` and holds no pin.
+/// Whether the overrides document lists exactly the ordinals within `count`: no joiner unlisted (a
+/// join in flight, its pins with it) and no member beyond the count (a leave).
 fn landed(count: u64, overrides: &Overrides) -> bool {
     let Some(members) = overrides.members.as_deref() else {
         return false;
     };
     let within = ordinal(count);
     let listed = |name: &String| members.iter().any(|member| &member.name == name);
-    within.iter().all(listed)
-        && members.iter().all(|member| within.contains(&member.name))
-        && overrides.entries.values().all(|entry| entry.ms != PIN_MS)
+    within.iter().all(listed) && members.iter().all(|member| within.contains(&member.name))
 }
 
 /// Whether `entry` is a move that lands the rise's joiner: made at or after the count's publish,

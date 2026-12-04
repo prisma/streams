@@ -143,3 +143,27 @@ async fn a_split_during_a_pending_join_is_held_fleet_settling_as_02d5fb83c_requi
     tasks.cancel();
     engine_shutdown(&rig.state).await;
 }
+
+/// **A pin kept after its join landed does not hold the rise's split** (the lead's ruling L17).
+/// The count rose to five, `streams-5` is listed and its landing move (`10` to it) is 1 s old, and
+/// `streams-1` still keeps a pin on `11` (`ms` 0) whose return the fleet holds: on the record leg
+/// on 1623ad564 such a pin stood across the joins and held `00`'s split `fleet_settling` at
+/// 01:11:16. The policy's split entry starts the split of `01`; before L17, (d) read the kept pin
+/// as a pending join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_pin_kept_after_its_join_landed_does_not_hold_the_rises_split() {
+    let fleet = mem();
+    let (rig, tasks, rose) = after_split(&fleet).await;
+    let kept = serde_json::json!({
+        "10": {"to": "streams-5", "ms": rose + 1_000},
+        "11": {"to": "streams-1", "ms": 0},
+    });
+    put(&fleet, "fleet/overrides.json", listing(5, &kept)).await;
+    let entry = crate::topology::policy_loop::split_entry(rig.state.shards.clone());
+    let started = entry("01".into()).await.map_err(|refused| refused.0);
+    assert_eq!(started, Ok(()), "the policy's split entry");
+    ended(&rig).await;
+    assert_eq!(rig.state.shards.prefixes().len(), 6, "01 split");
+    tasks.cancel();
+    engine_shutdown(&rig.state).await;
+}

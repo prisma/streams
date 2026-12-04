@@ -833,6 +833,14 @@
       "syntax": "serde_json::json"
     },
     {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::a_pin_kept_after_its_join_landed_does_not_hold_the_rises_split",
+      "path": "src/dst/tests/topology_rise.rs",
+      "reason": "The joiner's landing move (10 to streams-5, 1 s after the rise) and a pin kept after its join landed (11 at ms 0), the lead's ruling L17, as fleet/overrides.json stores them; serde macro output is compiled and read by the route.",
+      "syntax": "serde_json::json"
+    },
+    {
       "category": "by-path-module",
       "count": 1,
       "owner": "crate::topology_arrival",

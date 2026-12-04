@@ -3587,6 +3587,17 @@
     "scenarios": []
   },
   {
+    "name": "a_pin_kept_after_its_join_landed_does_not_hold_the_rises_split",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "c587dc16d0f231f694972eafce663cddd6e4de696fd74b5a063e375c46103251",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/topology_rise.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_plain_append_with_the_owed_finals_body_is_refused_during_sealing",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
