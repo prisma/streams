@@ -93,6 +93,42 @@ fn a_peer_first_wait_lasts_one_grace_after_the_gates_clear() {
     assert_eq!(at_ready(shedding_quarter("b", past)), doubling("000"));
 }
 
+/// **The wait counts from the latest gate to clear, whichever it is**: the gates clear at the last
+/// operation's end, the desired count's publish and the youngest override, each plus its own
+/// cooldown. With the last operation long over, a count published (or an override written) a
+/// cooldown and a second ago holds `b` for the shedding member's quarter, and a cooldown and a
+/// grace ago no longer does: the wait is measured from that gate's clearing, not from its start.
+#[test]
+fn a_peer_first_wait_counts_from_a_count_publish_or_an_override_clearing() {
+    let long_over = 10 * limits().cooldown_ms;
+    let published = |ago: i64| {
+        let mut view = shedding_quarter("b", long_over);
+        view.desired_computed_ms = Some(READY - ago);
+        view
+    };
+    let overridden = |ago: i64| {
+        let mut view = shedding_quarter("b", long_over);
+        view.youngest_override_ms = Some(READY - ago);
+        view
+    };
+    let (count, entry) = (limits().cooldown_ms, limits().override_cooldown_ms);
+    assert_eq!(
+        (
+            at_ready(published(count + 1_000)),
+            at_ready(published(count + PEER_FIRST_GRACE_MS)),
+            at_ready(overridden(entry + 1_000)),
+            at_ready(overridden(entry + PEER_FIRST_GRACE_MS)),
+        ),
+        (
+            Decision::Hold(Hold::PeerFirst),
+            doubling("000"),
+            Decision::Hold(Hold::PeerFirst),
+            doubling("000"),
+        ),
+        "(a count published a cooldown and a second ago, and a grace; an override likewise)"
+    );
+}
+
 /// **The gates hold first**: before the cooldown has run out a waiting member's hold is the
 /// gate's, not `peer_first`.
 #[test]
