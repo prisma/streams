@@ -147,6 +147,18 @@ mod tests {
         );
     }
 
+    /// **A count move's log names its target alone** (`handoff`'s `?change` lines): the premise's
+    /// leaves, ring and reserves stay out of the line.
+    #[test]
+    fn a_balance_debug_names_its_target_alone() {
+        let (leaves, _) = placed(&[1, 2, 0]);
+        let balance = read(3, 3, &[]).premise(&leaves, "streams-3");
+        assert_eq!(
+            format!("{:?}", crate::fleet::handoff::Change::Balance(balance)),
+            r#"Balance(Balance { to: "streams-3" })"#
+        );
+    }
+
     /// **A pin the tie rule keeps is no dead lock** (the lead's condition on L12 C item 6): a join's
     /// pin is an entry stamped 0, past every window, so count balance may move its leaf when its
     /// own rule calls for it. `streams-1` holds 00 and 01 by young entries and 1 by a pin: three
