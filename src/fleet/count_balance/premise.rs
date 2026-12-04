@@ -147,6 +147,23 @@ mod tests {
         );
     }
 
+    /// **The share rule decides only past the share**: with `streams-1` past a share of two,
+    /// `streams-2` at the share owes nothing, though `streams-3` is below it (a giver at the
+    /// share gives nothing by the share rule, and the spread rule does not apply while a member
+    /// is past it).
+    #[test]
+    fn a_giver_at_the_share_owes_nothing_while_another_member_is_past_it() {
+        let three = read(3, 3, &[]);
+        assert!(
+            !owed(&three, &[3, 2, 1], "streams-3"),
+            "streams-1 past the share, the giver at it"
+        );
+        assert!(
+            owed(&three, &[2, 3, 1], "streams-3"),
+            "the giver past the share"
+        );
+    }
+
     /// **A count move's log names its target alone** (`handoff`'s `?change` lines): the premise's
     /// leaves, ring and reserves stay out of the line.
     #[test]
