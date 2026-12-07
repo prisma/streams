@@ -76,8 +76,8 @@ pub(super) async fn dispatch(
     };
     let answer = match (r.resource, r.method) {
         (Resource::Queue, m) => queue(&call, &m).await,
-        (Resource::Messages, _) => send(&call, false).await,
-        (Resource::MessagesBatch, _) => send(&call, true).await,
+        (Resource::Messages, _) => send(state, &call, false).await,
+        (Resource::MessagesBatch, _) => send(state, &call, true).await,
         (Resource::Message(id), _) => message(&call, &id).await,
         (Resource::GroupVerb("claim"), _) => claim(state, &call).await,
         (Resource::QueueVerb(verb) | Resource::GroupVerb(verb), _) => verb_call(&call, verb).await,
@@ -208,7 +208,24 @@ async fn stats(c: &Call<'_>) -> Answer {
     ))
 }
 
-async fn send(c: &Call<'_>, batch: bool) -> Answer {
+async fn send(state: &AppState, c: &Call<'_>, batch: bool) -> Answer {
+    let body_bytes = u64::try_from(c.body.len()).unwrap_or(u64::MAX);
+    let _queued_charge = if let Some(p) = c.principal {
+        match state
+            .quotas
+            .charge_queued(&p.project_id, &p.quotas, body_bytes)
+        {
+            Ok(g) => g,
+            Err(r) => {
+                return Ok(crate::audit::tag_project(
+                    super::super::quota_refusal_response(&r),
+                    &p.project_id,
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let t = c.target().await?;
     let key = QueueService::key(&t, c.key_header())?;
     let inputs = if batch {
@@ -216,6 +233,21 @@ async fn send(c: &Call<'_>, batch: bool) -> Answer {
     } else {
         vec![required::<SendInput>(&c.body)?]
     };
+    if let Some(p) = c.principal
+        && !inputs.is_empty()
+        && let Err(r) = state.quotas.admit_append(
+            &p.project_id,
+            &p.quotas,
+            body_bytes,
+            inputs.len() as u64,
+            crate::shard::now_ms(),
+        )
+    {
+        return Ok(crate::audit::tag_project(
+            super::super::quota_refusal_response(&r),
+            &p.project_id,
+        ));
+    }
     let sent = c.svc.send(&t, &key, inputs).await?;
     if batch {
         return Ok(json(StatusCode::CREATED, &json!({ "results": sent })));

@@ -841,3 +841,96 @@ async fn one_project_filling_its_dedup_and_failed_slices_leaves_another_projects
     );
     engine_shutdown(&cell.state).await;
 }
+
+/// Queue sends enforce the same shared-cell write isolation as stream
+/// appends: `queued_append_bytes` (`429 queued_bytes`), `append_bytes_per_sec`
+/// (`429 container_rate_limit`), `StreamHandle::bind_pressure` (queue
+/// unabsorbed bytes count in the project's memory pressure), and shard
+/// maintenance backpressure (`503 maintenance_backpressure`, `Retry-After: 5`)
+/// while claims stay admitted to drain the backlog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn queue_sends_enforce_append_quotas_queued_bytes_pressure_binding_and_maintenance() {
+    let mut spec = CellSpec::queues(3);
+    spec.quotas = |i| {
+        let mut q = crate::project_policy::ProjectQuotas::default();
+        if i == 0 {
+            q.queued_append_bytes = 256;
+        } else if i == 1 {
+            q.append_bytes_per_sec = 100;
+        }
+        q
+    };
+    spec.admission = Some(crate::config::AdmissionConfig {
+        unabsorbed_bytes_shard: 2_000,
+        ..Default::default()
+    });
+    let cell = open_cell(spec).await;
+    for i in 0..3 {
+        assert_eq!(ask(&cell, i, "PUT", "/v1/queues/jobs", "").await.0, 201);
+    }
+    let engine = jobs_engine(&cell, 2).await;
+    engine.pause_seal(true);
+
+    let body_400 = format!("{{\"body\":\"{}\"}}", "a".repeat(400));
+    let over_queued = ask(&cell, 0, "POST", "/v1/queues/jobs/messages", &body_400).await;
+    assert_eq!(
+        (
+            over_queued.0,
+            over_queued.1.as_deref(),
+            queued(&cell, 0).await
+        ),
+        (429, Some("queued_bytes"), 0),
+        "queued_append_bytes enforced on queue send"
+    );
+
+    let body_1k = format!("{{\"body\":\"{}\"}}", "b".repeat(1024));
+    assert_eq!(
+        ask(&cell, 1, "POST", "/v1/queues/jobs/messages", &body_1k).await,
+        SENT,
+        "first oversized send from full bucket is admitted into debt"
+    );
+    let over_rate = ask(&cell, 1, "POST", "/v1/queues/jobs/messages", &body_1k).await;
+    assert_eq!(
+        (over_rate.0, over_rate.1.as_deref(), queued(&cell, 1).await),
+        (429, Some("container_rate_limit"), 1),
+        "append_bytes_per_sec enforced on queue send"
+    );
+
+    let body_3k = format!(
+        "{{\"body\":\"{}\"}}",
+        super::fixture_storage::noise_text(4096, 1)
+    );
+    assert_eq!(
+        ask(&cell, 2, "POST", "/v1/queues/jobs/messages", &body_3k).await,
+        SENT
+    );
+    let p2 = crate::tenant::ProjectId::new(&project(2)).unwrap();
+    let pressure = cell
+        .state
+        .quotas
+        .pressure_handle(&p2)
+        .unwrap()
+        .estimated_pressure_bytes();
+    assert!(
+        pressure >= 8 * 1024 + 3000,
+        "queue send binds StreamHandle pressure to project: saw {pressure} B"
+    );
+    let maint = ask(&cell, 2, "POST", "/v1/queues/jobs/messages", &body_400).await;
+    assert_eq!(
+        (
+            maint.0,
+            maint.1.as_deref(),
+            maint.2.as_deref(),
+            queued(&cell, 2).await
+        ),
+        (503, Some("maintenance_backpressure"), Some("5"), 1),
+        "shard maintenance backlog sheds queue sends"
+    );
+    let claimed = claim_reply(&cell, 2, 1).await;
+    assert_eq!(
+        claimed["messages"].as_array().map(Vec::len),
+        Some(1),
+        "claims stay admitted under maintenance backpressure to drain backlog"
+    );
+    engine_shutdown(&cell.state).await;
+}

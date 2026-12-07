@@ -26,6 +26,10 @@ use crate::native_queue::{NqOp, NqOut, NqRefusal, QueueConfig, is_queue_kind};
 use crate::registry::StreamDesc;
 use crate::tenant::TenantStreamRef;
 
+/// Maximum time a single committer queue operation may wait before timing out
+/// (matching `application::append::APPEND_TIMEOUT`).
+const QUEUE_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The capabilities queue workflows use. Built per request by the
 /// composition (`AppState::queue_service`).
 #[derive(Clone)]
@@ -35,6 +39,9 @@ pub(crate) struct QueueService {
     pub(crate) creation: Arc<super::creation::CreationService>,
     pub(crate) work: Arc<super::request_work::RequestWork>,
     pub(crate) touch: Arc<crate::touch::TouchRegistry>,
+    pub(crate) admission: crate::admission::AdmissionController,
+    pub(crate) quotas: crate::quota::QuotaRegistry,
+    pub(crate) admission_config: crate::config::AdmissionConfig,
     /// The root of wake-up secrets (`native_queue::wakeup`), when the
     /// deployment holds one.
     pub(crate) wake_root: Option<[u8; 32]>,
@@ -258,10 +265,62 @@ impl QueueService {
         })
     }
 
+    /// Bind the queue stream's pressure attribution to its container and
+    /// enforce maintenance and wedge backpressure before a send enters the
+    /// committer (matching `application::append::submit`; drains stay
+    /// admitted).
+    async fn admit_send(&self, t: &QueueTarget) -> Result<(), QueueFailure> {
+        if let Some(adm) = self.quotas.pressure_handle(&t.desc.project_id)
+            && let Ok(h) = t.engine.stream_handle(t.hash).await
+        {
+            h.bind_pressure(adm);
+        }
+        let limits = crate::backpressure::Limits::from_config(&self.admission_config);
+        if let Some(cause) = self.admission.admit_maintenance(&t.engine, &limits) {
+            self.admission.note_maintenance_shed();
+            return Err(QueueFailure {
+                retry_after: Some(5),
+                ..fail(
+                    FailureClass::Unavailable,
+                    "maintenance_backpressure",
+                    format!("{}; retry after maintenance catches up", cause.as_str()),
+                )
+            });
+        }
+        if t.engine.wedge_ms() > 5_000 {
+            self.admission.note_wedge_shed();
+            return Err(QueueFailure {
+                retry_after: Some(2),
+                ..fail(
+                    FailureClass::Exhausted,
+                    "engine_backpressure",
+                    "commit pipeline blocked (compaction lag); retry",
+                )
+            });
+        }
+        Ok(())
+    }
+
     /// Run a request's operation in the queue's committer: refused at once
-    /// (`NqRefusal::Busy`) when the committer's queue is full.
+    /// (`NqRefusal::Busy`) when the committer's queue is full, and bounded
+    /// by `QUEUE_OP_TIMEOUT` (10 s).
     pub(crate) async fn op(&self, t: &QueueTarget, op: NqOp) -> Result<NqOut, QueueFailure> {
-        Ok(t.engine.try_submit_native_queue(t.hash, op).await?)
+        if matches!(op, NqOp::Send { .. }) {
+            self.admit_send(t).await?;
+        }
+        match tokio::time::timeout(
+            QUEUE_OP_TIMEOUT,
+            t.engine.try_submit_native_queue(t.hash, op),
+        )
+        .await
+        {
+            Ok(res) => Ok(res?),
+            Err(_) => Err(fail(
+                FailureClass::Unavailable,
+                "queue_timeout",
+                "queue operation timed out; outcome unknown",
+            )),
+        }
     }
 
     /// The request's key for `t`: 403 `wrong_key` unless it is the stream's.

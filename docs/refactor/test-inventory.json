@@ -11471,6 +11471,17 @@
     ]
   },
   {
+    "name": "queue_sends_enforce_append_quotas_queued_bytes_pressure_binding_and_maintenance",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "65c186ffd5a0c3faa3a720d1c31119020c4e171e9dee15e6727c0b4246bf71f7",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_overload.rs",
+    "scenarios": []
+  },
+  {
     "name": "queue_streams_are_refused_on_the_stream_surfaces",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

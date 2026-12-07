@@ -45,6 +45,9 @@ impl AppState {
             creation: self.creation_service(),
             work: self.runtime.request_work.clone(),
             touch: self.touch.clone(),
+            admission: self.admission.clone(),
+            quotas: self.quotas.clone(),
+            admission_config: self.config.admission.clone(),
             wake_root: self.catalog_cursor_key,
         }
     }

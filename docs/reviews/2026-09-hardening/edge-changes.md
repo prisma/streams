@@ -4096,6 +4096,25 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** owner-approved on 2026-12-07.
 - **Check against commit:** written with the change.
 
+### #281 (this record's commit) — Native queue sends enforce container write quotas (`queued_append_bytes`, `append_bytes_per_sec`, `max_stored_bytes`), stream pressure attribution, shard maintenance and wedge backpressure, and a 10 s committer timeout
+
+- **Program item:** Option C MVP shared-cell parity for `/v1/queues/*` (owner-directed 2026-12-07).
+- **Surface:** product HTTP: `POST /v1/queues/{name}/messages`, `POST /v1/queues/{name}/messages:batch`, and committer operations on `/v1/queues/{name}/*`.
+- **Endpoint:** `src/product/queues/handlers.rs` (`send`), `src/application/queues.rs` (`QueueService::admit_send`, `QueueService::op`, `QUEUE_OP_TIMEOUT = 10 s`).
+- **Condition:** a queue send exceeds its container's `queued_append_bytes`, `max_stored_bytes`, or `append_bytes_per_sec` / `append_records_per_sec` quotas; its shard crosses `admit_maintenance` or `wedge_ms() > 5_000`; or a committer queue op waits past 10 s.
+- **Before:** queue sends bypassed `charge_queued`, `admit_append`, `StreamHandle::bind_pressure`, `admit_maintenance`, and `wedge_ms`, and `try_submit_native_queue` had no timeout. Unsealed queue pages did not count toward the container's memory pressure latch, and one tenant flooding queue sends could bypass append-byte rate limits and shard maintenance backpressure.
+- **After:**
+  - `POST /messages` and `/messages:batch` charge `queued_append_bytes` (`429 queued_bytes`) and check `max_stored_bytes` (`429 stored_bytes_limit`) via `QuotaRegistry::charge_queued`, and check `append_bytes_per_sec` / `append_records_per_sec` (`429 container_rate_limit`, `Retry-After`) via `QuotaRegistry::admit_append`, matching `/v1/streams/*/records`.
+  - `QueueService::admit_send` (run on every `NqOp::Send`, including `:republish`) binds the queue stream's `StreamHandle` to the container's `ProjectAdmission` (`bind_pressure`) so unabsorbed queue pages count in the container's memory line, enforces `admit_maintenance` (`503 maintenance_backpressure`, `Retry-After: 5`) and `wedge_ms() > 5_000` (`429 engine_backpressure`, `Retry-After: 2`); draining operations (`claim`, `settle`, `cancel`, `discard`, `delete`) stay admitted.
+  - Every `QueueService::op` is bounded by `QUEUE_OP_TIMEOUT` (10 s, answering `503 queue_timeout` retryable).
+- **Retry semantics:** `429 queued_bytes`, `429 container_rate_limit`, `429 engine_backpressure` (`Retry-After: 2`), `503 maintenance_backpressure` (`Retry-After: 5`), and `503 queue_timeout` (`Retry-After: 1`) are retryable; `429 stored_bytes_limit` is not retryable.
+- **Who is affected:** tenants on shared cells using `/v1/queues/*`: queue writes now obey the exact same per-container write quotas and shard backpressure as `/v1/streams/*` appends.
+- **Pinning tests:**
+  - `dst::dst_tests::queue_overload::queue_sends_enforce_append_quotas_queued_bytes_pressure_binding_and_maintenance` (red before: `queued_append_bytes enforced on queue send; left: (201, None, 1), right: (429, Some("queued_bytes"), 0)`).
+- **Risk reason:** low. Aligns queue writes with existing stream append isolation; drains remain admitted under maintenance/L0/wedge backpressure; no wire format changes on success.
+- **Status:** implemented under the owner's 2026-12-07 Option C queue shared-cell parity authorization; awaiting final owner ratification.
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).
