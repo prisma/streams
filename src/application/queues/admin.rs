@@ -15,6 +15,9 @@ use crate::native_queue::{DeliveryState, DeliveryView, NqOp, NqOut, PrepareFrom,
 const MAX_PAGE: usize = 1_000;
 /// The untaken sealed pages one page of the pending view reads at most.
 const PEEK_PREPARE_BYTES: usize = 1 << 20;
+/// Maximum payload bytes materialized in one `GET /failed` or `GET /pending`
+/// page (1 MiB, matching `PEEK_PREPARE_BYTES` and shared-cell default pages).
+const ADMIN_PAGE_BYTES: u64 = 1 << 20;
 
 /// One page of messages and the id to continue after.
 #[derive(Serialize, Debug)]
@@ -149,6 +152,8 @@ impl QueueService {
             View::Failed => self.views(t, NqOp::ListFailed { after, limit }).await?,
             View::Pending => self.pending(t, after, limit).await?,
         };
+        let (items, next, bytes) = cap_page_bytes(items, next);
+        reserve_read_bytes(bytes).await?;
         let shown = Shown {
             failure: view == View::Failed,
             state: view == View::Pending,
@@ -178,6 +183,7 @@ impl QueueService {
             return Err(super::message_not_found());
         };
         let view = self.message_view(t, offset).await?;
+        reserve_read_bytes(u64::from(view.bytes)).await?;
         let Some(env) = read(t, key, &view).await? else {
             return Err(QueueFailure::from(
                 crate::native_queue::NqRefusal::Reclaimed,
@@ -402,6 +408,59 @@ impl QueueService {
     pub(crate) fn resume_cleanup(&self, t: &QueueTarget) {
         let job = super::QueueDeletion::new(self.clone(), &t.desc);
         let _ticket = self.work.submit(job.key(), job.into_action());
+    }
+}
+
+/// Cap a page of deliveries to `ADMIN_PAGE_BYTES`, always taking at least
+/// one item so progress is guaranteed; if truncated, `next` points at the
+/// last kept offset so the caller continues from there.
+fn cap_page_bytes(
+    items: Vec<DeliveryView>,
+    next: Option<u64>,
+) -> (Vec<DeliveryView>, Option<u64>, u64) {
+    let total = items.len();
+    let mut kept = Vec::with_capacity(total);
+    let mut bytes = 0u64;
+    for item in items {
+        let size = u64::from(item.bytes);
+        if !kept.is_empty() && bytes.saturating_add(size) > ADMIN_PAGE_BYTES {
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        kept.push(item);
+    }
+    let next = if kept.len() < total {
+        kept.last().map(|v| v.offset)
+    } else {
+        next
+    };
+    (kept, next, bytes)
+}
+
+/// Reserve `bytes` in the request's read-memory hold before loading admin
+/// message payloads (same contract as `delivery::reserve_leased`).
+async fn reserve_read_bytes(bytes: u64) -> Result<(), QueueFailure> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    match crate::admission::park::reserve_read(bytes).await {
+        Ok(()) => Ok(()),
+        Err(crate::admission::read_memory::ReadRefusal::Project) => Err(QueueFailure {
+            retry_after: Some(1),
+            ..fail(
+                FailureClass::Exhausted,
+                "container_memory_pressure",
+                "the container's memory line is held by its own reads; retry",
+            )
+        }),
+        Err(crate::admission::read_memory::ReadRefusal::Instance) => Err(QueueFailure {
+            retry_after: Some(1),
+            ..fail(
+                FailureClass::Unavailable,
+                "read_memory_busy",
+                "the instance's read memory is held by other reads; retry",
+            )
+        }),
     }
 }
 

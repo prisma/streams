@@ -78,11 +78,13 @@ pub(super) async fn dispatch(
         (Resource::Queue, m) => queue(&call, &m).await,
         (Resource::Messages, _) => send(state, &call, false).await,
         (Resource::MessagesBatch, _) => send(state, &call, true).await,
-        (Resource::Message(id), _) => message(&call, &id).await,
+        (Resource::Message(id), _) => message(state, &call, &id).await,
         (Resource::GroupVerb("claim"), _) => claim(state, &call).await,
-        (Resource::QueueVerb(verb) | Resource::GroupVerb(verb), _) => verb_call(&call, verb).await,
+        (Resource::QueueVerb(verb) | Resource::GroupVerb(verb), _) => {
+            verb_call(state, &call, verb).await
+        }
         (Resource::GroupView("wakeup"), m) => wakeup(&call, m == Method::PUT).await,
-        (Resource::GroupView(view), _) => page(&call, view == "failed").await,
+        (Resource::GroupView(view), _) => page(state, &call, view == "failed").await,
     };
     answer.unwrap_or_else(failure_response)
 }
@@ -260,14 +262,35 @@ async fn send(state: &AppState, c: &Call<'_>, batch: bool) -> Answer {
     Ok(json(status, &sent.first()))
 }
 
-async fn message(c: &Call<'_>, id: &str) -> Answer {
+/// Render a queue read response, settling its read-memory hold to the
+/// exact rendered body size and debiting `read_bytes_per_sec`.
+fn json_read<T: Serialize>(state: &AppState, c: &Call<'_>, value: &T) -> Answer {
+    let body = serde_json::to_vec(value)
+        .map_err(|e| fail(FailureClass::Internal, "internal", e.to_string()))?;
+    super::super::debit_read_bytes(state, c.principal, body.len());
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+async fn message(state: &AppState, c: &Call<'_>, id: &str) -> Answer {
+    if let Some(refusal) = super::super::check_read_quota(state, c.principal) {
+        return Ok(refusal);
+    }
     let t = c.target().await?;
     let key = QueueService::key(&t, c.key_header())?;
-    Ok(json(StatusCode::OK, &c.svc.message(&t, &key, id).await?))
+    let msg = c.svc.message(&t, &key, id).await?;
+    json_read(state, c, &msg)
 }
 
 /// The `:verb` operations of the queue and of its default group.
-async fn verb_call(c: &Call<'_>, verb: &str) -> Answer {
+async fn verb_call(state: &AppState, c: &Call<'_>, verb: &str) -> Answer {
     let t = c.target().await?;
     let body = match verb {
         "settle" => {
@@ -286,35 +309,41 @@ async fn verb_call(c: &Call<'_>, verb: &str) -> Answer {
             };
             json!({ field: n })
         }
-        _ => republish(c, &t).await?,
+        _ => return republish(state, c, &t).await,
     };
     Ok(json(StatusCode::OK, &body))
 }
 
-/// `groups/default:claim`: the claimed messages, whose rendered page is
-/// what the request's read hold settles to (`read_memory::settle`): the
-/// claim reserved its leased messages' bytes, and the answer holds exactly
-/// what it renders until its body ends.
+/// `groups/default:claim`: enforces `read_bytes_per_sec`, claims messages,
+/// settles the request's read hold to the rendered page size, and debits
+/// the served bytes against the container's read-byte bucket.
 async fn claim(state: &AppState, c: &Call<'_>) -> Answer {
+    if let Some(refusal) = super::super::check_read_quota(state, c.principal) {
+        return Ok(refusal);
+    }
     let t = c.target().await?;
     let key = QueueService::key(&t, c.key_header())?;
     let input: ClaimInput = doc(&c.body)?;
     let claimed = c.svc.claim(&t, &key, input).await?;
-    let body = serde_json::to_vec(&claimed)
-        .map_err(|e| fail(FailureClass::Internal, "internal", e.to_string()))?;
-    super::super::read_memory::settle(state, c.principal, body.len());
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/json"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        body,
-    )
-        .into_response())
+    json_read(state, c, &claimed)
 }
 
-async fn republish(c: &Call<'_>, t: &QueueTarget) -> Result<serde_json::Value, QueueFailure> {
+async fn republish(state: &AppState, c: &Call<'_>, t: &QueueTarget) -> Answer {
+    if let Some(refusal) = super::super::check_read_quota(state, c.principal) {
+        return Ok(refusal);
+    }
+    if let Err(refusal) =
+        crate::admission::park::reserve_read(crate::admission::read_memory::READ_INITIAL_RESERVE)
+            .await
+    {
+        let resp = super::super::read_memory::refusal_response(refusal);
+        return Ok(match c.principal {
+            Some(p) if refusal == crate::admission::read_memory::ReadRefusal::Project => {
+                crate::audit::tag_project(resp, &p.project_id)
+            }
+            _ => resp,
+        });
+    }
     let key = QueueService::key(t, c.key_header())?;
     let input: IdsInput = doc(&c.body)?;
     let pairs = c.svc.republish(t, &key, &input.ids).await?;
@@ -322,7 +351,7 @@ async fn republish(c: &Call<'_>, t: &QueueTarget) -> Result<serde_json::Value, Q
         .into_iter()
         .map(|(from, id)| json!({ "from": from, "id": id }))
         .collect();
-    Ok(json!({ "results": results }))
+    Ok(json(StatusCode::OK, &json!({ "results": results })))
 }
 
 fn value<T: Serialize>(v: &T) -> Result<serde_json::Value, QueueFailure> {
@@ -330,7 +359,10 @@ fn value<T: Serialize>(v: &T) -> Result<serde_json::Value, QueueFailure> {
 }
 
 /// The failed (`failed`) or pending view: `?limit=&cursor=`.
-async fn page(c: &Call<'_>, failed: bool) -> Answer {
+async fn page(state: &AppState, c: &Call<'_>, failed: bool) -> Answer {
+    if let Some(refusal) = super::super::check_read_quota(state, c.principal) {
+        return Ok(refusal);
+    }
     let t = c.target().await?;
     let key = QueueService::key(&t, c.key_header())?;
     let mut q = super::super::parse_query(&c.query);
@@ -350,7 +382,7 @@ async fn page(c: &Call<'_>, failed: bool) -> Answer {
         limit,
     };
     let page = c.svc.page(&t, &key, view, at).await?;
-    Ok(json(StatusCode::OK, &page))
+    json_read(state, c, &page)
 }
 
 /// `PUT` (set, answering the secret once) or `DELETE` the default group's

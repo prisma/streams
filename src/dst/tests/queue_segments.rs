@@ -356,3 +356,181 @@ async fn a_thousand_parked_claims_reserve_zero_bytes() {
     cleaned_and_exact(&engine, hash).await;
     engine_shutdown(&state).await;
 }
+
+/// Seed `count` failed messages of `bytes` each on project `p`'s `jobs`
+/// queue and return their ids in send order.
+async fn seed_failed_jobs(
+    cell: &super::fixture_cell::Cell,
+    p: usize,
+    count: usize,
+    bytes: usize,
+) -> Vec<String> {
+    let mut ids = Vec::with_capacity(count);
+    for seed in 0..count {
+        let msg = format!(
+            "{{\"body\":\"{}\"}}",
+            super::fixture_storage::noise_text(bytes, seed as u64)
+        );
+        let (st, _, b) = cell
+            .call(p, "POST", "/v1/queues/jobs/messages", msg.as_bytes())
+            .await;
+        assert_eq!(st, 201);
+        ids.push(
+            serde_json::from_slice::<Value>(&b).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    for _ in 0..count {
+        let (_, _, cb) = cell
+            .call(
+                p,
+                "POST",
+                "/v1/queues/jobs/groups/default:claim",
+                br#"{"max":1}"#,
+            )
+            .await;
+        let tok = serde_json::from_slice::<Value>(&cb).unwrap()["messages"][0]["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ops = format!(r#"{{"ops":[{{"token":"{tok}","op":"fail","error":"boom"}}]}}"#);
+        let (sf, _, _) = cell
+            .call(
+                p,
+                "POST",
+                "/v1/queues/jobs/groups/default:settle",
+                ops.as_bytes(),
+            )
+            .await;
+        assert_eq!(sf, 200);
+    }
+    ids
+}
+
+async fn page_all_failed(cell: &super::fixture_cell::Cell, p: usize) -> (Vec<String>, Vec<usize>) {
+    let (mut seen, mut pages, mut cursor) = (Vec::new(), Vec::new(), None::<String>);
+    loop {
+        let path = match &cursor {
+            Some(c) => format!("/v1/queues/jobs/groups/default/failed?limit=100&cursor={c}"),
+            None => "/v1/queues/jobs/groups/default/failed?limit=100".to_string(),
+        };
+        let page = cell.json(p, "GET", &path).await;
+        let ids: Vec<String> = page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect();
+        pages.push(ids.len());
+        seen.extend(ids);
+        match page["next"].as_str() {
+            Some(n) => cursor = Some(n.to_string()),
+            None => return (seen, pages),
+        }
+    }
+}
+
+/// Queue reads (`claim`, `GET /failed`, `GET /pending`, `GET /messages/{id}`)
+/// enforce `read_bytes_per_sec`, cap `GET /failed` at 1 MiB per page with
+/// cursor continuation, and reserve read memory before loading payloads
+/// (edge change #282).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn queue_reads_enforce_read_quota_failed_byte_cap_and_read_memory() {
+    use super::fixture_cell::{CellSpec, error_code, open_cell};
+    let mut spec = CellSpec::queues(2);
+    spec.quotas = |i| {
+        let mut quotas = crate::project_policy::ProjectQuotas::default();
+        if i == 0 {
+            quotas.read_bytes_per_sec = 500;
+        }
+        quotas
+    };
+    let cell = open_cell(spec).await;
+    for i in 0..2 {
+        assert_eq!(cell.call(i, "PUT", "/v1/queues/jobs", b"").await.0, 201);
+    }
+    let body_1k = format!("{{\"body\":\"{}\"}}", "x".repeat(1024));
+    for _ in 0..2 {
+        assert_eq!(
+            cell.call(0, "POST", "/v1/queues/jobs/messages", body_1k.as_bytes())
+                .await
+                .0,
+            201
+        );
+    }
+    let claim_path = "/v1/queues/jobs/groups/default:claim";
+    assert_eq!(
+        cell.call(0, "POST", claim_path, br#"{"max":1}"#).await.0,
+        200
+    );
+    let (st2, _, b2) = cell.call(0, "POST", claim_path, br#"{"max":1}"#).await;
+    assert_eq!(
+        (st2, error_code(&b2).as_deref()),
+        (429, Some("container_rate_limit")),
+        "read_bytes_per_sec debt refuses second claim before leasing"
+    );
+    assert_eq!(
+        cell.json(0, "GET", "/v1/queues/jobs").await["stats"]["leased"],
+        1
+    );
+    let (stp, _, bp) = cell
+        .call(0, "GET", "/v1/queues/jobs/groups/default/pending", b"")
+        .await;
+    assert_eq!(
+        (stp, error_code(&bp).as_deref()),
+        (429, Some("container_rate_limit"))
+    );
+
+    let failed_ids = seed_failed_jobs(&cell, 1, 12, 120 * 1024).await;
+    let (seen, pages) = page_all_failed(&cell, 1).await;
+    assert!(
+        pages.len() >= 2 && pages[0] < 12,
+        "GET /failed capped at 1 MiB: {pages:?}"
+    );
+    assert_eq!(seen, failed_ids, "all failed messages paged in order");
+
+    cell.state.admission.set_read_memory_capacity(200 * 1024);
+    let _held = crate::admission::read_memory::ReadHold::try_reserve(
+        &cell.state.admission,
+        None,
+        0,
+        190 * 1024,
+    )
+    .unwrap();
+    let (sf, hf, bf) = cell
+        .call(
+            1,
+            "GET",
+            "/v1/queues/jobs/groups/default/failed?limit=1",
+            b"",
+        )
+        .await;
+    assert_eq!(
+        (
+            sf,
+            error_code(&bf).as_deref(),
+            hf.get("retry-after").map(String::as_str)
+        ),
+        (503, Some("read_memory_busy"), Some("1"))
+    );
+    let (sm, hm, bm) = cell
+        .call(
+            1,
+            "GET",
+            &format!("/v1/queues/jobs/messages/{}", failed_ids[0]),
+            b"",
+        )
+        .await;
+    assert_eq!(
+        (
+            sm,
+            error_code(&bm).as_deref(),
+            hm.get("retry-after").map(String::as_str)
+        ),
+        (503, Some("read_memory_busy"), Some("1"))
+    );
+    drop(_held);
+    engine_shutdown(&cell.state).await;
+}

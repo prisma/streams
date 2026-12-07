@@ -4115,6 +4115,25 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** implemented under the owner's 2026-12-07 Option C queue shared-cell parity authorization; awaiting final owner ratification.
 - **Check against commit:** written with the change.
 
+### #282 (this record's commit) — Native queue reads enforce `read_bytes_per_sec`, cap `GET /failed` and `GET /pending` at 1 MiB per page, and reserve read memory on admin views and `:republish`
+
+- **Program item:** Option C MVP shared-cell parity for `/v1/queues/*` (owner-directed 2026-12-07).
+- **Surface:** product HTTP: `POST /v1/queues/{name}/groups/default:claim`, `GET /v1/queues/{name}/groups/default/{failed,pending}`, `GET /v1/queues/{name}/messages/{id}`, `POST /v1/queues/{name}:republish`.
+- **Endpoint:** `src/product/queues/handlers.rs` (`claim`, `page`, `message`, `republish`, `json_read`), `src/application/queues/admin.rs` (`ADMIN_PAGE_BYTES = 1 MiB`, `cap_page_bytes`, `reserve_read_bytes`, `page`, `message`).
+- **Condition:** a container's `read_bytes_per_sec` bucket is in debt; a `GET /failed` or `GET /pending` response's message payloads exceed 1 MiB; or the container's memory line or instance read memory is full when reading admin views, a single message, or `:republish`.
+- **Before:** queue reads (`claim`, `GET /failed`, `GET /pending`, `GET /messages/{id}`, `:republish`) neither checked nor debited `read_bytes_per_sec`; `GET /failed?limit=1000` loaded all 1,000 failed envelopes in one unbounded response (up to ~256 MiB); and `GET /failed`, `GET /pending`, `GET /messages/{id}`, and `:republish` did not reserve read memory.
+- **After:**
+  - `claim`, `GET /failed`, `GET /pending`, `GET /messages/{id}`, and `:republish` check `check_read_quota` before reading or leasing (`429 container_rate_limit`, `Retry-After` while in debt), and `claim`, `GET /failed`, `GET /pending`, and `GET /messages/{id}` settle their read hold and debit served response bytes via `debit_read_bytes`.
+  - `QueueService::page` caps `GET /failed` and `GET /pending` at `ADMIN_PAGE_BYTES` (1 MiB, always keeping at least one message so progress is guaranteed) and sets `next` to the last returned message id so callers page cleanly with `?cursor=<next>`.
+  - `QueueService::page` and `QueueService::message` reserve exact payload bytes via `admission::park::reserve_read` before loading envelopes from the store (`429 container_memory_pressure` or `503 read_memory_busy`, `Retry-After: 1` after the 2 s wait); `:republish` reserves `READ_INITIAL_RESERVE` (256 KiB).
+- **Retry semantics:** `429 container_rate_limit`, `429 container_memory_pressure` (`Retry-After: 1`), and `503 read_memory_busy` (`Retry-After: 1`) are retryable.
+- **Who is affected:** tenants reading or inspecting queues on shared cells: queue reads now obey `read_bytes_per_sec` and read-memory bounds, and `GET /failed` paginates at 1 MiB just like `GET /pending`.
+- **Pinning tests:**
+  - `dst::dst_tests::queue_segments::queue_reads_enforce_read_quota_failed_byte_cap_and_read_memory` (red before: `read_bytes_per_sec debt refuses second claim before leasing; left: (200, None), right: (429, Some("container_rate_limit"))`).
+- **Risk reason:** low. Closes a 256 MiB OOM vector on `GET /failed` and brings queue reads under the existing container read-byte and read-memory backstops; pagination keeps `next` cursor semantics intact.
+- **Status:** implemented under the owner's 2026-12-07 Option C queue shared-cell parity authorization; awaiting final owner ratification.
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).
