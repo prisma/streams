@@ -608,7 +608,7 @@ async fn a_debt_written_before_a_crashed_replacement_waits_for_the_walk_and_sett
     let mut walked = None;
     for _ in 0..10 {
         crate::billing::tombstone_walk(&state).await;
-        walked = closed(&engine, id).await;
+        walked = closed_within(&engine, id, 25).await;
         if walked.is_some() {
             break;
         }

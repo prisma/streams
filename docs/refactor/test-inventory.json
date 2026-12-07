@@ -1072,7 +1072,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "0021b797125fb171e263d90a718aec18e27437f90af93a9260a669cf3ec63b49",
+    "function_sha256": "d027dc5e439e52b08f32fb9c1ff6c8faa7ab690b79b1a926cb8d9c03aab98c4c",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_closure_debts.rs",
@@ -1242,6 +1242,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_handoff_drain.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_drain_round_defers_dirty_rows_once_read_batches_fill_its_byte_budget",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "791548d8065b4432ff42280e14c9e4cfe397d460d45dd880c9934cac1a466349",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_drain_bounds.rs",
     "scenarios": []
   },
   {
@@ -13281,6 +13292,17 @@
     "scenarios": []
   },
   {
+    "name": "sweep_owned_outboxes_bounds_residency_and_tracks_custody_and_peak",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "55c205266c2cc7b7f205620678a1fbc5c81c682c5e537985c90623cc78edb7ba",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_drain_bounds.rs",
+    "scenarios": []
+  },
+  {
     "name": "sweep_peak_open_never_exceeds_the_budget",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -13311,6 +13333,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_workload.rs",
+    "scenarios": []
+  },
+  {
+    "name": "system_read_relays_through_the_ledger_owner_and_reports_relay_errors",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "6cdc99905a13b0b9b386df754524843070d39cb8a225fc29977a8da064418cbc",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_drain_bounds.rs",
     "scenarios": []
   },
   {
@@ -14194,6 +14227,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/runtime_sweep.rs",
+    "scenarios": []
+  },
+  {
+    "name": "tombstone_walk_skips_cold_live_streams_and_flags_soft_deleted_sources",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "dd6e1d1d13cf16eaa24e6e37144b92ab377b88b599c96c7216381bbe60175914",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_drain_bounds.rs",
     "scenarios": []
   },
   {

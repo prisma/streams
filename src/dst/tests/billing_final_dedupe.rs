@@ -6,6 +6,7 @@
 //! final freeze the month exactly as one does.
 
 use super::billing_closure_debts::{ClockReset, JSON, ROW, closed_months};
+use super::fixture_billing::DrainWait;
 use super::fixture_http::{HttpRigOptions, http_rig_build, install_rollup, two_bit};
 use super::fixture_requests::hreq;
 use super::fixture_runtime::RigRuntime;
@@ -70,11 +71,13 @@ async fn september_finals(state: &State, name: &str) -> Vec<serde_json::Value> {
 
 /// Drain rounds until `engine` holds no final and no dirty row, then the rollup to the ledger's end.
 async fn settled(state: &State, engine: &crate::shard::ShardEngine) {
+    let mut wait = DrainWait::default();
     let t0 = tokio::time::Instant::now();
     while !(engine.usage_month_finals().await.unwrap().is_empty()
         && engine.usage_dirty_scan().await.unwrap().is_empty())
     {
-        crate::billing::drain_once(state).await.expect("drain");
+        wait.round(state).await;
+        wait.still_dirty(state, "finals and dirty rows");
         assert!(t0.elapsed() < Duration::from_secs(30), "the drain settles");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

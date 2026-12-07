@@ -3,8 +3,10 @@
 //! owner's decision of 2026-10-08, T9); and a read batch's size, which one
 //! `_usage` record bounds.
 
+use super::fixture_failpoints::sweep_lock;
 use super::fixture_http::{
-    HttpRigOptions, cold_sealer, http_rig_build, install_read_spool, install_rollup,
+    HttpRigOptions, cold_sealer, http_rig_build, http_rig_owner_whole, install_read_spool,
+    install_rollup, two_bit,
 };
 use super::fixture_requests::hreq;
 use super::fixture_runtime::RigRuntime;
@@ -233,7 +235,14 @@ async fn drain_until_spool_empty(state: &std::sync::Arc<crate::http::AppState>) 
 /// The rollup consumes `_usage`, and each of the first `streams` audit
 /// streams carries exactly one window's reads.
 async fn assert_billed_once(state: &std::sync::Arc<crate::http::AppState>, streams: u32) {
-    while crate::billing::rollup_step(state).await.expect("rollup") > 0 {}
+    let mut caught_up = false;
+    for _ in 0..64 {
+        if crate::billing::rollup_step(state).await.expect("rollup") == 0 {
+            caught_up = true;
+            break;
+        }
+    }
+    assert!(caught_up, "the rollup never reached the end of `_usage`");
     let (year, month) = crate::billing::utc_year_month(crate::shard::now_ms());
     let month = crate::billing::month_str(year, month);
     let rollup = state.rollup.get().unwrap();
@@ -263,4 +272,330 @@ async fn dirty_rows(state: &crate::http::AppState) -> Vec<usize> {
         }
     }
     dirty
+}
+
+fn padded_read_batch(seq: u64, pad_len: usize) -> crate::billing::ReadBatch {
+    crate::billing::ReadBatch {
+        source: crate::billing::MeterSource {
+            cell: "c".into(),
+            instance: "i".into(),
+            boot: "b".into(),
+        },
+        seq,
+        from_ms: 1,
+        to_ms: 2,
+        rows: vec![crate::billing::ReadRow {
+            identity: crate::billing::BillingIdentity {
+                container_id: "proj-cap".into(),
+                stream_id: "aa".repeat(8),
+                stream_name: "p".repeat(pad_len),
+            },
+            read_payload_bytes: 10,
+            read_records: 1,
+            read_operations: 1,
+            queue_operations: 0,
+            append_requests: 0,
+        }],
+    }
+}
+
+/// One drain round caps its encoded payload at 1,000,000 bytes: once
+/// admitted read batches bring the round near that ceiling, a dirty segment
+/// row waits for the next round; a smaller read batch still rides beside
+/// the dirty row in one round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_drain_round_defers_dirty_rows_once_read_batches_fill_its_byte_budget() {
+    let _clock = crate::billing::billing_clock_lock().read().await;
+    let rig = http_rig_build(mem(), RigRuntime::first(), HttpRigOptions::default()).await;
+    let json = [("content-type", "application/json")];
+    assert_eq!(
+        hreq(rig.addr, "PUT", "/v1/stream/byte-cap", &json, b"")
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        hreq(
+            rig.addr,
+            "POST",
+            "/v1/stream/byte-cap",
+            &json,
+            br#"[{"n":1}]"#
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(dirty_rows(&rig.state).await, vec![1]);
+
+    // ~999,600 B of read-batch envelopes: under 1,000,000 B alone, but
+    // adding the dirty row (~800 B with lifecycle headroom) crosses the cap
+    // while `body_bytes - row_bytes` stays below it.
+    rig.state.billing.requeue_reads(vec![
+        padded_read_batch(1, 499_500),
+        padded_read_batch(2, 499_500),
+    ]);
+    assert_eq!(
+        crate::billing::drain_once(&rig.state).await,
+        Ok(2),
+        "read batches fill the 1 MB round budget, deferring the dirty row"
+    );
+    assert_eq!(
+        dirty_rows(&rig.state).await,
+        vec![1],
+        "deferred dirty row stays dirty for the next round"
+    );
+
+    // Advance past the deferred cursor wrap so the next round revisits the
+    // deferred dirty row, then pair it with a ~2,000 B read batch (sum < 1 MB,
+    // product > 1 MB).
+    assert_eq!(crate::billing::drain_once(&rig.state).await, Ok(0));
+    rig.state
+        .billing
+        .requeue_reads(vec![padded_read_batch(3, 2_000)]);
+    assert_eq!(
+        crate::billing::drain_once(&rig.state).await,
+        Ok(2),
+        "small read batch and deferred dirty row ship together"
+    );
+    rig.shutdown().await;
+}
+
+/// Cold indebted shards obey the sweep's resident budget across discovery
+/// and Phase-1 retention, track `sweep_resident_engines`, `scheduler_held`
+/// and `sweep_open_peak`, and yield custody when external traffic adopts a
+/// resident.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn sweep_owned_outboxes_bounds_residency_and_tracks_custody_and_peak() {
+    let _serial = sweep_lock().lock().await;
+    let _clock = crate::billing::billing_clock_lock().read().await;
+    let options = HttpRigOptions {
+        prefixes: two_bit(),
+        seal: Some(cold_sealer),
+        ..HttpRigOptions::default()
+    };
+    let rig = http_rig_build(mem(), RigRuntime::first(), options).await;
+    let state = rig.state.clone();
+    assert_eq!(crate::billing::sweep_resident_engines(&state), 0);
+    assert_eq!(crate::billing::scheduler_held(&state), 0);
+    assert_eq!(crate::billing::sweep_open_peak(&state), 0);
+
+    // Put one billed stream on each of the four shards, then retire all four.
+    let json = [("content-type", "application/json")];
+    let mut covered = std::collections::HashSet::new();
+    for i in 0..128 {
+        if covered.len() == 4 {
+            break;
+        }
+        let name = format!("sw-bound-{i}");
+        let sref = state.deployment.raw_adapter_sref(&name);
+        let prefix = state
+            .shards
+            .prefix_for(&crate::crypto::RouteHash::for_stream(&sref).0);
+        if !covered.insert(prefix) {
+            continue;
+        }
+        let path = format!("/v1/stream/{name}");
+        assert_eq!(hreq(rig.addr, "PUT", &path, &json, b"").await.0, 201);
+        assert_eq!(
+            hreq(rig.addr, "POST", &path, &json, br#"[{"n":1}]"#)
+                .await
+                .0,
+            204
+        );
+    }
+    assert_eq!(covered.len(), 4);
+    for p in two_bit() {
+        state.shards.retire(
+            &p,
+            crate::shard_directory::RetirementReason::SweepEviction,
+            |_, _| true,
+        );
+        state.shards.clear_holdoff(&p);
+    }
+    crate::billing::sweep_open_peak_reset(&state);
+
+    // Sweep 1: discovers and retains exactly the default budget (2) shards.
+    crate::billing::sweep_owned_outboxes(&state).await;
+    assert_eq!(crate::billing::sweep_resident_engines(&state), 2);
+    assert_eq!(crate::billing::scheduler_held(&state), 2);
+    assert_eq!(crate::billing::sweep_open_peak(&state), 2);
+
+    // Sweep 2: Phase 1 retains both intact residents and Phase 2 opens none.
+    crate::billing::sweep_owned_outboxes(&state).await;
+    assert_eq!(crate::billing::sweep_resident_engines(&state), 2);
+    assert_eq!(crate::billing::scheduler_held(&state), 2);
+
+    // External adoption revokes custody on one resident; next sweep unmarks
+    // it without closing it and leaves the adopted engine open.
+    let adopted = state
+        .shards
+        .engines()
+        .into_iter()
+        .find(|e| e.sweep_custody.held())
+        .expect("a scheduler-held engine");
+    let adopted_prefix = adopted.prefix.clone();
+    crate::billing::stamp_external(&adopted);
+    crate::billing::sweep_owned_outboxes(&state).await;
+    assert!(
+        state.shards.is_open(&adopted_prefix),
+        "adopted resident stays open"
+    );
+    assert!(
+        !adopted.sweep_custody.held(),
+        "adopted resident no longer holds scheduler custody"
+    );
+    rig.shutdown().await;
+}
+
+/// The tombstone walk ignores live streams (never cold-opening their shards)
+/// and flags soft-deleted fork-retained sources on its pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn tombstone_walk_skips_cold_live_streams_and_flags_soft_deleted_sources() {
+    let _serial = sweep_lock().lock().await;
+    let _clock = crate::billing::billing_clock_lock().read().await;
+    let rig = http_rig_build(mem(), RigRuntime::first(), HttpRigOptions::default()).await;
+    let state = rig.state.clone();
+    let json = [("content-type", "application/json")];
+    assert_eq!(
+        hreq(rig.addr, "PUT", "/v1/stream/walk-live", &json, b"")
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        hreq(
+            rig.addr,
+            "POST",
+            "/v1/stream/walk-live",
+            &json,
+            br#"[{"n":1}]"#
+        )
+        .await
+        .0,
+        204
+    );
+    let sref = state.deployment.raw_adapter_sref("walk-live");
+    let desc = state.registry.get(&sref).await.unwrap().unwrap();
+    let id = desc.dynamic_segment_identity(0);
+    let prefix = state
+        .shards
+        .prefix_for(&desc.resolve_segment("").shard_route);
+    state.shards.retire(
+        &prefix,
+        crate::shard_directory::RetirementReason::SweepEviction,
+        |_, _| true,
+    );
+    state.shards.clear_holdoff(&prefix);
+    crate::billing::sweep_open_peak_reset(&state);
+
+    // Live stream: walk must skip it without cold-opening its shard.
+    crate::billing::tombstone_walk(&state).await;
+    assert_eq!(
+        crate::billing::sweep_open_peak(&state),
+        0,
+        "tombstone_walk must not cold-open a live stream's shard"
+    );
+    assert!(!state.shards.is_open(&prefix));
+
+    // Mark the same stream soft-deleted (fork-retained, not hard-deleted):
+    // walk must open its shard and persist `retained_by_forks = true`.
+    let updated = state
+        .registry
+        .cas_update(&sref, |d| {
+            d.soft_deleted = true;
+            true
+        })
+        .await
+        .unwrap();
+    assert!(updated);
+    state.registry.invalidate(&sref);
+    crate::billing::tombstone_walk(&state).await;
+    state.shards.clear_holdoff(&prefix);
+    let engine = state
+        .engine_for_quiet(&desc.resolve_segment("").shard_route)
+        .await
+        .unwrap();
+    let meta = engine.billing_meta(id).await.expect("billing meta");
+    assert!(
+        meta.retained_by_forks,
+        "tombstone_walk flags soft-deleted non-deleted sources"
+    );
+    rig.shutdown().await;
+}
+
+/// `system_read` relays through the owning fleet member when the local
+/// instance gets a 409 ownership answer, returning the relayed page on 2xx
+/// and a relay error on a non-2xx peer answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn system_read_relays_through_the_ledger_owner_and_reports_relay_errors() {
+    let store = mem();
+    let a = http_rig_owner_whole(store.clone(), "inst-a", RigRuntime::first()).await;
+    let b = http_rig_owner_whole(store, "inst-b", RigRuntime::incarnation(1)).await;
+    let active = vec!["inst-a".to_string(), "inst-b".to_string()];
+    let on_a: std::collections::HashMap<String, String> = two_bit()
+        .into_iter()
+        .map(|p| (p, "inst-a".to_string()))
+        .collect();
+    for rig in [&a, &b] {
+        rig.state.ownership.set_view(active.clone(), on_a.clone());
+    }
+    b.state
+        .peer
+        .set_peer("inst-a", &format!("http://{}", a.addr));
+
+    let key = a.state.billing.usage_key().expect("usage key");
+    crate::billing::system_append(
+        &a.state,
+        crate::billing::USAGE_STREAM,
+        &key,
+        br#"[{"event":"relay-ok"}]"#.to_vec(),
+    )
+    .await
+    .expect("owner appends to _usage");
+
+    let (body, next) =
+        crate::billing::system_read(&b.state, crate::billing::USAGE_STREAM, &key, None)
+            .await
+            .expect("relayed read succeeds")
+            .expect("ledger page present");
+    assert!(!next.is_empty(), "relayed read returns stream-next-offset");
+    assert!(
+        std::str::from_utf8(&body).unwrap().contains("relay-ok"),
+        "relayed body holds owner's record"
+    );
+
+    // Non-2xx relay answer from peer (503 with stream-next-offset header):
+    // must return a relay error, never treat the error page as success.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_addr = listener.local_addr().unwrap();
+    b.state
+        .peer
+        .set_peer("inst-a", &format!("http://{bad_addr}"));
+    let serve_503 = async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            assert!(sock.read(&mut buf).await.unwrap() > 0);
+            sock.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\n\
+                  stream-next-offset: 00000000000000000000000001\r\n\
+                  content-length: 2\r\n\r\n[]",
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let ((), relay_res) = futures_util::future::join(
+        serve_503,
+        crate::billing::system_read(&b.state, crate::billing::USAGE_STREAM, &key, None),
+    )
+    .await;
+    let err = relay_res.expect_err("non-2xx peer relay is an error");
+    assert!(
+        err.contains("system read _usage: 503"),
+        "expected 503 error from relayed read, got: {err}"
+    );
+    b.shutdown().await;
+    a.shutdown().await;
 }

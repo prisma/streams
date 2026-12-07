@@ -1829,11 +1829,11 @@ pub(crate) async fn tombstone_walk(state: &std::sync::Arc<crate::http::AppState>
 // Fleet-safe system-stream client (round-21 blocker 5)
 // ---------------------------------------------------------------------
 
-/// Read a page of a reserved system stream from ANY fleet member: local
-/// read; on an ownership 409, one relay hop through the incarnation-bound
-/// internal segment read. Both are internal reads and meter nothing (the
-/// server's own reads are no one's usage). Returns (json body, next cursor);
-/// a 2xx page without `stream-next-offset` is an error, never a "" cursor.
+/// Read a page of a reserved system stream from ANY fleet member:
+/// `read_inner` reads locally or takes the incarnation-bound peer read hop
+/// (`allow_remote: true`, `internal: true`, so neither side meters the
+/// server's own reads). Returns (json body, next cursor); a 2xx page
+/// without `stream-next-offset` is an error, never a "" cursor.
 // mt-lint: allow(name-param-shared-core): system ledger under the system project; names are crate constants, never customer input
 pub(crate) async fn system_read(
     state: &std::sync::Arc<crate::http::AppState>,
@@ -1848,7 +1848,7 @@ pub(crate) async fn system_read(
         HeaderValue::from_str(key).map_err(|_| "bad system key".to_string())?,
     );
     let params = crate::http::ReadParams {
-        offset: offset.clone(),
+        offset,
         internal: true,
         ..Default::default()
     };
@@ -1873,47 +1873,7 @@ pub(crate) async fn system_read(
             .map_err(|e| e.to_string())?;
         return Ok(Some((body, next)));
     }
-    let Some((_, base)) = crate::http::replay_peer_url(state, &resp) else {
-        return Err(format!("system read {stream}: {}", resp.status()));
-    };
-    let desc = state
-        .registry
-        // mt-lint: allow(stream-ref-construction): system ledger under the system project; names are crate constants
-        .get(&crate::tenant::system_project().stream_ref(stream))
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "system stream descriptor missing".to_string())?;
-    let Some(target) = crate::product::InternalTarget::of(&desc, 0) else {
-        return Err("system stream has no epoch".into());
-    };
-    let q = offset
-        .map(|o| format!("?offset={}", urlencode(&o)))
-        .unwrap_or_default();
-    let mk = |bearer: Option<&str>| {
-        let mut req = crate::http::peer_client()
-            .get(format!(
-                "{base}/v1/internal/segment-read/{}{q}",
-                crate::http::encode_stream_name_path(stream)
-            ))
-            .timeout(std::time::Duration::from_secs(20))
-            .header("stream-encryption-key", key);
-        for (k, v) in target.headers() {
-            req = req.header(k, v);
-        }
-        if let Some(t) = bearer {
-            req = req.header("authorization", format!("Bearer {t}"));
-        }
-        req
-    };
-    match state.peer.send(mk).await {
-        Ok(resp) if resp.status().is_success() => {
-            let next = page_position(stream, resp.headers())?;
-            let body = resp.bytes().await.map_err(|e| e.to_string())?;
-            Ok(Some((body, next)))
-        }
-        Ok(resp) => Err(format!("system read relay: {}", resp.status())),
-        Err(e) => Err(format!("system read relay: {e}")),
-    }
+    Err(format!("system read {stream}: {}", resp.status()))
 }
 
 /// A page IS its position: the offset the rollup commits with the rows.
@@ -1926,17 +1886,4 @@ fn page_position(ledger: &str, headers: &axum::http::HeaderMap) -> Result<String
         .filter(|next| !next.is_empty())
         .map(str::to_string)
         .ok_or_else(|| format!("system read {ledger}: page without stream-next-offset"))
-}
-
-fn urlencode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }

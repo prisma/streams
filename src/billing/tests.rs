@@ -296,3 +296,190 @@ fn telemetry_point_lookups_probe_one_older_source_at_a_time() {
     let settings = telemetry_settings(&cfg.billing, &cfg.engine.compactor_options());
     assert_eq!(settings.point_lookup_parallelism, 1);
 }
+
+#[test]
+fn telemetry_settings_pins_storage_and_compactor_bounds() {
+    let cfg = test_cfg();
+    let compactor = cfg.engine.compactor_options();
+    let settings = telemetry_settings(&cfg.billing, &compactor);
+    assert!(!settings.wal_enabled);
+    assert_eq!(
+        settings.flush_interval,
+        Some(std::time::Duration::from_millis(200))
+    );
+    assert_eq!(
+        settings.manifest_poll_interval,
+        std::time::Duration::from_secs(300)
+    );
+    assert_eq!(
+        settings.compression_codec,
+        Some(slatedb::config::CompressionCodec::Zstd)
+    );
+    assert_eq!(settings.max_unflushed_bytes, 8 * 1024 * 1024);
+    assert_eq!(settings.l0_sst_size_bytes, 2 * 1024 * 1024);
+    assert_eq!(settings.l0_max_ssts, 32);
+    assert_eq!(settings.l0_max_ssts_per_key, 32);
+    assert_eq!(settings.point_lookup_parallelism, 1);
+    let gc = settings
+        .garbage_collector_options
+        .expect("telemetry GC options");
+    let ten_min = Some(std::time::Duration::from_secs(600));
+    for dir in [
+        gc.wal_options,
+        gc.manifest_options,
+        gc.compacted_options,
+        gc.compactions_options,
+    ] {
+        assert_eq!(dir.and_then(|d| d.interval), ten_min);
+    }
+    let co = settings.compactor_options.expect("telemetry compactor");
+    assert_eq!(co.poll_interval, std::time::Duration::from_secs(5));
+    assert_eq!(
+        co.max_concurrent_compactions,
+        compactor.max_concurrent_compactions
+    );
+}
+
+#[test]
+fn sweep_budget_and_quantum_respect_config_and_floor_at_one() {
+    let mut cfg = test_cfg().billing;
+    cfg.sweep_maint_resident = 0;
+    cfg.sweep_resident_quantum = 0;
+    assert_eq!(sweep_resident_budget(&cfg), 1);
+    assert_eq!(residence_quantum(&cfg), 1);
+    cfg.sweep_maint_resident = 3;
+    cfg.sweep_resident_quantum = 4;
+    assert_eq!(sweep_resident_budget(&cfg), 3);
+    assert_eq!(residence_quantum(&cfg), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn install_custody_advances_the_adoption_sequence_and_binds_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    // Keep the process-wide sequence above 1 so `fetch_add(1) + 1` differs
+    // from `fetch_add(1) * 1`, `fetch_add(1) - 1`, `Some(0)` and `Some(1)`.
+    ADOPTION_SEQ.fetch_add(2, Ordering::SeqCst);
+    let mut observed_exact = false;
+    for attempt in 0..8 {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = format!("custody-seq-{attempt}");
+        let db = Arc::new(
+            crate::keyspace::db_builder(prefix.as_str(), store.clone())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let maintenance = crate::shard::load_or_rebuild_maintenance(&db)
+            .await
+            .unwrap();
+        let engine = crate::shard::ShardEngine::start(
+            prefix,
+            db,
+            store,
+            crate::shard::ShardConfig::default(),
+            None,
+            maintenance,
+        );
+        let before = ADOPTION_SEQ.load(Ordering::SeqCst);
+        let seq = install_custody(&engine).expect("fresh engine accepts custody");
+        let after = ADOPTION_SEQ.load(Ordering::SeqCst);
+        assert!(
+            engine.sweep_custody.holds(seq),
+            "engine holds installed seq"
+        );
+        stamp_external(&engine);
+        assert!(
+            install_custody(&engine).is_none(),
+            "install on externally stamped engine is declined"
+        );
+        engine.begin_close();
+        if after == before + 1 {
+            assert_eq!(seq, after, "install_custody uses the post-increment value");
+            observed_exact = true;
+            break;
+        }
+    }
+    assert!(
+        observed_exact,
+        "observed at least one uncontended sequence step"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn publish_artifacts_rejects_mismatched_existing_bytes_and_accepts_identical_ones() {
+    use object_store::{ObjectStoreExt, PutPayload};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let cfg = test_cfg();
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let rollup =
+        crate::rollup::UsageRollup::open(Arc::new(object_store::memory::InMemory::new()), "", &cfg)
+            .await
+            .unwrap();
+    let (year, month) = (2025, 6);
+    let ts = month_start_ms(year, month) + 10;
+    let env = UsageEnvelope {
+        v: 1,
+        event_id: "art-verify-1".into(),
+        event_time_ms: ts,
+        emitted_ms: ts,
+        cell: "c".into(),
+        payload: UsagePayload::ReadBatch(ReadBatch {
+            source: MeterSource {
+                cell: "c".into(),
+                instance: "i".into(),
+                boot: "b".into(),
+            },
+            seq: 1,
+            from_ms: ts,
+            to_ms: ts + 10,
+            rows: vec![ReadRow {
+                identity: BillingIdentity {
+                    container_id: "proj-art".into(),
+                    stream_id: "aa".repeat(8),
+                    stream_name: "orders".into(),
+                },
+                read_payload_bytes: 128,
+                read_records: 2,
+                read_operations: 1,
+                queue_operations: 0,
+                append_requests: 0,
+            }],
+        }),
+    };
+    rollup.apply_page(&[env], "p1").await.unwrap();
+    assert_eq!(rollup.close_month(year, month, 0).await.unwrap(), 1);
+    let pending = rollup.pending_artifacts(16).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let (_, m, proj, sid, art) = &pending[0];
+    let expected = serde_json::to_vec(art).unwrap();
+    let path =
+        object_store::path::Path::from(format!("telemetry/usage-monthly/{proj}/{sid}/{m}.json"));
+
+    // Existing object with different bytes: must refuse and alert.
+    store
+        .put(&path, PutPayload::from_static(b"{\"tampered\":true}"))
+        .await
+        .unwrap();
+    let mismatches_before = ARTIFACT_MISMATCHES.load(Ordering::Relaxed);
+    assert_eq!(publish_artifacts(&rollup, &store, "").await.unwrap(), 0);
+    assert!(
+        ARTIFACT_MISMATCHES.load(Ordering::Relaxed) > mismatches_before,
+        "content mismatch increments ARTIFACT_MISMATCHES"
+    );
+    assert_eq!(
+        rollup.pending_artifacts(16).await.unwrap().len(),
+        1,
+        "mismatched artifact stays pending"
+    );
+
+    // Existing object with identical bytes: idempotent success clears outbox.
+    store.put(&path, PutPayload::from(expected)).await.unwrap();
+    assert_eq!(publish_artifacts(&rollup, &store, "").await.unwrap(), 1);
+    assert!(rollup.pending_artifacts(16).await.unwrap().is_empty());
+    rollup.db.close().await.unwrap();
+}
