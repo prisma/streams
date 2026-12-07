@@ -242,6 +242,48 @@ class Bookkeeping(unittest.TestCase):
         self.assertEqual(rig.population_workers(100_000, 100_000 / 60), 53_337)
         self.assertEqual(rig.population_workers(10, 10 / 60), 9)
 
+    def test_queue_arm_uses_the_queue_container_tokens(self):
+        seen = {}
+
+        def fake_pop(count, rate, secs, label, tokens=None, **kw):
+            seen.update(count=count, label=label, tokens=tokens, queues=kw.get("queues"))
+            return {"created": count, "create_errors": 0, "touches_per_sec": rate, "latency_ms": {"p99": 12.0}}
+
+        posture = type("P", (), {"tokens": "/tmp/streams.txt", "queue_tokens": "/tmp/queues.txt"})()
+        scaler = type("S", (), {"live": 1})()
+        a = type("A", (), {"queues": 10, "period": 60.0, "step_secs": 10, "queue_created": False})()
+        orig = rig.population
+        rig.population = fake_pop
+        try:
+            row = ramp.queue_arm(a, 10, "/tmp", posture, scaler)
+        finally:
+            rig.population = orig
+        self.assertTrue(row["pass"])
+        self.assertEqual(seen["tokens"], "/tmp/queues.txt")
+        self.assertTrue(seen["queues"])
+
+    def test_create_retries_409_only_on_replay_header(self):
+        mode = patch_file("bench/population_mode.rs")
+        self.assertIn('let replay = r.headers().contains_key("streams-replay-to");', mode)
+        self.assertIn("if status == reqwest::StatusCode::CONFLICT && replay {", mode)
+
+    @unittest.skipUnless(shutil.which("bun"), "needs bun")
+    def test_tenants_sh_admits_queue_containers_and_mints_queue_tokens(self):
+        import base64
+        with tempfile.TemporaryDirectory() as d:
+            rig.sh(os.path.join(HERE, "tenants.sh"), "1", d)
+            policies = json.loads(read(os.path.join(d, "feeds", "policies.json")))["containers"]
+            by_kind = {c["kind"]: c for c in policies if not c["container_id"].startswith("sp_canary_")}
+            self.assertEqual(set(by_kind), {"streams", "queues"})
+            self.assertEqual(by_kind["queues"]["quotas"]["requests_per_sec"], 10_000_000)
+            qtok_path = os.path.join(d, "queue-tokens.txt")
+            self.assertEqual(os.stat(qtok_path).st_mode & 0o777, 0o600)
+            qtok = read(qtok_path).strip().splitlines()
+            self.assertEqual(len(qtok), 1)
+            payload = qtok[0].split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+            self.assertEqual(claims["container_id"], by_kind["queues"]["container_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

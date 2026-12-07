@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..971f3a5
 --- /dev/null
 +++ b/bench/population_mode.rs
-@@ -0,0 +1,594 @@
+@@ -0,0 +1,595 @@
 +//! `--mode population`: many tiny streams or queues for Habanero's services
 +//! bench. Not part of Streams: the bench applies it to a clone.
 +//!
@@ -301,6 +301,7 @@ index 0000000..971f3a5
 +            };
 +            match rb.send().await {
 +                Ok(r) => {
++                    let replay = r.headers().contains_key("streams-replay-to");
 +                    if let Some(owner) = instance_of(&r, "streams-forwarded-to")
 +                        .or_else(|| instance_of(&r, "streams-origin"))
 +                        .or_else(|| instance_of(&r, "streams-replay-to"))
@@ -311,7 +312,7 @@ index 0000000..971f3a5
 +                    if status.is_success() {
 +                        return true;
 +                    }
-+                    if status == reqwest::StatusCode::CONFLICT && self.owners[i].load(Ordering::Relaxed) != UNKNOWN {
++                    if status == reqwest::StatusCode::CONFLICT && replay {
 +                        continue;
 +                    }
 +                    let body = r.text().await.unwrap_or_default();

@@ -119,7 +119,9 @@ def tenants(count, cache=TENANTS_CACHE, max_age_secs=6 * 3600):
     cached, its 12 h tokens and workload JWT re-minted once older than MAX_AGE."""
     d = os.path.join(cache, str(count))
     tokens = os.path.join(d, "tokens.txt")
-    if not os.path.exists(tokens) or time.time() - os.path.getmtime(tokens) > max_age_secs:
+    qtokens = os.path.join(d, "queue-tokens.txt")
+    if (not os.path.exists(tokens) or not os.path.exists(qtokens)
+            or time.time() - os.path.getmtime(tokens) > max_age_secs):
         sh(os.path.join(HERE, "tenants.sh"), str(count), d)
     return d
 
@@ -180,6 +182,7 @@ class Posture:
         self.cpus, self.gb = parse_size(size)
         self.bearer = None
         self.tokens = None
+        self.queue_tokens = None
         self.feeds = os.path.join(HERE, "bin")
         if name == "off":
             base = profile_lines(["compute-1g.env"])
@@ -189,6 +192,7 @@ class Posture:
         else:
             tdir = tenants(tenant_count, cache)
             self.tokens = os.path.join(tdir, "tokens.txt")
+            self.queue_tokens = os.path.join(tdir, "queue-tokens.txt")
             self.feeds = os.path.join(tdir, "feeds")
             profile = "dedicated-cell.env" if tenant_count == 1 else "shared-cell.env"
             base = profile_lines(["compute-1g.env", profile])

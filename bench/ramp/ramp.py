@@ -691,7 +691,7 @@ def queue_arm(a, count, out_dir, posture, scaler):
     once a period by one send, one claim and its ack, for the step's time. Reported in the step
     (`queue`); it gates the step only with --queue-gate (the confirmation run after S3b part 2)."""
     n = a.queues
-    pop = rig.population(n, n / a.period, a.step_secs, "queue", posture.tokens, warmup=WARMUP_SECS,
+    pop = rig.population(n, n / a.period, a.step_secs, "queue", posture.queue_tokens, warmup=WARMUP_SECS,
                          create_from=n if a.queue_created else 0, queues=True)
     a.queue_created = True
     _, checks, held = verdict(n, a.period, a.step_secs, pop, 0, [])

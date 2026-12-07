@@ -91,3 +91,48 @@ if len(tokens) == 1:
     os.replace(pp + ".tmp", pp)
 print(f"tenants: {len(tokens)} projects, feeds in {d}/feeds")
 PY
+# Queue containers (edge #253: ContainerKind::Streams and Queues are mutually
+# exclusive, so --queues needs its own kind:"queues" container(s) and tokens).
+# One container with lifted quotas for count=1; up to 64 shared-cell containers
+# for count>1 so concurrent queue creation does not trip one container's cap.
+K2_DIR=$dir K2_ROOT=$root K2_COUNT=$count bun -e '
+const fs = require("node:fs");
+const { randomBytes } = require("node:crypto");
+const { loadSigningKey, signJwt, AUDIENCE } = require(process.env.K2_ROOT + "/deploy/cell-admin/tokens.ts");
+const { CUSTOMER_SCOPES } = require(process.env.K2_ROOT + "/deploy/cell-admin/rules.ts");
+const dir = process.env.K2_DIR;
+const count = Number(process.env.K2_COUNT);
+const qcount = count === 1 ? 1 : Math.min(count, 64);
+const sk = loadSigningKey(dir + "/cell.pem");
+const pp = dir + "/feeds/policies.json";
+const gp = dir + "/feeds/grants.json";
+const policies = JSON.parse(fs.readFileSync(pp, "utf8"));
+const grants = JSON.parse(fs.readFileSync(gp, "utf8"));
+const sample = policies.containers.find((c) => !c.container_id.startsWith("sp_canary_"));
+const quotas = { ...sample.quotas };
+const scopes = CUSTOMER_SCOPES.join(" ");
+const iat = Math.floor(Date.now() / 1000) - 60;
+const qtokens = [];
+for (let i = 0; i < qcount; i++) {
+  const container_id = `proj_ramp_q0_${String(i).padStart(4, "0")}`;
+  const credential_id = `strcred_ramp_q0_${String(i).padStart(4, "0")}`;
+  policies.containers.push({
+    container_id, cell_id: "ramp-cell", policy_version: 1, generation: 1,
+    kind: "queues", status: "active", quotas,
+  });
+  grants.credentials.push({
+    credential_id, container_id, grant_version: 1, status: "active", scopes, expires_at: null,
+  });
+  qtokens.push(signJwt(sk, {
+    iss: "https://auth.prisma.io", aud: AUDIENCE, sub: "tenants-harness",
+    credential_id, container_id, cell_id: "ramp-cell", generation: 1, grant_version: 1,
+    scope: scopes, jti: randomBytes(16).toString("hex"), iat, nbf: iat, exp: iat + 12 * 3600,
+  }));
+}
+fs.writeFileSync(pp + ".tmp", JSON.stringify(policies));
+fs.renameSync(pp + ".tmp", pp);
+fs.writeFileSync(gp + ".tmp", JSON.stringify(grants));
+fs.renameSync(gp + ".tmp", gp);
+fs.writeFileSync(dir + "/queue-tokens.txt.tmp", qtokens.join("\n") + "\n", { mode: 0o600 });
+fs.renameSync(dir + "/queue-tokens.txt.tmp", dir + "/queue-tokens.txt");
+'
