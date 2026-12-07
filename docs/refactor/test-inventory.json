@@ -1090,6 +1090,17 @@
     "scenarios": []
   },
   {
+    "name": "a_deep_read_charges_request_state_so_a_projects_line_bounds_its_replays",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "61419b9fc55d5344bec1ac429ee1e3d1c4654677e6f9349a95843e682bbc34a9",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/read_reserve.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_deferred_producer_verdict_outranks_the_capacity_refusal",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
@@ -3855,7 +3866,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "0bf765788c008024c0be354269821891649f1a82ffee4ff1d49367db16fa1a6e",
+    "function_sha256": "bb81d7e876f7d5eb9bc2af8885dba0a8bd4393347d4fa16e8aba73203b2c33c1",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/read_memory.rs",

@@ -288,18 +288,19 @@ async fn a_page_is_held_until_its_client_reads_it_or_leaves() {
 /// and is refused its next read after 2 s (429 `container_memory_pressure`,
 /// retryable), while its neighbour reads at once; a read waiting when one
 /// of its unread pages is released is admitted then. With the line at three
-/// pages and 64 KiB, a project's third unread page still fits and its
-/// fourth read's initial reservation (256 KiB, `READ_INITIAL_RESERVE`) does
-/// not. Before: every read was admitted at once, whatever its project's
-/// bodies held.
+/// pages plus `READ_REQUEST_STATE_BYTES` (512 KiB, edge change #280) and
+/// 64 KiB, a project's third unread deep read still fits while fetching and
+/// settles to three pages, and its fourth deep read's request state plus
+/// initial reservation does not. Before: every read was admitted at once,
+/// whatever its project's bodies held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_project_at_its_memory_line_waits_and_is_refused_and_its_neighbour_is_not() {
     let cell = open_cell(CellSpec::open(2)).await;
     let page = big_stream(&cell, 0).await;
     assert_eq!(big_stream(&cell, 1).await, page);
-    cell.state
-        .admission
-        .set_project_memory_pressure_bytes(3 * page + 64 * 1024);
+    cell.state.admission.set_project_memory_pressure_bytes(
+        3 * page + crate::admission::read_memory::READ_REQUEST_STATE_BYTES + 64 * 1024,
+    );
     let mut unread = Vec::new();
     for held in 1..=3 {
         unread.push(never_read(&cell, 0, "GET", RECORDS, b"").await);

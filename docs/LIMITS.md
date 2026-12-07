@@ -98,10 +98,13 @@ cursor costs no store round trip while its records are in the cell's ring or
 log, and about 0.2 a read on average at the documented capacity (measured
 2026-11-06). A read from offset 0 of a stream with n sealed chunks costs about
 n + 2 store round trips (the descriptor, the run index, one per chunk) and holds
-its page (1 MiB on a shared cell) and its request state in memory while it runs;
-the cell bounds that memory by the project's read reservation against its memory
-line, its read capacity (131 MB), and its 512 requests in flight, and past its
-memory shed line refuses the heaviest project first and then every write. Measured
+its page (1 MiB on a shared cell) plus 512 KiB of request state (edge change
+#280) in its container's read ledger while it runs;
+the cell bounds that memory by the container's read reservation against its
+memory line (bounding concurrent 1 MiB deep reads to ~21 per container on a
+shared cell with `CONTAINER_SHARE_K=8`), its read capacity (131 MB), and its
+512 requests in flight, and past its memory shed line refuses the heaviest
+container first and then every write. Measured
 on a 1 GiB shared cell at documented capacity (8 tenants, 65,536 streams, 1,200
 requests a second): cursor reads, 373 MiB, 0 refusals; every tenant replaying
 six-chunk streams from offset 0 at full rate, 457 MiB, 8.4 round trips a read, 0

@@ -57,6 +57,15 @@ const READ_MEMORY_SHARE_OF_SHED: u64 = 4;
 /// past it chunk by chunk as it fetches (`ReadHold::claim`).
 pub(crate) const READ_INITIAL_RESERVE: u64 = 256 << 10;
 
+/// Request state a deep (sealed-tier) read holds beside its page while it
+/// runs (mpsc blocks, hyper buffers and connection state, SlateDB scan
+/// blocks; edge change #280): charged into its project's read ledger once
+/// its first sealed chunk is claimed (`ReadHold::claim_until`) and released
+/// when the page settles, parks or drops, so a project's memory line bounds
+/// its concurrent deep reads (32 MiB / 1.5 MiB ≈ 21 at K = 8) without
+/// tripping the instance's read memory or RSS shed on other tenants.
+pub(crate) const READ_REQUEST_STATE_BYTES: u64 = 512 << 10;
+
 /// How long a read waits for room under its project's line and in the
 /// instance's read memory before it is refused (429
 /// `container_memory_pressure` or 503 `read_memory_busy`, both retryable).
@@ -209,6 +218,10 @@ pub(crate) struct ReadHold {
     /// cover the larger (`claim`).
     fetched: AtomicU64,
     decoded: AtomicU64,
+    /// Deep-read request state charged into `project` beside the page
+    /// (`READ_REQUEST_STATE_BYTES` once a sealed chunk is claimed, 0
+    /// otherwise); released on `settle`, `unreserve`, or `drop`.
+    state_bytes: AtomicU64,
     rendered: AtomicBool,
 }
 
@@ -274,6 +287,7 @@ impl ReadHold {
             bytes: AtomicU64::new(bytes),
             fetched: AtomicU64::new(0),
             decoded: AtomicU64::new(0),
+            state_bytes: AtomicU64::new(0),
             rendered: AtomicBool::new(false),
         }
     }
@@ -357,18 +371,41 @@ impl ReadHold {
         bytes: impl Fn() -> u64,
         deadline: tokio::time::Instant,
     ) -> Result<u64, ReadRefusal> {
-        let first = bytes();
-        if Self::take(memory, project, line, first).is_ok() {
-            return Ok(first);
+        Self::take_split_until(
+            memory,
+            project,
+            line,
+            || {
+                let b = bytes();
+                (b, b)
+            },
+            deadline,
+        )
+        .await
+        .map(|(mem, _)| mem)
+    }
+
+    /// `take_split` of what `bytes` measures as `(instance_bytes, project_bytes)`,
+    /// retried on every release until both fit or `deadline` has passed.
+    async fn take_split_until(
+        memory: &ReadMemory,
+        project: Option<&ProjectReadBytes>,
+        line: u64,
+        bytes: impl Fn() -> (u64, u64),
+        deadline: tokio::time::Instant,
+    ) -> Result<(u64, u64), ReadRefusal> {
+        let (first_mem, first_proj) = bytes();
+        if Self::take_split(memory, project, line, first_mem, first_proj).is_ok() {
+            return Ok((first_mem, first_proj));
         }
         loop {
             // Registered before the retry, so a release between the two is
             // never missed; every release in either ledger notifies.
             let mut released = Box::pin(memory.released.notified());
             released.as_mut().enable();
-            let wanted = bytes();
-            let refusal = match Self::take(memory, project, line, wanted) {
-                Ok(()) => return Ok(wanted),
+            let (mem, proj) = bytes();
+            let refusal = match Self::take_split(memory, project, line, mem, proj) {
+                Ok(()) => return Ok((mem, proj)),
                 Err(refusal) => refusal,
             };
             if tokio::time::timeout_at(deadline, released).await.is_err() {
@@ -385,19 +422,31 @@ impl ReadHold {
         line: u64,
         bytes: u64,
     ) -> Result<(), ReadRefusal> {
+        Self::take_split(memory, project, line, bytes, bytes)
+    }
+
+    /// Take `mem_bytes` from the instance's read memory and `proj_bytes`
+    /// from `project` under `line` at once, or in neither.
+    fn take_split(
+        memory: &ReadMemory,
+        project: Option<&ProjectReadBytes>,
+        line: u64,
+        mem_bytes: u64,
+        proj_bytes: u64,
+    ) -> Result<(), ReadRefusal> {
         if let Some(project) = project
-            && !project.try_reserve(bytes, line)
+            && !project.try_reserve(proj_bytes, line)
         {
             return Err(ReadRefusal::Project);
         }
-        if memory.try_take(bytes) {
+        if mem_bytes == 0 || memory.try_take(mem_bytes) {
             return Ok(());
         }
         // Undone without a notification: one would wake this read's own
         // wait at once. A read the transient reservation kept out of the
         // project's line is woken by the next release, with this one.
         if let Some(project) = project {
-            project.release(bytes);
+            project.release(proj_bytes);
         }
         Err(ReadRefusal::Instance)
     }
@@ -413,6 +462,7 @@ impl ReadHold {
             bytes: AtomicU64::new(0),
             fetched: AtomicU64::new(0),
             decoded: AtomicU64::new(0),
+            state_bytes: AtomicU64::new(0),
             rendered: AtomicBool::new(true),
         }
     }
@@ -453,9 +503,12 @@ impl ReadHold {
     /// `claim` as a read's first sealed chunk takes it: what it has claimed
     /// of `claim` so far plus `bytes`, or of the other kind if larger, must
     /// fit in its hold, which grows in both ledgers to cover it, waiting for
-    /// room until `deadline` as admission does (`take_until`). `Err` is the
-    /// ledger that stayed full, as admission refuses: the claim is undone and
-    /// the read takes nothing. A rendered hold claims nothing.
+    /// room until `deadline` as admission does (`take_split_until`). On the
+    /// first `Claim::Fetched` with a project ledger, the project ledger also
+    /// charges `READ_REQUEST_STATE_BYTES` beside the page (edge change #280)
+    /// until `settle`, `unreserve`, or `drop`. `Err` is the ledger that
+    /// stayed full, as admission refuses: the claim is undone and the read
+    /// takes nothing. A rendered hold claims nothing.
     pub(crate) async fn claim_until(
         &self,
         claim: Claim,
@@ -470,17 +523,36 @@ impl ReadHold {
             Claim::Decoded => (&self.decoded, &self.fetched),
         };
         let claimed = mine.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        let short = claimed
+        let page_short = claimed
             .max(other.load(Ordering::Relaxed))
             .saturating_sub(self.bytes());
-        if short == 0 {
+        let state_add = if claim == Claim::Fetched
+            && self.project.is_some()
+            && self.budget <= READ_INITIAL_RESERVE
+            && self.state_bytes.load(Ordering::Relaxed) == 0
+        {
+            READ_REQUEST_STATE_BYTES
+        } else {
+            0
+        };
+        let proj_short = page_short.saturating_add(state_add);
+        if page_short == 0 && state_add == 0 {
             return Ok(());
         }
         let line = self.ctl.project_memory_line(self.byte_weight);
         let memory = &self.ctl.inner.read_memory;
-        match Self::take_until(memory, self.project.as_ref(), line, || short, deadline).await {
-            Ok(taken) => {
-                self.bytes.fetch_add(taken, Ordering::Relaxed);
+        match Self::take_split_until(
+            memory,
+            self.project.as_ref(),
+            line,
+            || (page_short, proj_short),
+            deadline,
+        )
+        .await
+        {
+            Ok((mem_taken, _)) => {
+                self.bytes.fetch_add(mem_taken, Ordering::Relaxed);
+                self.state_bytes.fetch_add(state_add, Ordering::Relaxed);
                 Ok(())
             }
             Err(refusal) => {
@@ -490,19 +562,33 @@ impl ReadHold {
         }
     }
 
+    fn release_state(&self) {
+        let state = self.state_bytes.swap(0, Ordering::Relaxed);
+        if state == 0 {
+            return;
+        }
+        if let Some(project) = &self.project {
+            project.release(state);
+        }
+        self.ctl.inner.read_memory.released.notify_waiters();
+    }
+
     /// The request waits for data: nothing is materialized while it waits,
     /// so an unrendered reservation is released.
     pub(crate) fn unreserve(&self) {
         if !self.rendered.load(Ordering::Relaxed) {
             self.fetched.store(0, Ordering::Relaxed);
             self.decoded.store(0, Ordering::Relaxed);
+            self.release_state();
             self.resize(0);
         }
     }
 
     /// A page of `served` bytes rendered: the first replaces the
-    /// reservation with the page's exact size, a later one adds to it.
+    /// reservation with the page's exact size (releasing any deep-read
+    /// request state), a later one adds to it.
     pub(crate) fn settle(&self, served: u64) {
+        self.release_state();
         if self.rendered.swap(true, Ordering::Relaxed) {
             self.resize(self.bytes().saturating_add(served));
         } else {
@@ -529,6 +615,7 @@ impl ReadHold {
 
 impl Drop for ReadHold {
     fn drop(&mut self) {
+        self.release_state();
         self.resize(0);
     }
 }

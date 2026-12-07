@@ -39,36 +39,9 @@ Contents:
 
 ## Next: a deep read charges its request state
 
-Decided by Fable 5.1 on 2026-11-06 (`P2C-2D-DECISION-2.md`, section 10.b); an edge change, with
-its own red DST and the owner's ratification.
+**Implemented 2026-12-07 (edge change #280, owner-approved):** `ReadHold::claim_until` (`src/admission/read_memory.rs`) now charges `READ_REQUEST_STATE_BYTES` (512 KiB) into the project's read ledger beside the page on the first sealed-chunk claim of a page read (`budget <= READ_INITIAL_RESERVE`) and releases it (waking waiting reads) on `settle`, `unreserve`, or `drop`. Pinned by `admission::read_memory::tests::a_deep_read_charges_request_state_beside_its_page`, `deep_read_state_skips_pre_budgeted_holds_and_wakes_waiters_on_release`, and `dst::dst_tests::read_reserve::a_deep_read_charges_request_state_so_a_projects_line_bounds_its_replays`.
 
-**The exposure: 43 MiB.** Eight tenants at their ceilings replaying from offset 0 hold a 1 GiB
-shared cell at 457 MiB, 43 MiB under the 500 MiB shed line, so a +129 MiB usage report during
-that replay would cross it. Over the line with eight equal replayers the fair shed's verdict is
-`Even` (nobody is over its share), and `admit_write_memory` refuses every append on the cell,
-a ninth tenant's included. The fair shed protects a cell only when one tenant is over its
-share.
-
-**Measured:** bytes in flight on requests 104 -> 201 MiB over six passes (instrumented; about 65-80
-MiB of live bytes went when the load ended), requests in flight 56 -> 141, about 1 MB a request all
-in. The 1 MiB page is charged; the rest (about 0.4 MB: mpsc blocks, hyper buffers and connection
-state, SlateDB blocks under the scan) is in no line. `ADMIT_MAX_INFLIGHT` 512 bounds their count,
-not their memory.
-
-**The fix:** charge about 512 KiB of request state into the read reservation beside the page, so a
-project's line bounds its deep reads (32 MiB / 1.5 MiB, about 21 in flight at K = 8) and a replaying
-tenant waits, then is refused 429 `project_memory_pressure` with `retry-after: 1`, on its own reads
-before the cell nears 400. Nobody else's write is touched.
-
-**Acceptance, on the offset-0 B shape (`P2C_SHAPE=B`, a ninth tenant added):** admission <= 400; all
-eight tenants' writes 0 refusals; reads refused only as 429 `project_memory_pressure` `retry-after: 1`
-(the reservation, never the shed); the ninth, a small writer at 10 appends/s, 0 refusals throughout;
-round trips per touch reported.
-
-**The retention trigger rides with it if still needed.** RSS minus live was 81-128 MiB on the
-instrumented offset-0 tree, against a limit of 64. Measured in the same leg; only if it is still over
-64 MiB there, the purge-on-pressure sampler gets a second trigger at 400 MiB, one constant on the
-existing path. Rejected: mimalloc options, and `mi_collect` after a fold.
+**Remaining scale-bench verification (`P2C_SHAPE=B` + ninth tenant):** confirm admission ≤ 400 MiB and RSS-minus-live ≤ 64 MiB on the Linux release bench; only if RSS-minus-live stays over 64 MiB, add the 400 MiB trigger to the purge-on-pressure sampler.
 
 ## Public beta (decided 2026-10-11)
 

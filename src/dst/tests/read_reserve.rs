@@ -379,3 +379,190 @@ async fn a_first_chunk_larger_than_the_read_memory_is_refused() {
     assert_eq!(cell.state.admission.read_memory().0, 0, "nothing held");
     engine_shutdown(&cell.state).await;
 }
+
+/// An object store that pauses GETs of sealed segment objects while
+/// `hold` is armed, counting how many GETs entered the gate.
+#[derive(Debug)]
+struct HoldSegmentGets {
+    inner: Arc<dyn ObjectStore>,
+    hold: AtomicBool,
+    entered: std::sync::atomic::AtomicUsize,
+    release: tokio::sync::Notify,
+}
+
+impl std::fmt::Display for HoldSegmentGets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HoldSegmentGets")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for HoldSegmentGets {
+    async fn put_opts(
+        &self,
+        location: &ObjPath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjPath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+    async fn get_opts(
+        &self,
+        location: &ObjPath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if self.hold.load(Ordering::Relaxed) && location.as_ref().contains("/hseg/") {
+            let mut released = Box::pin(self.release.notified());
+            released.as_mut().enable();
+            self.entered.fetch_add(1, Ordering::Relaxed);
+            if self.hold.load(Ordering::Relaxed) {
+                released.await;
+            }
+        }
+        self.inner.get_opts(location, options).await
+    }
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+        self.inner.delete_stream(locations)
+    }
+    fn list(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &ObjPath,
+        to: &ObjPath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A deep (sealed-tier) read charges 512 KiB of request state beside its
+/// page (edge change #280): with project 0's memory line at 3 MiB and a
+/// sealed stream whose first chunk is ~630 KB, two concurrent deep reads
+/// hold ~2.28 MiB (each ~630 KB + 512 KiB) while fetching, so a third
+/// waits 2 s and is refused 429 `container_memory_pressure` with
+/// `Retry-After: 1` while project 1's append succeeds immediately. Before:
+/// each deep read held only ~630 KB, so all three entered the store
+/// together and answered 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_deep_read_charges_request_state_so_a_projects_line_bounds_its_replays() {
+    let store = Arc::new(HoldSegmentGets {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        hold: AtomicBool::new(false),
+        entered: std::sync::atomic::AtomicUsize::new(0),
+        release: tokio::sync::Notify::new(),
+    });
+    let mut spec = CellSpec::open(2);
+    spec.store = store.clone();
+    spec.cli = |c| c.tail_ring_bytes = 0;
+    let cell = open_cell(spec).await;
+    sealed_stream(&cell, "deep", 16).await;
+    assert_eq!(
+        cell.call(
+            1,
+            "PUT",
+            "/v1/streams/nbr",
+            br#"{"format":{"kind":"json"}}"#
+        )
+        .await
+        .0,
+        201
+    );
+    cell.state
+        .admission
+        .set_project_memory_pressure_bytes(3 * MIB);
+    cell.state.registry.sweep_cache();
+    store.hold.store(true, Ordering::Relaxed);
+
+    let reads = async {
+        let futs = (0..3).map(|_| cell.call(0, "GET", "/v1/streams/deep/records", b""));
+        futures_util::future::join_all(futs).await
+    };
+    let driver = async {
+        let start = std::time::Instant::now();
+        while store.entered.load(Ordering::Relaxed) < 2 && start.elapsed() < Duration::from_secs(5)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let entered_before_wait = store.entered.load(Ordering::Relaxed);
+        let p0 = crate::tenant::ProjectId::new(&project(0)).unwrap();
+        let pressure_while_held = cell
+            .state
+            .quotas
+            .pressure_handle(&p0)
+            .unwrap()
+            .estimated_pressure_bytes();
+        let nbr = cell
+            .call(1, "POST", "/v1/streams/nbr/records", br#"{"ok":true}"#)
+            .await
+            .0;
+        // Hold past READ_MEMORY_WAIT (2 s) so the 3rd deep read times out.
+        tokio::time::sleep(Duration::from_millis(2400)).await;
+        let entered_after_wait = store.entered.load(Ordering::Relaxed);
+        store.hold.store(false, Ordering::Relaxed);
+        store.release.notify_waiters();
+        (
+            entered_before_wait,
+            entered_after_wait,
+            pressure_while_held,
+            nbr,
+        )
+    };
+    let (answers, (entered_before, entered_after, pressure, nbr)) =
+        futures_util::future::join(reads, driver).await;
+    let mut ok = 0usize;
+    let mut refused = Vec::new();
+    for (status, headers, body) in &answers {
+        if *status == 200 {
+            ok += 1;
+        } else {
+            let code = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v["error"]["code"].as_str().map(str::to_string));
+            refused.push((*status, code, headers.get("retry-after").cloned()));
+        }
+    }
+    assert_eq!(nbr, 200, "neighbour write is untouched");
+    assert_eq!(
+        (entered_before, entered_after),
+        (2, 2),
+        "only two deep reads fit under the 3 MiB line"
+    );
+    assert!(
+        pressure >= 2 * MIB,
+        "two deep reads with 512 KiB state each hold >= 2 MiB, saw {pressure}"
+    );
+    assert_eq!(ok, 2, "two served, answers: {refused:?}");
+    assert_eq!(
+        refused,
+        vec![(
+            429,
+            Some("container_memory_pressure".to_string()),
+            Some("1".to_string())
+        )],
+        "third deep read refused 429 container_memory_pressure with retry-after: 1"
+    );
+    assert_eq!(cell.state.admission.read_memory().0, 0, "nothing held");
+    engine_shutdown(&cell.state).await;
+}

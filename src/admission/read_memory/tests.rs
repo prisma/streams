@@ -8,7 +8,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use hyper::body::Body as _;
 
-use super::{Claim, READ_MEMORY_WAIT, ReadHold, ReadRefusal};
+use super::{Claim, READ_MEMORY_WAIT, READ_REQUEST_STATE_BYTES, ReadHold, ReadRefusal};
 use crate::admission::{AdmissionController, AdmissionKnobs, SubscriptionCapacity};
 use crate::project_policy::ProjectQuotas;
 use crate::quota::QuotaRegistry;
@@ -533,4 +533,160 @@ async fn a_served_requests_first_chunk_claim_covers_it_waits_and_keeps_its_refus
         .await;
     drop(response);
     assert_eq!(ctl.read_memory().0, 0);
+}
+
+/// A deep (sealed-tier) read charges `READ_REQUEST_STATE_BYTES` (512 KiB)
+/// into its project's read ledger beside its page on its first sealed chunk
+/// (`claim_until(Claim::Fetched, ...)`), keeps it while decoding, charges it
+/// only once across multiple `claim_until` calls, never charges it for
+/// `Claim::Decoded`, leaves the instance's read memory holding only page
+/// bytes, and releases it on `settle`, `unreserve`, or `drop` (edge #280).
+#[tokio::test(start_paused = true, crate = "crate::test_rt")]
+async fn a_deep_read_charges_request_state_beside_its_page() {
+    let state = READ_REQUEST_STATE_BYTES;
+    let ctl = ctl(16); // 4 MiB read memory
+    let line = 2 * MIB;
+    ctl.set_project_memory_pressure_bytes(line);
+    let registry = QuotaRegistry::default();
+    let id = project(&registry);
+    let entry = registry.pressure_handle(&id).unwrap();
+    let ledgers = || (ctl.read_memory().0, entry.estimated_pressure_bytes());
+
+    // Decoded claim_until does not charge deep-read request state.
+    let decoded_only =
+        ReadHold::try_reserve(&ctl, registry.read_bytes(&id), line, 256 * KIB).expect("initial");
+    let now = tokio::time::Instant::now();
+    assert_eq!(
+        decoded_only
+            .claim_until(Claim::Decoded, 300 * KIB, now + READ_MEMORY_WAIT)
+            .await,
+        Ok(())
+    );
+    assert_eq!(ledgers(), (300 * KIB, 300 * KIB), "decoded adds no state");
+    drop(decoded_only);
+    assert_eq!(ledgers(), (0, 0));
+
+    // A failed first sealed-chunk claim rolls back fetched and adds no state.
+    let blocker = ReadHold::try_reserve(&ctl, registry.read_bytes(&id), line, 1500 * KIB).unwrap();
+    let deep = ReadHold::try_reserve(&ctl, registry.read_bytes(&id), line, 256 * KIB).unwrap();
+    let deadline = tokio::time::Instant::now() + READ_MEMORY_WAIT;
+    assert_eq!(
+        deep.claim_until(Claim::Fetched, 300 * KIB, deadline).await,
+        Err(ReadRefusal::Project),
+        "1500 + (512 + 300) > 2048 KiB"
+    );
+    assert_eq!(
+        ledgers(),
+        (1500 * KIB + 256 * KIB, 1500 * KIB + 256 * KIB),
+        "rolled back"
+    );
+    drop(blocker);
+
+    // First sealed chunk (even tiny, page_short == 0) charges 512 KiB state
+    // in the project ledger while instance read memory stays at page bytes.
+    let deadline = tokio::time::Instant::now() + READ_MEMORY_WAIT;
+    assert_eq!(
+        deep.claim_until(Claim::Fetched, 64 * KIB, deadline).await,
+        Ok(())
+    );
+    assert_eq!(
+        ledgers(),
+        (256 * KIB, 256 * KIB + state),
+        "tiny sealed chunk still charges 512 KiB state in project ledger"
+    );
+    assert!(deep.claim(Claim::Decoded, MIB, false));
+    assert_eq!(
+        ledgers(),
+        (MIB, MIB + state),
+        "decoded 1 MiB page holds 1.5 MiB in project ledger"
+    );
+    let deadline = tokio::time::Instant::now() + READ_MEMORY_WAIT;
+    assert_eq!(
+        deep.claim_until(Claim::Fetched, 100 * KIB, deadline).await,
+        Ok(())
+    );
+    assert_eq!(ledgers(), (MIB, MIB + state), "state charged once");
+
+    // unreserve releases state and page; settle releases state and keeps page;
+    // drop releases state even without settle.
+    deep.unreserve();
+    assert_eq!(ledgers(), (0, 0), "unreserve clears state and page");
+    let deadline = tokio::time::Instant::now() + READ_MEMORY_WAIT;
+    assert_eq!(
+        deep.claim_until(Claim::Fetched, 300 * KIB, deadline).await,
+        Ok(())
+    );
+    assert_eq!(ledgers(), (300 * KIB, 300 * KIB + state));
+    deep.settle(200 * KIB);
+    assert_eq!(
+        ledgers(),
+        (200 * KIB, 200 * KIB),
+        "settle releases request state and holds rendered page"
+    );
+    drop(deep);
+    assert_eq!(ledgers(), (0, 0));
+}
+
+/// A hold that already reserved above `READ_INITIAL_RESERVE` (such as a
+/// consumer pull's 4 MiB coverage) is not charged extra request state on
+/// top, and releasing deep-read state (`settle` or `drop`) wakes a read
+/// waiting on the project's memory line.
+#[tokio::test(start_paused = true, crate = "crate::test_rt")]
+async fn deep_read_state_skips_pre_budgeted_holds_and_wakes_waiters_on_release() {
+    let state = READ_REQUEST_STATE_BYTES;
+    let ctl = ctl(16);
+    let line = MIB;
+    ctl.set_project_memory_pressure_bytes(line);
+    let registry = QuotaRegistry::default();
+    let id = project(&registry);
+    let entry = registry.pressure_handle(&id).unwrap();
+    let ledgers = || (ctl.read_memory().0, entry.estimated_pressure_bytes());
+
+    let pull = ReadHold::try_reserve(&ctl, registry.read_bytes(&id), 0, 512 * KIB).unwrap();
+    let deadline = tokio::time::Instant::now() + READ_MEMORY_WAIT;
+    assert_eq!(
+        pull.claim_until(Claim::Fetched, 64 * KIB, deadline).await,
+        Ok(())
+    );
+    assert_eq!(
+        ledgers(),
+        (512 * KIB, 512 * KIB),
+        "no extra state over budget"
+    );
+    drop(pull);
+    assert_eq!(ledgers(), (0, 0));
+
+    // Settling a deep read whose page size equals its initial reserve
+    // releases ONLY `state_bytes` (no `resize` shrink); that release must
+    // still wake a waiting read on the project's memory line.
+    let first = ReadHold::try_reserve(&ctl, registry.read_bytes(&id), line, 256 * KIB).unwrap();
+    let deadline = tokio::time::Instant::now() + READ_MEMORY_WAIT;
+    assert_eq!(
+        first.claim_until(Claim::Fetched, 64 * KIB, deadline).await,
+        Ok(())
+    );
+    assert_eq!(ledgers(), (256 * KIB, 256 * KIB + state));
+    let waiter = ReadHold::reserve(&ctl, registry.read_bytes(&id), line, 512 * KIB);
+    let wake = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        first.settle(256 * KIB);
+    };
+    let (res, ()) = futures_util::future::join(waiter, wake).await;
+    let second = res.expect("woken when first released deep-read state");
+    assert_eq!(ledgers(), (768 * KIB, 768 * KIB));
+    drop((first, second));
+    assert_eq!(ledgers(), (0, 0));
+
+    // Dropping an unsettled deep read releases both page and state.
+    let unsettled = ReadHold::try_reserve(&ctl, registry.read_bytes(&id), line, 256 * KIB).unwrap();
+    let deadline = tokio::time::Instant::now() + READ_MEMORY_WAIT;
+    assert_eq!(
+        unsettled
+            .claim_until(Claim::Fetched, 300 * KIB, deadline)
+            .await,
+        Ok(())
+    );
+    assert_eq!(ledgers(), (300 * KIB, 300 * KIB + state));
+    drop(unsettled);
+    assert_eq!(ledgers(), (0, 0));
 }
