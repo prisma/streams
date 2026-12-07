@@ -4,18 +4,18 @@
       "check": "KANI-106/entity-route",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "21bb65c3d23c1e3bc549e9d7a3f04739ae284d4d6c24b6fe986db3ace4424714",
+      "log_sha256": "426c83d08a6d4d8838641ea4e5ec4fd5b0a664aa03bcadd5499cc2d60ac133d0",
       "role": "baseline",
-      "seconds": 79.1,
+      "seconds": 87.3,
       "verdict": "pass"
     },
     {
       "check": "KANI-106/entity-key",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "fee7d86c0e1c907bfa7baea5a040ae28d36da41a6f0d43e53a05ac7187d24d38",
+      "log_sha256": "d1feed7c593f15b960cb0e0aa61aac1958ce7658f442a320f67ede5279462f46",
       "role": "baseline",
-      "seconds": 89.5,
+      "seconds": 277.6,
       "verdict": "pass"
     },
     {
@@ -24,7 +24,7 @@
       "failed_checks": [
         "\"a prefix holds an entity exactly when it holds its route\""
       ],
-      "log_sha256": "b05b15f7bfab64a0a716ae258221401f8bc679dea342a0f7ecb96ce6e433342d",
+      "log_sha256": "eb43ac58a0772c0b0b5774d0c2c32923a57686426144391be821eba49c9a1ecd",
       "mutated": {
         "src/keyspace.rs": {
           "baseline": "e91db6b9ab57c9c3e5d79e1ec951a3e533188cec60775c56e4b16c7206df9da0",
@@ -32,7 +32,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 119.9,
+      "seconds": 40.6,
       "verdict": "fail"
     },
     {
@@ -41,7 +41,7 @@
       "failed_checks": [
         "\"a prefix holds an entity exactly when it holds its route\""
       ],
-      "log_sha256": "8761c778d02087d687b39ebbc9579be514a715e59a91133b639d88d6f5f23f16",
+      "log_sha256": "9e3cf85ba8d43e388284df3db166a738f340d93c6f0ef2ac63639d0b8df9b438",
       "mutated": {
         "src/keyspace.rs": {
           "baseline": "e91db6b9ab57c9c3e5d79e1ec951a3e533188cec60775c56e4b16c7206df9da0",
@@ -49,7 +49,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 88.2,
+      "seconds": 39.1,
       "verdict": "fail"
     },
     {
@@ -58,7 +58,7 @@
       "failed_checks": [
         "\"an entity key lies in its hash's range\""
       ],
-      "log_sha256": "f5959350ed0e8967f7f1997579c533b0283a37f275642ec70b9a87851cd3e2cb",
+      "log_sha256": "4c6521cc8a0899b1caa00bc72d934dd97cb3d15e3960d2cada42d77a210dbc96",
       "mutated": {
         "src/keyspace.rs": {
           "baseline": "e91db6b9ab57c9c3e5d79e1ec951a3e533188cec60775c56e4b16c7206df9da0",
@@ -66,7 +66,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 89.3,
+      "seconds": 73.1,
       "verdict": "fail"
     },
     {
@@ -75,7 +75,7 @@
       "failed_checks": [
         "\"an entity key never lies in the sentinel\""
       ],
-      "log_sha256": "b5e62c971e202072609e6b39f42d6ef5ef407e707d12eada014485e9b1e221f0",
+      "log_sha256": "259e9b95a720ee64ebafa8a560fd0d03edf1a638447db3f18740fa76b82d2059",
       "mutated": {
         "src/keyspace/proofs.rs": {
           "baseline": "8c606d5aa3fe341fa913b6b69fd177cfd684213cce0636333e58eca04ea7a482",
@@ -83,7 +83,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 48.4,
+      "seconds": 41.5,
       "verdict": "fail"
     }
   ],
@@ -95,7 +95,7 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -212,16 +212,16 @@
       }
     }
   },
-  "inputs_sha256": "36a917b0bc735f0a3ef6ff177e73f1fd827321f9b5c6bb10b6e919f38435f2be",
+  "inputs_sha256": "3b7aa8fee07c863a7ccc68b7b9c91dafbaf73cff61d278172c95b05d99a4cb98",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

@@ -6,9 +6,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "a3dc77cadf1475813cac8e7ef78e5e0b03e1a26121a7c5342176ffa319f9e662",
+      "log_sha256": "d934009d23cdafd5effb8ff9ec66a623407bc06012b36f2c31537de61838eb00",
       "role": "baseline",
-      "seconds": 405.6,
+      "seconds": 618.9,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a token resumes at the next it was issued for\""
       ],
-      "log_sha256": "d923f299677c83ac0c15baf8f408efdd9a575d657c35bb1f4be07ae97a1dcfc0",
+      "log_sha256": "abcedb9662e69238ad5b86c062e4c9ae175c621008d1516f65de99ca163405e6",
       "mutated": {
         "src/offsets.rs": {
           "baseline": "7f5bfa2ef61b991c1919aea7b51a9d587c7117f3c53f2184f4916a3ba54fd43c",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 402.1,
+      "seconds": 355.2,
       "verdict": "fail"
     }
   ],
@@ -40,7 +40,7 @@
       "ASM-OFFSET-DOMAIN": "aef34325e54b8193d77cf768b07426056852471934347bda2d6476cdd90cc297"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -154,16 +154,16 @@
       }
     }
   },
-  "inputs_sha256": "f9f3e6ec6a91c9f279c16a0220b280cfa3c8ea98453035b8b2820dae2f7efd9e",
+  "inputs_sha256": "4731f9491151806f159b6b515b08caaa5adb588a3e219e4ec15c44a15d136327",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

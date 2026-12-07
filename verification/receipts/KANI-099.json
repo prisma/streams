@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "d033280fe39327310149e6107c890c52b91e3776eb3172d0314792a3350d3a19",
+      "log_sha256": "8cf50c97a23b54cfb0a205a6fccf09fb6e19551c4be0c730ae3fc2a4006c0e0f",
       "role": "baseline",
-      "seconds": 53.5,
+      "seconds": 166.4,
       "verdict": "pass"
     },
     {
@@ -17,27 +17,27 @@
       "covers_satisfied": 1,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "c19f68be0f78b495340e1a9075eadf8b61f2f370340bb62dcdc3325c2b4458f0",
+      "log_sha256": "d17c1f51d8caa48108e26f0e7999430c4d06982fa4bde84bb3aad97005101806",
       "role": "baseline",
-      "seconds": 45.6,
+      "seconds": 128.1,
       "verdict": "pass"
     },
     {
       "check": "KANI-099/one-byte",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "e0249e1fc54d2bd0f7877f7a2390a8d9909f3e536d0b0163fdd7c453515a3d00",
+      "log_sha256": "4537d587310a756945cb8618443867e54d42a64b70b40208047f88889d6801ec",
       "role": "baseline",
-      "seconds": 45.9,
+      "seconds": 223.0,
       "verdict": "pass"
     },
     {
       "check": "KANI-099/capped",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "481e141ae7e8b451daeca5b7ec5cd3f591a735c4d9ed463ea0bf2f8660f15e09",
+      "log_sha256": "9c3627148a7351b80423044dbc1be31643c9b123ba8da8da0e261601ceddacc8",
       "role": "baseline",
-      "seconds": 126.9,
+      "seconds": 191.4,
       "verdict": "pass"
     },
     {
@@ -48,15 +48,15 @@
       "failed_checks": [
         "\"a bloom admits every key it holds\""
       ],
-      "log_sha256": "89e35266cd296af6991a26fd5bb16f2128c05fd89f0d8f8ca473269b186d0fec",
+      "log_sha256": "fe768612d09f9df70c77094116dc40ff07448e049dce97e0932d272537af321b",
       "mutated": {
         "src/spill/directory/row.rs": {
-          "baseline": "1cd7416fb1333fcf073d50500ae41a8a01cefaa523bb50127dc5190e887fea6c",
-          "control": "294745b9478223d7ac6043961833114d58bee5fd41314f8f7316204742248666"
+          "baseline": "2d715216180268030dc5271116f7098f21ff7023229e777f08193fdbf81a1a02",
+          "control": "27b880fde0f4f58f406ed601d012cfc52c57fec6a3241f30dcd635bde03c3167"
         }
       },
       "role": "negative-control",
-      "seconds": 49.6,
+      "seconds": 146.9,
       "verdict": "fail"
     },
     {
@@ -67,15 +67,15 @@
       "failed_checks": [
         "\"every probe lies inside the bloom\""
       ],
-      "log_sha256": "bccbef15bf4a991a65933fd8956534c313d2241bbd9f7d84ff4916102be1b45b",
+      "log_sha256": "546ff2e1d846b0037df0fc27e1049ba6675c42e4bac4c5004f43097c2347a22c",
       "mutated": {
         "src/spill/directory/row.rs": {
-          "baseline": "1cd7416fb1333fcf073d50500ae41a8a01cefaa523bb50127dc5190e887fea6c",
-          "control": "f839869e4729ae7d2bab2850a0b125cc917356d7f431f83291fc2a9a71bd8952"
+          "baseline": "2d715216180268030dc5271116f7098f21ff7023229e777f08193fdbf81a1a02",
+          "control": "10bc1c55b327ec6394a6f5513cc9ce3c1a81178524b595809d77ce14e2c04ec2"
         }
       },
       "role": "negative-control",
-      "seconds": 78.5,
+      "seconds": 214.0,
       "verdict": "fail"
     }
   ],
@@ -87,14 +87,14 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
       "src/spill/directory.rs": "293a27f9c4eb95c4c6d70c53e550b4e837ce49751d0faa2da75b225c88cec830",
       "src/spill/directory/proofs.rs": "5971e838fecf0c2e5f67d927afef46e7925275fe78e2204dd1ff84ec427b6443",
-      "src/spill/directory/row.rs": "1cd7416fb1333fcf073d50500ae41a8a01cefaa523bb50127dc5190e887fea6c",
+      "src/spill/directory/row.rs": "2d715216180268030dc5271116f7098f21ff7023229e777f08193fdbf81a1a02",
       "verification/kani/controls/KANI-099-probe-past-the-bloom.patch": "72043ba7061860699dbf614d259f52a10cf7fcd83c1af0a194c5a22d064d58e4",
       "verification/kani/controls/KANI-099-set-the-wrong-bit.patch": "b356b1bc746d84166758a26178f814794ce8d597d0e0fb9e61275b41f979a93f"
     },
@@ -202,16 +202,16 @@
       }
     }
   },
-  "inputs_sha256": "9c834eac3e32a1538b2123c482f8d1d373e77c154b999aa1f3f67dc955c6d6dc",
+  "inputs_sha256": "49858e6b6080875691a7b61cdce16b977f6a3fe9c0f53605beff20e33d0b39ee",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

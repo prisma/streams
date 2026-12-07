@@ -6,9 +6,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "967f985eda380c76c36ab8f99c7db4ba0d0d9bb5800b90fef002765c6337671a",
+      "log_sha256": "f761ed0d74e6562a239f82c100c666c0e97a2e3f9a5eed799f02744c2f8da207",
       "role": "baseline",
-      "seconds": 94.9,
+      "seconds": 142.5,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a plain seal never joins a claim that owes a final record\""
       ],
-      "log_sha256": "f6b4ffdd1be48f4245605b789b07e843c4ed559f8b0ce31ab6e994badb7997cf",
+      "log_sha256": "0fe82de82275e5387395a76c834e77396e5f2c83e72e28c69ec0660453445133",
       "mutated": {
         "src/application/lifecycle/claims.rs": {
           "baseline": "09dd48ed5ba0af5065a4a6dae46612fed9ee784a9cd10d526dc4921d75ae6277",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 79.1,
+      "seconds": 166.9,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"only the claim's own operation, or a plain seal joining a claim that owes no final record, renews it\""
       ],
-      "log_sha256": "65157c02e417ae21d8451da3cb038887e6d9fc322eb29306f04e91daeb7cdc65",
+      "log_sha256": "7071c159e3e861e1227b600f3803d8c03a0692245dc9795df6032533467d72ba",
       "mutated": {
         "src/application/lifecycle/claims.rs": {
           "baseline": "09dd48ed5ba0af5065a4a6dae46612fed9ee784a9cd10d526dc4921d75ae6277",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 128.7,
+      "seconds": 217.1,
       "verdict": "fail"
     },
     {
@@ -57,7 +57,7 @@
       "failed_checks": [
         "a declined step carries no installation"
       ],
-      "log_sha256": "48d884eca051e1acc580d8cd0222b0a0b1a55c17e9e85222dfb2a41d4dcee0e7",
+      "log_sha256": "d1c6a840c02e1829308f302b2d74028c48c4597ba091c14b610a18216f448ec1",
       "mutated": {
         "src/application/lifecycle/claims.rs": {
           "baseline": "09dd48ed5ba0af5065a4a6dae46612fed9ee784a9cd10d526dc4921d75ae6277",
@@ -65,7 +65,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 87.6,
+      "seconds": 260.8,
       "verdict": "fail"
     }
   ],
@@ -77,7 +77,7 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -192,16 +192,16 @@
       }
     }
   },
-  "inputs_sha256": "99f095c58bf263eeb464de5c81c27a87917b425c0e8892b09659e6430e6b951c",
+  "inputs_sha256": "a35bc5330b6fd11ad000fa4e912b65c90f3e92ec3fbd5722c0f5fc8322ac8e82",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

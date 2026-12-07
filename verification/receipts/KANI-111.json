@@ -4,72 +4,72 @@
       "check": "KANI-111/message-id",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "d3cd87ce470535c085a6a6b4280f20df2e16369bb7f76eae776c27656413e1a8",
+      "log_sha256": "33da925e1d34c1a9a47242a75b0801316281e4c4a4b2229253786ce8b374d681",
       "role": "baseline",
-      "seconds": 50.7,
+      "seconds": 61.3,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/lease-token",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "9457e255748e40cf04cf95be68f261e48a95a0e4310136e815ba807c48a4f58a",
+      "log_sha256": "8941303b865d4cdd515943234b6eeaff0cd83143e79fc4350b899bf663e64315",
       "role": "baseline",
-      "seconds": 51.5,
+      "seconds": 267.2,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/lane",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "eebb4f92c2a5adfa7b6a97cde3a758385e957f42dc9a2be98ad5733c640f6807",
+      "log_sha256": "d23bdcfb7e2e2de1e68ad8638d2d43bb74b5c12aa2fc79c8b781f62eb09c736c",
       "role": "baseline",
-      "seconds": 44.5,
+      "seconds": 151.8,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/dedup",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "f58c940a01eca77dc6152615bd4405ac6bc278f4d1268ddd80fee87f90701416",
+      "log_sha256": "2453caedbc1cd35867b5b16b6bb950ced6c5274c90c09c33c8074281b388f075",
       "role": "baseline",
-      "seconds": 48.6,
+      "seconds": 148.2,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/scheduled-0",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "7fa39ddd1e8f03be92c5447538ea4aaf7c1a0c08ac91f7b687c1724b3d6d6bd2",
+      "log_sha256": "5ce1caf4e0976d08b76d362d76ef0cc3f101da96c4d533cb017705455af02816",
       "role": "baseline",
-      "seconds": 58.1,
+      "seconds": 192.4,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/scheduled-4",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "e248fe260fadfc9acd9d2de32c1c60aacaaa446efc4d814da9431d564e0faa49",
+      "log_sha256": "9bf7ca8de74f1975dbb507d1d027a44653aeb360cf964b70a9265436b9a25fe4",
       "role": "baseline",
-      "seconds": 50.6,
+      "seconds": 170.9,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/hint-key",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "ef64b7c211dd99725df1aa75de1985fffe8b6cefc5d68366cdfab08f6260bb88",
+      "log_sha256": "34ce05b72c8512d06f8e5d78e705ebed634ad0542fbb0d58c60299904555ceef",
       "role": "baseline",
-      "seconds": 47.3,
+      "seconds": 243.4,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/hint-ranges",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "92dd0ce0e27bd7bbae228c767189d55a3b4063e62d29ec5aecf07aec27a569e6",
+      "log_sha256": "3e00d6ead1b79fe964ca37d58d05c2a7fc58b0551abe742d2917ad605aecc257",
       "role": "baseline",
-      "seconds": 133.0,
+      "seconds": 229.5,
       "verdict": "pass"
     },
     {
@@ -78,7 +78,7 @@
       "failed_checks": [
         "\"an id names nothing under another incarnation\""
       ],
-      "log_sha256": "aaeb490215231ae6207a714f10bea25256938b2e5cff2fd1a7aea0787a2e97c4",
+      "log_sha256": "c3ecbf2f0cbbba09849549d21cc406560cd1b4f249dd425f6650ce274c603e9c",
       "mutated": {
         "src/native_queue/keys.rs": {
           "baseline": "1a5771a989e74c6a5f6c3c1db4748bc00ccc2968e936204a48f1c1df0e9d9a3c",
@@ -86,7 +86,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 50.5,
+      "seconds": 152.8,
       "verdict": "fail"
     },
     {
@@ -95,7 +95,7 @@
       "failed_checks": [
         "\"an id of another lane names nothing\""
       ],
-      "log_sha256": "45a91cd112843f96d8c8b5e4e39610669d96a29cec9e9b75a5925b6c65099ca5",
+      "log_sha256": "e70059d3672e9e57925d4e118dc85d2eb10f60e275987945964bf8d814507803",
       "mutated": {
         "src/native_queue/keys.rs": {
           "baseline": "1a5771a989e74c6a5f6c3c1db4748bc00ccc2968e936204a48f1c1df0e9d9a3c",
@@ -103,7 +103,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 46.1,
+      "seconds": 216.3,
       "verdict": "fail"
     },
     {
@@ -112,7 +112,7 @@
       "failed_checks": [
         "\"a lease token parses back to its lease\""
       ],
-      "log_sha256": "8e4f5f5bdfd3267e7c1b75d9affbc258c340785bbf8a23b0a44e52247fada155",
+      "log_sha256": "8b26277a5465d6f63cec5bf2f028af9d253d84df437735cc90012ade085f46b8",
       "mutated": {
         "src/native_queue/keys.rs": {
           "baseline": "1a5771a989e74c6a5f6c3c1db4748bc00ccc2968e936204a48f1c1df0e9d9a3c",
@@ -120,7 +120,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 52.4,
+      "seconds": 263.4,
       "verdict": "fail"
     },
     {
@@ -129,7 +129,7 @@
       "failed_checks": [
         "\"a long dedup entry is refused\""
       ],
-      "log_sha256": "83f48471bdcf37f25942d276a65d05f9c5b383ccaed81b9f2e5e0581358cfde4",
+      "log_sha256": "f56f7a76272c27903431c4f5c58eb54514f2bef92bf691d895929a546ff973ab",
       "mutated": {
         "src/native_queue/rows.rs": {
           "baseline": "004c35335b680ab20fd52f604d3a6049d0aef60b8e5ceee7f81be030d49be404",
@@ -137,7 +137,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 49.5,
+      "seconds": 209.0,
       "verdict": "fail"
     },
     {
@@ -146,7 +146,7 @@
       "failed_checks": [
         "\"another tag names nothing\""
       ],
-      "log_sha256": "f673eca073b9ecd182937fd9f8a1711ec3f3640129be3aef5f5ab0867f2ab660",
+      "log_sha256": "e80983118ae3ea558b009a79ecb8179d30d37cb848b377e46b8e28825aa2e502",
       "mutated": {
         "src/native_queue/hints.rs": {
           "baseline": "40b3257148be6e1db186f54d24cc9432847f3097c8eb73d20130db1a32f67f9a",
@@ -154,7 +154,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 47.7,
+      "seconds": 227.5,
       "verdict": "fail"
     },
     {
@@ -165,7 +165,7 @@
         "\"sorted and apart\"",
         "\"sorted and apart\""
       ],
-      "log_sha256": "1bafda7903a08a6117892abaf8205ea1640313723e1993407beaf933535bc048",
+      "log_sha256": "a0151c2eea17581e1b4405185e8707953a822e59974771ba17c5481643b29938",
       "mutated": {
         "src/native_queue/hints.rs": {
           "baseline": "40b3257148be6e1db186f54d24cc9432847f3097c8eb73d20130db1a32f67f9a",
@@ -173,7 +173,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 132.2,
+      "seconds": 243.9,
       "verdict": "fail"
     }
   ],
@@ -185,7 +185,7 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -307,16 +307,16 @@
       }
     }
   },
-  "inputs_sha256": "f0f4b3c31fb6c8ca0433e210fca86c67520c11c403414f332f9cc180c0a6eeb6",
+  "inputs_sha256": "4d8309e55411a96f9a33387b96da3334d6e266b57c1151bd448bc1d3d08fb8d9",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

@@ -6,9 +6,9 @@
       "covers_satisfied": 1,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "d20389ac95415de309332d64655704e7184b92b6fcda7cd21fb57706262b5edf",
+      "log_sha256": "0d8cb28446eed4900d808215508e2e04df6ad0b62334a579e2c2804ea1cda39c",
       "role": "baseline",
-      "seconds": 92.3,
+      "seconds": 32.1,
       "verdict": "pass"
     },
     {
@@ -17,9 +17,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "f7fae79cbb1615ae00dfeb14df438fa11d318bc18f1ce9d460b33e1cd1bbc999",
+      "log_sha256": "2721ceaf87e18a8dd23a498d11b01dc3833aaa2907b24615d7abd74c828e9166",
       "role": "baseline",
-      "seconds": 43.0,
+      "seconds": 32.5,
       "verdict": "pass"
     },
     {
@@ -30,7 +30,7 @@
       "failed_checks": [
         "\"a delta moves the backlog by exactly its bytes\""
       ],
-      "log_sha256": "c6c6beb0ba392c617d1b0a10b8bdbcb127cd4c460caaba6bd6e7404ac27ba172",
+      "log_sha256": "c52b8d8a1f80dbf05947e85723234c2bc79e09cdb2f45e5c36a44f52aa02d64e",
       "mutated": {
         "src/shard/maintenance_row.rs": {
           "baseline": "7dc0dd913032aecc3bb304a83df685995b29ccec27b82c9f5baffb6f3eaff9a4",
@@ -38,7 +38,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 91.7,
+      "seconds": 257.3,
       "verdict": "fail"
     },
     {
@@ -49,7 +49,7 @@
       "failed_checks": [
         "attempt to subtract with overflow"
       ],
-      "log_sha256": "c47b7aeec3203685943b0df2d01dac768d8e958398845506b2114834ce067407",
+      "log_sha256": "06b5d904deb643fd0542e7d25ff643a80a52fccdd9602974f410a3ef07690136",
       "mutated": {
         "src/shard/maintenance_row.rs": {
           "baseline": "7dc0dd913032aecc3bb304a83df685995b29ccec27b82c9f5baffb6f3eaff9a4",
@@ -57,7 +57,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 44.3,
+      "seconds": 214.7,
       "verdict": "fail"
     }
   ],
@@ -69,7 +69,7 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -184,16 +184,16 @@
       }
     }
   },
-  "inputs_sha256": "b177d1db9f522f6eaf378c5928a5e431bee49b9d6c68afc1be06a1c1513b805c",
+  "inputs_sha256": "6ccf30aaa35ca567d26c912e9cf4ca75cbca355314b77d12ce65116dfd10d496",
   "run_on": {
     "dirty_tree": false,
-    "revision": "accd28c9f5ed0e8ac61b378d6d9da0c954ca9393"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

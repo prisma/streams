@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "e6bc9035cf2c2a4477ccd0a1ffc0b92d887f0ef9b1ede928e3f85f71835d7a99",
+      "log_sha256": "1c11aa1b92d2d3de26eecd305e81345fd7a59e24ac4dac3582c9b93fed40e8ab",
       "role": "baseline",
-      "seconds": 49.1,
+      "seconds": 171.9,
       "verdict": "pass"
     },
     {
@@ -17,9 +17,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "8580cd2c8d9cb21415a0418171da30465286ea0504e5f58aae0536cf2529a8e1",
+      "log_sha256": "093fbfea5833c4c8233ebf1ca2bec484fdf88f14caedfeabc70f6d509287d8e5",
       "role": "baseline",
-      "seconds": 60.4,
+      "seconds": 115.3,
       "verdict": "pass"
     },
     {
@@ -28,9 +28,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "9b7c64fb8ca4d29a2e7fc35f95aba5dc7d93f9707ba6252d4104845e17b6a915",
+      "log_sha256": "dcdcad23d590b61a8fb2397a1c31d6da20da517c916a8ad54f23bca4f66305e9",
       "role": "baseline",
-      "seconds": 67.6,
+      "seconds": 176.6,
       "verdict": "pass"
     },
     {
@@ -39,9 +39,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "42ea85f664a75f98e19f9334c2aee003e1c05574d5435287a8025549c04cbf49",
+      "log_sha256": "80d71bbc77cccb844df74ad555bc77cb4de717e5dd7a58cd3c40a7dd2b8f8d6a",
       "role": "baseline",
-      "seconds": 76.2,
+      "seconds": 233.5,
       "verdict": "pass"
     },
     {
@@ -52,7 +52,7 @@
       "failed_checks": [
         "\"every key lies in exactly one terminal segment\""
       ],
-      "log_sha256": "fcee0518498b3d3630954293d764da9aa853f3d522a710d83dc67df296104fd8",
+      "log_sha256": "f25c2f11759d7563ffb8995b14d8f8b91155cd94e02a171d7c962c0a64a9ea27",
       "mutated": {
         "src/segmap.rs": {
           "baseline": "82ca57379a09ee725edc6dfcc21eab18574712e95a8ed834920227ad62edd202",
@@ -60,7 +60,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 80.5,
+      "seconds": 70.6,
       "verdict": "fail"
     },
     {
@@ -71,7 +71,7 @@
       "failed_checks": [
         "\"every key lies in exactly one terminal segment\""
       ],
-      "log_sha256": "8298f337f6675ed0626cd365fcc44d15e66b9132a506833f8decc11c5ade94ea",
+      "log_sha256": "50e6f314540fd4dc41ec87f6ce4423a98cd1bf778c887f3af6bce16786c4e699",
       "mutated": {
         "src/segmap.rs": {
           "baseline": "82ca57379a09ee725edc6dfcc21eab18574712e95a8ed834920227ad62edd202",
@@ -79,7 +79,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 50.8,
+      "seconds": 173.8,
       "verdict": "fail"
     },
     {
@@ -90,7 +90,7 @@
       "failed_checks": [
         "\"the route answers every key with the segment that holds it\""
       ],
-      "log_sha256": "e66afaf441a5023a5a604cb90422a35be9b51c7c9888f7a8543ed7984926ec5b",
+      "log_sha256": "858561d5c66b58e8a1e5e102cbf507bf6dd0c72e1b1100edcb554eaacf7de0f5",
       "mutated": {
         "src/segmap.rs": {
           "baseline": "82ca57379a09ee725edc6dfcc21eab18574712e95a8ed834920227ad62edd202",
@@ -98,7 +98,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 50.6,
+      "seconds": 197.8,
       "verdict": "fail"
     }
   ],
@@ -110,7 +110,7 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -225,16 +225,16 @@
       }
     }
   },
-  "inputs_sha256": "7cddf5a6e4f194b341c79e49190b8e024fe7888ac32b32914046cd30432aaf73",
+  "inputs_sha256": "8c2f09f849330b41dd565f2842e272c104b9105db324c9c2ebece5677898071a",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

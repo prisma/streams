@@ -4,9 +4,9 @@
       "check": "KANI-108/exact-sum",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "517b0a9cb6a86e0ca44897e0737fd65db07a932aec0438efb6d60b503de03854",
+      "log_sha256": "5975224bd37a1f8220572e3761a6979506fc96d7d50fc6154523371bcce322e0",
       "role": "baseline",
-      "seconds": 43.1,
+      "seconds": 33.4,
       "verdict": "pass"
     },
     {
@@ -15,7 +15,7 @@
       "failed_checks": [
         "\"a merged row only for one length and a sum that fits\""
       ],
-      "log_sha256": "31b6785d721a334afd3d53b30c1d69fab350fe491235e77f503df51ea4d7fa7b",
+      "log_sha256": "dbaa645f61419d85acbb26248fb299939517ca2dbfb698016fa6d370a2e29dad",
       "mutated": {
         "src/spill/gc.rs": {
           "baseline": "74d47949767aaa1ad2157e0a5b8dbebf4955290531fc5ac0cfd644bb7806e9e0",
@@ -23,7 +23,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 41.7,
+      "seconds": 244.8,
       "verdict": "fail"
     },
     {
@@ -32,7 +32,7 @@
       "failed_checks": [
         "\"the merged row keeps the earlier creation\""
       ],
-      "log_sha256": "ab09634f8b35cd88345cf2d0cde816f2c150f0263995cf1a9f9764c9ea0ff0b7",
+      "log_sha256": "e04933bebde5e79898e2f9e604e1cedbdd7cc7b78e7e41c206ae6d974e662001",
       "mutated": {
         "src/spill/gc.rs": {
           "baseline": "74d47949767aaa1ad2157e0a5b8dbebf4955290531fc5ac0cfd644bb7806e9e0",
@@ -40,7 +40,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 76.1,
+      "seconds": 183.2,
       "verdict": "fail"
     }
   ],
@@ -52,7 +52,7 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -166,16 +166,16 @@
       }
     }
   },
-  "inputs_sha256": "829fa1d6a3b271c52d65771b96aba74501a7d6515dcc67aa52708da0f608c24a",
+  "inputs_sha256": "0fdaff8442825a3ac15bc0798fbeb3793452dcfba50de2fd09e04a4ceebd4bfe",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

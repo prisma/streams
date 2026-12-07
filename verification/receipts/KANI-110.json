@@ -6,9 +6,9 @@
       "covers_satisfied": 5,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "e6a12cb9bfd478f9242fc87f3518e91a19f7198a02b520e784f268ff80ebd0a4",
+      "log_sha256": "b654313cbb9fced7dc8734a2fa8b917d0999838801ea557baf62e00f675ff37e",
       "role": "baseline",
-      "seconds": 43.5,
+      "seconds": 180.1,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a message is leased only before its retention end\""
       ],
-      "log_sha256": "02d2430ef4bcfcf75f3ecdf7f894adb21536cfba8e2a4f582bd05bd8035be203",
+      "log_sha256": "b18b3dad72b0e4658a5ab33728f36df932fc5f144e9c5e21b72c7739b45286d9",
       "mutated": {
         "src/native_queue/frontier.rs": {
           "baseline": "81d640803db29dae08efbe1594f86c599d438e20a4cc62ff4fca857d0ea7abc9",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 114.7,
+      "seconds": 57.4,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"only a cancel bit, and no skip bit, passes it as cancelled\""
       ],
-      "log_sha256": "b5de3e93afb31dec08ef558676447fcb4aa1725fa389daecc9db018176c56f8d",
+      "log_sha256": "340309693d99e9f681a22518a38b6304f7b3fa005cbae302ae4f35fac9e57f6f",
       "mutated": {
         "src/native_queue/frontier.rs": {
           "baseline": "81d640803db29dae08efbe1594f86c599d438e20a4cc62ff4fca857d0ea7abc9",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 116.4,
+      "seconds": 109.5,
       "verdict": "fail"
     },
     {
@@ -58,7 +58,7 @@
         "\"a message is leased only before its retention end\"",
         "\"a message enters the gap only from its retention end\""
       ],
-      "log_sha256": "4a49d3a3148dcd23aa67600f317be3526b808aeed8d611a3454ad77b19e6e405",
+      "log_sha256": "53c2e8f91725f6cf7060896478dc833268d82fe31c411c19a46c256f52c36f77",
       "mutated": {
         "src/native_queue/frontier.rs": {
           "baseline": "81d640803db29dae08efbe1594f86c599d438e20a4cc62ff4fca857d0ea7abc9",
@@ -66,7 +66,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 119.8,
+      "seconds": 145.2,
       "verdict": "fail"
     }
   ],
@@ -78,7 +78,7 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -194,16 +194,16 @@
       }
     }
   },
-  "inputs_sha256": "b5a6046acc38095f2ed9cc29f0b98d1eac013fdca4d9a662a7b6e4cf803b2354",
+  "inputs_sha256": "66e253fe14565f48de00b5151c4cb9f2545154d46adb7d1de331a0c2549157c1",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

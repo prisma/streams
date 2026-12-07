@@ -6,9 +6,9 @@
       "covers_satisfied": 5,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "92de8ca362696b2c9f1b163608691a17cb591a1d0a3efbeb2fdb81ebaf0549ea",
+      "log_sha256": "cdc803808494a187384229accbee0ff33fe628975302bc1b94ea5c808eaca851",
       "role": "baseline",
-      "seconds": 44.9,
+      "seconds": 48.6,
       "verdict": "pass"
     },
     {
@@ -20,7 +20,7 @@
         "\"a known hash conflict at the remembered sequence is refused\"",
         "\"a duplicate is answered, not admitted or refused\""
       ],
-      "log_sha256": "78e574a982eca5ed2f3ce050b99841d2229d42850dae4499a5c4914d56c1f037",
+      "log_sha256": "0781476479dea030b9052a1264124e04151b989c39fe837938f1f6978b8b93ab",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -28,7 +28,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 107.8,
+      "seconds": 189.8,
       "verdict": "fail"
     },
     {
@@ -39,7 +39,7 @@
       "failed_checks": [
         "\"a known hash conflict at the remembered sequence is refused\""
       ],
-      "log_sha256": "6d738c9beac5765bcf866bdb6f2904ded4f8c98c3beea46bcff0da730c35d1f7",
+      "log_sha256": "4da2c0c51e0bb7359952f75d0e5be4786dba11dd0209021f1f38452aa1981f45",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -47,7 +47,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 77.7,
+      "seconds": 212.2,
       "verdict": "fail"
     },
     {
@@ -58,7 +58,7 @@
       "failed_checks": [
         "\"a duplicate is answered, not admitted or refused\""
       ],
-      "log_sha256": "4cc5110b1fea091485349f608c70a8af12bf931b893acebe2eec6806bed03857",
+      "log_sha256": "4e39347f299a1f59e1cc08d43d7194b1794302634e963c8f1946ffcc336664f1",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -66,7 +66,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 76.0,
+      "seconds": 229.7,
       "verdict": "fail"
     }
   ],
@@ -79,7 +79,7 @@
       "ASM-PRODUCER-ROW": "bf02f39f80c7bc9a81911b57a7923e77dfc913a0720422f22701974a94ab335c"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -194,16 +194,16 @@
       }
     }
   },
-  "inputs_sha256": "4b7ae94a95a0589bfe39ac937136a916f414d42e4673cac503d36acbc02bb3d2",
+  "inputs_sha256": "3940b6748239850994582d39a55ccf3fb932453f9a57a9b6cb8da5949fce5a4b",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

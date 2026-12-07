@@ -6,9 +6,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "0024fb6419873b33e504c2170200a49023e1df1fa45bb64ffa11a5adb51bc5db",
+      "log_sha256": "efe67822ad7bcea05f5acf85e1fab4124a12210c2159f62ac2ab646cf6722313",
       "role": "baseline",
-      "seconds": 52.7,
+      "seconds": 215.9,
       "verdict": "pass"
     },
     {
@@ -17,9 +17,9 @@
       "covers_satisfied": 4,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "835c196a00a881c954a64e2b1b2e1c6e6e09eb550894f770f7e47786fd63db57",
+      "log_sha256": "8a4786d98a847d562fc1560f03c61101d26a408cc7633a407b703a8d8d8f4ead",
       "role": "baseline",
-      "seconds": 56.9,
+      "seconds": 147.8,
       "verdict": "pass"
     },
     {
@@ -30,7 +30,7 @@
       "failed_checks": [
         "\"an overflowing run is refused\""
       ],
-      "log_sha256": "577fc0011d58c52fb9f1daf1e517d0f004381d8648eb631c74dea632aa91d4bc",
+      "log_sha256": "7879364026ccc902171eef68b97b93fca42614a2a00c3523e2a03d3db862edd7",
       "mutated": {
         "src/crypto_page/varint.rs": {
           "baseline": "a6864544d19ee31c6ca5f839a2a3b83e1fb7ca9642be8d16ac7959add288bfce",
@@ -38,7 +38,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 54.1,
+      "seconds": 168.3,
       "verdict": "fail"
     },
     {
@@ -49,7 +49,7 @@
       "failed_checks": [
         "\"an overlong run is refused\""
       ],
-      "log_sha256": "bc6a953fdcf49387c87b3dbb66ee7f467bffa7b6485012ae6d331a42c1026891",
+      "log_sha256": "7697b93a54712252dd8ca399d03bb6d9c569f60fd541e7950600180444a7f0a9",
       "mutated": {
         "src/crypto_page/varint.rs": {
           "baseline": "a6864544d19ee31c6ca5f839a2a3b83e1fb7ca9642be8d16ac7959add288bfce",
@@ -57,7 +57,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 57.8,
+      "seconds": 168.2,
       "verdict": "fail"
     },
     {
@@ -68,7 +68,7 @@
       "failed_checks": [
         "\"the minimal encoding of a u64 decodes to its value and consumes exactly itself\""
       ],
-      "log_sha256": "394f8759207d117680c60add1f603486ea2172871928e07aa82d23b307ffaca8",
+      "log_sha256": "0b2d700a490fedbc80f4879a0d43eb15f244569380c702ee1480ab0c39a64171",
       "mutated": {
         "src/crypto_page/varint.rs": {
           "baseline": "a6864544d19ee31c6ca5f839a2a3b83e1fb7ca9642be8d16ac7959add288bfce",
@@ -76,7 +76,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 50.3,
+      "seconds": 211.7,
       "verdict": "fail"
     },
     {
@@ -87,7 +87,7 @@
       "failed_checks": [
         "\"put_varint writes the minimal encoding of its value\""
       ],
-      "log_sha256": "2bee43cb2dc61d15e01bb46a042fcd83ebeb6857856430001a937f6bcbe52641",
+      "log_sha256": "c0d79352f625c0dd033c5dcfc9a9e5ac806287355f249b689158e63c6f95f91d",
       "mutated": {
         "src/crypto_page/varint.rs": {
           "baseline": "a6864544d19ee31c6ca5f839a2a3b83e1fb7ca9642be8d16ac7959add288bfce",
@@ -95,7 +95,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 119.2,
+      "seconds": 226.7,
       "verdict": "fail"
     }
   ],
@@ -107,7 +107,7 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -223,16 +223,16 @@
       }
     }
   },
-  "inputs_sha256": "f17587f43234592b4153e409c986377d636aa141cdc1ba78983453fef0e789fd",
+  "inputs_sha256": "bb74e6844f1a5e1bce476a3b7102fb8c91261786ec02e25cbdc72d67c977494c",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

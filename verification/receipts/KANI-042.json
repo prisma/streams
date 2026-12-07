@@ -6,9 +6,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "43a93053e61c1baf805e0a375cecae64a72521588796d1e41f783fe04201ee18",
+      "log_sha256": "bfb3c07f09db66cbfe649dcec4581880b81ea1f43aac31522a44df0dd64f98c3",
       "role": "baseline",
-      "seconds": 169.1,
+      "seconds": 230.0,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"the raw surface follows the contract\""
       ],
-      "log_sha256": "3a71f4fe5f188c4db97d3e3e61f047e750f9db7e6e06b5f142488673ca1a5c94",
+      "log_sha256": "a147ff1693c5d989e73a0a7243bd34497914ddcf450a2329f11f7125cc4b50d9",
       "mutated": {
         "src/application/lifecycle/claims.rs": {
           "baseline": "09dd48ed5ba0af5065a4a6dae46612fed9ee784a9cd10d526dc4921d75ae6277",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 203.5,
+      "seconds": 188.5,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"the product surface agrees with the raw surface\""
       ],
-      "log_sha256": "085c2b4d9d7e487bd71fc48821c66eab69d31bf0177886862730f08e2e580467",
+      "log_sha256": "6da3a0bc3e2cbd61c42375a8b6a71b507d7898ca902c309bfc6412d0f37867c7",
       "mutated": {
         "src/application/append/contract.rs": {
           "baseline": "e73cf3c7c38560ad3334c1be40cbe314377b2083ac8dd26701f3c404a4ea1833",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 180.3,
+      "seconds": 185.0,
       "verdict": "fail"
     }
   ],
@@ -58,7 +58,7 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -173,16 +173,16 @@
       }
     }
   },
-  "inputs_sha256": "f7875fac564992a414464df606add12c6a9250a1c6cf804ec97c9abbce7206d0",
+  "inputs_sha256": "18fc5667224582ba750f5bf8c4a1007a8505251c3268ceabbbb551a29a71abdb",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

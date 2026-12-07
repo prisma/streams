@@ -6,9 +6,9 @@
       "covers_satisfied": 4,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "60094a0e705e247ff2555e4ef17a140adba32335aecfc6527b34598aa7da2cd6",
+      "log_sha256": "88505c34ff315cb33b697384c0ce8208f5262d56d98feb6e5d6649e98b458955",
       "role": "baseline",
-      "seconds": 118.5,
+      "seconds": 187.7,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a sealed span below the tail holds only positions before its end\""
       ],
-      "log_sha256": "846353a5c8898f6352f82ef636690a806de098e7e47265d4aef054b358c50aeb",
+      "log_sha256": "ba7a0e45a4f1c11e189f7d35bfea679f5a66dfbf0c22ab49844763dd85931be7",
       "mutated": {
         "src/sse/source/spans.rs": {
           "baseline": "a23a4ffcd7726ef863cda91e7e86e3d9cc560d100756dc887a21201e27bb5fec",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 159.9,
+      "seconds": 140.5,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"the local offset is relative to its span's start\""
       ],
-      "log_sha256": "343cd44dc0cb7597ce59d06ac443c59ab6a7680ebe99272a850092f77519d62e",
+      "log_sha256": "21c6cc65f85ad1bb34eb4c8a9e8636478608dfd3723d2f0836c4bb1f2d0b98f2",
       "mutated": {
         "src/sse/source/spans.rs": {
           "baseline": "a23a4ffcd7726ef863cda91e7e86e3d9cc560d100756dc887a21201e27bb5fec",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 117.1,
+      "seconds": 136.6,
       "verdict": "fail"
     }
   ],
@@ -59,7 +59,7 @@
       "ASM-LINEAGE-CONTRACT": "ce6f37d8d180ff751216f81cd4f7df089b1a743437c7fd52e895f1266c41ad90"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -173,16 +173,16 @@
       }
     }
   },
-  "inputs_sha256": "964d9b2fea1a0fd0f6c2ebd584d1fc9dcc3fc6c18fef50924b4e9e77ddde85a0",
+  "inputs_sha256": "408bf2f2d1438739b342f0621378938b4a33f13a5ee1f8e870c8bad25ce02717",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

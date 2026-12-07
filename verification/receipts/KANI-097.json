@@ -6,9 +6,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "76d076749dbab68f2f0917595a04f108c181b03b86d2b4745f58e2c18025cecb",
+      "log_sha256": "2678274385dfcddfc6d1a2bf65cf4f54646542e6e61127bb0f01e839d5dba8be",
       "role": "baseline",
-      "seconds": 52.7,
+      "seconds": 141.6,
       "verdict": "pass"
     },
     {
@@ -17,9 +17,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "56bfb96096a4a591d9d226e0abd7dcfd55c372ad1e60299d225607656829b653",
+      "log_sha256": "d30edeb72a560aa4668fe702b75066cca94c33d3986c36e665bf954a8b90caba",
       "role": "baseline",
-      "seconds": 63.3,
+      "seconds": 153.9,
       "verdict": "pass"
     },
     {
@@ -28,9 +28,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "518f4a33df2a21029a94cb87c611bf56ba1efe681d9d78c85895a6652ae5eaa6",
+      "log_sha256": "7ba75f644bb86b7ab3a7c7511960b1f0c02b93ed5f41e89aa8648750ef3e0010",
       "role": "baseline",
-      "seconds": 77.9,
+      "seconds": 185.2,
       "verdict": "pass"
     },
     {
@@ -41,7 +41,7 @@
       "failed_checks": [
         "\"an accepted body is exactly the minimal encoding of its tables and payloads\""
       ],
-      "log_sha256": "4e4bf9e7bf90b9469aead7a0c7526ebf3d2bcc95b9db71327709a12fd6ed01bb",
+      "log_sha256": "85d005465adb331a15f8089da4cd62003250d8cc4ddb87796246504f2072ec02",
       "mutated": {
         "src/crypto_page/varint.rs": {
           "baseline": "a6864544d19ee31c6ca5f839a2a3b83e1fb7ca9642be8d16ac7959add288bfce",
@@ -49,7 +49,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 75.8,
+      "seconds": 41.5,
       "verdict": "fail"
     },
     {
@@ -61,7 +61,7 @@
         "\"the first record is at the page timestamp and none goes back\"",
         "\"an accepted body is exactly the minimal encoding of its tables and payloads\""
       ],
-      "log_sha256": "3aeb16334e1a1297b6657c9b5ed7aad430ae537224c243144e63bc84e68ad721",
+      "log_sha256": "e5f243c38cd915dfc6cb6e022dc24b0f6a63fcb37a1d92bad27b6d8e39c6585e",
       "mutated": {
         "src/crypto_page/body.rs": {
           "baseline": "0b8038c2ed72315430f8dd7293b78639d29ca2e7224e5d41889ef2005ffb91c1",
@@ -69,7 +69,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 107.7,
+      "seconds": 61.1,
       "verdict": "fail"
     },
     {
@@ -80,7 +80,7 @@
       "failed_checks": [
         "\"the first record is at the page timestamp and none goes back\""
       ],
-      "log_sha256": "ce6f5bdec0553efc6bcb9d30f634b10ed98ffdd9a0702a54ecabf5f2a7e3bbab",
+      "log_sha256": "d457e2ea2a7e2cdd76a856cdd7c4daa5bc315a016fcbc46017eba52d1e845e80",
       "mutated": {
         "src/crypto_page/body.rs": {
           "baseline": "0b8038c2ed72315430f8dd7293b78639d29ca2e7224e5d41889ef2005ffb91c1",
@@ -88,7 +88,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 53.7,
+      "seconds": 45.1,
       "verdict": "fail"
     },
     {
@@ -99,7 +99,7 @@
       "failed_checks": [
         "\"the lengths tile the payload bytes exactly\""
       ],
-      "log_sha256": "7d0f14cb9cce2f3e2d6b4c32f15acf30e91320c3f071c21afef42098b046edac",
+      "log_sha256": "43362b2d4204dac90f13e1a737e4c16b4de0b91b53b7c6be8314328c9158e891",
       "mutated": {
         "src/crypto_page/body.rs": {
           "baseline": "0b8038c2ed72315430f8dd7293b78639d29ca2e7224e5d41889ef2005ffb91c1",
@@ -107,7 +107,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 53.3,
+      "seconds": 111.1,
       "verdict": "fail"
     }
   ],
@@ -119,7 +119,7 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -237,16 +237,16 @@
       }
     }
   },
-  "inputs_sha256": "4f82c50700acb5f925cfbd5063396acd9937241f982594fb8254e4409720ec03",
+  "inputs_sha256": "9002db42f08e676a50086044f6596194b012c947fdd09c94aeadf334bf3bc436",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

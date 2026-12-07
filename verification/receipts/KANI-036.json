@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "768d0c653e1fff03e214d40661c2ff4ff8d2698a35d44be89eaafbeb244771f6",
+      "log_sha256": "bb2f0238def342e898a576cc5e9f1adf22ae23c142b25344fe125ddde6153ca4",
       "role": "baseline",
-      "seconds": 44.1,
+      "seconds": 33.6,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a lower epoch is stale, whatever the sequence, hashes or closure\""
       ],
-      "log_sha256": "dcc3ae14f606e654838b677d1457db6d87d2f1197956c21a8ceb9655bb915ea7",
+      "log_sha256": "4e1318fdbfbbdcc6a19877acb3354d141dcb04837fe664b44c2aee247c7c2448",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 114.2,
+      "seconds": 211.9,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"a new epoch must start at sequence 0\""
       ],
-      "log_sha256": "6f3827434ea48dcf81ed34644e01631430a6bb7a35f2ac62462bc54ce6875e4b",
+      "log_sha256": "7989a779fa96f881f76376685edb39a41d34a463f1437895ce0395c8c7e6312d",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 75.7,
+      "seconds": 226.5,
       "verdict": "fail"
     }
   ],
@@ -59,7 +59,7 @@
       "ASM-PRODUCER-ROW": "bf02f39f80c7bc9a81911b57a7923e77dfc913a0720422f22701974a94ab335c"
     },
     "files": {
-      "Cargo.lock": "d8cf38631957410aae0c254a3610ff84862f04e73c8e8970fb94dd84e178e4e4",
+      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
       "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
@@ -173,16 +173,16 @@
       }
     }
   },
-  "inputs_sha256": "62ba12e10ad696286a4e78279d085bf1b934648c1c25b8a51c7da386274cb95b",
+  "inputs_sha256": "5fd5e4dbebbbcb0d80360fe42d6380a12156ddbb9880f9d1f274d2b659b1de61",
   "run_on": {
     "dirty_tree": false,
-    "revision": "4bc929eafe4cf63cb307c8c9a688ed4c34d7484d"
+    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
   },
   "schema": 2,
   "tools": {
-    "java": "17.0.1",
+    "java": "21.0.13.1",
     "kani": "0.68.0",
-    "platform": "aarch64-apple-darwin",
+    "platform": "x86_64-unknown-linux-gnu",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }
