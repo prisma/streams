@@ -526,17 +526,18 @@ impl ReadHold {
         let page_short = claimed
             .max(other.load(Ordering::Relaxed))
             .saturating_sub(self.bytes());
-        let state_add = if claim == Claim::Fetched
-            && self.project.is_some()
-            && self.budget <= READ_INITIAL_RESERVE
-            && self.state_bytes.load(Ordering::Relaxed) == 0
-        {
-            READ_REQUEST_STATE_BYTES
-        } else {
-            0
+        let state_add = match (
+            &self.project,
+            claim,
+            self.state_bytes.load(Ordering::Relaxed),
+        ) {
+            (Some(_), Claim::Fetched, 0) if self.budget <= READ_INITIAL_RESERVE => {
+                READ_REQUEST_STATE_BYTES
+            }
+            _ => 0,
         };
         let proj_short = page_short.saturating_add(state_add);
-        if page_short == 0 && state_add == 0 {
+        if proj_short == 0 {
             return Ok(());
         }
         let line = self.ctl.project_memory_line(self.byte_weight);

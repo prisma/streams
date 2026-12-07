@@ -689,4 +689,20 @@ async fn deep_read_state_skips_pre_budgeted_holds_and_wakes_waiters_on_release()
     assert_eq!(ledgers(), (300 * KIB, 300 * KIB + state));
     drop(unsettled);
     assert_eq!(ledgers(), (0, 0));
+
+    // A tiny sealed chunk (mem_bytes == 0, proj_bytes == state) still fits
+    // when instance read memory is strictly over capacity (forced claim),
+    // because it adds 0 to ReadMemory.
+    let tiny = ReadHold::try_reserve(&ctl, registry.read_bytes(&id), line, 256 * KIB).unwrap();
+    let over = ReadHold::try_reserve(&ctl, None, 0, 256 * KIB).unwrap();
+    assert!(over.claim(Claim::Decoded, 5 * MIB, true));
+    let deadline = tokio::time::Instant::now() + READ_MEMORY_WAIT;
+    assert_eq!(
+        tiny.claim_until(Claim::Fetched, 64 * KIB, deadline).await,
+        Ok(()),
+        "mem_bytes == 0 does not block on over-capacity instance read memory"
+    );
+    assert_eq!(ledgers(), (5 * MIB + 256 * KIB, 256 * KIB + state));
+    drop((tiny, over));
+    assert_eq!(ledgers(), (0, 0));
 }
