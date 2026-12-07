@@ -38,6 +38,12 @@ The workspace lock contained neither banned package nor `openssl-sys`.
   exceptions move from 1.0.8 to 1.0.10 with them (same crates, same license);
   nothing else in the gate's configuration changed. The separate lockfiles of
   `bench/probe` and `bench/awsbench` were not changed.
+- On 7 December 2026, updated locked `serde_json` from 1.0.150 to 1.0.157 for
+  vulnerability advisory RUSTSEC-2026-0649 (`RawValue` deserialized from `Map`
+  skipping JSON validation), and `pin-project-lite` from yanked 0.2.17 to
+  0.2.19. Both updates stay within existing dependency requirements, no
+  manifest or `deny.toml` changed, and the separate lockfiles of `bench/probe`
+  and `bench/awsbench` were not changed.
 - `bincode` 1.3.3, through pinned SlateDB → foyer-common 0.22.6:
   [RUSTSEC-2025-0141](https://rustsec.org/advisories/RUSTSEC-2025-0141) reports
   discontinued maintenance and no safe upgrade. Retain this exact inherited
