@@ -225,6 +225,13 @@ pub(crate) struct ReadHold {
     rendered: AtomicBool,
 }
 
+#[derive(Clone, Copy)]
+struct SplitTake {
+    mem: u64,
+    proj: u64,
+    own: u64,
+}
+
 impl ReadHold {
     /// Reserve `bytes` for a page read in both ledgers: its project's,
     /// under the project's `line`, and the instance's. A read that does not
@@ -377,35 +384,39 @@ impl ReadHold {
             line,
             || {
                 let b = bytes();
-                (b, b)
+                SplitTake {
+                    mem: b,
+                    proj: b,
+                    own: 0,
+                }
             },
             deadline,
         )
         .await
-        .map(|(mem, _)| mem)
+        .map(|req| req.mem)
     }
 
-    /// `take_split` of what `bytes` measures as `(instance_bytes, project_bytes)`,
-    /// retried on every release until both fit or `deadline` has passed.
+    /// `take_split` of what `req` measures, retried on every release until
+    /// both ledgers fit or `deadline` has passed.
     async fn take_split_until(
         memory: &ReadMemory,
         project: Option<&ProjectReadBytes>,
         line: u64,
-        bytes: impl Fn() -> (u64, u64),
+        req: impl Fn() -> SplitTake,
         deadline: tokio::time::Instant,
-    ) -> Result<(u64, u64), ReadRefusal> {
-        let (first_mem, first_proj) = bytes();
-        if Self::take_split(memory, project, line, first_mem, first_proj).is_ok() {
-            return Ok((first_mem, first_proj));
+    ) -> Result<SplitTake, ReadRefusal> {
+        let first = req();
+        if Self::take_split(memory, project, line, first).is_ok() {
+            return Ok(first);
         }
         loop {
             // Registered before the retry, so a release between the two is
             // never missed; every release in either ledger notifies.
             let mut released = Box::pin(memory.released.notified());
             released.as_mut().enable();
-            let (mem, proj) = bytes();
-            let refusal = match Self::take_split(memory, project, line, mem, proj) {
-                Ok(()) => return Ok((mem, proj)),
+            let next = req();
+            let refusal = match Self::take_split(memory, project, line, next) {
+                Ok(()) => return Ok(next),
                 Err(refusal) => refusal,
             };
             if tokio::time::timeout_at(deadline, released).await.is_err() {
@@ -422,31 +433,40 @@ impl ReadHold {
         line: u64,
         bytes: u64,
     ) -> Result<(), ReadRefusal> {
-        Self::take_split(memory, project, line, bytes, bytes)
+        Self::take_split(
+            memory,
+            project,
+            line,
+            SplitTake {
+                mem: bytes,
+                proj: bytes,
+                own: 0,
+            },
+        )
     }
 
-    /// Take `mem_bytes` from the instance's read memory and `proj_bytes`
-    /// from `project` under `line` at once, or in neither.
+    /// Take `req.mem` from the instance's read memory and `req.proj` from
+    /// `project` under `line` (beside `req.own` already held by this read)
+    /// at once, or in neither.
     fn take_split(
         memory: &ReadMemory,
         project: Option<&ProjectReadBytes>,
         line: u64,
-        mem_bytes: u64,
-        proj_bytes: u64,
+        req: SplitTake,
     ) -> Result<(), ReadRefusal> {
         if let Some(project) = project
-            && !project.try_reserve(proj_bytes, line)
+            && !project.try_reserve_beside(req.proj, line, req.own)
         {
             return Err(ReadRefusal::Project);
         }
-        if mem_bytes == 0 || memory.try_take(mem_bytes) {
+        if req.mem == 0 || memory.try_take(req.mem) {
             return Ok(());
         }
         // Undone without a notification: one would wake this read's own
         // wait at once. A read the transient reservation kept out of the
         // project's line is woken by the next release, with this one.
         if let Some(project) = project {
-            project.release(proj_bytes);
+            project.release(req.proj);
         }
         Err(ReadRefusal::Instance)
     }
@@ -542,17 +562,24 @@ impl ReadHold {
         }
         let line = self.ctl.project_memory_line(self.byte_weight);
         let memory = &self.ctl.inner.read_memory;
+        let own = self
+            .bytes()
+            .saturating_add(self.state_bytes.load(Ordering::Relaxed));
         match Self::take_split_until(
             memory,
             self.project.as_ref(),
             line,
-            || (page_short, proj_short),
+            || SplitTake {
+                mem: page_short,
+                proj: proj_short,
+                own,
+            },
             deadline,
         )
         .await
         {
-            Ok((mem_taken, _)) => {
-                self.bytes.fetch_add(mem_taken, Ordering::Relaxed);
+            Ok(taken) => {
+                self.bytes.fetch_add(taken.mem, Ordering::Relaxed);
                 self.state_bytes.fetch_add(state_add, Ordering::Relaxed);
                 Ok(())
             }

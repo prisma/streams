@@ -706,3 +706,47 @@ async fn deep_read_state_skips_pre_budgeted_holds_and_wakes_waiters_on_release()
     drop((tiny, over));
     assert_eq!(ledgers(), (0, 0));
 }
+
+/// A read alone in its project always fits, even when its deep-read
+/// request state takes it past a small project memory line (e.g. a 256 KiB
+/// line in `project_memory_pressure_throttles_new_appends_only`); a second
+/// concurrent read of the same project is still refused `ReadRefusal::Project`.
+#[tokio::test(start_paused = true, crate = "crate::test_rt")]
+async fn a_sole_deep_read_fits_under_a_small_project_line_while_a_second_is_refused() {
+    let state = READ_REQUEST_STATE_BYTES;
+    let ctl = ctl(16);
+    let line = 256 * KIB;
+    ctl.set_project_memory_pressure_bytes(line);
+    let registry = QuotaRegistry::default();
+    let id = project(&registry);
+    let entry = registry.pressure_handle(&id).unwrap();
+    let ledgers = || (ctl.read_memory().0, entry.estimated_pressure_bytes());
+
+    let sole = ReadHold::reserve(&ctl, registry.read_bytes(&id), line, 256 * KIB)
+        .await
+        .expect("sole initial reserve");
+    let deadline = tokio::time::Instant::now() + READ_MEMORY_WAIT;
+    assert_eq!(
+        sole.claim_until(Claim::Fetched, 64 * KIB, deadline).await,
+        Ok(()),
+        "sole deep read fits past the 256 KiB project line"
+    );
+    assert_eq!(ledgers(), (256 * KIB, 256 * KIB + state));
+    // Growing page bytes on the same sole read after state_bytes is already
+    // held must count both page bytes and state_bytes as its own holding.
+    assert_eq!(
+        sole.claim_until(Claim::Fetched, 512 * KIB, deadline).await,
+        Ok(()),
+        "sole deep read still grows past its initial reserve while holding state"
+    );
+    assert_eq!(ledgers(), (576 * KIB, 576 * KIB + state));
+    // A second concurrent read of the same project is still refused.
+    assert_eq!(
+        ReadHold::reserve(&ctl, registry.read_bytes(&id), line, 256 * KIB)
+            .await
+            .err(),
+        Some(ReadRefusal::Project)
+    );
+    drop(sole);
+    assert_eq!(ledgers(), (0, 0));
+}

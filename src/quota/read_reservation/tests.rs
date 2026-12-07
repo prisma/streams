@@ -51,7 +51,15 @@ fn a_lone_read_always_fits_and_charges_are_unconditional() {
     let bytes = registry.read_bytes(&id).unwrap();
     assert!(bytes.try_reserve(8 * MIB, MIB), "alone, over the line");
     assert!(!bytes.try_reserve(1, MIB), "beside it");
-    bytes.release(8 * MIB);
+    assert!(
+        bytes.try_reserve_beside(MIB, MIB, 8 * MIB),
+        "the lone read growing past the line still fits when now == own_held"
+    );
+    assert!(
+        !bytes.try_reserve_beside(1, MIB, 8 * MIB),
+        "refused once another byte sits beside own_held"
+    );
+    bytes.release(9 * MIB);
     for _ in 0..4 {
         assert!(bytes.try_reserve(8 * MIB, 0), "no line");
     }

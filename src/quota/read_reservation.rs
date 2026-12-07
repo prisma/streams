@@ -41,11 +41,20 @@ impl ProjectReadBytes {
 
     /// Reserve `bytes`: `false` when the project already holds read bytes
     /// and these would take it over `line`. A `line` of 0 is no line.
+    #[cfg(test)]
     pub(crate) fn try_reserve(&self, bytes: u64, line: u64) -> bool {
+        self.try_reserve_beside(bytes, line, 0)
+    }
+
+    /// Reserve `bytes` for a read that already holds `own_held` bytes in this
+    /// project: `false` when other reads hold bytes (`now > own_held`) and
+    /// these would take the project over `line`. A read alone (`now <= own_held`)
+    /// always fits. A `line` of 0 is no line.
+    pub(crate) fn try_reserve_beside(&self, bytes: u64, line: u64, own_held: u64) -> bool {
         let held = &self.admission.read_held;
         let mut now = held.load(Ordering::Relaxed);
         loop {
-            if line > 0 && now > 0 && now.saturating_add(bytes) > line {
+            if line > 0 && now > own_held && now.saturating_add(bytes) > line {
                 return false;
             }
             match held.compare_exchange_weak(
