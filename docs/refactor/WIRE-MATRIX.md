@@ -35,7 +35,7 @@ Baseline for every refactor PR that moves a handler: each entry pins the current
 
 ---
 
-## 1. Raw "Durable Streams" surface — `/v1/stream/{*name}` (pinned protocol; `src/protocol_pin.rs`, pinned to `@durable-streams/server-conformance-tests@0.3.6`)
+## 1. Raw "Durable Streams" surface — `/v1/stream/{*name}` (pinned protocol; `src/protocol_pin.rs`, pinned to `@durable-streams/server-conformance-tests@0.3.7`)
 
 Dispatch: `stream_entry`/`stream_entry_inner` (`src/http.rs:2378-2536`). Operation class derived from METHOD for authz: PUT/DELETE→`raw-lifecycle`, POST→`raw-append`, else `raw-read` (incl. OPTIONS!). Successful responses increment the fleet load vector (`src/http.rs:2399-2402`).
 

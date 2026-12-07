@@ -14,7 +14,7 @@ has a date, that is its provenance, and re-measurement supersedes it.
 | open upstream items | PR #2010 (fencing conflict cap, typed error after 8 consecutive CAS losses), carried on the fork; issue #1970 answered with 0.15 field data | drop local expectations when #2010 lands upstream |
 | foyer (through the SlateDB pin) | carried from `sorenbs/foyer` `87d21072` (2026-10-30): v0.22.6 plus exactly foyer-rs/foyer#1345 and #1382. #1345 fixes the foyer-memory self-deadlock found 2026-09-24 (a cache miss polled while its Tokio runtime closes spawned the fetch into the closed task list, Tokio dropped it on the same thread, and its destructor took the in-flight lock `get_or_fetch` still held); `bootstrap::service_runtime::tests::a_cache_miss_on_a_closing_runtime_returns` pins the fixed behaviour. #1382 takes zstd 0.14.3 | a foyer release with both: `cargo update -p foyer`, then drop the patch lines, the `[foyer]` pin and its `allow-git` entry (`docs/quality/dependencies.md`) |
 | carried behavior deltas | none in code; GC listing economics handled by static long sweep intervals (600 s, a constant of the binary since 2026-09-29: `EngineConfig::GC_QUIET_INTERVAL`) | revisit if upstream adaptive cadence ships |
-| conformance suite | `@durable-streams/server-conformance-tests` EXACT-pinned `0.3.6`, must equal `src/protocol_pin.rs` | bump only with a protocol-pin change and a full dual-surface rerun |
+| conformance suite | `@durable-streams/server-conformance-tests` EXACT-pinned `0.3.7`, must equal `src/protocol_pin.rs` | bump only with a protocol-pin change and a full dual-surface rerun |
 
 Rule: every carried patch exists as an upstream PR or a dated reason
 in this table. A patch with neither is a defect in the ledger.

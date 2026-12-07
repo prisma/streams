@@ -14,8 +14,8 @@ pub(crate) const MIN_BODY_BYTES: usize = 64 * 1024;
 #[cfg(test)]
 mod tests {
     const DURABLE_STREAMS_PROTOCOL_COMMIT: &str =
-        "npm:@durable-streams/server-conformance-tests@0.3.6";
-    const DURABLE_STREAMS_SERVER_CONFORMANCE_VERSION: &str = "0.3.6";
+        "npm:@durable-streams/server-conformance-tests@0.3.7";
+    const DURABLE_STREAMS_SERVER_CONFORMANCE_VERSION: &str = "0.3.7";
     const DURABLE_STREAMS_CLIENT_CONFORMANCE_VERSION: &str = "0.2.12";
     /// The conformance runner: vitest 4.1.11, the release its advisory
     /// names as fixed. vitest pins its own @vitest/mocker exactly, so the

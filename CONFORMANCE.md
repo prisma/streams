@@ -6,14 +6,14 @@ unmodified.
 
 | pin | value |
 |---|---|
-| suite | `@durable-streams/server-conformance-tests@0.3.6` |
+| suite | `@durable-streams/server-conformance-tests@0.3.7` |
 | recorded in | `src/protocol_pin.rs`, `conformance/package.json` (locked) |
 | runner | `vitest@4.1.11`, exact in `conformance/package.json` and `src/protocol_pin.rs` (locked with `@vitest/mocker@4.1.11`) |
 | expected outcome | `conformance/expected.json` |
 
-Latest run — 2026-07-31, after the audit response (auth, create
-initialization, seal state machine, fork lifecycle, catalog paging,
-route grammar, watch derivation):
+Latest run — 2026-12-07, against `@durable-streams/server-conformance-tests@0.3.7`
+under the group-commit pump (`--flush-interval-ms 1 --wal-flush-gap-ms 2`,
+42.99 s total):
 
 **332 passed · 0 failed · 6 skipped (338).**
 
@@ -82,9 +82,9 @@ Implementing them re-opens this gate; until then the posture is
    Until 2026-09-29 the default was the 25 ms tick, at which an append
    cost ~28 ms against s3lite (28.71 vs 28.54 ms per append, before and
    after the audit fixes), and these flags selected a 1 ms tick, not the
-   pump: the ~8.6 ms per append recorded here measured that tick. The cost of an append under the
-   pump with these flags, and the suite's outcome under it, have not
-   been recorded here yet.
+   pump: the ~8.6 ms per append recorded here measured that tick. Under
+   the pump with these flags, the 0.3.7 suite passes in ~43 s
+   (332/0/6, verified 2026-12-07).
 
 The suite itself is never modified.
 
@@ -113,3 +113,8 @@ The suite itself is never modified.
   confirming that the product-surface work (bearer auth, seal states,
   fork lifecycle, catalog paging, suffix route grammar, SHA-256 watch
   keys) left the protocol surface intact.
+- **2026-12-07** — bumped `@durable-streams/server-conformance-tests`
+  from `0.3.6` to `0.3.7` (owner-approved) and verified live against
+  `streams-slate` under the group-commit pump: unchanged at 332/0/6
+  (338 total, 42.99 s), with the same 6 optional `__ds/subscriptions/*`
+  tests skipped.
