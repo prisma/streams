@@ -4077,7 +4077,7 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Check against commit:** written with the change.
 - **Amendment L17 (2026-12-04; the lead's ruling L17 on the record leg's 100k red on 1623ad564, `pkg6-record-1623ad5-100k-analysis-2026-12-04.md`; graded low; to be ratified (the lead, under the owner's delegation of 2026-12-01)): (d) reads a pin as a pending join only while its joiner is unlisted.** **Surface:** as this record: `POST /operator/topology/split` on a fleet cell, and the topology policy's splits through it. **Endpoint:** `src/fleet/rise.rs` (`landed`). **Condition:** (a)-(c) and (e) hold, `fleet/overrides.json` lists exactly the ordinals within the count, and it holds an entry stamped `ms` 0 (a pin, `fleet::join::PIN_MS`) that a member keeps after the joiner it was written for is listed, its return held by return-home (`why=spread`, `over_share`, `join_pending`, `skips`). **Before:** (d) read any pin as a pending join, so the route answered 409 `topology_busy {reason: "fleet"}`, and the policy held `fleet_settling`, until the fleet's settle and the override cooldown ran out. On the record leg on 1623ad564 at 100k such a pin stood on some leaf through most of the step (`10` on `streams-4`, then `100`, `001`, `0110`); at 01:11:16 the one on `10` held `00`'s split with every member listed, 10.4 s of the step's 495 s settle. **After:** (d) is that the document lists exactly the ordinals within the count: a join is in flight while its joiner is unlisted, and its pins count with it through the unlisting itself. A pin kept after its joiner is listed is the placement return-home holds, no join, and does not hold the split: the route starts it, 202. A pending join (an ordinal within the count unlisted) or leave (a member beyond the count listed) still answers `fleet`, exactly as before (02d5fb83c, GATE-DECISION-s22-join-2026-11-20 Addendum 94 §2). A split of the pinned leaf itself is unchanged and is already allowed on the settled path: its actor, the pin's holder, bears both children (#265, A154), and the stale prune then drops the parent's pin, which names no leaf (#251 R3-d); on the record leg `10` split so at 01:12:10 and nothing was stranded. **Retry semantics:** unchanged. **Who is affected:** operators, and the topology policy's own splits, during a split-driven scale-out whose earlier joins left pins standing: those splits no longer wait the fleet's tail. No data-plane request changes. **Pinning tests:** `dst::dst_tests::topology_rise::a_pin_kept_after_its_join_landed_does_not_hold_the_rises_split` (new: with `streams-5` listed, its landing move 1 s old and a kept pin on `11`, the policy's split entry starts `01`; red before, on 3d7fb65a0: `assertion `left == right` failed: the policy's split entry left: Err("fleet_settling") right: Ok(())`); `fleet::rise::tests::a_pin_kept_after_its_joiner_is_listed_leaves_the_rise_its_own` (new); `fleet::rise::tests::a_pending_join_or_leave_keeps_the_rise_held` (its "a pin left" case, the rule this amendment removes, is taken out; its unlisted joiner with a pin, leave and no-listing cases are unchanged); `dst::dst_tests::topology_rise::a_split_during_a_pending_join_is_held_fleet_settling_as_02d5fb83c_requires` (unchanged, green on both trees). **Risk:** low. A pin kept after its join landed is a placement, which no split waited for on the settled path; the join and leave refusals are unchanged. No wire shape or status changes. **Status:** ratified by the lead under the owner's delegation of 2026-12-01 (2026-12-04).
 
-### #280 (this record's commit) — A deep (sealed-tier) page read charges 512 KiB of request state in its project's read ledger beside its page while it runs, bounding concurrent replays under the project's memory line
+### #280 `b4ca2510`, `c571fcd8` — A deep (sealed-tier) page read charges 512 KiB of request state in its project's read ledger beside its page while it runs, bounding concurrent replays under the project's memory line
 
 - **Program item:** NEXT-WORK "Next: a deep read charges its request state" (`P2C-2D-DECISION-2.md` §10.b, 2026-11-06; owner-approved 2026-12-07).
 - **Surface:** product HTTP: page reads that enter the sealed tier (`GET /v1/streams/{name}/records`, `:long-poll`, `:scan`).
@@ -4096,7 +4096,7 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** owner-approved on 2026-12-07.
 - **Check against commit:** written with the change.
 
-### #281 (this record's commit) — Native queue sends enforce container write quotas (`queued_append_bytes`, `append_bytes_per_sec`, `max_stored_bytes`), stream pressure attribution, shard maintenance and wedge backpressure, and a 10 s committer timeout
+### #281 `2245f7ed` — Native queue sends enforce container write quotas (`queued_append_bytes`, `append_bytes_per_sec`, `max_stored_bytes`), stream pressure attribution, shard maintenance and wedge backpressure, and a 10 s committer timeout
 
 - **Program item:** Option C MVP shared-cell parity for `/v1/queues/*` (owner-directed 2026-12-07).
 - **Surface:** product HTTP: `POST /v1/queues/{name}/messages`, `POST /v1/queues/{name}/messages:batch`, and committer operations on `/v1/queues/{name}/*`.
@@ -4112,10 +4112,10 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Pinning tests:**
   - `dst::dst_tests::queue_overload::queue_sends_enforce_append_quotas_queued_bytes_pressure_binding_and_maintenance` (red before: `queued_append_bytes enforced on queue send; left: (201, None, 1), right: (429, Some("queued_bytes"), 0)`).
 - **Risk reason:** low. Aligns queue writes with existing stream append isolation; drains remain admitted under maintenance/L0/wedge backpressure; no wire format changes on success.
-- **Status:** implemented under the owner's 2026-12-07 Option C queue shared-cell parity authorization; awaiting final owner ratification.
+- **Status:** RATIFIED by the owner on 2026-12-07.
 - **Check against commit:** written with the change.
 
-### #282 (this record's commit) — Native queue reads enforce `read_bytes_per_sec`, cap `GET /failed` and `GET /pending` at 1 MiB per page, and reserve read memory on admin views and `:republish`
+### #282 `b07adffc` — Native queue reads enforce `read_bytes_per_sec`, cap `GET /failed` and `GET /pending` at 1 MiB per page, and reserve read memory on admin views and `:republish`
 
 - **Program item:** Option C MVP shared-cell parity for `/v1/queues/*` (owner-directed 2026-12-07).
 - **Surface:** product HTTP: `POST /v1/queues/{name}/groups/default:claim`, `GET /v1/queues/{name}/groups/default/{failed,pending}`, `GET /v1/queues/{name}/messages/{id}`, `POST /v1/queues/{name}:republish`.
@@ -4131,10 +4131,10 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Pinning tests:**
   - `dst::dst_tests::queue_segments::queue_reads_enforce_read_quota_failed_byte_cap_and_read_memory` (red before: `read_bytes_per_sec debt refuses second claim before leasing; left: (200, None), right: (429, Some("container_rate_limit"))`).
 - **Risk reason:** low. Closes a 256 MiB OOM vector on `GET /failed` and brings queue reads under the existing container read-byte and read-memory backstops; pagination keeps `next` cursor semantics intact.
-- **Status:** implemented under the owner's 2026-12-07 Option C queue shared-cell parity authorization; awaiting final owner ratification.
+- **Status:** RATIFIED by the owner on 2026-12-07.
 - **Check against commit:** written with the change.
 
-### #283 (this record's commit) — 1-shard shared-cell queue state bound lowered to 512 MiB (from 2 GiB) and scheduled inline budget to 16 MiB (from 64 MiB), and cold-restart debt discovery retains shards with pending queue timers
+### #283 `f3c8f212` — 1-shard shared-cell queue state bound lowered to 512 MiB (from 2 GiB) and scheduled inline budget to 16 MiB (from 64 MiB), and cold-restart debt discovery retains shards with pending queue timers
 
 - **Program item:** Option C MVP 1-shard shared-cell compaction safety and cold-restart reliability for `/v1/queues/*` (owner-directed 2026-12-07).
 - **Surface:** product HTTP: `POST /v1/queues/{name}/groups/default:claim` (`limited: "shard_queue_state"`), `POST /v1/queues/{name}/messages{,:batch}` (`429 shard_queue_state_full`), and shard cold-restart retention (`billing::probe_debt`).
@@ -4150,7 +4150,7 @@ None of these changes alters a status or code on a path that worked before, and 
   - `shard::layout::queue_gauges::tests::*` (pins `cleanup_alarm(BOUND_BYTES) == 42_949_672`).
   - `shard::native_queue_tests::caps::a_scheduled_page_rides_inline_only_under_the_inline_budget`.
 - **Risk reason:** low. Tighter compaction memory envelope on 1-shard 1 GiB cells and strictly safer cold-restart timer durability; no wire format changes.
-- **Status:** implemented under the owner's 2026-12-07 Option C queue shared-cell parity authorization; awaiting final owner ratification.
+- **Status:** RATIFIED by the owner on 2026-12-07.
 - **Check against commit:** written with the change.
 
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
