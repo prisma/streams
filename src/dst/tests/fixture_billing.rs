@@ -147,6 +147,11 @@ async fn ledger_after(state: &State, from: Option<String>) -> (usize, Option<Str
         if page.is_empty() {
             break;
         }
+        assert_ne!(
+            at.as_deref(),
+            Some(next.as_str()),
+            "`_usage` cursor stalled at {next:?} after a non-empty page"
+        );
         envelopes += page.len();
         at = Some(next);
     }

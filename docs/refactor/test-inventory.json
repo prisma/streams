@@ -13384,7 +13384,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "6cdc99905a13b0b9b386df754524843070d39cb8a225fc29977a8da064418cbc",
+    "function_sha256": "4067f349f25c0368878da45254c83c1692e4920517a42ab96abff248f86b1a26",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_drain_bounds.rs",

@@ -564,6 +564,17 @@ async fn system_read_relays_through_the_ledger_owner_and_reports_relay_errors() 
         std::str::from_utf8(&body).unwrap().contains("relay-ok"),
         "relayed body holds owner's record"
     );
+    let (tail_body, tail_next) = crate::billing::system_read(
+        &b.state,
+        crate::billing::USAGE_STREAM,
+        &key,
+        Some(next.clone()),
+    )
+    .await
+    .expect("relayed read from cursor succeeds")
+    .expect("ledger tail page present");
+    assert_eq!(tail_body.as_ref(), b"[]", "cursor advances past first page");
+    assert_eq!(tail_next, next, "empty tail holds the same cursor");
 
     // Non-2xx relay answer from peer (503 with stream-next-offset header):
     // must return a relay error, never treat the error page as success.
