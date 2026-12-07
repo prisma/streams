@@ -2677,12 +2677,12 @@
       "metrics": {
         "scope_lines": 173,
         "nested_items": 33,
-        "syntax_facts": 519,
+        "syntax_facts": 526,
         "fields": 11,
         "field_site:crate::DirEntry::max_ts_ms:65a5a7e0d3e246e1": 1
       },
-      "rationale": "S3a layout 8 §3.4 (commit 6): a sealed chunk's 'K' value and run-index entry carry max_ts_ms (varint; 0 is unknown, never \"old\") so S3b's expiry can answer without reading the chunk's pages. DirEntry in src/spill/directory/row.rs is the one in-memory description of a chunk for both codecs, so the field lives there: the field and its doc, DirEntry::of copying the chunk table's max_ts (u64::try_from(..).unwrap_or(0)), one put_varint in encode_row, one get_varint and the literal field in decode_row (scope_lines 168 -> 173, nested_items 32 -> 33, syntax_facts 498 -> 519, fields 10 -> 11, the DirEntry::max_ts_ms site). The seal_directory fuzz target compiles row.rs by path under a module-wide dead_code allow; its chunks carry max_ts 0, so the row codec it fuzzes carries the varint at its position. A parallel map or a by-path helper module would move the growth, not remove it (S3A-ROWS-DECISION-2026-11-08 §2, Commit 6). Metrics are the gate's after values, reproduced independently.",
-      "approver": "Fable 5.1 under the owner's delegation, 2026-11-09"
+      "rationale": "S3a layout 8 §3.4 (commit 6) + 2026-12-07 seal_directory max_ts_ms bound: a sealed chunk's 'K' value and run-index entry carry max_ts_ms (varint; 0 is unknown, never \"old\"), and decode_row refuses any max_ts_ms past i64::MAX (one filter expression, no line added, no stored row affected) so decoding is canonical with encode_row and the nightly seal_directory fuzz harness. Metrics are the gate's after values.",
+      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-12-07"
     },
     {
       "path": "fuzz/fuzz_targets/run_index.rs",
@@ -2692,12 +2692,12 @@
       "metrics": {
         "scope_lines": 173,
         "nested_items": 33,
-        "syntax_facts": 519,
+        "syntax_facts": 526,
         "fields": 11,
         "field_site:crate::DirEntry::max_ts_ms:65a5a7e0d3e246e1": 1
       },
-      "rationale": "S3a layout 8 §3.4 (commit 6): a sealed chunk's 'K' value and run-index entry carry max_ts_ms (varint; 0 is unknown, never \"old\") so S3b's expiry can answer without reading the chunk's pages. DirEntry in src/spill/directory/row.rs is the one in-memory description of a chunk for both codecs, so the field lives there: the field and its doc, DirEntry::of copying the chunk table's max_ts (u64::try_from(..).unwrap_or(0)), one put_varint in encode_row, one get_varint and the literal field in decode_row (scope_lines 168 -> 173, nested_items 32 -> 33, syntax_facts 498 -> 519, fields 10 -> 11, the DirEntry::max_ts_ms site). The run_index fuzz target compiles row.rs by path under a module-wide dead_code allow; its encode mode draws max_ts_ms from four input bytes, so the canonical-encoding and truncation properties cover the new varint. A parallel map or a by-path helper module would move the growth, not remove it (S3A-ROWS-DECISION-2026-11-08 §2, Commit 6). Metrics are the gate's after values, reproduced independently.",
-      "approver": "Fable 5.1 under the owner's delegation, 2026-11-09"
+      "rationale": "S3a layout 8 §3.4 (commit 6) + 2026-12-07 seal_directory max_ts_ms bound: a sealed chunk's 'K' value and run-index entry carry max_ts_ms (varint; 0 is unknown, never \"old\"), and decode_row refuses any max_ts_ms past i64::MAX (one filter expression, no line added, no stored row affected) so decoding is canonical with encode_row and the nightly seal_directory fuzz harness. Metrics are the gate's after values.",
+      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-12-07"
     },
     {
       "path": "src/application/creation/initialization.rs",

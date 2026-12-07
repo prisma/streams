@@ -182,7 +182,7 @@ pub(crate) fn decode_row(object: ObjectId, raw: &[u8]) -> Option<Vec<([u8; 16], 
         let last = first.checked_add(get_varint(&mut input)?)?;
         let len = u32::try_from(get_varint(&mut input)?).ok()?;
         let page_count = u32::try_from(get_varint(&mut input)?).ok()?;
-        let max_ts_ms = get_varint(&mut input)?;
+        let max_ts_ms = get_varint(&mut input).filter(|&ts| i64::try_from(ts).is_ok())?;
         let keys = decode_keys(&mut input)?;
         let anchors_n = get_varint(&mut input)?;
         let mut anchors = Vec::new();

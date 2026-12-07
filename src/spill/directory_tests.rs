@@ -425,3 +425,34 @@ fn a_row_decoded_into_a_range_keeps_each_kept_chunks_offset() {
     );
     assert!(decode_row_in_range(OBJECT, &row[..row.len() - 1], Range::ALL).is_none());
 }
+
+/// Every writer encodes a chunk's `i64` timestamp, so `decode_row` refuses any
+/// `max_ts_ms` past `i64::MAX` (nightly `seal_directory` fuzz defect, 2026-11-27).
+#[test]
+fn a_row_whose_max_ts_no_chunk_can_carry_is_refused() {
+    use crate::crypto_page::put_varint;
+    let build = |max_ts_ms: u64| {
+        let mut raw = vec![1u8]; // VERSION
+        put_varint(&mut raw, 1); // 1 chunk
+        raw.extend_from_slice(&[7u8; 16]); // hash
+        put_varint(&mut raw, 0); // first
+        put_varint(&mut raw, 0); // last - first
+        put_varint(&mut raw, 16); // len
+        put_varint(&mut raw, 1); // page_count
+        put_varint(&mut raw, max_ts_ms);
+        put_varint(&mut raw, 1); // 1 summary key
+        raw.extend_from_slice(&1u64.to_be_bytes());
+        put_varint(&mut raw, 0); // 0 anchors
+        raw
+    };
+    let ok = decode_row(OBJECT, &build(i64::MAX as u64)).expect("i64::MAX is a valid chunk time");
+    assert_eq!(ok[0].1.max_ts_ms, i64::MAX as u64);
+    assert!(
+        decode_row(OBJECT, &build((i64::MAX as u64) + 1)).is_none(),
+        "one past i64::MAX"
+    );
+    assert!(
+        decode_row(OBJECT, &build(u64::MAX)).is_none(),
+        "u64::MAX cannot be a chunk time"
+    );
+}
