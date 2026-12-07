@@ -356,3 +356,99 @@ async fn pressure_releases_beside_live_keyed_reads_keep_every_record() {
     assert!(releases() >= rounds, "a release each round");
     rig.shutdown().await;
 }
+
+/// Below the shed line, an instance that reaches three quarters of the shed
+/// line or closes a shard sweeps expired descriptor slots and collects
+/// allocator pages on its storage workers without dropping its warm block
+/// caches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_warm_trim_sweeps_expired_descriptors_and_collects_without_dropping_block_caches() {
+    let rig = http_rig_build(mem(), RigRuntime::first(), idle_rig_options()).await;
+    let (state, addr, clock) = (rig.state.clone(), rig.addr, rig.clock.clone());
+    let ct = [("content-type", "application/json")];
+    let path = "/v1/stream/warm-a";
+    let (status, _, _) = hreq(addr, "PUT", path, &ct, b"").await;
+    assert!(status == 200 || status == 201, "create: {status}");
+    let sref = state.deployment.raw_adapter_sref("warm-a");
+    assert_eq!(state.registry.cache_len(), 1, "descriptor cached");
+    state.registry.expire_cache_for_tests(&sref);
+
+    state.admission.set_rss_shed_mb(500);
+    state.admission.record_rss_mb(374);
+    crate::bootstrap::idle::start(&state, &rig.tasks);
+    tokio::time::sleep(SPACING).await;
+    tick(&clock, 2).await;
+    assert_eq!(
+        state.registry.cache_len(),
+        1,
+        "below the warm-trim line nothing is swept"
+    );
+
+    let round_before = crate::bootstrap::idle::collect_round_for_tests();
+    state.admission.record_rss_mb(375);
+    assert!(
+        tick_until(&clock, 5, || state.registry.cache_len() == 0).await,
+        "at 75% of the shed line expired descriptors are swept"
+    );
+    let round_after = crate::bootstrap::idle::collect_round_for_tests();
+    assert!(
+        round_after > round_before,
+        "warm trim requested an allocator collect round"
+    );
+    assert_eq!(
+        state.runtime.shared_cache.releases(),
+        0,
+        "warm trim keeps the shared block cache"
+    );
+    assert_eq!(
+        state.runtime.telemetry.cache.releases(),
+        0,
+        "warm trim keeps the telemetry block cache"
+    );
+    let seen = crate::bootstrap::idle::storage_worker_rounds_for_tests().await;
+    assert!(
+        seen.iter().all(|last| *last >= round_after),
+        "every storage worker collected for round {round_after}: {seen:?}"
+    );
+
+    // Below the warm-trim line again, a shard close triggers a warm trim once
+    // the cooldown has passed.
+    state.admission.record_rss_mb(100);
+    let (status, _, _) = hreq(addr, "GET", path, &[], b"").await;
+    assert_eq!(status, 200, "repopulate descriptor cache");
+    assert_eq!(state.registry.cache_len(), 1);
+    state.registry.expire_cache_for_tests(&sref);
+    tick(&clock, 16).await;
+    assert_eq!(
+        state.registry.cache_len(),
+        1,
+        "steady low RSS does not trim even past the cooldown"
+    );
+
+    let held = state.shards.held_prefixes();
+    assert_eq!(held.len(), 1, "one open shard before retire: {held:?}");
+    let round_before_retire = crate::bootstrap::idle::collect_round_for_tests();
+    let outcome = state.shards.retire(
+        &held[0],
+        crate::shard_directory::RetirementReason::PlannedMove,
+        |_, _| true,
+    );
+    assert!(matches!(
+        outcome,
+        crate::shard_directory::RetireOutcome::Retired(_)
+    ));
+    assert!(
+        tick_until(&clock, 5, || state.registry.cache_len() == 0).await,
+        "closing a shard triggers a warm trim"
+    );
+    assert!(
+        crate::bootstrap::idle::collect_round_for_tests() > round_before_retire,
+        "shard close requested an allocator collect round"
+    );
+    assert_eq!(
+        state.runtime.shared_cache.releases(),
+        0,
+        "shard-close warm trim keeps the block caches"
+    );
+    rig.shutdown().await;
+}

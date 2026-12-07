@@ -6546,6 +6546,17 @@
     "scenarios": []
   },
   {
+    "name": "a_warm_trim_sweeps_expired_descriptors_and_collects_without_dropping_block_caches",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "e9b526a9634a3e88317db13731a034079e4ef49bd9cd686620507f6f313dc47c",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/idle_release.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_watch_pins_its_cursor_and_a_matching_append_invalidates_it",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

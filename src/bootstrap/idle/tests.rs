@@ -3,7 +3,7 @@
 
 use super::{
     COLLECT_EVERY, DRAINED, IdlePolicy, PRESSURE_RELEASE_AFTER, QUIET, REFILL_FLOOR,
-    RERELEASE_AFTER, Reading, over_shed_line,
+    RERELEASE_AFTER, Reading, WARM_TRIM_AFTER, at_warm_trim_line, over_shed_line,
 };
 use crate::runtime::{Clock, ManualClock};
 use std::time::Duration;
@@ -35,6 +35,8 @@ impl Readings {
             unabsorbed: 0,
             refilled: 0,
             over_line: false,
+            warm_trim: false,
+            open_shards: 1,
         }
     }
 }
@@ -240,4 +242,61 @@ fn rss_is_over_the_shed_line_only_strictly_above_a_set_line() {
     );
     assert_eq!(rss.map(|mb| over_shed_line(mb, 0)), [false; 5]);
     assert!(over_shed_line(2, 1) && !over_shed_line(1, 1));
+}
+
+#[test]
+fn warm_trim_line_is_three_quarters_of_a_set_shed_line() {
+    let rss = [0, 374, 375, 500, 501, u64::MAX];
+    assert_eq!(
+        rss.map(|mb| at_warm_trim_line(mb, 500)),
+        [false, false, true, true, true, true]
+    );
+    assert_eq!(rss.map(|mb| at_warm_trim_line(mb, 0)), [false; 6]);
+    assert!(!at_warm_trim_line(0, 1) && at_warm_trim_line(1, 1));
+    assert!(!at_warm_trim_line(2, 3) && at_warm_trim_line(3, 3));
+}
+
+#[test]
+fn warm_trim_runs_near_the_shed_line_or_after_a_shard_closes_rate_limited() {
+    let mut readings = Readings::new();
+    let mut policy = policy(&mut readings);
+    let sample = |reading: Reading, over_line, warm_trim, open_shards| Reading {
+        over_line,
+        warm_trim,
+        open_shards,
+        ..reading
+    };
+    let at = |readings: &mut Readings, secs: u64| readings.at(Duration::from_secs(secs), secs);
+    assert!(!policy.warm_trim_due(&sample(at(&mut readings, 2), false, false, 1)));
+    assert!(policy.warm_trim_due(&sample(at(&mut readings, 4), false, true, 1)));
+    let soon = 4 + WARM_TRIM_AFTER.as_secs() - 2;
+    assert!(!policy.warm_trim_due(&sample(at(&mut readings, soon), false, true, 1)));
+    let next = 4 + WARM_TRIM_AFTER.as_secs();
+    assert!(
+        !policy.warm_trim_due(&sample(at(&mut readings, next), true, true, 1)),
+        "over the shed line belongs to pressure_release_due"
+    );
+    assert!(policy.warm_trim_due(&sample(at(&mut readings, next + 2), false, true, 2)));
+
+    // A shard closing during cooldown is remembered until the cooldown passes,
+    // fires once, and does not fire again on a steady or growing count.
+    let closed_early = next + 4;
+    assert!(!policy.warm_trim_due(&sample(at(&mut readings, closed_early), false, false, 1)));
+    let after_cooldown = next + 2 + WARM_TRIM_AFTER.as_secs();
+    assert!(policy.warm_trim_due(&sample(at(&mut readings, after_cooldown), false, false, 1)));
+    assert!(!policy.warm_trim_due(&sample(
+        at(&mut readings, after_cooldown + WARM_TRIM_AFTER.as_secs()),
+        false,
+        false,
+        1
+    )));
+    assert!(!policy.warm_trim_due(&sample(
+        at(
+            &mut readings,
+            after_cooldown + 2 * WARM_TRIM_AFTER.as_secs()
+        ),
+        false,
+        false,
+        2
+    )));
 }

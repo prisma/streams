@@ -37,6 +37,9 @@ const COLLECT_EVERY: Duration = Duration::from_secs(30);
 /// The least time between two releases under memory pressure (RSS over the
 /// shed line, quiet or not): the caches refill from the store between them.
 const PRESSURE_RELEASE_AFTER: Duration = Duration::from_secs(30);
+/// The least time between two warm trims below the shed line (expired
+/// descriptor sweep + allocator collect, keeping warm block caches intact).
+const WARM_TRIM_AFTER: Duration = Duration::from_secs(30);
 
 /// One tick's reading of the instance.
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +55,10 @@ struct Reading {
     refilled: u64,
     /// The sampled RSS is over a set shed line: writes are being shed.
     over_line: bool,
+    /// The sampled RSS is at or above three quarters of a set shed line.
+    warm_trim: bool,
+    /// Resident open shards on this instance.
+    open_shards: usize,
 }
 
 /// When to release, as a pure function of successive readings.
@@ -65,6 +72,12 @@ struct IdlePolicy {
     collecting: Option<(MonotonicNow, u32)>,
     /// The last release under memory pressure.
     pressed_at: Option<MonotonicNow>,
+    /// The last warm trim below the shed line.
+    warm_trimmed_at: Option<MonotonicNow>,
+    /// Resident open shards seen on the previous reading.
+    open_shards: usize,
+    /// An open shard closed since the last warm trim ran.
+    shard_closed: bool,
 }
 
 impl IdlePolicy {
@@ -75,6 +88,9 @@ impl IdlePolicy {
             released_at: None,
             collecting: None,
             pressed_at: None,
+            warm_trimmed_at: None,
+            open_shards: first.open_shards,
+            shard_closed: false,
         }
     }
 
@@ -90,6 +106,29 @@ impl IdlePolicy {
                 .is_none_or(|at| reading.now.since(at) >= PRESSURE_RELEASE_AFTER);
         if due {
             self.pressed_at = Some(reading.now);
+        }
+        due
+    }
+
+    /// Whether expired descriptors are swept and empty allocator pages
+    /// collected below the shed line at `reading`, keeping the warm block
+    /// caches intact: RSS is at or above three quarters of a set shed line
+    /// or an open shard closed since the last warm trim, and no warm trim
+    /// ran in the last `WARM_TRIM_AFTER`. Over the shed line
+    /// `pressure_release_due` handles it instead.
+    fn warm_trim_due(&mut self, reading: &Reading) -> bool {
+        if reading.open_shards < self.open_shards {
+            self.shard_closed = true;
+        }
+        self.open_shards = reading.open_shards;
+        let due = !reading.over_line
+            && (reading.warm_trim || self.shard_closed)
+            && self
+                .warm_trimmed_at
+                .is_none_or(|at| reading.now.since(at) >= WARM_TRIM_AFTER);
+        if due {
+            self.warm_trimmed_at = Some(reading.now);
+            self.shard_closed = false;
         }
         due
     }
@@ -201,6 +240,9 @@ async fn run(
             release(&runtime, &registry, "over the shed line");
             super::allocator::request_collect();
         }
+        if policy.warm_trim_due(&reading) {
+            warm_trim(&registry, reading.open_shards).await;
+        }
         if policy.collect_due(reading.now) {
             super::allocator::request_collect();
             super::allocator::collect_on_every_worker(&tokio::runtime::Handle::current()).await;
@@ -214,6 +256,8 @@ fn read(
     shards: &ShardDirectory,
     runtime: &RuntimeCaps,
 ) -> Reading {
+    let rss_mb = admission.rss_mb();
+    let line_mb = admission.rss_shed_mb();
     Reading {
         now: runtime.clock.monotonic(),
         arrivals: admission.data_plane_arrivals(),
@@ -223,7 +267,9 @@ fn read(
             .map(|cache| cache.inserted_bytes())
             .iter()
             .sum(),
-        over_line: over_shed_line(admission.rss_mb(), admission.rss_shed_mb()),
+        over_line: over_shed_line(rss_mb, line_mb),
+        warm_trim: at_warm_trim_line(rss_mb, line_mb),
+        open_shards: shards.open_count(),
     }
 }
 
@@ -232,6 +278,43 @@ fn read(
 /// reservation: strictly above.
 fn over_shed_line(rss_mb: u64, line_mb: u64) -> bool {
     line_mb > 0 && rss_mb > line_mb
+}
+
+/// Whether a sampled RSS of `rss_mb` is at or above three quarters of a set
+/// shed line `line_mb` (0: no line), where warm pre-shed trimming begins.
+fn at_warm_trim_line(rss_mb: u64, line_mb: u64) -> bool {
+    line_mb > 0 && u128::from(rss_mb) * 4 >= u128::from(line_mb) * 3
+}
+
+/// Sweeps expired registry descriptors and collects empty allocator pages
+/// without releasing the warm block caches. The HTTP runtime's workers are not
+/// held (each collects on its next park and the running thread collects here);
+/// the storage runtime's workers are collected explicitly so a parked worker
+/// does not hold closed-shard pages.
+async fn warm_trim(registry: &Registry, open_shards: usize) {
+    let descriptors = registry.sweep_cache();
+    super::allocator::request_collect();
+    super::allocator::collect_if_requested();
+    super::allocator::collect_on_every_worker(super::slatedb_runtime().handle()).await;
+    tracing::info!(
+        descriptor_slots = descriptors,
+        open_shards,
+        "warm-trimmed expired descriptors and collected allocator pages"
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn collect_round_for_tests() -> u64 {
+    super::allocator::current_round()
+}
+
+#[cfg(test)]
+pub(crate) async fn storage_worker_rounds_for_tests() -> Vec<u64> {
+    super::allocator::rounds_seen_on_every_worker(super::slatedb_runtime().handle())
+        .await
+        .into_iter()
+        .map(|(_, round)| round)
+        .collect()
 }
 
 /// Seals every open shard (layout 6): its unsealed pages go to a segment
