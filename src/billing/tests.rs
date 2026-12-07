@@ -269,21 +269,23 @@ fn a_system_page_without_a_position_is_refused_never_checkpointed_as_empty() {
     );
 }
 
-/// A shard owes the sweep a visit for billing rows or for any maintenance
-/// backlog, each on its own.
+/// A shard owes the sweep a visit for billing rows, for any maintenance
+/// backlog, or for pending queue roster timers, each on its own.
 #[test]
 fn either_debt_class_alone_is_debt() {
-    let debt = |billing, maintenance| {
+    let debt = |billing, maintenance, queues| {
         super::Debt {
             billing,
             maintenance,
+            queues,
         }
         .any()
     };
-    assert!(!debt(false, 0), "no debt");
-    assert!(debt(true, 0), "billing rows alone");
-    assert!(debt(false, 1), "one maintenance byte alone");
-    assert!(debt(true, 7));
+    assert!(!debt(false, 0, false), "no debt");
+    assert!(debt(true, 0, false), "billing rows alone");
+    assert!(debt(false, 1, false), "one maintenance byte alone");
+    assert!(debt(false, 0, true), "pending queue roster alone");
+    assert!(debt(true, 7, true));
 }
 
 /// A telemetry point lookup probes one older source at a time: a lookahead
@@ -482,4 +484,47 @@ async fn publish_artifacts_rejects_mismatched_existing_bytes_and_accepts_identic
     assert_eq!(publish_artifacts(&rollup, &store, "").await.unwrap(), 1);
     assert!(rollup.pending_artifacts(16).await.unwrap().is_empty());
     rollup.db.close().await.unwrap();
+}
+
+/// Cold-restart debt discovery retains an owned shard whose queue roster
+/// holds pending timers (scheduled deliveries, lease expiries, or cleanup)
+/// even with zero billing rows and zero unabsorbed frames.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn probe_debt_discovers_pending_queue_roster_work() {
+    use std::sync::Arc;
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let prefix = "probe-queue-debt".to_string();
+    let db = Arc::new(
+        crate::keyspace::db_builder(prefix.as_str(), store.clone())
+            .build()
+            .await
+            .unwrap(),
+    );
+    let maintenance = crate::shard::load_or_rebuild_maintenance(&db)
+        .await
+        .unwrap();
+    let engine = crate::shard::ShardEngine::start(
+        prefix,
+        db.clone(),
+        store,
+        crate::shard::ShardConfig::default(),
+        None,
+        maintenance,
+    );
+    assert!(
+        !super::probe_debt(&engine).await.any(),
+        "empty shard owes no debt"
+    );
+    let key = crate::native_queue::keys::roster(crate::shard::now_ms() + 60_000, &[9u8; 16]);
+    db.put(&key, b"").await.unwrap();
+    assert!(
+        super::probe_debt(&engine).await.any(),
+        "queue roster row counts as debt so cold restart keeps shard resident for timers"
+    );
+    db.delete(&key).await.unwrap();
+    assert!(
+        !super::probe_debt(&engine).await.any(),
+        "cleared queue roster owes no debt"
+    );
+    engine.begin_close();
 }

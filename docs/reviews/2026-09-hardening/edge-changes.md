@@ -4134,6 +4134,25 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** implemented under the owner's 2026-12-07 Option C queue shared-cell parity authorization; awaiting final owner ratification.
 - **Check against commit:** written with the change.
 
+### #283 (this record's commit) — 1-shard shared-cell queue state bound lowered to 512 MiB (from 2 GiB) and scheduled inline budget to 16 MiB (from 64 MiB), and cold-restart debt discovery retains shards with pending queue timers
+
+- **Program item:** Option C MVP 1-shard shared-cell compaction safety and cold-restart reliability for `/v1/queues/*` (owner-directed 2026-12-07).
+- **Surface:** product HTTP: `POST /v1/queues/{name}/groups/default:claim` (`limited: "shard_queue_state"`), `POST /v1/queues/{name}/messages{,:batch}` (`429 shard_queue_state_full`), and shard cold-restart retention (`billing::probe_debt`).
+- **Endpoint:** `src/shard/layout/queue_gauges.rs` (`BOUND_BYTES`), `src/native_queue/mod.rs` (`SCHEDULED_INLINE_BUDGET_BYTES`), `src/billing.rs` (`probe_debt`, `has_queue_roster_work`).
+- **Condition:** a shard's queue state in any category reaches its slice of `BOUND_BYTES`, a queue's scheduled inline pages reach `SCHEDULED_INLINE_BUDGET_BYTES`, or a server restarts cold with pending queue roster rows (scheduled messages, lease expiries, cleanup) and no customer traffic yet.
+- **Before:** `BOUND_BYTES` was 2 GiB (provisional) and `SCHEDULED_INLINE_BUDGET_BYTES` was 64 MiB — too large for a 1-shard 1 GiB shared cell's embedded SlateDB compaction memory; `billing::probe_debt` checked only billing rows and unabsorbed frame bytes, so a cold-restarted shard whose only pending work was queue timers was not retained until external traffic arrived.
+- **After:** `BOUND_BYTES` is 512 MiB (active 153.6 MiB, failed/delayed/dedup 102.4 MiB each, cleanup 51.2 MiB, cleanup alarm 42,949,672 B) and `SCHEDULED_INLINE_BUDGET_BYTES` is 16 MiB; `probe_debt` also scans `native_queue::keys::roster_prefix()` so a shard with pending queue roster work stays resident after restart until its timers drain.
+- **Retry semantics:** unchanged (`limited: "shard_queue_state"` and `429 shard_queue_state_full`, `Retry-After: 5`, as #246).
+- **Who is affected:** queues on 1-shard shared cells hit the shard queue-state slices at 512 MiB instead of 2 GiB and spill scheduled payloads out-of-line past 16 MiB; scheduled messages and lease expiries now fire after cold restarts without waiting for external requests.
+- **Pinning tests:**
+  - `billing::tests::probe_debt_discovers_pending_queue_roster_work` (red before: `queue roster row counts as debt so cold restart keeps shard resident for timers`).
+  - `billing::tests::either_debt_class_alone_is_debt` (pins all three debt classes).
+  - `shard::layout::queue_gauges::tests::*` (pins `cleanup_alarm(BOUND_BYTES) == 42_949_672`).
+  - `shard::native_queue_tests::caps::a_scheduled_page_rides_inline_only_under_the_inline_budget`.
+- **Risk reason:** low. Tighter compaction memory envelope on 1-shard 1 GiB cells and strictly safer cold-restart timer durability; no wire format changes.
+- **Status:** implemented under the owner's 2026-12-07 Option C queue shared-cell parity authorization; awaiting final owner ratification.
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

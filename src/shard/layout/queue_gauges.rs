@@ -37,9 +37,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The shard's queue-state bound (provisional; S3b's collector-pass
-/// measurement sets it, SCALING-DECISIONS Q11).
-pub(crate) const BOUND_BYTES: u64 = 2 << 30;
+/// The shard's queue-state bound (512 MiB for 1-shard shared-cell
+/// compaction safety, edge change #283; lowered from provisional 2 GiB).
+pub(crate) const BOUND_BYTES: u64 = 512 << 20;
 /// Each category's slice of the bound, in percent.
 pub(crate) const SLICE_PERCENT: [u64; CATEGORIES] = [30, 20, 20, 20, 10];
 pub(crate) const CATEGORIES: usize = 5;
@@ -600,7 +600,7 @@ mod tests {
     #[test]
     fn the_cleanup_alarm_line_is_eighty_percent_of_its_slice() {
         assert_eq!(cleanup_alarm(1_000), 80);
-        assert_eq!(cleanup_alarm(BOUND_BYTES), 171_798_688);
+        assert_eq!(cleanup_alarm(BOUND_BYTES), 42_949_672);
     }
 
     /// Over its line the cleanup slice still refuses nothing.

@@ -1607,11 +1607,12 @@ pub(crate) fn sweep_resident_budget(cfg: &crate::config::BillingConfig) -> usize
 struct Debt {
     billing: bool,
     maintenance: u64,
+    queues: bool,
 }
 
 impl Debt {
     fn any(&self) -> bool {
-        self.billing || self.maintenance > 0
+        self.billing || self.maintenance > 0 || self.queues
     }
 }
 
@@ -1619,10 +1620,19 @@ impl Debt {
 /// transient scan fault.
 async fn probe_debt(engine: &std::sync::Arc<crate::shard::ShardEngine>) -> Debt {
     let billing = engine.has_billing_debt().await.unwrap_or(true);
+    let queues = has_queue_roster_work(&engine.db).await.unwrap_or(true);
     Debt {
         billing,
         maintenance: engine.maintenance_snapshot().unabsorbed_frame_bytes,
+        queues,
     }
+}
+
+async fn has_queue_roster_work(db: &slatedb::Db) -> Result<bool, slatedb::Error> {
+    let mut iter = db
+        .scan_prefix(crate::native_queue::keys::roster_prefix(), ..)
+        .await?;
+    Ok(iter.next().await?.is_some())
 }
 
 /// R29: ONE process-wide adoption sequence, so custody values stay unique

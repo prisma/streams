@@ -53,8 +53,9 @@ pub(crate) const SWEEP_STEP: usize = 256;
 /// availability entry, so a claim returns it without a page read (§6.1).
 pub(crate) const INLINE_PAGE_MAX: usize = 2_048;
 /// A queue's scheduled pages ride inline only while their bytes stay under
-/// this (S3b-DESIGN §8.1); beyond it a scheduled page is read by its key.
-pub(crate) const SCHEDULED_INLINE_BUDGET_BYTES: u64 = 64 << 20;
+/// this (16 MiB for 1-shard shared-cell compaction safety, edge change #283;
+/// lowered from 64 MiB); beyond it a scheduled page is read by its key.
+pub(crate) const SCHEDULED_INLINE_BUDGET_BYTES: u64 = 16 << 20;
 /// The three per-queue caps' default and clamp (S3b-DESIGN §8.1, Q12).
 pub(crate) const CAP_DEFAULT: u64 = 1_000_000;
 pub(crate) const CAP_MIN: u64 = 1_000;
