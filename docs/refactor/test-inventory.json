@@ -12094,6 +12094,17 @@
     "scenarios": []
   },
   {
+    "name": "raw_surface_refuses_queue_streams_under_enforce_mode_workload_jwt",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "209390ef5c212aff5385d673398540e3faa950520ea29f8fbc7c448324c90d62",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_product.rs",
+    "scenarios": []
+  },
+  {
     "name": "raw_up_to_date_rides_only_the_last_record_of_a_multi_record_window",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

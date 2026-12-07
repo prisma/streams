@@ -894,3 +894,79 @@ async fn a_view_a_seal_races_at_every_attempt_answers_503_read_failed() {
     assert_eq!((st, &v["error"]["code"]), (404, &json!("reclaimed")));
     engine_shutdown(&state).await;
 }
+
+/// In enforce mode, a valid workload JWT calling the raw surface
+/// `/v1/stream/{queue}` is still refused 409 `queue_via_queue_routes`
+/// (never reading or corrupting a queue stream), while an unauthenticated
+/// request still answers 401 without revealing whether the queue exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn raw_surface_refuses_queue_streams_under_enforce_mode_workload_jwt() {
+    use super::fixture_auth::{
+        FLEET_KID, RIG_SCOPES, auth_rig_with, rig_bearer, rig_keys, rig_policy, sr2_workload_jwt,
+    };
+    let mut policy = rig_policy("proj-test", 1, 1);
+    policy.kind = crate::project_policy::ContainerKind::Queues;
+    let (svc, state, addr) = auth_rig_with(policy, &["c1"], None).await;
+    let now = crate::shard::now_ms() / 1000;
+    svc.publish_jwks(crate::auth::JwksSnapshot {
+        keys: rig_keys("rig-1"),
+        fetched_at_unix: now,
+        feed_version: 2,
+    })
+    .unwrap();
+    let cust = rig_bearer("proj-test", "c1", RIG_SCOPES, 1);
+    let (st, _, body) = preq(
+        addr,
+        "PUT",
+        "/v1/queues/guarded",
+        &[
+            ("authorization", &cust),
+            ("streams-encryption-key", PRISMA_KEY),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(st, 201, "{}", String::from_utf8_lossy(&body));
+    let wl = format!(
+        "Bearer {}",
+        sr2_workload_jwt(FLEET_KID, &["raw-read", "raw-append"], now)
+    );
+    let (st_unauth, _, _) = preq(addr, "GET", "/v1/stream/guarded", &[], b"").await;
+    assert_eq!(st_unauth, 401, "unauthenticated raw read stays 401");
+    let (st_read, _, body_read) = preq(
+        addr,
+        "GET",
+        "/v1/stream/guarded",
+        &[
+            ("authorization", &wl),
+            ("stream-encryption-key", PRISMA_KEY),
+        ],
+        b"",
+    )
+    .await;
+    let v_read: Value = serde_json::from_slice(&body_read).unwrap_or(Value::Null);
+    assert_eq!(
+        (st_read, v_read["error"]["code"].as_str()),
+        (409, Some("queue_via_queue_routes")),
+        "enforce-mode raw GET on queue: {v_read}"
+    );
+    let (st_post, _, body_post) = preq(
+        addr,
+        "POST",
+        "/v1/stream/guarded",
+        &[
+            ("authorization", &wl),
+            ("stream-encryption-key", PRISMA_KEY),
+            ("content-type", "application/vnd.prisma.queue+json"),
+        ],
+        b"{}",
+    )
+    .await;
+    let v_post: Value = serde_json::from_slice(&body_post).unwrap_or(Value::Null);
+    assert_eq!(
+        (st_post, v_post["error"]["code"].as_str()),
+        (409, Some("queue_via_queue_routes")),
+        "enforce-mode raw POST on queue: {v_post}"
+    );
+    engine_shutdown(&state).await;
+}

@@ -105,6 +105,31 @@ pub(crate) fn guard_raw(
     ))
 }
 
+/// Whether the raw surface authorizes `method` with `presented` bearer
+/// token: in enforce mode, either the inbound static peer bridge or a
+/// workload JWT carrying the method's raw operation claim; otherwise the
+/// deployment bearer.
+fn raw_authorized(state: &AppState, method: &Method, presented: Option<&str>) -> bool {
+    if state.auth.mode != crate::auth::AuthMode::Enforce {
+        return state.bearer.authorizes(presented, state.auth.mode);
+    }
+    if state.peer.inbound_static_ok(presented) {
+        return true;
+    }
+    let claim = match *method {
+        Method::PUT | Method::DELETE => "raw-lifecycle",
+        Method::POST => "raw-append",
+        _ => "raw-read",
+    };
+    presented.is_some_and(|t| {
+        state
+            .auth
+            .verify_internal(t, crate::shard::now_ms() / 1000)
+            .ok()
+            .is_some_and(|p| p.operations.iter().any(|o| o == claim))
+    })
+}
+
 async fn raw_guard(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
@@ -116,7 +141,7 @@ async fn raw_guard(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
-    let authorized = state.bearer.authorizes(presented, state.auth.mode);
+    let authorized = raw_authorized(&state, req.method(), presented);
     let canonical = crate::tenant::CanonicalStreamName::new(&name).is_ok();
     if authorized && canonical && req.method() != Method::OPTIONS {
         // mt-lint: allow(raw-adapter-sref): the raw surface's own route layer, deriving the identity stream_entry_inner derives for the same path
