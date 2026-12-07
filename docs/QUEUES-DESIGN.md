@@ -193,7 +193,7 @@ writes an entry in the scheduled index `'a'`, keyed `(availableAt, offset)`,
 and sets its `sbits` and `skip` bits, so the frontier passes it and a claim
 takes it from `'a'` once due. An entry carries the page itself when the
 sealed page is at most 2 KiB (`INLINE_PAGE_MAX`) and the queue's inline bytes
-stay under its 64 MiB budget (`SCHEDULED_INLINE_BUDGET_BYTES`), so a claim of a due scheduled message reads no page. A cancel deletes the entry.
+stay under its 16 MiB budget (`SCHEDULED_INLINE_BUDGET_BYTES`; lowered from 64 MiB for 1-shard shared cells, edge change #283), so a claim of a due scheduled message reads no page. A cancel deletes the entry.
 
 **One scheduling owner per queue.** A queue writes one physical lane, so one
 shard owns it. The scaler cannot split a single-key workload
@@ -287,7 +287,7 @@ a message. A sweep whose lane is due below the sealed boundary answers
 
 ### 5.7 Per-shard queue state
 
-A shard's queue state is bounded by `BOUND_BYTES` (2 GiB, provisional) in
+A shard's queue state is bounded by `BOUND_BYTES` (512 MiB for 1-shard shared cells, lowered from provisional 2 GiB, edge change #283) in
 five slices, one per category, so no category takes another's room (edge
 #246; `shard/layout/queue_gauges.rs`):
 

@@ -331,3 +331,40 @@ test("a claim refusal that is not retryable stops the worker and rejects closed"
   await assert.rejects(worker.closed, (e) => e instanceof StreamsError && e.code === "queue_not_found");
   assert.deepEqual(errors, ["queue_not_found"]);
 });
+
+test("a shard-limited group backs off 1 s, then 2 s, before claiming again", async () => {
+  const { queue, requests } = cell(() => json({ messages: [], paused: false, limited: "shard_queue_state" }));
+  const worker = queue.process(() => {});
+  try {
+    await until(() => claims(requests).length >= 3, 6000);
+    const at = claims(requests).map((r) => r.at);
+    const gaps = [at[1] - at[0], at[2] - at[1]];
+    assert.ok(gaps[0] >= 950 && gaps[0] < 1500, `first gap ${gaps[0]} ms`);
+    assert.ok(gaps[1] >= 1950 && gaps[1] < 2600, `second gap ${gaps[1]} ms`);
+  } finally {
+    await worker.stop();
+  }
+});
+
+test("queue.update sends PATCH and client.listQueues pages GET /v1/queues", async () => {
+  const { client, queue, requests } = cell((r) => {
+    if (r.method === "PATCH" && r.path === "/v1/queues/emails") {
+      return json({ name: "emails", config: { maxQueuedMessages: 5000, group: { leaseMs: 45000 } } });
+    }
+    if (r.method === "GET" && r.path === "/v1/queues") {
+      return json({ queues: [{ name: "a" }, { name: "b" }], next: "b" });
+    }
+    if (r.method === "GET" && r.path === "/v1/queues?cursor=b") {
+      return json({ queues: [{ name: "c" }], next: null });
+    }
+    return json({ error: { code: "not_found", message: "unexpected", retryable: false } }, 404);
+  });
+  const updated = await queue.update({ maxQueuedMessages: 5000, group: { leaseMs: 45000 } });
+  assert.deepEqual(updated, { name: "emails", config: { maxQueuedMessages: 5000, group: { leaseMs: 45000 } } });
+  const patch = requests.find((r) => r.method === "PATCH");
+  assert.equal(patch?.path, "/v1/queues/emails");
+  assert.deepEqual(patch?.body, { maxQueuedMessages: 5000, group: { leaseMs: 45000 } });
+  const listed = [];
+  for await (const q of client.listQueues()) listed.push(q.name);
+  assert.deepEqual(listed, ["a", "b", "c"]);
+});

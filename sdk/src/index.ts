@@ -1505,6 +1505,22 @@ export class StreamsClient {
     }
   }
 
+  /** Lists the container's native queues (`GET /v1/queues`), paging through `next`. */
+  async *listQueues(): AsyncIterable<{ name: string }> {
+    let cursor: string | undefined;
+    for (;;) {
+      const q = cursor ? `?${new URLSearchParams({ cursor })}` : "";
+      const res = await req(this.ctx, "GET", `/v1/queues${q}`, {});
+      const body = (await res.json()) as {
+        queues: { name: string }[];
+        next?: string | null;
+      };
+      for (const item of body.queues) yield item;
+      if (!body.next) return;
+      cursor = body.next;
+    }
+  }
+
   /**
    * The container's metered usage, for the current month or `month`
    * (`YYYY-MM`). Needs the client's `container` and a credential with the

@@ -324,8 +324,8 @@ class WorkerRun<T> implements Worker {
         this.release(result.messages);
         break;
       }
-      if (result.paused) {
-        // A paused group has nothing for a drain; a worker backs off.
+      if (result.paused || result.limited) {
+        // A paused or shard-limited group has nothing for a drain; a worker backs off.
         if (this.drain) break;
         await pause();
         continue;

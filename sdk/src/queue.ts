@@ -352,6 +352,15 @@ export class Queue<T = unknown> {
     return this.json("GET", this.path(), {});
   }
 
+  /** Updates mutable queue configuration (`group`, `maxQueuedBytes`,
+   * `maxQueuedMessages`; `PATCH /v1/queues/{name}`). Fixed fields are
+   * refused `400 immutable_field`. */
+  async update(
+    patch: Pick<QueueConfig, "group" | "maxQueuedBytes" | "maxQueuedMessages">,
+  ): Promise<{ name: string; config: QueueConfig }> {
+    return this.json("PATCH", this.path(), JSON_TYPE, JSON.stringify(patch));
+  }
+
   /** Starts the deletion: sends, claims and redrives then answer
    * `409 queue_deleting`, and `get()` `404` once the cleanup finished. */
   async delete(): Promise<{ deleting: boolean }> {

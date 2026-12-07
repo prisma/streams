@@ -32,7 +32,15 @@ with every answer and its retry rule is
   (`cell-admin quota --project P --quota max_stored_bytes=N`). That project
   is refused appends `429 stored_bytes_limit`, not retryable, once it
   stores N bytes (edge change #158).
-- Native queues keep their own per-queue `maxQueuedBytes`, default 256 MiB
+- Native queues keep their own per-queue `maxQueuedBytes` (default 256 MiB)
+  and share the container's write/read/memory isolation (`queued_append_bytes`,
+  `append_bytes_per_sec`, `read_bytes_per_sec`, `max_stored_bytes`, memory
+  line, and shard maintenance/L0/wedge backpressure; edge changes #281–#282).
+  On a 1-shard shared cell, per-shard queue state is bounded at **512 MiB**
+  across its five slices (active 30%, failed/delayed/dedup 20% each, cleanup
+  10%) and per-queue scheduled inline pages at **16 MiB** (edge change #283);
+  `GET /failed` and `GET /pending` cap materialized payloads at **1 MiB** per
+  page with `next` cursor pagination.
   (`src/native_queue/mod.rs`); a send past it is `429 queue_full`. It
   stays until the queue-storage redesign.
 - A cell made from the profiles before 2026-11-03 keeps its recorded
