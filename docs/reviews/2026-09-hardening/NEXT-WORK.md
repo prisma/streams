@@ -2943,25 +2943,38 @@ EDGE-261-RATIFICATION.md) left these:
 ## 19. Follow-ups from S6, the merge (2026-11-10)
 
 - **Why SlateDB refuses a seeded clone with "invalid clock tick"** (found by package 6,
-  2026-11-10; `pkg6-merge-flakes-diagnosis-2026-11-10.md` in the shared notes). The cause is
-  not confirmed; report it before #149 closes.
+  2026-11-10; `pkg6-merge-flakes-diagnosis-2026-11-10.md` in the shared notes; **root cause
+  confirmed 2026-12-07** on pinned `prisma/slatedb` `0c76379`).
   - **The failure:** a merge's clone of `M` is refused with `invalid clock tick, must be
     monotonic. last_tick=…389, next_tick=…388`, which is the fork's `l0_ulid_cutoff`
-    manifest invariant. It was seen 1 time in 12 under load, in
+    manifest invariant (`slatedb/src/manifest/invariants.rs:52-84`). It was seen 1 time in 12
+    under load, in
     `topology_policy::a_merge_whose_actor_died_while_preparing_is_rolled_back_with_no_request`.
     The operation rolls back, which is safe.
   - **Since push 4:** `topology::clone::seeded` builds a clone refused this way again,
-    within 1 s, for splits and merges. That retry is defensive.
-  - **Not the cause:** a clone whose SlateDB clock runs behind its sources' (300 ms, 5 s)
-    still publishes, so this is not the seed table's ULID.
-  - **Candidate, unverified:** the clone's write of the final checkpoint into a source's own
-    manifest (`create_clone_manifest`, its external-db loop) works from a manifest loaded
-    when the clone started, while the still-open source flushes or compacts.
-  - **Next:** name the refused manifest under stress (appends during the pause, SlateDB's
-    manifest logging). Then add a red test that parks that write, and fix it where the
-    race is. If it is the fork's, that is a fork patch and a `streams-*` pin measured in
-    Streams first, after #149. A fork patch that mints a seed's ULID at or above the
-    watermark helps only if the seed is involved.
+    within 1 s, for splits and merges. That retry is defensive and recovers from a 1 ms
+    overshoot once the wall clock catches up.
+  - **Confirmed double root cause in `prisma/slatedb` (`0c76379`):**
+    1. `write_seed` (`slatedb/src/clone.rs:195`) mints the seed L0 SST ULID directly from
+       `rand.rng().gen_ulid(system_clock.as_ref())` without clamping to
+       `core.max_l0_ulid_timestamp_across_trees()`. When `clone_manifest.update(dirty)`
+       (`slatedb/src/clone.rs:157`) runs `l0_ulid_cutoff`, any source DB whose
+       `MonotonicClock` had advanced even 1 ms ahead of `SystemClock::now()` (burst L0
+       flushes within the same millisecond or minor wall-clock step) leaves
+       `sst_id.timestamp_ms() < watermark.timestamp_ms()` and fails with
+       `InvalidClockTick { last_tick, next_tick }`.
+    2. `Admin::create_clone_builder_from_source` (`slatedb/src/admin.rs:845-855`) constructs
+       `CloneBuilder::new(...)` and forwards `.with_wal_admin(...)` but **never forwards
+       `self.system_clock`**, leaving `CloneBuilder.system_clock` as `None` (which falls back
+       to `DefaultSystemClock::new()`). That silently blinded
+       `src/dst/tests/topology_clone_clock.rs` (its lagging `300 ms` / `5 s` clock on
+       `AdminBuilder` never reached `write_seed`), which is why earlier investigation falsely
+       ruled out the seed table's ULID.
+  - **Next (owner decision):** land both fixes in `prisma/slatedb` (clamp `write_seed`'s
+    ULID timestamp to `>= core.max_l0_ulid_timestamp_across_trees()`, and forward
+    `self.system_clock` in `Admin::create_clone_builder_from_source`), then bump the
+    `streams-*` pin after #149 (and verify `topology_clone_clock` catches the unfixed fork
+    red-first).
   - Nothing is filed upstream without the owner's OK in chat.
 - **Collection passes that straddle a split's or a merge's `prepare`** (Fable 5.2,
   `DESIGN-DECISION-c3-incomplete-rig-2026-11-11.md` Addendum 8 §5; package 6). `prepare` stands
