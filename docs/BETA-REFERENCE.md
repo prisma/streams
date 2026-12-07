@@ -290,9 +290,16 @@ instead of sending it again. Source: `sdk/README.md` ("In plain words"),
   quiet spell there is no wake delay (edge change #140). This is how the
   beta runs, not a promise for later.
 - **No invoices.** Usage is metered and shown, not charged.
-- **No physical erasure on delete yet.** A deleted stream is gone from
-  the API at once; its encrypted bytes stay in the bucket until
-  reclamation is built. See [BETA-DATA-POSTURE.md](BETA-DATA-POSTURE.md).
+- **Delayed physical erasure on delete.** A deleted stream is gone from
+  the API at once (`404`/`410`), and its encrypted shard-log rows are
+  purged about 10 minutes later once usage reaches the ledger (expired
+  streams become deleted tombstones about 10 minutes after expiry and purge
+  the same way; edge changes #230/#231). Encrypted segment objects are
+  deleted by reference count after a 10-minute grace once none of their
+  chunks is live, and the segment cleaner rewrites fragmented objects when
+  dead bytes exceed half the object and pay for the copy; dead bytes below
+  that floor stay encrypted in shared objects until the remaining live
+  chunks die. See [BETA-DATA-POSTURE.md](BETA-DATA-POSTURE.md).
 - **Limits can change.** The ceilings above are restated after the
   envelope measurement, and the cell's endpoint may change before the
   beta ends.

@@ -46,11 +46,11 @@ tails, routing-key reads) re-architected so that:
 
 | # | decision | rationale |
 |---|----------|-----------|
-| D1 | Rust + SlateDB 0.14 (`slatedb` crate) | SlateDB natively implements the machinery the TS version hand-built (WAL on object storage, group commit, compaction, manifest CAS, block caching, fencing); Rust is its first-class binding |
+| D1 | Rust + SlateDB 0.17.0 (`prisma/slatedb` fork pinned in `Cargo.toml`) | SlateDB natively implements the machinery the TS version hand-built (WAL on object storage, group commit, compaction, manifest CAS, block caching, fencing); Rust is its first-class binding |
 | D2 | ACK point = object-store durability | product requirement; implemented via SlateDB's durable-seq watermark (writes applied with `await_durable=false`, acked when `DbStatus.durable_seq` passes their seqnum) |
 | D3 | **Dynamic shard topology** (extendible-hashing trie): shards are bit-prefixes of the stream hash; the service starts at **one shard** and splits a hot shard into its two children (doubling *that* shard) via SlateDB clone-with-projection; merges via manifest-union | separates the scaling unit from the isolation unit (stream); restores cross-stream WAL bundling; the PUT-cost floor and operational footprint scale *with actual usage* instead of a provisioned shard count; each split is one metadata-only operation on one shard, never a global resharding |
 | D4 | One **shard log** SlateDB per shard: ingest, durable+speculative tails, transient tail storage | group commit across all streams on the shard → PUT rate ∝ active shards (bounded), not active streams |
-| D5 | **Two-tier storage** (layout 6): each shard's sealer moves its streams' unsealed pages out of the shard log into immutable **segment objects**, one per seal, located by the seal directory (§3.6) | the shard log's memtable never carries pages into an L0, sealed reads cost one ranged GET per chunk, and a stream's physical size is the length of its chunks plus its unsealed bytes (G10). It replaced the absorber and the per-shard history partitions (layout 6A decision D4) |
+| D5 | **Two-tier storage** (introduced in layout 6, now `LAYOUT_VERSION = 8` in `src/registry.rs` with entity-tagged keyspaces in `src/keyspace.rs` and shard identity in `src/shard/open_index.rs`): each shard's sealer moves its streams' unsealed pages out of the shard log into immutable **segment objects**, one per seal, located by the seal directory (§3.6) | the shard log's memtable never carries pages into an L0, sealed reads cost one ranged GET per chunk, and a stream's physical size is the length of its chunks plus its unsealed bytes (G10). It replaced the absorber and the per-shard history partitions (layout 6A decision D4) |
 | D6 | **One shared bucket** for the three roles (ops, shard logs, data; roles and streams are key prefixes), not per-stream buckets. The decision was three shared buckets, one per role. The binary takes one bucket name (`SLATE_S3_BUCKET`) and one credential pair, and since 2026-09-29 it accepts no per-role bucket argument (edge record #80, which awaits the owner's ratification): a split of the roles over buckets is a code change | avoids bucket-quota and provisioning friction at billions of streams; isolation moves into cryptography (D7); per-stream physical accounting comes from the per-stream DB manifest. Tigris has a global namespace with no per-prefix throughput limits, so bucket *pools* are unnecessary; splitting into pools remains a later option if provider limits ever appear |
 | D7 | Per-stream encryption keys attached to requests, never persisted; **payloads encrypted under per-routing-key subkeys**, since layout 5 as pages under page keys derived from them, with random nonces (see §3.7) | the shard log and the segment objects store the same pages: one append request's records of one routing key, compressed together when that pays, then encrypted once ([docs/crypto-page-v6.md](docs/crypto-page-v6.md)); history copies them without decrypting; tenant deletion = crypto-erasure + async prefix delete. (The original design, per-record ciphertext with deterministic nonces and a block-transformer-encrypted history tier, was replaced by random-nonce frames in R01 and by pages in layout 5.) |
 | D8 | No zstd dictionaries | complexity rejected; per-page zstd (layout 5) is enough |
@@ -68,7 +68,7 @@ tails, routing-key reads) re-architected so that:
 | D20 | Key lifecycle and authn/authz are **delegated to an external service**; this repo ships a baseline `streams-keys` CLI (generate stream keys, derive routing subkeys, encrypt/decrypt records) used for development and benchmarking | keeps the data plane key-stateless; the CLI pins the envelope format the future service must implement |
 | D21 | **Globally unique stream names**; registry sharded by name hash (`registry/by-name/…`) with per-customer listing markers (`registry/by-customer/…`); target scale **billions of streams total, up to 1M per customer** | one lookup path, no tenancy in the stream identity; idle streams cost only their registry object + settled SSTs |
 | D22 | `flush_interval ≥ max(25 ms, backend PUT p90)` (amended twice) | 5 ms minted WAL SSTs ~7× faster than SlateDB's WAL GC reaps them; the backlog degraded per-DB durable-watermark latency to 0.3–1 s (EXPERIMENT-PILOT run 3). 25 ms holds the ack floor at ≈ flush + PUT ≈ 40–60 ms and cuts WAL churn 5×. Bench round 2 adds the RTT rider: the WAL flusher PUTs serially, so a flush interval below the backend's PUT latency mints SSTs faster than one pipe can ship them (Tigris p50 ~45 ms → 25 ms flush = durable-wait p90 518 ms; 50 ms flush = p90 82 ms). Local/fast backends keep 25 ms. **Under the group-commit pump, the binary's default since 2026-09-29 (edge record #77), this interval is the flush cadence no longer:** SlateDB's own timer is a fixed 60 s failsafe (owner decision of 2026-10-07; this interval stretched to at least 1 s until then), which no acknowledgement waits for, and the interval is read only as the gap when `WAL_FLUSH_GAP_MS=0`. The pump flushes a shard's WAL when commits wait, one flush after the other (the serial shipping the RTT rider asks for), and starts a flush no sooner than `WAL_FLUSH_GAP_MS` after the previous one started, 1 ms later still for the herd-settle. That gap is the one write tier, 100 ms since the owner's decision of 2026-10-07 (10 ms before, which permitted more WAL objects per second than the 25 ms floor): a busy shard writes at most about 9.9 WAL objects per second, and an append waits for the rest of the gap since its shard's last flush started, then the settle and one PUT. The floor is the cadence only with `WAL_GROUP_COMMIT=0` |
-| D23 | **No open handle runs default background loops** (response to V4): shard logs poll their manifest at 30–60 s with no embedded compactor/GC (fencing correctness comes from CAS write failures, not polls); segment objects are immutable and read by ranged GET, so they hold no open handle at all, and the sealer fires on byte, WAL-object or age thresholds (6 MiB L0 estimate, 24 MiB unsealed, 48 WAL objects, 45 s; §3.6) so its PUTs amortize | turns idle cost from per-open-database (8.26 ops/s measured at defaults ≈ $10/mo each) into **per-shard baseline (~0.1 ops/s) + per-activity increments**; closed DBs cost zero; idle streams cost zero requests |
+| D23 | **No open handle runs default background loops** (response to V4): shard logs poll their manifest at 30–60 s with no default upstream compactor/GC cadences (fencing correctness comes from CAS write failures, not polls); segment objects are immutable and read by ranged GET, so they hold no open handle at all, and the sealer fires on byte, WAL-object or age thresholds (`3/4 × L0_SST_SIZE_BYTES` L0 estimate — 6 MiB at the 8 MiB default, 24 MiB at 32 MiB cell profiles — 24 MiB unsealed, 42 WAL objects, 45 s; §3.6) and flushes the memtable every 3 seals (`seals_per_flush = 3`) so its PUTs amortize | turns idle cost from per-open-database (8.26 ops/s measured at defaults ≈ $10/mo each) into **per-shard baseline (~0.1 ops/s) + per-activity increments**; closed DBs cost zero; idle streams cost zero requests |
 
 ## 3. Architecture
 
@@ -108,7 +108,8 @@ complete prefix code (an extendible-hashing trie) stored in a CAS'd
 stream → `hash16` → longest matching prefix in the topology → owner via the
 rendezvous ring.
 
-**Split** (trigger: sustained > 60% of a shard's write ceiling): the shard's
+**Split** (trigger: sustained > `SHARD_SPLIT_LINE_PCT` = 70% of a shard's
+limits, or 50% when a single live member can grow, `src/config/cli.rs`): the shard's
 owner CASes a split intent, briefly holds that shard's appends in the ingest
 queue (bounded by the append timeout), flushes, then clones the shard log
 into two children with hash-range projections (`p0…`, `p1…`) — metadata-only,
@@ -123,16 +124,17 @@ contiguous key range — a split is a single `projection_range` per child.
 
 ### 3.3 Keyspaces
 
-Shard log (one SlateDB per shard; payload bytes are ciphertext). Since
-layout 6 every key starts with a segment tag, and SlateDB (RFC 0024) keeps one
-compaction tree per segment (`src/keyspace.rs`; the extractor is fixed when
-the shard log is created):
+Shard log (one SlateDB per shard; payload bytes are ciphertext). Under
+**`LAYOUT_VERSION = 8`** (`src/keyspace.rs`, `src/registry.rs`,
+`src/shard/open_index.rs`), every per-entity key starts with the 16-byte
+entity hash (`RouteHash` leading 3 bytes + rest of `SegmentHash`) followed
+by a family byte, so a shard's rows (a bit prefix of the hash) are one
+contiguous key range in a single compaction tree:
 ```
-S <hash16> m                      stream meta (registry cache / tombstone)
-S <hash16> t                      tail: next_offset, last_ts, last Stream-Seq,
+<hash16> S t                      tail: next_offset, last_ts, last Stream-Seq,
                                   cumulative logical bytes, the sealed boundary
                                   (`absorbed`), unsealed page bytes, usage counters
-S <hash16> P                      pending row: the stream's unsealed pages back to
+<hash16> S P                      pending row: the stream's unsealed pages back to
                                   back, as merge operands (one per commit group); a
                                   seal puts the remainder. A page holds one append
                                   request's records, at most 64 KiB and 4,096 of
@@ -140,27 +142,38 @@ S <hash16> P                      pending row: the stream's unsealed pages back 
                                   routing key, nonce); the body is zstd-1
                                   compressed when that pays, then encrypted once
                                   (src/crypto_page.rs, src/spill/pending.rs)
-S FF×16 K <epoch> <seq>           seal directory row: one per seal, every chunk of
+<hash16> S s / q / G / ...        idempotent producer state, legacy consumer-group
+                                  queue state, durable seal fence, billing rows
+                                  (descriptors and tombstones live in the ops-bucket
+                                  registry under `registry/v5/containers/...`, never
+                                  in the shard log)
+<hash16> Q ...                    every native-queue row (state, metadata, indexes,
+                                  dedup, message pages, the queue stream's tail);
+                                  a queue's sealed message pages live in segment
+                                  objects like any stream's (docs/QUEUES-DESIGN.md)
+<hash16> V ...                    usage month finals (its own family so a purge's
+                                  `hash ‖ 'S'` scan never reaches them)
+FF×16 Y                           shard identity row (`LAYOUT_VERSION u32 BE ‖ home u32 BE`,
+                                  written once at log creation; `src/shard/open_index.rs`)
+FF×16 K <epoch> <seq>             seal directory row: one per seal, every chunk of
                                   its segment object with its offsets and routing-
                                   key summary (src/spill/directory.rs)
-S FF×16 R <epoch> <seq>           the seal object's refcount row
-S FF×16 ...                       billing rows
-Q <gen u32> <hash16> ...          every native-queue row (generation 0) and the
-                                  queue stream's tail (`t`); a queue's message
-                                  pages are its stream's, in its pending row and
-                                  sealed into segment objects like any stream's
-                                  (S3b part 2, docs/QUEUES-DESIGN.md §5.6)
+FF×16 R <epoch> <seq>             the seal object's refcount row
+FF×16 G / I / H / X / ...         garbage rows (`G`), run-index pointers (`I`),
+                                  purge heads (`H`), open-index repair marker (`X`),
+                                  usage outbox, indexes (`src/keyspace.rs`, sentinel
+                                  `FF×16` sorts after every entity's rows)
 ```
-A native queue's rows live in the `Q` tree, which only the queue collector
-compacts (its L0 merges and debt passes, docs/QUEUES-DESIGN.md §8.2), so a
-queue's row churn never rewrites stream state; its sealed pages are given back
-by the gc's trim, chunk by chunk (§8.2).
+One compaction tree holds every family; the queue collector compacts the
+whole log, and a queue's sealed pages are reclaimed chunk by chunk by GC
+trim (`src/shard/seal/gc/trim.rs`, docs/QUEUES-DESIGN.md §8.2).
 
 Segment objects (one per seal, `src/spill/object.rs`): chunks of one
 stream's sealed pages, byte for byte, each with a header, a page directory,
 256 KiB anchors and a CRC-32C, then a table and a trailer.
 
-`hash16` = first 16 bytes of SHA-256 of the stream name. Offsets are a
+`hash16` = 16-byte container-qualified entity hash (`RouteHash` leading 3
+bytes + rest of `SegmentHash`, `src/keyspace.rs` / `src/crypto.rs`). Offsets are a
 per-stream u64 sequence; the wire encoding is the canonical 26-char Crockford
 base32 of (epoch u32, rawSeq=seq+1 u64, in_block u32), `-1` = start.
 
@@ -225,7 +238,7 @@ stalls the watermark until backpressure (429) surfaces.
   routing-key summary excludes the key without a GET, and filters fetched
   and unsealed pages by their clear headers. Unlimited key cardinality.
 
-### 3.6 The sealer (layout 6)
+### 3.6 The sealer (layout 6+, now `LAYOUT_VERSION = 8`)
 
 Per shard, on the owner (`src/shard/seal.rs`): a committed page is appended
 to its stream's pending row as a merge operand and held in memory by the
@@ -235,18 +248,29 @@ an awaited WAL flush and durable dispatch, a snapshot of the pages from
 memory, the object's PUT, its chunks published in the in-memory directory,
 then one commit that moves each stream's boundary, puts its pending row's
 remainder (every page above the boundary at that moment, from the live
-stream: REVIEW-6A F1) and writes the directory and refcount rows; then an
-awaited WAL flush and one forced memtable flush. Every forced memtable flush
-is preceded by an awaited WAL flush (REVIEW-6A F2), so the L0 holds the
-remainders, not the sealed pages. The directory is published before the
-commit can move a boundary, so a read never meets a hole between sealed and
-unsealed data.
+stream: REVIEW-6A F1) and stages the directory (`K`) and refcount (`R`) rows;
+then a wait until the pump's WAL flush makes the commit durable and durable
+dispatch publishes each sealed stream's new boundary, and every
+`seals_per_flush = 3` seals (or sooner at the memtable trigger, a deadline,
+or a requested seal) one forced memtable flush. No forced memtable flush
+awaits a WAL flush first (REVIEW-6A F2): with the WAL enabled, SlateDB keeps
+versions a memtable shadows only above the memtable's own last sequence
+(`slatedb/slatedb#2208`), so a later seal's remainder put drops the earlier
+seals' page operands at the flush, durable or not, and no flush carries
+sealed pages into an L0. The directory is published before the commit can
+move a boundary, so a read never meets a hole between sealed and unsealed
+data.
 
-Triggers: SlateDB's L0 estimate of the memtable's writes since the last
-forced flush (6 MiB), unsealed page bytes (24 MiB), WAL objects (48), or the
-oldest unsealed page's age (45 s). Deadlines flush the memtable whatever a
-seal does (64 WAL objects, 60 s). A failed seal backs off 0.5-16 s. The open
-rebuilds the directory from the `K` rows and loads every unsealed stream
+Triggers (`SealSettings::default` in `src/shard/seal.rs`): SlateDB's L0
+estimate of the memtable's writes since the last forced flush
+(`memtable_bytes = 3/4 × L0_SST_SIZE_BYTES`: 6 MiB at the 8 MiB default,
+24 MiB at the 32 MiB shared/dedicated cell profiles), unsealed page bytes
+(24 MiB), WAL objects since the last seal started (`wal_objects_seal = 42`),
+or the oldest unsealed page's age (`age_seal = 45 s`). Deadlines flush the
+memtable whatever a seal does (`wal_objects_deadline = 128` WAL objects or
+`age_deadline = 60 s`, waiting for an in-flight seal up to twice the
+deadline). A failed seal backs off 0.5–16 s. The open rebuilds the directory
+from the `K` rows (and run-index pointers) and loads every unsealed stream
 with its pending row tiled against its tail (or the open fails). The idle
 release seals instead of flushing.
 
@@ -288,9 +312,10 @@ The envelope that makes this coherent across both tiers and the wire:
   infrastructure — they appear in read URLs (CDN cache keys) and record
   headers. Payloads are confidential everywhere. Customers must not put
   secrets in routing keys (C10).
-- **`streams-keys` CLI (to build, D20):** generate/rotate stream keys, derive
-  subkeys, encrypt/decrypt records offline — the baseline the external key
-  service implements, and what the benchmark driver uses.
+- **`streams-keys` CLI (built, D20, `src/bin/keys.rs`):** `generate`,
+  `fingerprint`, `derive-touch-token`, `derive-subkey`, and `decrypt-frame`
+  — the baseline the external key service implements, and what local/benchmark
+  tooling uses.
 
 ### 3.8 Fleet, routing, scaling
 
@@ -299,9 +324,9 @@ See [COMPUTE-SPEC.md](./COMPUTE-SPEC.md) for the full spec. Summary:
 heartbeat objects every 2 s carrying a load vector; shard→instance assignment
 is weighted rendezvous hashing over the live set (derived, not stored);
 router corrections via `409` + `Streams-Replay-To`; instances jointly CAS a
-`desired.json` instance count that the platform autoscaler converges to; a
-separate compactor service handles shard-log compaction/GC (keyless by
-design); drains hand off shards one at a time and pace SSE closures; shard
+`desired.json` instance count that the platform autoscaler converges to;
+shard-log compaction/GC currently runs embedded (`COMPACTOR_MAX_CONCURRENT=1`,
+keyless by design; the detached compactor service is deferred); drains hand off shards one at a time and pace SSE closures; shard
 splits/merges follow the dynamic-topology procedure in §3.2 (the ring and
 router consume `topology.json` alongside the heartbeat set).
 
@@ -350,10 +375,16 @@ and at the CDN, client-side decryption); every stored page encrypted
 (post-compression) under its routing key's page key, in the shard log and
 in the segment objects alike; keys held in memory only while
 streams are active; crypto-erasure on deletion. *Boundaries:* routing keys
-are visible metadata (C10, L6); a deleted stream's objects stay in the bucket, unreadable without the
-key the server never stored, until stream reclamation (cost lever E11)
-removes them, and their names, routing keys and sizes stay visible to the
-operator until then (owner decision of 2026-10-08).
+are visible metadata (C10, L6); physical reclamation on delete and expiry
+is built (C6, L4, edge changes #230/#231, `src/shard/seal/gc.rs`): shard-log
+rows are purged ~10 minutes after delete once usage reaches the ledger, and
+segment objects are deleted by reference count after a 10-minute grace once
+no live chunk remains (with the segment cleaner rewriting fragmented objects
+once dead bytes exceed half the object and pay for the copy). Until removal
+(or while dead bytes sit below the cleaner's threshold in a shared segment
+object), the bytes remain ciphertext under keys the server never stored, and
+the deleted stream's name, routing keys, and sizes stay visible to the
+operator.
 
 **G9 — Bounded resources, explicit overload.** Ingest queues, connection
 counts, cache, and memtables are capped; overload surfaces as `429`/`503`,
@@ -454,7 +485,7 @@ lives, encryption, retention, erasure as built, backups) is
   | per-project live subscriptions | the project's `max_live_subscriptions`; on a shared cell at most `SSE_MAX_CONNECTIONS` ÷ k, 150 at k = 8 | 429 `container_concurrency_limit` |
   | per-project stored bytes | unlimited: `CONTAINER_STORED_BYTES_DEFAULT` is 0, no limit, in the shipped profiles and by default (edge change #244); an operator may set one project a `max_stored_bytes` as a cost guard | where one is set: 429 `stored_bytes_limit` on appends (edge change #158) |
   | stream lifetime / retention | bytes unbounded, unless an operator set the project a stored-bytes cap; a whole-stream expiry set at creation (`expiry: {idle}` or `{at}`), default none; no per-record maximum age yet, and no archive tier (Prisma Buckets expose one storage class) | an expired stream ends as a deleted one does (C6): about 10 minutes after its expiry it becomes a deleted tombstone, and a renewal that lands later no longer revives it (edge change #231) |
-  | request rate 429 contract | Retry-After + scoped error body | COMPUTE-SPEC §12.2 |
+  | request rate 429 contract | integer-second `Retry-After` + typed error body (`container_rate_limit`, `rate_limited`, `container_memory_pressure`, `retryable: true`) | [docs/BETA-REFERENCE.md](docs/BETA-REFERENCE.md) (supersedes the earlier July draft in `COMPUTE-SPEC.md` §12.2) |
 
   Stream names are UTF-8 and unique **within a project**: the registry
   keeps each project's descriptors under its own prefix
@@ -552,9 +583,10 @@ lives, encryption, retention, erasure as built, backups) is
   cross-client read-your-writes therefore degrades to at most 5 s of
   bounded staleness during a move, and only for readers still pinned to
   the old owner by a stale route (R3 corrects them on the next request).
-- **L9 Shard splits pause that shard's appends briefly** (queue-held while
-  the owner flushes and clones; target well under the append timeout).
-  Clients see added latency, not errors. Split frequency is inherently low
+- **L9 Shard splits pause that shard's appends briefly** (queue-held up to
+  the 2 s barrier hold while the owner flushes and clones; appends held past
+  2 s receive retryable `503 shard_splitting` with `Retry-After: 1`, never
+  written — edge change #249, `RUNBOOK.md`). Split frequency is inherently low
   (each split doubles that shard's headroom).
 
 ## 8. Open questions & assumptions to confirm
@@ -605,11 +637,10 @@ min 3 / max 64 instances.
   not hangs.
 - **O15 (GA gate) Speculative-tail API shape (O4)**: event names and the
   long-poll variant of D11 are public API; close before shipping D11.
-- **O13 Customer-scoped stream naming — GA GATE, not open-ended**: global
-  uniqueness (D21) leaks a cross-tenant existence oracle (create → 409)
-  and invites squatting; cheap to fix now (prefix registry paths with the
-  customer id), expensive after the registry format ossifies. Decision
-  required before GA.
+- **O13 Customer-scoped stream naming — RESOLVED**: descriptors are
+  container-scoped under `registry/v5/containers/<container>/streams/` (§6,
+  `src/registry.rs`, `docs/MULTITENANCY.md`, edge change #253), removing the
+  cross-tenant existence oracle and squatting surface.
 
 
 **Technical verification items** — executed against live Tigris
@@ -666,83 +697,61 @@ min 3 / max 64 instances.
 
 ---
 
-## Implementation status (2026-07-08; operator-spec addendum 2026-07-14)
+## Implementation status (updated 2026-12)
 
-**Spec'd in the operator review, not yet implemented** (design of record in
-COMPUTE-SPEC §10–12 and OPERATIONS.md; pilot implements earlier subsets):
-cells + cells.json global layer; heartbeat aggregation (fleet.json);
-deployment waves/canary automation; per-tenant quotas & admission token
-buckets; committer fair-share; poison-shard quarantine; backup/PITR copy
-actor + scrubber; scoped authn tokens + key-service contract; audit
-streams; tail-mux tier (CDN plan B); L8 bounded-staleness read guard.
-The pilot has validated: fencing/lazy ownership, heartbeats + desired.json
-CAS autoscaling with rps+latency dimensions, live-set ring + R3 replay,
-routed metrics/billing stream, scale-from-0 economics, 25 ms flush.
+Authoritative launch verdicts live in [docs/READINESS.md](./docs/READINESS.md),
+open work in [docs/reviews/2026-09-hardening/NEXT-WORK.md](./docs/reviews/2026-09-hardening/NEXT-WORK.md),
+and the full wire contract in [docs/refactor/WIRE-MATRIX.md](./docs/refactor/WIRE-MATRIX.md).
 
-The data plane described above is implemented and verified end-to-end against
-both the s3lite emulator (25 ms) and live Tigris:
-
-- **Built**: crypto envelope (§3.7, [crypto.rs](./src/crypto.rs)) with the two
-  V9 mandates; `streams-keys` CLI (D20, [keys.rs](./src/bin/keys.rs));
-  ops-bucket registry with key fingerprints + wrong-key `403`
-  ([registry.rs](./src/registry.rs)); dynamic hash-first shard topology (D3,
-  routing implemented; starts at N configurable shards); per-shard
-  committer/acker engines ([shard.rs](./src/shard.rs)); absorber + WAL-less
-  block-encrypted history tier with the `k!` routing index (§3.6,
-  [history.rs](./src/history.rs)); merged two-tier reads with ciphertext
-  frames / server-decrypted `format=json` / key filters / long-poll
-  ([http.rs](./src/http.rs)).
-- **Verified e2e**: create/append/read/filter, wrong-key rejection,
-  absorption + byte-identical deterministic re-encryption through the real
-  serving path (an absorbed frame decrypts with the offline CLI), restart
-  recovery from object storage alone (~3 s), long-poll wake-ups, and
-  18,097 req/s durable appends at c=1024 (p99 62 ms, zero errors) with
-  encryption + registry + absorber active.
-- **F1 amendment**: `max_wal_flushes_before_l0_flush` has a 4096 validation
-  floor upstream, so the recovery window is bounded instead by a per-shard
-  periodic explicit memtable→L0 flush (5 s when dirty), measured to bring
-  restart recovery from 25 s to ~3 s.
-- **state-protocol profile built and stress-tested** (PROFILES.md §6 is the
-  contract of record): in-memory bucketed touch journal fed post-durability
-  by the acker (H2), xxh3 key derivation per live.md
-  ([touch_keys.rs](./src/touch_keys.rs)), **collapsible GET-per-key waits**
-  (`/touch/key/{key}?cursor=..&sig=..` — journal-global cursors converge a
-  cohort onto identical URLs so a CDN coalesces them; HMAC-signed URL
-  capabilities; templates pinned in the descriptor), epoch-mismatch →
-  `stale` plus fence-close wake-all. Validated by
-  [livebench](./src/bin/livebench.rs) (simulated Postgres logical-decoding
-  adapter) through [edgesim](./src/bin/edgesim.rs) (CDN-style coalescing):
-  cohort-shaped load (40 waiters/key) → **40.0× origin-load reduction**
-  (216,280 → 5,852 origin wait requests) at identical latency (p50 ~53ms,
-  p99 ~83ms) and **0 missed invalidations**, including kill-restart chaos.
-  Findings: adapters must append only after the DB commit is visible; and
-  coalescing — not caching — is the mechanism (long-TTL cached wakes caused
-  chain-walking; head wakes now cache 2s, catch-ups jump to head, no-store).
-- **Upstream protocol conformance: 239/239** (see CONFORMANCE.md) — the
-  baseline run drove the full upstream surface into the implementation:
-  producer idempotence headers, closed streams, SSE, `offset=now`,
-  ETag/304, cursors, content-type config, strict validation, no
-  auto-create, security headers; byte-mode reads now return decrypted
-  payload bytes and ciphertext frames moved behind `format=frames`.
-- **`ordering: per-key` implemented** (PER-KEY-ORDERING.md): opt-in
-  Pravega-style segmented streams — per-routing-key total order, segments
-  placed across shards/servers (the per-stream write ceiling falls),
-  epoch-bearing offsets, keyed live reads, segment-sequential replay.
-  Conformance: 239/239 at one segment (degenerate), 194/239 at four with
-  only the two specified deviations.
-- **`queue` profile implemented** (PROFILES.md §7; Cloudflare-informed):
-  pull consumers with leases/visibility, combined ack+retry+extend settles
-  with per-message delays, permissive tokens, backlog signals, lazy expiry,
-  `$dlq` routing-key dead-letter view; state durable in the shard log via
-  the committer. **TypeScript SDK** ([sdk/durable-streams.ts](./sdk/durable-streams.ts)):
-  streams (create/append/read/tail) + CF-style queue consumers
-  (`receive`/`msg.ack()`/`msg.retry({delayMs})`/`batch.settle()`/`consume`
-  loop) — verified by [sdk/example.ts](./sdk/example.ts) end-to-end
-  (mixed ack/retry, delayed redelivery, poison→DLQ at maxDeliveries).
-- **Not yet built** (fleet phase): split/merge execution (topology *routing*
-  is in), speculative tails (D11), CDN canonical chunking, detached compactor
-  service, heartbeats/ring/autoscaling (COMPUTE-SPEC), history-DB physical
-  size in `_details`, `since=`.
+- **Built — storage and shard engine (`LAYOUT_VERSION = 8`):**
+  SlateDB 0.17.0 (`prisma/slatedb` fork) per-shard committer/acker pipeline
+  with group-commit pump (`WAL_FLUSH_GAP_MS=100` write tier, D22); entity-tagged
+  shard keyspaces (`src/keyspace.rs`, `src/shard/open_index.rs`); per-page
+  zstd-1 + AES-256-GCM-SIV encryption (`src/crypto_page.rs`, `src/crypto.rs`);
+  sealer moving unsealed pages to immutable segment objects with run-index
+  folding (`src/shard/seal.rs`, `src/spill/`); refcount GC, 10-minute
+  tombstone/expiry purge, and segment cleaner (`src/shard/seal/gc.rs`, edge
+  changes #230/#231); maintenance backpressure and L0 watermark shedding;
+  `streams-keys` CLI (`src/bin/keys.rs`).
+- **Built — HTTP surfaces and SDK:**
+  - `/v1/streams/{name}` product API (`src/product.rs`): typed collections,
+    routing-key records, producer sessions, consumer groups (pull/settle/leases/DLQ),
+    watches with signed observation URLs, generation-fenced sealing, `Streams-*` /
+    `Prisma-*` header aliases (`src/header_alias.rs`).
+  - `/v1/queues/{name}` native queues (`src/product/queues.rs`, `src/native_queue/`,
+    [docs/QUEUES-DESIGN.md](./docs/QUEUES-DESIGN.md)).
+  - `POST /v1/containers/{container}/live:wait` multiplexed long-poll
+    (`src/product/live_wait.rs`) and `GET /v1/containers/{container}/usage`.
+  - `/v1/stream/{name}` raw Durable Streams standards surface (internal-only
+    under enforce; pinned upstream conformance suite: 332 pass, 6 skipped,
+    [CONFORMANCE.md](./CONFORMANCE.md)).
+  - `@prisma/streams` TypeScript SDK (`sdk/`, gated in CI on Node 18/22/24,
+    Bun, and Deno).
+- **Built — fleet, dynamic topology, and live delivery:**
+  Heartbeat-based fleet membership and `overrides.json` ring of record
+  (`src/fleet.rs`, `src/ownership.rs`), `desired.json` autoscaling with
+  hysteresis, giver-first planned shard handoffs (edge #266), dynamic shard
+  splits and merges with automated topology policy (`src/topology/`,
+  `POST /operator/topology/{split,merge}`), and the LiveFeed SSE engine
+  (`src/sse/`). Per-stream segment splitting (`src/scaler3.rs`) runs in
+  standalone mode and is declined in fleet mode (edge #119).
+- **Built — multitenancy, billing, and operations:**
+  Enforce-mode per-request JWT principals and policy/grant feeds (`src/auth/`,
+  `src/auth_feed.rs`), container-scoped registry and quotas (`src/quota/`),
+  fair memory/in-flight shedding (`src/admission/`), usage ledger + read spool
+  + rollup database (`src/billing.rs`, `src/rollup/`), durable audit and ops
+  journals (`src/audit.rs`, `src/ops.rs`), bearer-gated `/operator` dashboard
+  and `/v1/debug/*` routes (`src/operator.rs`, `src/http/debug.rs`), plus
+  `deploy/cell-admin`, `deploy/issuer`, `deploy/cell-watch`, and Composer
+  wrappers.
+- **Not yet built / deferred:**
+  Speculative tails (D11), detached compactor service (D17 — compaction runs
+  embedded under `COMPACTOR_MAX_CONCURRENT=1` on 1 GiB), Tigris Archive-IR
+  tiering (D10, COMPUTE-SPEC §7), backup/PITR copy actor and scrubber
+  (`OPERATIONS.md` §2), global `cells.json` multi-cell layer and
+  without-rewrite container transfer, per-stream max-age retention, invoice
+  export and live-month billing reconciliation, CDN canonical chunking /
+  `since=`, and external security review for GA (waived for public beta).
 
 ## Appendix: measured baseline
 

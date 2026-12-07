@@ -57,20 +57,25 @@ on 2026-09-27; CI runs on 4-vCPU `ubuntu-24.04`, pinned in every job (never
 
 ## 2. Environment
 
-- **Shell.** The Bash tool runs **zsh**: quote every glob
-  (`rg -n 'x' -g '*.rs'`, `grep -rn x --include='*.rs'`; an unquoted glob
-  that matches nothing skips the whole command), use `=` not `==` in `[ ]`,
-  quote words starting with `=`. There is no `timeout`/`gtimeout`: use the
-  tool's timeout or background mode. `/bin/bash` is 3.2 (scripts: under
-  `set -u` write `${a[@]+"${a[@]}"}` for a possibly empty array).
-- **Python.** `/usr/bin/python3` is 3.9 and lacks `tomllib`; the tools need
-  3.11+. These pick a newer one themselves: the bash entry points
+- **Shell.** On the owner's macOS host, the Bash tool runs **zsh**: quote
+  every glob (`rg -n 'x' -g '*.rs'`, `grep -rn x --include='*.rs'`; an
+  unquoted glob that matches nothing skips the whole command), use `=` not
+  `==` in `[ ]`, quote words starting with `=`; there is no
+  `timeout`/`gtimeout` (use the tool's timeout or background mode), and
+  `/bin/bash` is 3.2 (scripts: under `set -u` write `${a[@]+"${a[@]}"}` for
+  a possibly empty array). On Linux hosts (`ubuntu-24.04` runners and Linux
+  dev boxes), the shell is **bash 5+**, and `timeout` and `prlimit` are
+  available, but scripts committed to the repo must still stay compatible
+  with macOS `/bin/bash` 3.2.
+- **Python.** On macOS, `/usr/bin/python3` is 3.9 and lacks `tomllib`; the
+  tools need 3.11+. On Linux (`ubuntu-24.04`), system `python3` is 3.12+
+  with `tomllib`. These pick a newer one themselves: the bash entry points
   (`scripts/quality.sh`, `gate.sh`, `release-gate.sh`, `test-leg.sh`,
   `quality/mutations.sh`, `quality/nightly.sh`, `install-quality-tools.sh`,
   via `scripts/lib/python.sh`) and `scripts/dev/*`. Every other
   `python3 scripts/...` call that imports `tomllib` — `quality/formal.py`,
   `quality/gate.py`, `install-formal-tools.py` — needs the prefix
-  `. scripts/dev/env.sh &&` (Python 3.12, `target/quality-tools/bin` with
+  `. scripts/dev/env.sh &&` (Python 3.12+, `target/quality-tools/bin` with
   `kani`, `~/.cargo/bin` on `PATH`; unsets `RUSTUP_TOOLCHAIN`). Commands below
   that need it show it.
 - **Pins.** Rust 1.98.1 (`rust-toolchain.toml`); every other tool in
@@ -85,8 +90,10 @@ on 2026-09-27; CI runs on 4-vCPU `ubuntu-24.04`, pinned in every job (never
   receipt (section 6).
 - **Worktrees.** `git worktree add --detach <path> HEAD`, then either
   `ln -s <main>/target <path>/target` (only while the main checkout is idle —
-  two live checkouts must not build into one target) or an APFS clone
-  `mkdir -p <path>/target && cp -c -R target/debug target/release <path>/target/`.
+  two live checkouts must not build into one target) or a CoW clone:
+  `mkdir -p <path>/target && cp -c -R target/debug target/release <path>/target/`
+  on macOS (APFS), or `cp -a --reflink=auto target/debug target/release <path>/target/`
+  on Linux (GNU `cp`).
   Keep scratch files and worktrees outside the checkout (or under `target/`
   or a dot-directory): the source ratchet parses every `.rs` in every other
   directory, git-ignored or not.
@@ -94,8 +101,9 @@ on 2026-09-27; CI runs on 4-vCPU `ubuntu-24.04`, pinned in every job (never
   `rg` (half of all hit lines for core identifiers, 81% of the output
   bytes); `rg --no-ignore-dot` includes it. Search the root or one directory
   at a time: with several path arguments ripgrep applies it intermittently.
-  `git grep` ignores it. `docs/README.md` maps every document and marks the
-  hidden ones.
+  When `rg` is absent (such as on minimal Linux hosts), use `grep -rn` or
+  `git grep` (both ignore `.ignore`). `docs/README.md` maps every document
+  and marks the hidden ones.
 
 ## 3. The verification ladder
 
@@ -107,7 +115,7 @@ Climb only as far as the change needs; each rung repeats nothing below it.
 | Compile | `cargo clippy --locked --workspace --all-targets -- -D warnings` | ~10 s | every edit (`--workspace` also builds the harness crates that include the by-path files, section 5) |
 | Focused tests | `cargo test --locked --lib <filters>` (dev profile) | ~10 s rebuild + tests | red/green loop |
 | Preflight | `scripts/dev/preflight.sh` | ~1-2 min | before the gate: ratchets, ledgers, receipts, CI selection |
-| Commit gate | `scripts/gate.sh` (background) | ~5-8 min | before every commit |
+| Commit gate | `scripts/gate.sh` (background) | ~15-25 min (longer than older 5-8 min: includes 50 real-time fleet/topology DSTs) | before every commit |
 | CI-selected legs | mutations, Miri, corpus, receipts (sections 6-7) | minutes-hours | when preflight/impact selects them |
 | CI-only legs | see section 8 | 1-5 min each | when the change touches their surface |
 | CI | `git push`, then `scripts/dev/ci-status.sh --wait` (background) | CI 14-17 min; rust-quality 12 min-4 h | every push |
@@ -125,14 +133,20 @@ Climb only as far as the change needs; each rung repeats nothing below it.
   DST tests are `dst::dst_tests::<file>::<test>`; `src/dst/tests/README.md`
   is an orientation map of their contracts (not gate-checked).
 - **`scripts/gate.sh`** = `scripts/quality.sh` + the release lib suite
-  (inventory floor) + CI's other targets (the bins' unit tests and
-  `tests/pilot_membership.rs`) + the capacity test alone, so it runs every
-  Rust test CI's `cargo test --release` does. Never run `quality.sh` and
-  then `gate.sh`: the gate already runs it. Output: `target/gate/gate.txt`
-  (or `OUT=`/first argument) plus `.suite.log`/`.targets.log`/`.capacity.log`; the terminal
-  gets one line per stage and ends `GATEDONE`, or `GATEFAIL-<stage>: see
-  <log>` with that log's tail. `quality.sh` alone ends `QUALITY_OK`; a failed
-  step prints `QUALITY_FAIL: exit <n> at scripts/quality.sh:<line>: <command>`.
+  (inventory floor `--skipped 2`: skips only `post_split_throughput_scales`
+  and `dst::dst_tests::topology_convergence::`, so it **includes** the 50
+  real-time fleet/topology DSTs — `topology_colocation*`, `fleet_join*`,
+  `fleet_leave*` — and takes longer than the older 5–8 min estimate; always
+  run it in the background) + CI's other targets (the bins' unit tests and
+  `tests/pilot_membership.rs`) + the capacity test alone. By contrast, CI's
+  `rust` job skips 52 (`--skipped 52`) and runs those 50 real-time DSTs
+  (plus `topology_convergence`) in the dedicated `topology` job. Never run
+  `quality.sh` and then `gate.sh`: the gate already runs it. Output:
+  `target/gate/gate.txt` (or `OUT=`/first argument) plus
+  `.suite.log`/`.targets.log`/`.capacity.log`; the terminal gets one line
+  per stage and ends `GATEDONE`, or `GATEFAIL-<stage>: see <log>` with that
+  log's tail. `quality.sh` alone ends `QUALITY_OK`; a failed step prints
+  `QUALITY_FAIL: exit <n> at scripts/quality.sh:<line>: <command>`.
 - **Capacity test** `dst::dst_tests::topology_scaling::post_split_throughput_scales`
   asserts a 1.8x ratio and fails under host load; the gate runs it alone.
   Rerun it alone on an idle host before debugging it.
@@ -330,13 +344,15 @@ Miri and the saved fuzz corpus: `scripts/quality/nightly.sh miri`,
 |---|---|---|
 | Property/Loom leg | `scripts/test-leg.sh target/legs/quality.log --min 15 -- --locked --release --lib quality_` | codecs, synchronisation |
 | Compiler fixtures | `python3 scripts/quality/compiler_fixtures.py --out target/fixtures-$(date +%s)` | proof-bearing types, `clippy.toml` |
-| Deploy wrapper | `bun test ./deploy/supervise.test.ts ./deploy/stage-app.test.ts` | `deploy/**` |
+| Deploy & bench (Bun) | `bun test ./deploy/supervise.test.ts ./deploy/feeds.test.ts ./deploy/stage-app.test.ts ./deploy/cell-admin ./deploy/issuer ./deploy/composer ./deploy/cell-watch ./bench/k2cost ./bench/lifecycle/sigterm-probe` (plus release-binary e2e legs in `.github/workflows/ci.yml` `sdk-package`) | `deploy/**`, `RUNBOOK.md`, `bench/{k2cost,lifecycle}/**` |
+| Bench (Python) | `python3 -m unittest discover -s bench/k2cost -p 'test_*.py'` and `LIFECYCLE_REQUIRE_PROBES=1 python3 -m unittest discover -s bench/lifecycle -p 'test_*.py'` | `bench/k2cost/**`, `bench/lifecycle/**` |
 | SDK | `cd sdk && npm ci && npx tsc --noEmit -p tsconfig.json && npm run build && npm test` | `sdk/**` |
 | Platform e2e | `(cd sdk && npm ci && npm run build) && node scripts/platform-e2e.mjs && node scripts/platform-e2e-negative.mjs` | HTTP, auth, boot, lifecycle, fleet |
+| Product field gate | start `s3lite` + `streams-slate` (with low scaler thresholds and `--auth-token`, see `.github/workflows/ci.yml` `product-field-gate`), then `STREAMS_TOKEN=ci-gate-token node scripts/field-gate.mjs http://127.0.0.1:8092` | product API, auth, scaler splits |
 | Conformance | `CONFORMANCE.md` (332 pass, 6 skipped) | raw wire surface |
 | LiveFeed fleet | `bash bench/fleet/livefeed-cert.sh` | SSE, fleet ownership |
-| Convergence DST | `scripts/test-leg.sh target/legs/topology-convergence.log --exact dst::dst_tests::topology_convergence::a_one_shard_cell_grows_to_four_shards_on_two_instances_and_converges_back_to_one -- --release --lib dst::dst_tests::topology_convergence::a_one_shard_cell_grows_to_four_shards_on_two_instances_and_converges_back_to_one -- --exact --nocapture` (alone, 8-11 min; the suite and the gate skip it) | topology, fleet count, policy, split, merge |
-| MT cert | `MT_CERT_PROJECTS=1000 scripts/test-leg.sh target/legs/mt-cert.log --exact dst::dst_tests::security_audit::shared_cell_certification_smoke -- --release --lib shared_cell_certification_smoke -- --nocapture` | tenancy, quotas |
+| Topology legs | CI `topology` job runs split (`split_*`), merge (`merge_*`, `reads_merged`, `seal_convergence`), policy (`topology_policy`, `topology_colocation`, `fleet_topology`, `scaler_split_gate`, `topology_lifecycle`, `topology_scaling`), co-location load/shield (`topology_colocation_{load,shield}`), fleet join/leave (`fleet_join*`, `fleet_leave`) — **all of which `scripts/gate.sh` (`--skipped 2`) already runs locally**, so only convergence needs its own run after `gate.sh`: `scripts/test-leg.sh target/legs/topology-convergence.log --exact dst::dst_tests::topology_convergence::a_one_shard_cell_grows_to_four_shards_on_two_instances_and_converges_back_to_one -- --release --lib dst::dst_tests::topology_convergence::a_one_shard_cell_grows_to_four_shards_on_two_instances_and_converges_back_to_one -- --exact --nocapture` (alone, 8-11 min; both CI `rust` and `scripts/gate.sh` skip convergence) | topology, fleet count, policy, split, merge, join/leave |
+| MT cert | `MT_CERT_PROJECTS=1000 scripts/test-leg.sh target/legs/mt-cert.log --exact dst::dst_tests::security_audit::shared_cell_certification_smoke -- --release --lib shared_cell_certification_smoke -- --nocapture` (CI `mt-cert-1000` also runs the two `MT_CERT_PROJECTS=1000` `shared_cell_` Layer A steps: `--min 17` + `per_project_state_is_bounded_and_released`) | tenancy, quotas |
 
 The e2e harnesses import `sdk/dist` (git-ignored, easily stale): build the SDK
 first. They use fixed ports (9500, 8090-8093, 9700-9718, 9860-9866): one at a
@@ -359,7 +375,7 @@ trailer.
 condition, before, after, retry semantics, who is affected, pinning tests,
 risk grade and reason; update `docs/refactor/WIRE-MATRIX.md`; the owner
 ratifies. Read one earlier record with `rg -n '^### #60 ' -A 28 <file>`
-rather than the whole 230 KB file.
+rather than the whole ~1.8 MB file.
 
 Owner decisions: `docs/reviews/2026-09-hardening/README.md` ("Owner
 decisions"), `docs/quality/exception-audit-2026-09.md`,
@@ -371,12 +387,14 @@ record `docs/quality/pr19-merge-review.md`. Open work, in priority order:
 
 - Architecture and guarantees: `SPEC.md`. Operations: `RUNBOOK.md`,
   `OPERATIONS.md`. Every document: `docs/README.md`.
-- Module map: `python3 scripts/dev/impact.py --codemap`. One crate
-  (`streams-slate`, ~172k lines, 51 top-level modules; `src/dst` is tests).
+- Module map: `python3 scripts/dev/impact.py --codemap`. Four workspace
+  crates (`streams-slate`, `tools/quality-syntax`, `tools/quality-invariants`,
+  `fuzz`); `streams-slate` lib is ~339k lines across 58 top-level modules
+  (`src/dst` is tests).
 - Quality policy (normative): `docs/RUST-QUALITY.md`; structural reviews use
   the pinned skill `.agents/skills/thermo-nuclear-code-quality-review/SKILL.md`.
 - Formal verification: `verification/README.md`; the roadmap
-  `docs/PRISMA-STREAMS-FORMAL-VERIFICATION-ROADMAP.md` (270 KB — read by
+  `docs/PRISMA-STREAMS-FORMAL-VERIFICATION-ROADMAP.md` (~316 KB — read by
   anchor: `rg -n '^### KANI-047' <file>`).
 - Gate inputs, edited only through their tools: `docs/refactor/*.json`,
   `docs/quality/*.json`, `scripts/mt-audit-baseline.txt`,

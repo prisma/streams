@@ -89,9 +89,9 @@ Limits, error answers and retry rules are in
 - Records are kept until their stream is deleted or expires. There is no
   per-record maximum age yet. A stream may be created with an expiry
   (`expiry: {idle}` or `{at}`), after which it ends as a deleted stream
-  does (`docs/refactor/WIRE-MATRIX.md` §2.2). Per-stream retention is
-  planned with the next storage layout's stage 3b (NEXT-WORK item 2,
-  design B).
+  does (`docs/refactor/WIRE-MATRIX.md` §2.2). The segment-object storage
+  stack (`LAYOUT_VERSION = 8`) is built; per-stream max-age retention
+  policies remain unbuilt (NEXT-WORK item 2).
 - Storage is unlimited: a project has no stored-bytes limit unless the
   operator sets it one as a cost guard (edge change #244;
   [LIMITS.md](LIMITS.md), [BETA-REFERENCE.md](BETA-REFERENCE.md)).
@@ -111,7 +111,9 @@ Limits, error answers and retry rules are in
   once its usage reached the ledger, and each encrypted segment object is
   deleted once none of its chunks is live, after a further 10-minute grace
   (edge change #230; layout 6A package 6). An object that also holds other
-  streams' live chunks stays until they die. The descriptor's tombstone and
+  streams' live chunks stays until the segment cleaner rewrites it (once dead
+  bytes exceed half the object and pay for the copy) or those sibling chunks
+  die (`src/shard/seal/gc/clean.rs`). The descriptor's tombstone and
   the stream's billing row stay: they are Prisma's record. An expired
   stream becomes a deleted tombstone about 10 minutes after its expiry and
   is removed the same way (edge change #231). Until
@@ -119,9 +121,12 @@ Limits, error answers and retry rules are in
   operator (`SPEC.md` G8).
 - Usage records about a deleted stream stay in the usage ledgers and the
   rollup: they are Prisma's metering record.
-- *To be reviewed by Prisma legal:* whether this meets a deletion request
-  under GDPR or a DPA. If the beta accepts personal data under a DPA,
-  "no physical erasure" may block it.
+- *To be reviewed by Prisma legal:* whether the built erasure path above
+  (immediate crypto-erasure and API tombstone, ~10-minute shard-log purge,
+  10-minute segment-object grace, dead chunks in shared segment objects
+  that stay encrypted until the segment cleaner rewrites them or sibling
+  chunks die, and retained tombstones/billing rows) meets a deletion
+  request under GDPR or a DPA.
 
 ## Availability and backups
 
@@ -134,8 +139,10 @@ Limits, error answers and retry rules are in
   backup, point-in-time recovery and restore design in `OPERATIONS.md`
   §2 is not built (`RUNBOOK.md` §11). An operator error or a defect that
   deletes or corrupts objects cannot be undone today.
-- No data reset is planned for the beta: the owner chose to open it on
-  the next storage layout, layout 6 (NEXT-WORK "What the public beta
-  is"), so no layout change forces one. Layout 6 is not built yet; the
-  code at this tip writes layout 5 (`LAYOUT_VERSION` in
-  `src/registry.rs`).
+- No data reset is planned for the beta: the owner chose to open it after
+  the segment-object storage cutover (NEXT-WORK "What the public beta is"),
+  so no layout change forces one. That storage stack is built and the code
+  writes **`LAYOUT_VERSION = 8`** (`src/registry.rs`, `src/shard/open_index.rs`,
+  `src/keyspace.rs`), which comprises layout 6's sealer and segment objects,
+  the container rename (edge change #253), and layout 8's entity-tagged
+  keyspaces (`hash16 ‖ 'S'|'Q'|'V'`, sentinel `FF×16`) and shard identity row.

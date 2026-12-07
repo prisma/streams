@@ -31,22 +31,27 @@ older doc, THIS table wins.
   boot id on /readyz and /v1/debug/load; campaign verifier compares all.
 - Cost of the survival profile: +4.7% cost units (accepted).
 
-## Tenancy — PLAN FROZEN, IMPLEMENTATION IN PROGRESS
+## Tenancy — CORE IMPLEMENTED; STAGE 8 CERTIFICATION & EXTERNAL REVIEW OPEN
 **Many projects per cell is the chosen architecture** (decided
 2026-08-14; implementation plan delivered and frozen 2026-08-15 as
 `docs/MULTITENANCY.md` — that document is the contract; the
 stage-by-stage conversion inventory is `docs/MULTITENANCY-MAP.md`).
-Shared-cell GA blockers tracked there (§20): project-qualified
-identity everywhere (layout 4), per-request verified principal with
-exact ownership/grant version checks, project/workspace quotas,
-transfer without data rewrite, separate customer/fleet/operator/watch
-trust boundaries, shared-cell field battery + external security
-review. Until Stage 8 exits, deployments remain
-one-project-per-cell dedicated, except the one single-server shared cell
-for design partners the owner chose on 2026-10-07, which opens after its
-certification (`docs/reviews/2026-09-hardening/README.md`, rows "Launch
-shape and routing" and "Shared cells Q5"). Amended 2026-10-11: the public
-beta also runs on single-server shared cells, kept awake and self-serve for
+Core multitenancy engineering tracked there (§20) is implemented:
+container-qualified identity everywhere (`LAYOUT_VERSION = 8`,
+succeeding layout 4; edge change #253), per-request verified principals
+with exact ownership/grant version checks (`src/auth/`),
+container quotas (`src/quota/`; workspace container caps live in
+`deploy/issuer` and `deploy/cell-admin` after edge change #253 removed
+workspace identity from the server), and separate
+customer/fleet/operator/watch trust boundaries. Shared-cell GA blockers
+that remain open before Stage 8 exits: transfer without data rewrite,
+the shared-cell field battery, and the external security review. Until
+Stage 8 exits, deployments remain one-project-per-cell dedicated, except
+the one single-server shared cell for design partners the owner chose on
+2026-10-07, which opens after its certification
+(`docs/reviews/2026-09-hardening/README.md`, rows "Launch shape and
+routing" and "Shared cells Q5"). Amended 2026-10-11: the public beta
+also runs on single-server shared cells, kept awake and self-serve for
 Console-whitelisted accounts, and opens without the external security
 review, which the owner waived for the beta ("not required"; the same
 README, row "Public beta (decided 2026-10-11)"); the GA blockers listed

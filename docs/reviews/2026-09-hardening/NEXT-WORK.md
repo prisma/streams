@@ -1,11 +1,12 @@
 # Next work after the second external review (handoff)
 
-State: `slate` at `a079315c` (pushed 2026-09-25), plus this handoff commit. Read
-`README.md` in this directory first: its decisions table is the owner's
-record of the second external review of 9813d1cb, and `edge-changes.md` holds
-every client-visible change (#1-#57). This file lists what is **not done**,
-in the owner's priority order, with enough context to start without the
-previous session.
+State: living handoff started at `slate` `a079315c` (2026-09-25) and updated
+through §36 (2026-12-04). Read `README.md` in this directory first: its
+decisions table is the owner's record of the second external review of
+`9813d1cb` and subsequent decisions, and `edge-changes.md` holds every
+client-visible change (#1-#279). This file lists what is **not done** (and
+records landed milestones where noted), in the owner's priority order, with
+enough context to start without the previous session.
 
 Contents:
 
@@ -28,7 +29,7 @@ Contents:
 - [13. Configuration: fewer settings, and defaults that are what production runs](#13-configuration-fewer-settings-and-defaults-that-are-what-production-runs)
 - [14. K2 parity: storage layout 5, fewer uploads, shared cells](#14-k2-parity-storage-layout-5-fewer-uploads-shared-cells)
 - [15. Follow-ups from edge change #248's 2d (2026-11-05)](#15-follow-ups-from-edge-change-248s-2d-2026-11-05)
-- [18. Follow-ups from S5, the topology policy (2026-11-10)](#18-follow-ups-from-s5-the-topology-policy-2026-11-10)
+- [16–36. Scaling, topology, and L5–L14 follow-ups (2026-11-09 through 2026-12-04)](#16-follow-ups-from-edge-change-259-2026-11-09)
 
 ---
 
@@ -186,20 +187,23 @@ alongside and finish before admission opens.
    72 h with the cell awake (the lead's reading); if the climb reproduces,
    it is fixed before the beta or the owner accepts a scheduled restart,
    itself an outage of the whole cell.
-2. **Layout 6, design B** (14.2, item 3; README "Storage plan"). The seal
-   spike first (6-9 days), then the build (70-105 engineer-days;
-   `~/.streams-k2/analysis/upload-once/DESIGN.md`): 76-114 engineer-days
-   in all, the beta's critical path. One
-   `LAYOUT_VERSION` and no legacy decoders: a layout-6 binary reads no
-   layout-5 namespace (#126). Who: engineering; cryptographic acceptance
-   reopens with the layout (the owner's). E11's physical reclamation and
-   per-stream retention ride design B's stage 3b; whether either gates the
-   beta is open (below).
-   The seal directory's bound (S13, the lead's release blocker of
-   2026-10-28) is met by package 5's fold: each shard's in-memory
-   directory holds at most one fold period's chunks (HIS-027,
-   `shard::seal::memory_tests`), with a budget line under the shed line
-   (`src/spill/budget.rs`).
+2. **Layout 6, design B — Built (now at `LAYOUT_VERSION = 8`)** (14.2,
+   item 3; README "Storage plan"). *Historical estimate at 2026-10-11:* the
+   seal spike first (6-9 days), then the build (70-105 engineer-days;
+   `~/.streams-k2/analysis/upload-once/DESIGN.md`): 76-114 engineer-days in
+   all, the beta's critical path. *Current status:* built and evolved to
+   `LAYOUT_VERSION = 8` (`src/registry.rs`, `src/shard/open_index.rs`,
+   `src/keyspace.rs`) — the sealer, segment objects, package 5's fold
+   (meeting S13: each shard's in-memory directory holds at most one fold
+   period's chunks, HIS-027, `shard::seal::memory_tests`, bounded under the
+   shed line by `src/spill/budget.rs`), package 6's physical reclamation and
+   expiry purge (edge changes #230/#231, `src/shard/seal/gc.rs`), the
+   container rename (#253), and layout 8's entity-tagged keyspaces are all
+   in the tree. One `LAYOUT_VERSION` and no legacy decoders: a layout-8
+   binary reads no earlier namespace (#126). **Still open:** the owner's
+   cryptographic acceptance on the current layout (layout 8), per-stream
+   max-age retention (not yet built), and open follow-ups such as the
+   `seal_directory` decoder-bound exception row above.
 3. **The interim token issuer and an unattended admit-to-bundle path**
    (README "Shared cells Q9" left self-serve to the platform's Stage 1
    issuer; the owner chose an interim one). Built in the landing stack,

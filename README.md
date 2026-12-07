@@ -7,21 +7,34 @@ their bytes are durable in object storage; servers are stateless and hold only
 caches and in-flight buffers; every stream is encrypted with a per-stream key
 the service never persists.
 
-The service exposes **two HTTP surfaces**:
+The service exposes **three HTTP surfaces** (plus container-level endpoints):
 
-- **`/v1/streams/{name}` — the Prisma product API** (the primary product).
-  Typed collections with routing-key records, producer sessions, consumer
-  groups, watches, forks, and a seal lifecycle. Uses `Prisma-*` headers and
-  product cursors. This is what the [`@prisma/streams` SDK](./sdk/) speaks and
-  what applications should build against.
+- **`/v1/streams/{name}` — the Prisma product streams API** (the primary
+  streams product). Typed collections with routing-key records, producer
+  sessions, consumer groups, watches, and a seal lifecycle. Uses `Streams-*`
+  headers (also accepted as `Prisma-*`, though the Compute edge strips
+  `Prisma-*`) and product cursors. Paired with
+  `POST /v1/containers/{container}/live:wait` for multiplexed tail, consumer,
+  and watch long-polls, and `GET /v1/containers/{container}/usage`. This is
+  what the [`@prisma/streams` SDK](./sdk/) speaks and what applications
+  should build against.
+- **`/v1/queues/{name}` — the Prisma native queues API**
+  ([docs/QUEUES-DESIGN.md](./docs/QUEUES-DESIGN.md)). Pull-based work queues
+  built over streams of kind `queue` in the same shard engine: single/batch
+  enqueue, cancel/republish, `default` group claim/settle with fenced leases,
+  pause/resume, and failed/pending/wakeup inspection with redrive/discard.
+  Uses the same authentication, container tenancy, and `Streams-Encryption-Key`
+  / `Prisma-Encryption-Key` headers as `/v1/streams`.
 - **`/v1/stream/{name}` — the pinned Durable Streams standards surface.**
   The append-only default-key sequence of the [Durable Streams
   protocol](./CONFORMANCE.md), preserved byte-for-byte and verified against
   the upstream conformance suite. It is the raw, standards-compliant view of a
-  collection's default routing key — use it for protocol interoperability, not
-  as the product API. **Under shared-cell enforcement this surface is
-  INTERNAL-ONLY** (docs/MULTITENANCY.md §14.3): it takes fleet identity, never
-  customer tokens, and the product surface is the only public customer API.
+  collection's default routing key (and currently the only surface that
+  exposes stream forking via `Stream-Forked-From`) — use it for protocol
+  interoperability, not as the product API. **Under shared-cell enforcement
+  this surface is INTERNAL-ONLY** (docs/MULTITENANCY.md §14.3): it takes fleet
+  identity, never customer tokens, and the product surfaces (`/v1/streams`,
+  `/v1/queues`, `/v1/containers/*`) are the only public customer API.
 
 > **Pre-launch posture.** This is a clean, single-format cutover: there are
 > no legacy decoders, translators, aliases, or dual layouts. Removed
@@ -32,21 +45,24 @@ The service exposes **two HTTP surfaces**:
 
 ## What it does
 
-- **Two coherent surfaces, one engine.** The product route's default routing
-  key *is* the raw route's sequence — the same records, the same durability,
-  seen two ways.
+- **Three coherent surfaces, one engine.** The `/v1/streams` product API,
+  `/v1/queues` native queues, and the raw `/v1/stream` Durable Streams
+  standards route share the same shard engine and durability barrier (the
+  product stream's default routing key *is* the raw route's sequence).
 - **Committed-before-ack durability.** Concurrent appends bundle into shared
   WAL PUTs; the ack races nothing — a 2xx means the bytes are in object
   storage. Every response whose truth depends on state (duplicates,
   idempotent closes, producer/sequence conflicts, seal fences) waits behind
   that same durability barrier.
-- **Tenant isolation by cryptography.** Each collection's data is AES-GCM
+- **Tenant isolation by cryptography.** Each collection's data is AES-GCM-SIV
   encrypted under a caller-supplied key (`Streams-Encryption-Key`, also
   accepted as `Prisma-Encryption-Key`) the service never stores. Backups are ciphertext.
 - **Product lifecycle.** Typed creation documents, producer sessions with
   exactly-once semantics, consumer groups (pull/settle, leases, per-key FIFO,
-  DLQ), watches with signed observation URLs, forks with resumable lineage,
-  and a generation-fenced seal state machine (Open → Sealing → Sealed).
+  DLQ), watches with signed observation URLs, multiplexed container
+  `live:wait`, native queues, and a generation-fenced seal state machine
+  (Open → Sealing → Sealed). Stream forking currently exists only on the raw
+  `/v1/stream/{name}` Durable Streams surface (internal-only under enforce).
 - **Coordination-free horizontal scale.** Shard placement derives from fleet
   heartbeats via rendezvous hashing; correctness never depends on routing
   being right — object-store CAS fencing makes a stale owner's writes fail,
@@ -110,20 +126,21 @@ curl "http://127.0.0.1:8090/v1/streams/orders/records?routingKey=c1" \
 # The raw Durable Streams surface is the DEFAULT routing key's view —
 # records appended under other routing keys (like c1 above) do not
 # appear there. Append one default-key record (no Streams-Routing-Key),
-# then read it back through the standards route:
+# then read it back through the standards route (which takes
+# Stream-Encryption-Key, not Streams-/Prisma-Encryption-Key):
 curl -X POST http://127.0.0.1:8090/v1/streams/orders/records \
   -H "authorization: Bearer devtoken" -H "Streams-Encryption-Key: $KEY" \
   -H 'content-type: application/json' -d '{"n":2}'
 curl http://127.0.0.1:8090/v1/stream/orders \
-  -H "authorization: Bearer devtoken" -H "Prisma-Encryption-Key: $KEY"
+  -H "authorization: Bearer devtoken" -H "Stream-Encryption-Key: $KEY"
 ```
 
 ## Client support
 
 The SDK is dependency-free and derives watch keys via WebCrypto.
 
-- **Node 18 and 22** — gated in CI (built, packed, installed from the tarball,
-  smoke-tested end to end).
+- **Node 18, 22, and 24 LTS** — gated in CI (built, packed, installed from the
+  tarball, smoke-tested end to end).
 - **Bun and Deno** — gated in CI.
 - **Browsers** — expected to work (WebCrypto + `fetch` only), **not yet
   verified**; a browser integration gate is required before browser support
@@ -170,17 +187,18 @@ verify here) and [docs/README.md](./docs/README.md) (a map of every document).
 
 ```
 src/            server crate (streams-slate) + bins
-  http.rs       both HTTP surfaces + admission + debug endpoints
-  product.rs    the /v1/streams product surface (lifecycle, consumers, watches)
+  http.rs       HTTP router (all three surfaces + admission + debug endpoints)
+  product.rs    /v1/streams product API, /v1/queues, and /v1/containers/*/live:wait
+  native_queue/ native queue engine vocabulary and operations
   shard.rs      shard engine: commit pipeline, group PUTs, watermarks, fences
   registry.rs   the descriptor control plane (incarnations, seal state)
   scaler3.rs    routing-key distribution sketches + physical split/merge
-  shard/seal.rs the sealer: unsealed pages into segment objects; sealed reads
+  shard/seal.rs the sealer: unsealed pages into segment objects; sealed reads; GC
   spill/        segment objects, the seal directory, pending pages
-  crypto.rs     stream-key envelope (AES-GCM)
+  crypto.rs     stream-key envelope (AES-GCM-SIV)
   fleet.rs      heartbeats, load vector, desired-count computation
   dst/          deterministic simulation tests
-                (all 51 modules: python3 scripts/dev/impact.py --codemap)
+                (all 58 top-level modules: python3 scripts/dev/impact.py --codemap)
 sdk/            @prisma/streams TypeScript client SDK (canonical entry point)
 conformance/    the pinned Durable Streams suite runner
 scripts/        field gate, release provenance, analysis

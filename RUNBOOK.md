@@ -12,14 +12,15 @@ their provenance. Architecture rationale lives in [SPEC.md](./SPEC.md) and
 
 ## 1. Components
 
-One crate, several binaries (`cargo build --release` builds them all):
+Four workspace crates (`streams-slate` plus three quality/fuzz crates);
+`cargo build --release` builds the server and utility binaries:
 
 | binary | role |
 |---|---|
 | `streams-slate` | the server: HTTP surface, shard engine and sealer, fleet member |
 | `pilot` | swiss-army harness: `MODE=lb` routing load balancer, `MODE=gen` load generator, `MODE=bench` calibrated probes |
 | `s3lite` | local S3 emulator with configurable latency (`--latency-ms`) and conditional-PUT support — the dev/CI store |
-| `streams-keys` | generates stream encryption keys (32-byte base64) |
+| `streams-keys` | generates stream encryption keys (32-byte base64url) |
 | `bench` | single-node benchmark matrix (see [bench/run_matrix.sh](./bench/run_matrix.sh)) |
 | `livebench` | live end-to-end load harness (used for the PG-WAL invalidation stress) |
 | `verify` | conformance/verification runner |
@@ -95,7 +96,7 @@ with an empty pool rather than dead sockets.
 | `FLUSH_INTERVAL_MS` | 25 | WAL flush cadence = the ack floor (flush + one PUT ≈ 40 ms on Tigris at 25 ms). 50 ms halves WAL-object churn for ~10 ms of ack; 5 ms mints WAL SSTs faster than GC reaps them and degrades the watermark to ~0.3–1 s — do not go below 25. It is the cadence only with `WAL_GROUP_COMMIT=0`. With the pump (the default) it is read only as the gap when `WAL_FLUSH_GAP_MS=0`; SlateDB's own timer is then the fixed 60 s failsafe (below), whatever this says (until 2026-10-07 it was this value stretched to ≥1 s) |
 | `WAL_GROUP_COMMIT` | 1 | per-shard pump flushes the WAL the moment the previous flush completes when commits are waiting, instead of on the fixed tick; 0 = SlateDB's fixed tick at `FLUSH_INTERVAL_MS` (the default until 2026-09-29). Sparse/moderate appends stop paying tick alignment (local A/B vs 25 ms s3lite: sequential append p50 55→28 ms, durable_wait 47→27 ms); at saturation both modes self-clock to the PUT RTT (equal). Skips entirely when nothing awaits durability, so idle churn is zero |
 | `WAL_FLUSH_GAP_MS` | 100 (0 = `FLUSH_INTERVAL_MS`) | pump-mode floor on start-to-start flush spacing: the one write tier (owner decision of 2026-10-07; 10 until then). With the 1 ms herd-settle, a shard's flushes start at least 101 ms apart, so a busy shard writes at most ~9.9 WAL objects/s. An append waits for the rest of the gap since its shard's last flush started, then the settle and one WAL PUT: on a shard whose last flush started at least 100 ms ago, settle + PUT only; a producer with one append in flight gets one ack per ~101 ms (the PUT overlaps the gap while it is shorter). Only binds when the PUT RTT is faster than the gap. Lowering it buys acknowledgement latency with more WAL PUTs on busy shards |
-| `L0_SST_SIZE_BYTES` | 32 MiB | pilot used 8 MiB on 1-GB instances |
+| `L0_SST_SIZE_BYTES` | 8 MiB | field-validated 1-GiB posture (`deploy/profiles/compute-1g.env`, `src/config/cli.rs`). Must stay below `MAX_UNFLUSHED_BYTES` (SlateDB rejects an invalid pair at lazy shard-open time). Shared/dedicated cell profiles (`deploy/profiles/{shared-cell,dedicated-cell}.env`) raise both and set `L0_SST_SIZE_BYTES=32 MiB` |
 | `MAX_UNFLUSHED_BYTES` | 16 MiB | per-shard byte backpressure. SlateDB's default is 512 MB — a byte flood OOMs a 1-GB box before backpressure fires; keep this small |
 | `L0_MAX_SSTS` | 32 | L0 count that triggers write backpressure. An L0 costs a stored object, not memory; 8 (the default until 2026-09-29) stalled batch ingest. It is also SlateDB's per-key L0 cap: a totally-ordered stream rewrites one meta row per memtable, so every L0 overlaps on that key and a lower per-key cap would be the real dispatch gate (the upstream default of 8 stalled the flusher). `L0_MAX_SSTS_PER_KEY` is not read (since 2026-09-29) |
 | `MANIFEST_POLL_MS` | 2000 | also how the flusher learns compaction freed L0 slots; loaded shards want 1000–2000. 60 s polls produced 14 s flush stalls. Each poll is a live Tigris 404 probe (~200-240 ms Tigris-internal) — the default IS the idle-cost posture, deploy scripts must not re-tighten it (docs/TIGRIS-404-COST.md; DST-pinned) |
@@ -121,15 +122,16 @@ which `FLUSH_INTERVAL_MS` set before:
 **The sealer (fixed values).** Each open shard's sealer (SPEC §3.6,
 `src/shard/seal.rs`) moves its streams' unsealed pages into one segment
 object per seal (`shards/<prefix>/hseg/<epoch>/<seq>`), then flushes the
-memtable. No argument or variable sets it:
+memtable every `seals_per_flush = 3` seals (or sooner at the memtable
+trigger, a deadline, or a requested seal). No argument or variable sets it:
 
 | what | value | why |
 |---|---|---|
-| seal triggers | SlateDB's L0 estimate of the memtable's writes since the last forced flush 6 MiB; unsealed page bytes on the shard 24 MiB; WAL objects since the last forced flush 48; the oldest unsealed page 45 s old | a seal takes the pages out before SlateDB freezes the memtable by itself (8 MiB), so the L0 holds the pending rows' remainders, not the pages; unsealed pages are held in memory by their stream handles until a seal moves them |
-| deadlines | 64 WAL objects or an unsealed page held 60 s | the memtable is flushed whatever a seal does: the replay bound of an open |
+| seal triggers | SlateDB's L0 estimate of the memtable's writes since the last forced flush `3/4 × L0_SST_SIZE_BYTES` (6 MiB at the 8 MiB default, 24 MiB at the 32 MiB shared/dedicated cell profiles); unsealed page bytes on the shard 24 MiB; WAL objects since the last seal started 42 (`wal_objects_seal`); the oldest unsealed page 45 s old (`age_seal`) | a seal takes the pages out before SlateDB freezes the memtable by itself, so the L0 holds the pending rows' remainders, not the pages; unsealed pages are held in memory by their stream handles until a seal moves them |
+| memtable flush cadence | every 3 seals (`seals_per_flush = 3`), or sooner at the memtable trigger, a deadline, or a requested seal; **no pre-flush WAL wait** | a later seal's remainder put shadows the earlier seals' page operands, which the flush drops instead of writing to an L0. With WAL enabled, SlateDB keeps shadowed versions only above the memtable's last sequence (`slatedb/slatedb#2208`), so no forced memtable flush awaits a WAL flush first |
+| deadlines | 128 WAL objects (`wal_objects_deadline`) or an unsealed page held 60 s (`age_deadline`), waiting for an in-flight seal up to twice the deadline | the memtable is flushed whatever a seal does: the replay bound of an open |
 | one seal | at most 64 MiB of pages, 1,024 streams, 8,192 pages per chunk | the rest follows in the next seal at once |
 | failed seal | backoff 0.5 s doubling to 16 s | the shard keeps its unsealed pages and retries; the deadlines still flush |
-| forced memtable flush | always preceded by an awaited WAL flush | SlateDB's memtable flush does not await its WAL; without it the newest pending-row operands would reach the L0 |
 
 The absorber, the history tier and physical trim are gone (layout 6, edge
 change #208): `TRIM_PER_OP`, `TRIM_GLOBAL_BUDGET`, `ABSORB_BYTES`,
@@ -217,10 +219,16 @@ morning's slower substrate had paced the identical binary to a survivable
 | `USAGE_STREAM_KEY` | — | (see billing table above) system-ledger key; the old `__metrics__`/`METRICS_KEY` plane is deleted |
 | `INSTANCE_NAME` | `streams` | instance tag in metrics + fleet heartbeats (`streams-1`…) |
 
-Stream keys: `streams-keys generate` → 32-byte base64. Clients pass it as
-`Stream-Encryption-Key` on create and on every data-path request. The
-service holds it in memory for the request only. Losing the key = losing the
-data (by design); rotation and compromise runbooks are
+Stream keys: `streams-keys generate` → 32-byte base64url. On the product
+surfaces (`/v1/streams/*` and `/v1/queues/*`), clients pass the key as
+`Streams-Encryption-Key` (also accepted as `Prisma-Encryption-Key`, which
+the Prisma Compute edge strips); `Stream-Encryption-Key` is rejected on
+`/v1/streams/*` (`400 unknown_field`) and ignored on `/v1/queues/*` (`400
+missing_key`). `Stream-Encryption-Key` is only for the raw Durable Streams
+surface (`/v1/stream/*`, internal-only under enforce). The service never
+persists stream keys (holding an active key in memory for at most 15 min
+after the last request via `KeyCache` in `src/history.rs`). Losing the key
+= losing the data (by design); rotation and compromise runbooks are
 [OPERATIONS.md §3.3](./OPERATIONS.md).
 
 ### 3.5 Fleet & autoscaling
@@ -260,14 +268,36 @@ within the count costs a billed 404 per pass; when more than nine are
 absent, the pass lists instead. `FLEET_MAX` does not change what the tick
 reads.
 
+**Dynamic shard topology policy (`SHARD_*`, `src/config/cli.rs`).** Each
+fleet instance evaluates the shard topology policy every 10 s and publishes
+its decision on its heartbeat (edge change #261; `docs/scaling/S5-PLAN.md`):
+
+| env | default | meaning |
+|---|---|---|
+| `SHARD_SPLIT_LINE_PCT` | 70 | split when a shard holds at least this % of safe capacity on any axis (appends, resident handles, fleet demand past shards) for `SHARD_SPLIT_SUSTAIN_SECS` (50 % while the cell has 1 live member and `FLEET_MAX > 1`) |
+| `SHARD_SPLIT_SUSTAIN_SECS` | 600 | sustain duration on fresh beats before a split |
+| `SHARD_EMERGENCY_LINE_PCT` | 90 | emergency split line (% of safe capacity) |
+| `SHARD_EMERGENCY_SUSTAIN_SECS` | 45 | sustain duration before an emergency split |
+| `SHARD_MERGE_LINE_PCT` | 25 | merge two sibling shards when their combined load stays below this % of one shard's safe capacity on every axis for `SHARD_MERGE_SUSTAIN_SECS` |
+| `SHARD_MERGE_SUSTAIN_SECS` | 21600 | quiet sustain duration (6 h) before sibling shards merge |
+| `SHARD_SPLIT_REVERSAL_MIN_SECS` | 43200 | minimum shard age (12 h) before a split can be reversed by a merge |
+| `SHARD_TOPOLOGY_COOLDOWN_SECS` | 60 | quiet interval between topology operations and minimum desired-count age before starting one |
+| `SHARD_BEAT_STALE_SECS` | 30 | beat age above which shard load is stale (restarts sustains and blocks merges) |
+| `SHARD_APPENDS_CEILING` | 5000 | one shard's safe appends/s (the appends-axis capacity) |
+| `SHARDS_PER_INSTANCE_MAX` | 7 | maximum shards one instance holds (also pinned to `7` in `deploy/profiles/compute-1g.env`; a split requires room for both children beside the parent, `409 instance_full` otherwise; boot refuses below 3) |
+
 ### 3.5b Stream auto-scaling (segments) & shard rebalancing
 
 Per-stream Pravega-style segment splits/merges and maintenance-lag-driven
 shard moves — design and validation ladder in
-[docs/SCALING.md](./docs/SCALING.md). Opt a stream in with
-`Stream-Scaling: auto` at create; appends then require a `Stream-Key`
-routing key and are routed server-side to internal child streams
-(`<name>#<seg>`; invisible to readers of the segment map API).
+[docs/SCALING.md](./docs/SCALING.md) and [docs/ROUTING-V3.md](./docs/ROUTING-V3.md).
+Under unified routing, every stream is key-partitioned with one initial
+segment; the old raw creation/append headers (`Stream-Scaling`,
+`Stream-Ordering`, `Stream-Segments`, `Stream-Key`) are hard-rejected with
+`400`. Product appends pass routing keys via `Streams-Routing-Key` (also
+accepted as `Prisma-Routing-Key`) on `/v1/streams/{name}/records`, and
+automatic per-segment splitting runs in standalone mode only (declined in
+fleet mode, edge change #119 below).
 
 | env | default | meaning |
 |---|---|---|
@@ -372,7 +402,7 @@ server with fleet off splits as before.
 | `REGISTRY_RETAIN_MB` | unset (62) | unset (62) | the descriptor cache's retained tier, in MiB: what an expired or evicted descriptor slot leaves behind (a compact descriptor of about 249 B and its ETag) so the stream's next read revalidates with a 304, unbilled, instead of a billed GET; unset is an eighth of `ADMIT_RSS_SHED_MB` (64 with no shed line), about 260,000 streams at 62; past it the least recently kept go and their streams pay the GET |
 | `CONTAINER_SHARE_K` | 1 (a dedicated cell) | — | k, the number of projects a shared cell is sized for (shared cells: 8). Each project's quota on every shared bound (the three envelopes below, `ADMIT_MAX_INFLIGHT`, the effective `SSE_MAX_CONNECTIONS`, the 65,536-entry per-stream maps, `MAX_UNABSORBED_BYTES_PER_INSTANCE`) is at most ⌊bound ÷ k⌋, and a 0 or missing quota takes exactly that, or for a project whose feed policy sets a `request_weight` or `byte_weight` w (held to 1..k-1) ⌊bound × w ÷ k⌋ on the request axes (requests, in-flight, subscriptions, streams) or the append and read byte rates respectively (`MAX_UNABSORBED_BYTES_PER_INSTANCE`'s stays ⌊bound ÷ k⌋; edge change #196); the deployment's `CONTAINER_ID` is reserved at every k: a feed policy naming it is dropped and its tokens get `421 wrong_cell`; and a records read or long-poll without `maxBytes` pages (and reserves read memory for) 1 MiB, not 8 MiB (edge change #182). Must be at least 1 |
 | `CELL_ENVELOPE_REQUESTS_PER_SEC` / `CELL_ENVELOPE_APPEND_BYTES_PER_SEC` / `CELL_ENVELOPE_READ_BYTES_PER_SEC` | 0 (no shared bound) | — | the requests, appended bytes and read bytes per second the cell was measured to carry, divided by `CONTAINER_SHARE_K` into each project's rate ceilings. Set only measured values: a bound set too low caps honest tenants |
-| `CONTAINER_STORED_BYTES_DEFAULT` | 0 (no stored-bytes limit) | — | the `max_stored_bytes` a project gets when its policy sets 0 or none, at any k: a default, not a bound ÷ k, and a policy's own value stands. Storage is unlimited: the shipped shared-cell and dedicated-cell profiles set 0 (the owner's decision of 2026-11-03, edge change #244, which replaced the 10 GiB of answer S1 of 2026-10-12; docs/LIMITS.md). `cell-admin` and the issuer publish it explicitly at admit, and `cell-admin quota --project P --quota max_stored_bytes=N` still sets one project a cap, as a cost guard. Native queues keep their own per-queue `maxQueuedBytes` (default 256 MiB) until the queue-storage redesign. A project whose stored bytes (stored page bytes after compression, page headers included, each live segment once) reach its quota is refused new appends `429 stored_bytes_limit`, not retryable, no `Retry-After`, until a delete or a larger quota brings it under; reads, creates, deletes, seals and consumers are never refused on it (edge change #158). Until physical reclamation exists a delete frees quota but not the bucket's bytes; `rollup.stored.writtenBytes` watches those a drain round saw ("What to alert on", Shared cells). The figure is the one the usage rollup last published (`/operator/billing.json` `rollup.stored`), so only the `ROLLUP=1` instance enforces it (a multi-server cell must distribute it first), and it trails the store by a drain round and a rollup step: about 10 s while a shard dirties at most 256 segments a round, minutes at tens of thousands of written streams, and the whole of a rollup stall ("Billing pipeline runbooks"). Under `BILLING_MODE=required` (the shared-cell profile) the rollup publishes before the server binds; in any other mode it opens inside its task after serving begins, and the cap refuses nothing until it has. Ops events (`_ops_events`, `/v1/debug/ops-events`): `project_stored_cap_reached` (warn) when a project is first refused, `project_stored_cap_cleared` (info) when it is next admitted, never one per refusal; their count a day is a product signal, not a page |
+| `CONTAINER_STORED_BYTES_DEFAULT` | 0 (no stored-bytes limit) | — | the `max_stored_bytes` a project gets when its policy sets 0 or none, at any k: a default, not a bound ÷ k, and a policy's own value stands. Storage is unlimited: the shipped shared-cell and dedicated-cell profiles set 0 (the owner's decision of 2026-11-03, edge change #244, which replaced the 10 GiB of answer S1 of 2026-10-12; docs/LIMITS.md). `cell-admin` and the issuer publish it explicitly at admit, and `cell-admin quota --project P --quota max_stored_bytes=N` still sets one project a cap, as a cost guard. Native queues keep their own per-queue `maxQueuedBytes` (default 256 MiB) until the queue-storage redesign. A project whose stored bytes (stored page bytes after compression, page headers included, each live segment once) reach its quota is refused new appends `429 stored_bytes_limit`, not retryable, no `Retry-After`, until a delete or a larger quota brings it under; reads, creates, deletes, seals and consumers are never refused on it (edge change #158). Physical reclamation on delete/expiry is built (edge changes #230/#231, `src/shard/seal/gc.rs`: shard-log rows purge ~10 min after delete once usage reaches the ledger, segment objects delete after a 10-min grace once no live chunk remains, and the segment cleaner rewrites fragmented objects; dead chunks in shared objects below the cleaner threshold stay until sibling chunks die); `rollup.stored.writtenBytes` remains a monotonic growth counter of bytes drain rounds saw ("What to alert on", Shared cells). The figure is the one the usage rollup last published (`/operator/billing.json` `rollup.stored`), so only the `ROLLUP=1` instance enforces it (a multi-server cell must distribute it first), and it trails the store by a drain round and a rollup step: about 10 s while a shard dirties at most 256 segments a round, minutes at tens of thousands of written streams, and the whole of a rollup stall ("Billing pipeline runbooks"). Under `BILLING_MODE=required` (the shared-cell profile) the rollup publishes before the server binds; in any other mode it opens inside its task after serving begins, and the cap refuses nothing until it has. Ops events (`_ops_events`, `/v1/debug/ops-events`): `project_stored_cap_reached` (warn) when a project is first refused, `project_stored_cap_cleared` (info) when it is next admitted, never one per refusal; their count a day is a product signal, not a page |
 | `CONTAINER_TRACKER_MAX` | 32768 | — | the most projects one instance tracks at once for project admission, about 500 B each (~16 MiB at the default). An idle entry (no admission for 300 s and nothing in use) is evicted when the tracker is full; past that a first-seen project is refused `503 container_tracker_capacity`, retryable, and is never merged into a shared bucket. At most an eighth of the RSS shed line at 500 B a project, `ADMIT_RSS_SHED_MB` × 1 MiB ÷ 8 ÷ 500 (131072 at 500), and never less than 32768, which is also the most while the shed line is off; boot refuses a larger value. Raise it on an instance serving more than ~30,000 projects at once (tuning item 3b) |
 
 The A/B is stark (run 11): identical overload, guards off = all four
@@ -430,15 +460,30 @@ OOM-killed container under load otherwise stays down.
 
 | endpoint | auth | purpose |
 |---|---|---|
-| `GET /health` | none | liveness (`ok`). Health checks and wake pings use this |
-| `GET /v1/streams` | bearer | list streams |
-| `PUT /v1/stream/{name}` | bearer + `Stream-Encryption-Key` | create (400 `missing_key` without the key header) |
-| `POST /v1/stream/{name}` | bearer + key | append (`{"events":[…]}`); 204 on durable commit |
-| `GET /v1/stream/{name}?…` | bearer + key | read/tail (offsets, long-poll, SSE; profile-specific routes per [PROFILES.md](./PROFILES.md)) |
-| `GET /v1/debug/timings` | bearer | per-shard commit-pipeline rings: `queue_wait_us`, `encode_us`, `write_us`, `durable_wait_us` per group — splits our pipeline from store waits; per shard also the pump, the tail ring and `seal`, the sealer's counters (seals, empty seals, failures, refusals, objects and object bytes, page and remainder bytes, deadline flushes, flush and open failures, snapshot gaps, corrupt streams, sealed reads and their GETs, key-summary skips and misses, directory entries and streams) |
-| `GET /v1/debug/load` | bearer | `inflight_now`, `inflight_peak` (swap-on-read), `rss_mb`, `admit_shed` |
-| `GET /v1/debug/store?window=60&swap=1` | bearer | per-(op,class) object-store latency cells (`put:wal`, `get:manifest`, …: n/err/p50/p90/p99/max), slow-op ring (≥300 ms with paths), outbound in-flight gauge, **timer sentinels** (`timer_thread`, `timer_tokio` drift) and `steal_pct`. `swap=1` resets the gauge peak — samplers only |
-| `GET /v1/debug/sleep?ms=N` | bearer | calibrated-latency probe (≤5000 ms): separates concurrency caps from rate caps at the edge |
+| `GET /health`, `GET /readyz` | none | boot readiness & health (`ok` + `x-streams-boot-id`, `x-streams-git`); `/readyz` validates initial data-plane dependencies and fleet ring view |
+| `GET /livez` | none | process liveness (`alive`) |
+| `GET /v1/streams` | bearer (customer or deployment) | list product streams (`src/product.rs`) |
+| `ANY /v1/streams/{*name}` | bearer + `Streams-Encryption-Key` (or `Prisma-Encryption-Key`; `Stream-Encryption-Key` rejected `400`; metadata/delete/signed-watch routes take no key) | Prisma product streams API: collection lifecycle (`PUT`/`GET`/`DELETE`), `records`, `records:batch`, `:scan`, `:seal`, `consumers/*`, `watches/*` (`docs/refactor/WIRE-MATRIX.md`) |
+| `GET /v1/queues`, `ANY /v1/queues/{*path}` | bearer + `Streams-Encryption-Key` (or `Prisma-Encryption-Key`; metadata/delete/patch/pause/resume routes take no key) | native queues API (`src/product/queues.rs`, `docs/QUEUES-DESIGN.md`): list/CRUD, `messages`, `messages:batch`, `messages/{id}`, `:cancel`, `:republish`, `groups/default:{claim,settle,pause,resume,redrive,discard}`, `groups/default/{failed,pending,wakeup}` |
+| `GET /v1/containers/{container}/usage` | bearer | container/project usage and `ownedStoredBytesNow` |
+| `POST /v1/containers/{container}/live:wait` | bearer | multiplexed long-poll across tails, consumer-group pulls, and watches (`src/product/live_wait.rs`) |
+| `PUT / POST / GET / HEAD / DELETE /v1/stream/{*name}` | deployment/workload bearer + `Stream-Encryption-Key` (internal-only under enforce) | pinned Durable Streams raw standards surface (`CONFORMANCE.md`): default routing key only, stream forking (`Stream-Forked-From`); `POST` takes raw bytes or JSON array per `Content-Type` (not `{"events":[…]}`) |
+| `GET /v1/segments/{*name}` | deployment/workload bearer (`segment-read`, internal-only under enforce) | segment map inspection |
+| `/v1/internal/*` | workload/fleet bearer (scoped `InternalOperation`) | fleet-internal peer relay routes (`segment-read`, `segment-scan`, `segment-close`, `seal-fence`, `sweep-segment`, `queue-cursor`, `telemetry-append`; `src/http/internal_routes.rs`) |
+| `GET /operator`, `/operator/data.json`, `/operator/runbook`, `/operator/billing.json` | deployment bearer | cell-wide operator dashboard, JSON snapshot, compiled-in runbook (`src/operator.rs`, §8), and billing/rollup readiness (`src/http.rs`) |
+| `GET /operator/topology.json`, `POST /operator/topology/{split,merge}` | deployment bearer | inspect shard topology + active intent, or trigger manual shard split/merge (`src/operator.rs`, edge #251) |
+| `POST /operator/shards/{prefix}/repair-indexes` | deployment bearer | rebuild a shard's unsealed and usage-dirty open indexes (`src/operator.rs`, §11) |
+| `GET /v1/debug/timings` | deployment bearer | per-shard commit-pipeline rings (`queue_wait_us`, `encode_us`, `write_us`, `durable_wait_us`), pump, tail ring, and `seal` counters (seals, failures, objects, page/remainder bytes, deadline flushes, directory/fold/GC stats) |
+| `GET /v1/debug/load` | deployment bearer | `inflight_now`, `inflight_peak` (swap-on-read), `rss_mb`, `admit_shed`, maintenance/L0 shard state |
+| `GET /v1/debug/store?window=60&swap=1` | deployment bearer | per-(op,class) object-store latency cells (`put:wal`, `get:manifest`, …), slow-op ring (≥300 ms), outbound in-flight gauge, **timer sentinels** (`timer_thread`, `timer_tokio` drift), and `steal_pct`. `swap=1` resets peak — samplers only |
+| `GET /v1/debug/usage` | deployment bearer | per-stream cumulative usage counters and active service limits |
+| `GET /v1/debug/auth` | deployment bearer | auth shadow counters, feed ages/counts, and project-admission tracker stats |
+| `GET /v1/debug/ops-events` | deployment bearer | recent operational journal events, open alerts, and drop count |
+| `GET /v1/debug/usage-reconcile?month=YYYY-MM` | deployment bearer | recompute monthly per-container totals from stream month rows vs rollup aggregates |
+| `POST /v1/debug/seal-pause?on=1\|0` | deployment bearer | pause/resume sealing across local shards (drill/diagnostic control) |
+| `POST /v1/debug/abort` | deployment bearer + `STREAMS_DEBUG_EXIT=1` | immediate `SIGABRT` crash without cleanup for crash-recovery drills (`403 disabled` unless env enabled) |
+| `GET /v1/debug/sleep?ms=N` | deployment bearer | calibrated-latency probe (≤5000 ms): separates concurrency caps from rate caps at the edge |
+| `GET /v1/debug/absorb` | deployment bearer | store transfer totals, telemetry spool/rollup DB L0 stats, and process/cgroup RSS/OOM metrics |
 
 Every `/v1/debug` path, an unrouted one included, answers 401 without the
 deployment bearer (`src/http/debug.rs`), as `/operator` does (§8); only
@@ -447,10 +492,11 @@ auth mode off with no `AUTH_TOKEN` set, for local development, leaves it open.
 **429 semantics**: body `{"error":{"code":"overloaded"…}}` with
 `Retry-After: 1` (in-flight shed) or `2` (RSS shed), after a 25 ms tarpit.
 The per-stream cap answers `stream_overloaded` with `Retry-After: 1` and no
-tarpit. Above four times `ADMIT_MAX_INFLIGHT` every `/v1/stream` and
-`/v1/streams` request is refused before authentication with `503
-overloaded`, `"retryable": true`, `Retry-After: 1` and no tarpit (edge
-change #155).
+tarpit. Above the pre-auth survival bound (`min(4 × ADMIT_MAX_INFLIGHT, RSS-derived cap)`;
+4,654 at defaults — `2/5` of `ADMIT_RSS_SHED_MB` at 44 KiB/conn, edge changes #155, #239,
+#269; `src/admission/survival.rs`), every `/v1/stream`, `/v1/streams`, and `/v1/queues`
+request is refused before authentication with `503 overloaded`, `"retryable": true`,
+`Retry-After: 1` and no tarpit.
 Sustained 429s are the *designed* behavior under overload — the alternative
 was death (§3.6).
 
@@ -932,8 +978,8 @@ anything listed in `$SOAK_HOME/preserve.txt`.
 - **Usage databases**: the read spool and the rollup are SlateDB databases
   inside the prefixed data store, and their own paths repeat the prefix:
   `PATH_PREFIX/PATH_PREFIX/telemetry/read-spool/<instance>/…` and
-  `PATH_PREFIX/PATH_PREFIX/telemetry/usage-rollup/v2/p0/…` (with no prefix:
-  `telemetry/read-spool/<instance>/…`, `telemetry/usage-rollup/v2/p0/…`).
+  `PATH_PREFIX/PATH_PREFIX/telemetry/usage-rollup/v3/p0/…` (with no prefix:
+  `telemetry/read-spool/<instance>/…`, `telemetry/usage-rollup/v3/p0/…`; `src/rollup.rs`, edge #253).
   Both follow the one resolved prefix, whether it came from the variable or
   from `--path-prefix`. A binary before this rule read the spool's prefix
   from the variable only: a deployment that gave the prefix on argv alone
@@ -943,9 +989,15 @@ anything listed in `$SOAK_HOME/preserve.txt`.
   gracefully (the stop seals the read window and runs one drain round); rows
   left in the old spool are not billed.
 - **GC**: WAL objects reaped per §3.2 after the 60 s minimum age; SSTs
-  retired by compaction. Segment objects are not reclaimed yet: each seal
-  writes a refcount row (`'R'`) beside its directory row for the garbage
-  collection that will read it. Deletion protection, soft-delete windows and GDPR erasure:
+  retired by compaction. Segment objects are reclaimed by reference count
+  (`src/shard/seal/gc.rs`, edge changes #230/#231; §5 `/v1/debug/store`
+  and alert rows 31–32): dead incarnations are purged ~10 min after delete
+  or expiry once usage reaches the ledger, each seal writes a refcount row
+  (`'R'`) decremented on consolidation, purge, or queue trim, an object with
+  zero live chunks is deleted after a 10-min grace, the segment cleaner
+  rewrites fragmented objects once dead bytes exceed half the object and pay
+  for the copy, and the orphan sweep removes unreferenced objects. Deletion
+  protection, soft-delete windows and GDPR erasure:
   [OPERATIONS.md §2.4](./OPERATIONS.md).
 - **Backups / PITR / restore drills**: checkpoint-pin + async copy design in
   [OPERATIONS.md §2](./OPERATIONS.md) (RPO ≤ 5 min target). Not yet wired in
@@ -1340,8 +1392,8 @@ NOTIFY, while every other row pages from the first deploy;
 | 20 | `r20_snapshot_stale` | NOTIFY | `/operator/data.json` itself, beside `/health`; `ops`; `ops.ts_ms` against `ts_ms` | `/health` 200 while `/operator/data.json` has not been a 200 JSON document for 60 s: every row that reads it is blind. The alert carries `data_status`, the status it last answered: `data_status` 401 or 403 is a wrong or rotated `STREAMS_OPERATOR_TOKEN` (set the watch's secret to the cell's `AUTH_TOKEN` with set-secrets and redeploy the watch), 0 no answer in 5 s. Or `ops` still `null` 60 s after the boot id was first seen (no usage key, so the telemetry tick collects nothing), or `ops.ts_ms` over 60 s behind `ts_ms` (the telemetry loop stopped): the rows that read `ops` are blind | cell-watch to `<notify channel>` |
 | 21 | `r21_issuer_down` | PAGE | the issuer's `/healthz` | not 200, or no answer, for 2 min: tokens live 60 min by default, so every customer loses access within the hour. Only with `ISSUER_ORIGIN` | cell-watch to `<on-call>` |
 | 22 | `r22_canary_exchange` | PAGE | the canary's exchange at the issuer (`POST /v1/token/streams`) | 3 failures in a row, or a 200 whose `endpoint` is not `STREAMS_CELL_ORIGIN` (every refreshing client would go there): the issuer's fault, against row 19's cell. Only with `ISSUER_ORIGIN` | cell-watch to `<on-call>` |
-| 23 | `r23_stored_growth` | NOTIFY | `/operator/billing.json` `rollup.stored.writtenBytes` (each increase of the cell's projects' stored bytes that a drain round saw; a delete never lowers it) | grew by more than 50 GiB over the trailing 24 h (G, about 0.6 MB/s sustained; the owner's answer S3 of 2026-10-12, confirmed again when the production workspace exists). With storage unlimited per project (edge change #244), this row and `r24_daily_spend` are the cell's guard on stored growth and its cost. Skipped while the billing report has no `rollup.stored`. Until physical reclamation exists a delete frees quota but not the bucket's bytes, so this is the bucket's growth as far as the drain saw it: a drain round emits each segment as it then stands, so bytes stored and deleted between two rounds of a shard (8 s apart by default) never reach it, and a tenant that deletes what it writes within a round grows the bucket without growing this figure. `/operator/data.json` `local.store.totals.bytes_put` (every byte the process put since `totals.since_ms`, WAL and compaction included) bounds the bucket's growth from above, and row 29 alerts on its growth. `rollup.stored.largest` lists the ten projects that wrote the most | cell-watch to `<notify channel>` |
-| 24 | `r24_daily_spend` | NOTIFY | `/operator/billing.json` `rollup.stored.writtenBytes`; `local.store.totals` | the day's estimated spend above $10, the cell's budget (S3, as G): billed store requests (`ok` plus `not_found`) of Class A (`put`, `mpu`, `copy`, `list`) and of Class B (`get`, `head`), each at the store's price (scaled to a day once an hour is seen), plus `writtenBytes` × 1.2 at $0.015 per GiB-month (`totalBytes` once physical reclamation exists), plus the kept-awake server's $0.144. The prices are inputs until the platform gives Prisma Buckets' own; the totals restart with the process (`totals.since_ms`), so a restart starts a new baseline. The authoritative budget alarm is the platform's, on the workspace's bill. Skipped as row 23 | cell-watch to `<notify channel>` |
+| 23 | `r23_stored_growth` | NOTIFY | `/operator/billing.json` `rollup.stored.writtenBytes` (each increase of the cell's projects' stored bytes that a drain round saw; a delete never lowers it) | grew by more than 50 GiB over the trailing 24 h (G, about 0.6 MB/s sustained; the owner's answer S3 of 2026-10-12, confirmed again when the production workspace exists). With storage unlimited per project (edge change #244), this row and `r24_daily_spend` are the cell's guard on stored growth and its cost. Skipped while the billing report has no `rollup.stored`. Physical reclamation (edge changes #230/#231; rows 31–32) deletes purged segment objects asynchronously after the 10-min purge delay and 10-min object grace, while `writtenBytes` remains a monotonic growth signal (a delete never lowers it) as far as the drain saw it: a drain round emits each segment as it then stands, so bytes stored and deleted between two rounds of a shard (8 s apart by default) never reach it, and a tenant that deletes what it writes within a round grows churn without growing this figure. `/operator/data.json` `local.store.totals.bytes_put` (every byte the process put since `totals.since_ms`, WAL and compaction included) bounds the bucket's growth from above, and row 29 alerts on its growth. `rollup.stored.largest` lists the ten projects that wrote the most | cell-watch to `<notify channel>` |
+| 24 | `r24_daily_spend` | NOTIFY | `/operator/billing.json` `rollup.stored.writtenBytes`; `local.store.totals` | the day's estimated spend above $10, the cell's budget (S3, as G): billed store requests (`ok` plus `not_found`) of Class A (`put`, `mpu`, `copy`, `list`) and of Class B (`get`, `head`), each at the store's price (scaled to a day once an hour is seen), plus `writtenBytes` × 1.2 at $0.015 per GiB-month (a conservative upper-bound estimate in `cell-watch`; physical reclamation runs asynchronously per rows 31–32), plus the kept-awake server's $0.144. The prices are inputs until the platform gives Prisma Buckets' own; the totals restart with the process (`totals.since_ms`), so a restart starts a new baseline. The authoritative budget alarm is the platform's, on the workspace's bill. Skipped as row 23 | cell-watch to `<notify channel>` |
 | 25 | `r25_stale_rollup` | NOTIFY | `/operator/billing.json` `rollup.lastApplyAgeSecs`; `ops.counters.ingest_bytes_total` | above 600 while ingest grew in the last 10 min (the cell takes appends): the rollup consumer stalled, and the stored cap judges a stale figure (Billing pipeline runbooks). Skipped as row 23 | cell-watch to `<notify channel>` |
 | 26 | `r26_usage_overflow` | NOTIFY | `local.usage_overflow_admits` | above 0: overflow streams share one limiter and one counter set, so their usage is mis-attributed under metered billing | cell-watch to `<notify channel>` |
 | 27 | `r27_issuer_cache_age` | NOTIFY | the issuer's `/v1/admin/metrics` `cache_age_secs` (bearer `STREAMS_ISSUER_METRICS_TOKEN`) | above 150: the exchange refuses with `503 issuer_unavailable` at 300. Only with `ISSUER_ORIGIN` | cell-watch to `<notify channel>` |

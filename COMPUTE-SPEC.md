@@ -1,16 +1,44 @@
 # Streams on Prisma Compute — Routing, Autoscaling & Storage-Tiering Spec
 
+> **Status & drift note (updated 2026-12):** This document is the original
+> July 2026 Prisma Compute fleet and tiering design (still cited by
+> `src/fleet.rs` for core fleet principles). Several sections below have
+> been superseded by the live implementation and shipped profiles
+> (`RUNBOOK.md`, `deploy/profiles/`, `docs/BETA-REFERENCE.md`):
+> - **§1.1 Memory & cache:** Live 1-GiB deployments use `SHARED_CACHE_BYTES=128 MiB`
+>   (`32 MiB` on `shared-cell.env` and `dedicated-cell.env`),
+>   `L0_SST_SIZE_BYTES=8 MiB` + `MAX_UNFLUSHED_BYTES=16 MiB` (`32 MiB` L0 +
+>   `64 MiB` unflushed on the 1-shard `shared-cell.env` and `dedicated-cell.env`
+>   profiles; SlateDB requires `MAX_UNFLUSHED_BYTES > L0_SST_SIZE_BYTES`),
+>   `SSE_MAX_CONNECTIONS=1,200`, and `ADMIT_RSS_SHED_MB=500` (not 384 MB
+>   cache / 10,000 conns / 800 MB RSS alarm).
+> - **§6 Compactor:** Compaction runs **embedded** inside `streams-slate`
+>   with `COMPACTOR_MAX_CONCURRENT=1` (single subcompaction and fetch task
+>   on 1 GiB); the detached compactor service is not built.
+> - **§7 Storage tiering:** Tigris Archive-IR tiering remains **deferred**.
+> - **§10.2 Control plane:** Live `SHARDS_PER_INSTANCE_MAX` is **`7`** (not
+>   32), and fleet ticks read per-ordinal heartbeat objects with conditional
+>   GETs (`If-None-Match` / 304) rather than an aggregated `fleet.json`.
+> - **§12.2 429 contract:** Live 429s use typed error codes
+>   (`container_rate_limit`, `rate_limited`, `container_memory_pressure`,
+>   `retryable: true`) with integer-second `Retry-After` — see
+>   [docs/BETA-REFERENCE.md](./docs/BETA-REFERENCE.md).
+>
+> Where this document disagrees with the code or `RUNBOOK.md`, the code and
+> `RUNBOOK.md` win.
+
 Target platform: Prisma Compute instances with **1 CPU core / 1 GB RAM** each.
 Object storage: **Tigris** (Standard tier for WAL/manifests/SSTs; Archive
-Instant Retrieval for settled segment objects — §7).
+Instant Retrieval for settled segment objects — §7, **deferred**).
 
 This spec covers what the platform's router and autoscaler must provide, what
 the Streams service provides in return, and the coordination protocol between
 instances. It assumes the architecture agreed so far: consistent-hash shards,
 each shard = one SlateDB (the *shard log*: ingest, tails and unsealed
 pages), and per shard a sealer that moves sealed pages into immutable
-segment objects under the shard's prefix (layout 6, SPEC.md §3.6). Pages
-are compressed and encrypted per stream key before they are stored.
+segment objects under the shard's prefix (introduced in layout 6, now
+`LAYOUT_VERSION = 8`, SPEC.md §3.6). Pages are compressed and encrypted per
+stream key before they are stored.
 
 ---
 
@@ -36,14 +64,24 @@ Compaction and GC of *shard logs* run in a separate service (§6).
 
 ### 1.1 Memory budget (1 GB)
 
-| component | budget | enforcement |
+> **Live posture (supersedes the July table below):** See `RUNBOOK.md` §3.3
+> and `deploy/profiles/{compute-1g,shared-cell,dedicated-cell}.env`. Production
+> 1-GiB instances set `SHARED_CACHE_BYTES=128 MiB` (`32 MiB` on shared and
+> dedicated cell profiles), `TELEMETRY_CACHE_BYTES=16 MiB`,
+> `L0_SST_SIZE_BYTES=8 MiB` + `MAX_UNFLUSHED_BYTES=16 MiB` (`32 MiB` L0 +
+> `64 MiB` unflushed on 1-shard shared/dedicated cells),
+> `SHARDS_PER_INSTANCE_MAX=7`, `SSE_MAX_CONNECTIONS=1,200`, and shed writes
+> at **`ADMIT_RSS_SHED_MB=500`** (below the ~750 MB platform kill line; the
+> original 384 MB cache / 800 MB alarm OOM-killed under load).
+
+| component (July 2026 target) | budget | enforcement |
 |---|---:|---|
-| shared SlateDB block cache (all DBs) | 384 MB | `with_db_cache`, one cache |
-| shard-log memtables + WAL buffers | 192 MB | ~24 shards × `l0_sst_size_bytes=4MB`, `max_unflushed_bytes=8MB`/shard |
+| shared SlateDB block cache (all DBs) | 384 MB | `with_db_cache`, one cache (live: 128 MiB; 32 MiB on shared/dedicated cells) |
+| shard-log memtables + WAL buffers | 192 MB | ~24 shards × `l0_sst_size_bytes=4MB`, `max_unflushed_bytes=8MB`/shard (live: ≤7 shards × 8 MiB L0 / 16 MiB unflushed; 1-shard cell profiles: 32 MiB L0 / 64 MiB unflushed) |
 | unsealed pages | 96 MB | held by stream handles until a seal; a shard seals at 24 MiB of them, and nothing enforces this line (the maintenance latch engages at 512 MiB per instance) |
-| connection state (SSE/long-poll) | 96 MB | ≤ 10,000 conns × ~8 KB; hard cap, then 503 reads |
+| connection state (SSE/long-poll) | 96 MB | ≤ 10,000 conns × ~8 KB; hard cap, then 503 reads (live 1-GiB cap: 1,200) |
 | HTTP/TLS/runtime/misc | 128 MB | — |
-| headroom (spikes, fragmentation) | 128 MB | RSS alarm at 800 MB |
+| headroom (spikes, fragmentation) | 128 MB | RSS alarm at 800 MB (live shed line: 500 MB) |
 
 ### 1.2 CPU budget (1 core)
 
@@ -90,13 +128,16 @@ The two CPU hogs are kept off the request path:
   manifest poll, and a long poll turns every compaction into a
   poll-length write stall (60 s poll → 14 s stalls → backpressure 408s).
   Idle shards may poll lazily; the setting follows load, not a global.
-- **Sealer cadence (amends §1.2)**: sealing must track ingest in steady
+- **Sealer cadence (amends §1.2):** sealing must track ingest in steady
   state or the shard log's memtable carries pages into its L0s. A shard
-  seals at SlateDB's L0 estimate of 6 MiB, 24 MiB of unsealed pages, 48 WAL
-  objects or a 45 s old page, and flushes its memtable at 64 WAL objects or
-  60 s whatever a seal does (the replay bound); a failed seal backs off
-  0.5-16 s (SPEC.md §3.6). The maintenance latch refuses appends when
-  sealing stops making progress (docs/MAINTENANCE-BACKPRESSURE.md).
+  seals at SlateDB's L0 estimate of `3/4 × L0_SST_SIZE_BYTES` (6 MiB at the
+  8 MiB default, 24 MiB at 32 MiB cell profiles), 24 MiB of unsealed pages,
+  42 WAL objects or a 45 s old page, flushes its memtable every 3 seals (or
+  sooner on the memtable trigger, a deadline, or a requested seal), and
+  flushes at 128 WAL objects or 60 s whatever a seal does (the replay
+  bound); a failed seal backs off 0.5–16 s (`src/shard/seal.rs`,
+  SPEC.md §3.6). The maintenance latch refuses appends when sealing stops
+  making progress (docs/MAINTENANCE-BACKPRESSURE.md).
 
 ---
 
@@ -280,7 +321,16 @@ compaction ages them out. Merge is the reverse via manifest-union.
 
 ---
 
-## 6. Compactor service (separate Prisma Compute app)
+## 6. Compactor service (separate Prisma Compute app — NOT BUILT)
+
+> **Live implementation:** The detached compactor service below is **not
+> built**. Compaction runs **embedded** inside each `streams-slate`
+> instance, bounded on 1-GiB instances by `COMPACTOR_MAX_CONCURRENT=1`,
+> `COMPACT_MAX_SUBCOMPACTIONS=1`, `COMPACT_MAX_FETCH_TASKS=1`,
+> `COMPACT_BYTES_TO_FETCH=1 MiB`, `COMPACT_MAX_SST_SIZE_BYTES=32 MiB`, and
+> `STORE_BULK_INFLIGHT_MAX_BYTES=32 MiB` (`deploy/profiles/compute-1g.env`,
+> `RUNBOOK.md` §3.2). The notes below remain the future detached-service
+> design.
 
 - Scales independently on: shard-log compaction debt (L0/sorted-run counts,
   read from manifests), GC backlog.
@@ -416,19 +466,28 @@ Per cell of N ≤ 64 instances, R ≤ 32 router replicas assigned to it:
 | topology.json | read piggybacked on fleet.json etag; CAS only on split/merge | ≤ 1,536 shards/cell ≈ 30 KB |
 | ring computation | rendezvous O(N) per shard, cached per ring epoch | 1,536 × 64 evals ≈ 10⁵ hashes, sub-ms |
 
-**Shards-per-instance ceiling: 32** (memtable/WAL budget, §1.1). The
-desired-count formula includes it as a floor —
-`desired ≥ ceil(shard_count / 32)` — so scale-in can never assign an
-instance more shards than its memory budget holds, and sustained
-`shard_count > 32 × max` is the merge-pressure signal (§5.4) rather than
-a silent budget breach.
+**Shards-per-instance ceiling: 7 in live code** (originally estimated at 32
+in July; live `SHARDS_PER_INSTANCE_MAX` defaults to `7` in `src/config/cli.rs`
+and is pinned to `7` in `deploy/profiles/compute-1g.env` for 1-GiB memory
+headroom and split room). The desired-count formula enforces the configured
+ceiling as a floor — `desired ≥ ceil(shard_count / SHARDS_PER_INSTANCE_MAX)`
+— and splits require room for both children beside the parent (`409
+instance_full` otherwise).
 
-**Heartbeat aggregation:** instances still write individual heartbeats,
-but readers consume `fleet.json`, written every 2 s by an aggregator
-(lowest live instance id CAS-claims an aggregator lease object; failover
-by lease TTL). Read amplification therefore does not scale with N²: the
-pilot's every-reader-reads-every-heartbeat pattern is only acceptable at
-N ≤ 8 and is replaced above that.
+**Heartbeat reads (live vs target):** The aggregated `fleet.json` lease
+below is **not built**. In live fleet mode (`RUNBOOK.md` §3.5), each
+instance's fleet tick reads per-ordinal heartbeats (`fleet/<instance>.json`)
+directly by name with conditional GETs (`If-None-Match` → unbilled `304`),
+listing `fleet/` and `routers/` on startup and every 30th pass (~once a
+minute). The aggregated `fleet.json` design below remains the future scaling
+target if cell sizes exceed direct conditional-GET budgets:
+
+> *Original July target:* instances still write individual heartbeats,
+> but readers consume `fleet.json`, written every 2 s by an aggregator
+> (lowest live instance id CAS-claims an aggregator lease object; failover
+> by lease TTL). Read amplification therefore does not scale with N²: the
+> pilot's every-reader-reads-every-heartbeat pattern is only acceptable at
+> N ≤ 8 and is replaced above that.
 
 Fleet-level totals (cells are independent; per-prefix load is constant):
 
@@ -522,7 +581,16 @@ The first line is per-tenant, enforced before work is queued.
 
 ### 12.2 The 429 contract
 
-429 responses carry `Retry-After` (milliseconds, jittered) and
+> **Superseded by live wire contract:** The actual 429 error codes and
+> headers are documented in [docs/BETA-REFERENCE.md](./docs/BETA-REFERENCE.md)
+> (and [docs/refactor/WIRE-MATRIX.md](./docs/refactor/WIRE-MATRIX.md)):
+> `Retry-After` is in **integer seconds** (per HTTP spec, not milliseconds),
+> and the body uses `{"error":{"code":"<code>","message":"<text>","retryable":true|false}}`
+> with typed codes (`container_rate_limit`, `container_concurrency_limit`,
+> `queued_bytes`, `container_memory_pressure`, `rate_limited`, `stream_limit`,
+> `stored_bytes_limit`). The paragraph below is the original July draft.
+
+*Original July draft:* 429 responses carry `Retry-After` (milliseconds, jittered) and
 `{"error":{"code":"throttled","scope":"stream|customer|shard|instance",
 "dimension":"appends_per_sec|append_bytes_per_sec|connections|queue_depth",
 "limit":n,"observed":n}}`. SDKs back off per `Retry-After`. Instance- and

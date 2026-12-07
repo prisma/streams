@@ -19,7 +19,7 @@ intermittently.
 | Document | What it is |
 |---|---|
 | [AGENTS.md](../AGENTS.md) | The agents' operating manual: working agreement, environment, verification ladder, ratchets, formal and mutation recipes, commit records, known traps. It is loaded automatically. |
-| [README.md](../README.md) | Product overview, the two HTTP surfaces (`/v1/streams` product, `/v1/stream` raw Durable Streams), quick start. |
+| [README.md](../README.md) | Product overview, the three HTTP surfaces (`/v1/streams` product streams, `/v1/queues` native queues, `/v1/stream` raw Durable Streams), quick start. |
 | [SPEC.md](../SPEC.md) | Live architecture: decision log (§2), guarantees G1-G10 (§4), limitations. Where the API differs, the product-surface spec below wins (see its header). |
 | [NEXT-WORK.md](reviews/2026-09-hardening/NEXT-WORK.md) | The queue of open work, in the owner's priority order. |
 
@@ -30,23 +30,23 @@ Do not read these whole. Find the heading first, then read only that range
 
 | Document | Size | Find a section with |
 |---|---|---|
-| [Formal-verification roadmap](PRISMA-STREAMS-FORMAL-VERIFICATION-ROADMAP.md) | 268 KB, 3,040 lines | `rg -n '^### KANI-047' docs/PRISMA-STREAMS-FORMAL-VERIFICATION-ROADMAP.md`. §0 is the implementation record and §2 the mandatory agent behaviour. Its paths are relative to the repository root. |
-| [edge-changes.md](reviews/2026-09-hardening/edge-changes.md) | 230 KB | `rg -n '^### #57 ' docs/reviews/2026-09-hardening/edge-changes.md`. The index table comes first, and records are grouped by risk, not by number. |
-| [verification/manifest.json](../verification/manifest.json) | 186 KB | `rg -n '"id": "KANI-047"' verification/manifest.json` |
+| [Formal-verification roadmap](PRISMA-STREAMS-FORMAL-VERIFICATION-ROADMAP.md) | ~316 KB, 3,283 lines | `rg -n '^### KANI-047' docs/PRISMA-STREAMS-FORMAL-VERIFICATION-ROADMAP.md`. §0 is the implementation record and §2 the mandatory agent behaviour. Its paths are relative to the repository root. |
+| [edge-changes.md](reviews/2026-09-hardening/edge-changes.md) | ~1.8 MB, 6,313 lines | `rg -n '^### #57 ' docs/reviews/2026-09-hardening/edge-changes.md`. The index table comes first; newer records (`#61`–`#279`) are prepended chronologically above the older risk-grouped `#1`–`#60` section. |
+| [verification/manifest.json](../verification/manifest.json) | ~291 KB | `rg -n '"id": "KANI-047"' verification/manifest.json` |
 | [TLA+ group READMEs](../verification/tla/history/README.md) | 150 / 81 / 69 KB (history / durability / seal) | `rg -n '^### TLA-016' verification/tla/history/README.md` |
 | [Product-surface spec, consolidated](../handover/prisma_streams_surface_spec_prelaunch_hard_cutover/PRISMA_STREAMS_PRODUCT_SURFACE_SPEC.md) | 140 KB | Read the matching chapter file `00-`..`09-` in the same directory instead. |
 | [exception-audit-2026-09.md](quality/exception-audit-2026-09.md) | 95 KB | `rg -n '^## ' docs/quality/exception-audit-2026-09.md` (the owner decisions D1-D9 are under "Decisions for the owner") |
-| [WIRE-MATRIX.md](refactor/WIRE-MATRIX.md) | 66 KB in 269 very long lines | `rg -n '^### 2\.7 ' docs/refactor/WIRE-MATRIX.md`, or search for the route |
-| [RUNBOOK.md](../RUNBOOK.md) | 57 KB | `rg -n '^## ' RUNBOOK.md` |
-| [verification/assumptions.md](../verification/assumptions.md) | 51 KB, 43 entries | `rg -n '^### ASM-' verification/assumptions.md` |
+| [WIRE-MATRIX.md](refactor/WIRE-MATRIX.md) | ~198 KB in 373 lines | `rg -n '^### 2\.7 ' docs/refactor/WIRE-MATRIX.md`, or search for the route |
+| [RUNBOOK.md](../RUNBOOK.md) | ~138 KB | `rg -n '^## ' RUNBOOK.md` |
+| [verification/assumptions.md](../verification/assumptions.md) | ~60 KB, 51 entries | `rg -n '^### ASM-' verification/assumptions.md` |
 
 ## Live references by topic
 
 **Architecture and contracts**
 - [SPEC.md](../SPEC.md): engine, storage, guarantees. [COMPUTE-SPEC.md](../COMPUTE-SPEC.md): the fleet, routing and storage tiers on Prisma Compute (cited by `src/fleet.rs`).
 - [Product-surface spec](../handover/prisma_streams_surface_spec_prelaunch_hard_cutover/README.md): the API authority (pre-launch hard cutover; chapters 00-09).
-- [ROUTING-V3.md](ROUTING-V3.md) (routing keys, segments, keyed reads), [SCALING.md](SCALING.md) (segment split/merge, host rebalancing), [LIVE-FEED.md](LIVE-FEED.md) (SSE subscription contract), [MAINTENANCE-BACKPRESSURE.md](MAINTENANCE-BACKPRESSURE.md) (the unsealed-backlog latch). Layout 6's sealer, segment objects and seal directory are specified in SPEC.md §3.3-§3.6 and the module docs of `src/shard/seal.rs` and `src/spill/`.
-- Application-owner contracts, cited from `src/` and the formal models: [append-transitions.md](append-transitions.md), [creation-transitions.md](creation-transitions.md), [seal-transitions.md](seal-transitions.md), [runtime-resources.md](runtime-resources.md), [crypto-frame-v4.md](crypto-frame-v4.md) (frame v4/v5 encryption, the wire format since layout 5), [crypto-page-v6.md](crypto-page-v6.md) (layout 5 stored pages: format, keys, checks and cryptographic acceptance).
+- [ROUTING-V3.md](ROUTING-V3.md) (routing keys, segments, keyed reads), [SCALING.md](SCALING.md) (segment split/merge, host rebalancing), [LIVE-FEED.md](LIVE-FEED.md) (SSE subscription contract), [MAINTENANCE-BACKPRESSURE.md](MAINTENANCE-BACKPRESSURE.md) (the unsealed-backlog latch). Current storage is **`LAYOUT_VERSION = 8`**: layout 6's sealer, segment objects, seal directory and physical GC (`SPEC.md` §3.3-§3.6, `src/shard/seal.rs`, `src/shard/seal/gc.rs`, `src/spill/`), the container rename (edge #253), and layout 8's entity-tagged keyspaces (`src/keyspace.rs`) and shard identity row (`src/shard/open_index.rs`).
+- Application-owner contracts, cited from `src/` and the formal models: [append-transitions.md](append-transitions.md), [creation-transitions.md](creation-transitions.md), [seal-transitions.md](seal-transitions.md), [runtime-resources.md](runtime-resources.md), [crypto-frame-v4.md](crypto-frame-v4.md) (frame v4/v5 encryption, the wire format since layout 5), [crypto-page-v6.md](crypto-page-v6.md) (stored pages since layout 5, retained in layout 8: format, keys, checks and cryptographic acceptance).
 - [PROVIDER-CONTRACT.md](PROVIDER-CONTRACT.md): the object-store provider suite behind ASM-OBJSTORE-CAS.
 - [OBSERVABILITY-BILLING.md](OBSERVABILITY-BILLING.md): the normative billing, usage and telemetry design.
 - [read-experiments/final-disposition.md](read-experiments/final-disposition.md): reads have one permanent production path, with no runtime switches.
@@ -65,7 +65,7 @@ Do not read these whole. Find the heading first, then read only that range
 
 **Wire contract, edge changes and decisions**
 - [refactor/WIRE-MATRIX.md](refactor/WIRE-MATRIX.md): the per-route wire contract, first characterized at 685ea035. Update it with every client-visible change. Its `file:line` references are from 685ea035 and have drifted, so find code by symbol.
-- [edge-changes.md](reviews/2026-09-hardening/edge-changes.md): before/after records #1-#60. Each new edge change adds a record in the same format.
+- [edge-changes.md](reviews/2026-09-hardening/edge-changes.md): before/after records #1-#279. Each new edge change adds a record in the same format.
 - [reviews/2026-09-hardening/README.md](reviews/2026-09-hardening/README.md): the hardening acceptance record, the owner's decisions from the second external review (2026-09-25), the split-500 release hold and the deployment gates.
 - [LEAD-DECISIONS-2026-10.md](reviews/2026-09-hardening/LEAD-DECISIONS-2026-10.md): the lead's decisions under the owner's delegation of 2026-10-17 (the week to 2026-10-24), each with its reason and open to the owner's reversal; the hardening README's "Owner decisions" table names it.
 - [effective-config-diff.md](reviews/2026-09-hardening/effective-config-diff.md): rc.4 vs HEAD effective configuration for each deployment family. This is a deploy prerequisite.
@@ -84,7 +84,7 @@ Do not read these whole. Find the heading first, then read only that range
 **Formal verification (Kani and TLA+)**
 - [verification/README.md](../verification/README.md): toolchain setup, commands, receipts, what stales what.
 - [manifest.json](../verification/manifest.json) (the implemented obligations) and [assumptions.md](../verification/assumptions.md) (the assumption ledger).
-- Group mappings: [seal](../verification/tla/seal/README.md), [durability](../verification/tla/durability/README.md), [history](../verification/tla/history/README.md), [topology](../verification/tla/topology/README.md). Kani harnesses live next to their owners as `src/**/proofs.rs`. Regression seeds are in `verification/regressions/<ID>/`.
+- Group mappings: [seal](../verification/tla/seal/README.md), [durability](../verification/tla/durability/README.md), [history](../verification/tla/history/README.md), [topology](../verification/tla/topology/README.md), [queue](../verification/tla/queue/README.md), [spill](../verification/tla/spill/README.md). Kani harnesses live next to their owners as `src/**/proofs.rs`. Regression seeds are in `verification/regressions/<ID>/`.
 - [The roadmap](PRISMA-STREAMS-FORMAL-VERIFICATION-ROADMAP.md) is the full planned catalog, not a set of results. Read it by anchor.
 
 **Quality policy**
@@ -141,7 +141,7 @@ Each entry says what supersedes it, where something does.
 - Capacity and chaos: CAPACITY-R26 and CAPACITY-R27 (the OOM fix and its gate). CHAOS-CAMPAIGN is superseded in part by CHAOS-R23, CHAOS-R23's R23-1 by CHAOS-R24, and CHAOS-R24 by [MAINTENANCE-BACKPRESSURE.md](MAINTENANCE-BACKPRESSURE.md).
 - Cost: COST-AB1, COST-WIDE1, COST-WIDE2, COST-CAMPAIGN-1 and COST-CAMPAIGN-2. Their `ABSORB_CONCURRENCY` is a retired knob; the current controls are in [RUNBOOK §3.2](../RUNBOOK.md#32-engine-shard-log).
 - Fleet, performance and platform: FLEET-CAMPAIGN, PERF-LIVEFEED (round 12), PLATFORM-SIN-404-REPORT and its -VERIFICATION (fixed 2026-07-30), TIGRIS-404-COST, TIGRIS-REGION-CENSUS, and BUCKETS-SINGLE-REGION (its finding still holds: a bucket inherits its project's region).
-- Releases and verdicts: RELEASE-preview.9, RELEASE-rc.1, R30-RESPONSE and RELEASE-PRODUCT-SURFACE (the product-surface release gate). [READINESS.md](READINESS.md) is the launch matrix as of R30 (2026-08-14); the newer 2026-09 hardening decisions withhold production approval. OBSERVABILITY-BILLING-STATUS is the implementation matrix as of 2026-08-09.
+- Releases and verdicts: RELEASE-preview.9, RELEASE-rc.1, R30-RESPONSE and RELEASE-PRODUCT-SURFACE (the product-surface release gate). OBSERVABILITY-BILLING-STATUS is the implementation matrix as of 2026-08-09. ([READINESS.md](READINESS.md) is a live matrix updated through 2026-12; the 2026-09 hardening decisions and 2026-10 public-beta decisions are reflected there.)
 - `MULTITENANCY-MAP.md` *(hidden)*: the August conversion map (190 KB). Its line anchors have drifted; the audit script replaces it.
 
 **Review programs**
