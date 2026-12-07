@@ -104,7 +104,7 @@ impl AuthService {
         let pols = self.projects.load();
         // Fail closed at the SAME window new requests use: an
         // established subscription must never outlive the feed truth.
-        self.refuse_stale(pols.fetched_at_unix, w, now_unix, R::PolicyStale)?;
+        self.refuse_stale(self.projects.fetched_at(), w, now_unix, R::PolicyStale)?;
         // §8.1: absent from this cell's snapshot, or placed on another cell.
         let Some(p) = self.served_policy(&pols, &l.project_id) else {
             return Err(R::ProjectMissing);
@@ -116,7 +116,7 @@ impl AuthService {
             return Err(R::OwnershipChanged);
         }
         let creds = self.credentials.load();
-        self.refuse_stale(creds.fetched_at_unix, w, now_unix, R::GrantsStale)?;
+        self.refuse_stale(self.credentials.fetched_at(), w, now_unix, R::GrantsStale)?;
         let Some(c) = creds.credentials.get(&l.credential_id) else {
             return Err(R::CredentialMissing);
         };
@@ -141,9 +141,9 @@ impl AuthService {
     pub(crate) fn lease_deadline(&self, l: &AuthLease) -> i64 {
         let w = self.staleness_max_secs();
         let mut d = l.expires_at;
-        d = d.min(feed_fresh_until(self.projects.load().fetched_at_unix, w));
+        d = d.min(feed_fresh_until(self.projects.fetched_at(), w));
         let creds = self.credentials.load();
-        d = d.min(feed_fresh_until(creds.fetched_at_unix, w));
+        d = d.min(feed_fresh_until(self.credentials.fetched_at(), w));
         if let Some(e) = creds
             .credentials
             .get(&l.credential_id)

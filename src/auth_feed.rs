@@ -190,22 +190,6 @@ impl KeySource for FileKeySource {
     }
 }
 
-#[async_trait::async_trait]
-impl PolicySource for FilePolicySource {
-    async fn fetch(&self) -> anyhow::Result<PolicySnapshot> {
-        let path = self.0.clone();
-        on_a_blocking_thread(move || read_policy_file(&path)).await
-    }
-}
-
-#[async_trait::async_trait]
-impl GrantSource for FileGrantSource {
-    async fn fetch(&self) -> anyhow::Result<GrantSnapshot> {
-        let path = self.0.clone();
-        on_a_blocking_thread(move || read_grant_file(&path)).await
-    }
-}
-
 /// `read`'s answer, run on a blocking thread and joined: a feed file is
 /// parsed as it is read, which must not hold an executor thread.
 async fn on_a_blocking_thread<T: Send + 'static>(
@@ -217,6 +201,12 @@ async fn on_a_blocking_thread<T: Send + 'static>(
     )]
     let read = tokio::task::spawn_blocking(read);
     read.await?
+}
+
+pub(super) async fn run_blocking<T: Send + 'static>(
+    read: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    on_a_blocking_thread(read).await
 }
 
 /// The policy snapshot the file at `path` holds, parsed as it is read on
@@ -298,25 +288,14 @@ pub(crate) async fn refresh_once(
     policies: &dyn PolicySource,
     grants: &dyn GrantSource,
 ) -> RefreshReport {
-    let (keys, policies, grants) = tokio::join!(
+    let (keys, (policies, grants)) = tokio::join!(
         refresh_source("keys", keys.fetch(), |s, fetched_at_unix| auth
             .publish_jwks(JwksSnapshot {
                 fetched_at_unix,
                 ..s
             })
             .map_err(|e| e.to_string())),
-        refresh_source("policies", policies.fetch(), |s, fetched_at_unix| auth
-            .publish_policies(PolicySnapshot {
-                fetched_at_unix,
-                ..s
-            })
-            .map_err(|e| e.to_string())),
-        refresh_source("grants", grants.fetch(), |s, fetched_at_unix| auth
-            .publish_grants(GrantSnapshot {
-                fetched_at_unix,
-                ..s
-            })
-            .map_err(|e| e.to_string())),
+        compact::refresh_policies_and_grants(auth, policies, grants),
     );
     RefreshReport {
         keys,

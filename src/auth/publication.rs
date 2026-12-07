@@ -84,6 +84,10 @@ pub(super) struct HighWater {
     jwks_gen: Option<(u64, [u8; 32])>,
     policy_gen: Option<(u64, [u8; 32])>,
     grant_gen: Option<(u64, [u8; 32])>,
+    /// File SHA-256 paired with the slot's publication sequence when the
+    /// currently published snapshot came directly from a file feed.
+    policy_file_sha: Option<([u8; 32], u64)>,
+    grant_file_sha: Option<([u8; 32], u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -93,15 +97,62 @@ struct KidHw {
     retired: bool,
 }
 
+/// Streams `std::fmt::Write` directly into a `Sha256` hasher without
+/// materializing intermediate `String` buffers.
+struct ShaWriter<'a>(&'a mut sha2::Sha256);
+
+impl std::fmt::Write for ShaWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        use sha2::Digest;
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
+}
+
 /// Canonical semantic fingerprint. Debug formatting is deterministic
 /// for these derive(Debug) scalar/vec types, and the table never
 /// crosses a process boundary, so the encoding cannot skew between
 /// writer and checker.
 fn feed_fp(debug: impl std::fmt::Debug) -> [u8; 32] {
     use sha2::Digest;
+    use std::fmt::Write;
     let mut h = sha2::Sha256::new();
-    h.update(format!("{debug:?}").as_bytes());
+    if let Err(error) = write!(ShaWriter(&mut h), "{debug:?}") {
+        tracing::error!(?error, "sha256 debug format failed");
+    }
     h.finalize().into()
+}
+
+/// Canonical digest over a map's entries sorted by key, streamed directly
+/// into `Sha256` so large tenant feeds do not allocate per-entry strings.
+fn sorted_entries_digest<K: Ord, V: std::fmt::Debug>(
+    entries: impl Iterator<Item = (K, V)>,
+) -> [u8; 32] {
+    use sha2::Digest;
+    use std::fmt::Write;
+    let mut rows: Vec<(K, V)> = entries.collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = sha2::Sha256::new();
+    h.update((rows.len() as u64).to_le_bytes());
+    for (_, value) in rows {
+        if let Err(error) = write!(ShaWriter(&mut h), "{value:?}") {
+            tracing::error!(?error, "sha256 digest format failed");
+        }
+        h.update([0u8]);
+    }
+    h.finalize().into()
+}
+
+impl PolicySnapshot {
+    fn content_digest(&self) -> [u8; 32] {
+        sorted_entries_digest(self.projects.iter().map(|(k, v)| (k.as_str(), v)))
+    }
+}
+
+impl GrantSnapshot {
+    fn content_digest(&self) -> [u8; 32] {
+        sorted_entries_digest(self.credentials.iter().map(|(k, v)| (k.as_ref(), v)))
+    }
 }
 
 impl ProjHw {
@@ -413,15 +464,7 @@ impl AuthService {
         // SR3-3: the same policy generation must carry the same
         // canonical digest — a NEW project slipped under an
         // already-published generation is invisible to per-ID checks.
-        let digest = {
-            let mut rows: Vec<_> = snapshot
-                .projects
-                .values()
-                .map(|p| format!("{p:?}"))
-                .collect();
-            rows.sort();
-            feed_fp(&rows)
-        };
+        let digest = snapshot.content_digest();
         if let Some((g, d)) = hw.policy_gen
             && snapshot.feed_version == g
             && digest != d
@@ -474,15 +517,7 @@ impl AuthService {
         // STRICTLY newer grant_version than any version it was ever
         // seen dead at can reactivate it.
         // SR3-3: generation digest, as for policies.
-        let digest = {
-            let mut rows: Vec<_> = snapshot
-                .credentials
-                .values()
-                .map(|c| format!("{c:?}"))
-                .collect();
-            rows.sort();
-            feed_fp(&rows)
-        };
+        let digest = snapshot.content_digest();
         if let Some((g, d)) = hw.grant_gen
             && snapshot.feed_version == g
             && digest != d
@@ -523,6 +558,96 @@ impl AuthService {
     fn published(&self) {
         let generation = self.generation.fetch_add(1, Ordering::Release) + 1;
         self.gen_tx.send_replace(generation);
+    }
+
+    /// SHA-256 of the file currently backing the published policy snapshot,
+    /// if no non-file publication has superseded it.
+    pub(crate) fn policies_file_digest(&self) -> Option<[u8; 32]> {
+        let hw = self.high_water.lock().ok()?;
+        let (sha, seq) = hw.policy_file_sha?;
+        (seq == self.projects.pub_seq() && self.projects.fetched_at() != 0).then_some(sha)
+    }
+
+    /// SHA-256 of the file currently backing the published grant snapshot,
+    /// if no non-file publication has superseded it.
+    pub(crate) fn grants_file_digest(&self) -> Option<[u8; 32]> {
+        let hw = self.high_water.lock().ok()?;
+        let (sha, seq) = hw.grant_file_sha?;
+        (seq == self.credentials.pub_seq() && self.credentials.fetched_at() != 0).then_some(sha)
+    }
+
+    /// Publish a policy snapshot parsed from a file with SHA-256 `digest`,
+    /// recording the digest only if monotonic publication accepted it.
+    pub(crate) fn publish_policies_with_digest(
+        &self,
+        digest: [u8; 32],
+        snapshot: PolicySnapshot,
+    ) -> Result<(), &'static str> {
+        self.publish_policies(snapshot)?;
+        let mut hw = self
+            .high_water
+            .lock()
+            .map_err(|_| "high-water lock poisoned")?;
+        hw.policy_file_sha = Some((digest, self.projects.pub_seq()));
+        Ok(())
+    }
+
+    /// Publish a grant snapshot parsed from a file with SHA-256 `digest`,
+    /// recording the digest only if monotonic publication accepted it.
+    pub(crate) fn publish_grants_with_digest(
+        &self,
+        digest: [u8; 32],
+        snapshot: GrantSnapshot,
+    ) -> Result<(), &'static str> {
+        self.publish_grants(snapshot)?;
+        let mut hw = self
+            .high_water
+            .lock()
+            .map_err(|_| "high-water lock poisoned")?;
+        hw.grant_file_sha = Some((digest, self.credentials.pub_seq()));
+        Ok(())
+    }
+
+    /// Stamp a fresh `fetched_at_unix` on the currently published policy
+    /// snapshot after verifying its backing file's bytes are unchanged.
+    pub(crate) fn refresh_policies_freshness(
+        &self,
+        expected_digest: [u8; 32],
+        fetched_at_unix: i64,
+    ) -> Result<(), &'static str> {
+        let hw = self
+            .high_water
+            .lock()
+            .map_err(|_| "high-water lock poisoned")?;
+        if hw.policy_file_sha != Some((expected_digest, self.projects.pub_seq()))
+            || self.projects.fetched_at() == 0
+        {
+            return Err("published policies changed before unchanged refresh");
+        }
+        self.projects.refresh_fetched_at(fetched_at_unix);
+        self.published();
+        Ok(())
+    }
+
+    /// Stamp a fresh `fetched_at_unix` on the currently published grant
+    /// snapshot after verifying its backing file's bytes are unchanged.
+    pub(crate) fn refresh_grants_freshness(
+        &self,
+        expected_digest: [u8; 32],
+        fetched_at_unix: i64,
+    ) -> Result<(), &'static str> {
+        let hw = self
+            .high_water
+            .lock()
+            .map_err(|_| "high-water lock poisoned")?;
+        if hw.grant_file_sha != Some((expected_digest, self.credentials.pub_seq()))
+            || self.credentials.fetched_at() == 0
+        {
+            return Err("published grants changed before unchanged refresh");
+        }
+        self.credentials.refresh_fetched_at(fetched_at_unix);
+        self.published();
+        Ok(())
     }
 }
 

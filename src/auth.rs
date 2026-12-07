@@ -325,8 +325,8 @@ pub(crate) struct AuthService {
     issuer: String,
     cell_id: Arc<str>,
     jwks: ArcSwap<JwksSnapshot>,
-    projects: ArcSwap<PolicySnapshot>,
-    credentials: ArcSwap<GrantSnapshot>,
+    projects: freshness::FeedSlot<PolicySnapshot>,
+    credentials: freshness::FeedSlot<GrantSnapshot>,
     /// Unknown-kid sightings since the last JWKS refresh — the
     /// refresher's rate-limited signal to fetch out of cadence (§7.1).
     pub unknown_kid_seen: AtomicU64,
@@ -384,8 +384,8 @@ impl AuthService {
             issuer,
             cell_id: Arc::from(cell_id),
             jwks: ArcSwap::from_pointee(JwksSnapshot::empty()),
-            projects: ArcSwap::from_pointee(PolicySnapshot::empty()),
-            credentials: ArcSwap::from_pointee(GrantSnapshot::empty()),
+            projects: freshness::FeedSlot::new(PolicySnapshot::empty()),
+            credentials: freshness::FeedSlot::new(GrantSnapshot::empty()),
             unknown_kid_seen: AtomicU64::new(0),
             kid_wakeup: tokio::sync::Notify::new(),
             last_kid_wake_ms: std::sync::atomic::AtomicI64::new(0),
@@ -704,14 +704,14 @@ impl AuthService {
                 "projects": policies.projects.len(),
                 "feedVersion": policies.feed_version,
                 "reservedDropped": self.cell_ceiling().reserved_dropped(),
-                "ageSecs": age(policies.fetched_at_unix),
-                "stale": feed_stale(policies.fetched_at_unix, self.staleness_max_secs(), now),
+                "ageSecs": age(self.projects.fetched_at()),
+                "stale": feed_stale(self.projects.fetched_at(), self.staleness_max_secs(), now),
             },
             "grants": {
                 "credentials": grants.credentials.len(),
                 "feedVersion": grants.feed_version,
-                "ageSecs": age(grants.fetched_at_unix),
-                "stale": feed_stale(grants.fetched_at_unix, self.staleness_max_secs(), now),
+                "ageSecs": age(self.credentials.fetched_at()),
+                "stale": feed_stale(self.credentials.fetched_at(), self.staleness_max_secs(), now),
             },
         })
     }

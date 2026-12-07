@@ -12,11 +12,77 @@
 //! of refusals costs one out-of-cadence pass.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
-use arc_swap::Guard;
+use arc_swap::{ArcSwap, Guard};
 
 use super::{AuthError, AuthService, JWKS_STALENESS_MAX_SECS, JwksSnapshot, feed_stale};
 use crate::project_policy::{GrantSnapshot, PolicySnapshot};
+
+/// Extracts the initial freshness timestamp carried by a published snapshot.
+pub(super) trait SnapshotStamp {
+    fn fetched_at_unix(&self) -> i64;
+}
+
+impl SnapshotStamp for PolicySnapshot {
+    fn fetched_at_unix(&self) -> i64 {
+        self.fetched_at_unix
+    }
+}
+
+impl SnapshotStamp for GrantSnapshot {
+    fn fetched_at_unix(&self) -> i64 {
+        self.fetched_at_unix
+    }
+}
+
+/// Lock-free published snapshot slot whose freshness timestamp can be stamped
+/// in place when an unchanged file feed is re-verified, without cloning or
+/// reallocating the snapshot's maps.
+pub(super) struct FeedSlot<T> {
+    snapshot: ArcSwap<T>,
+    fetched_at: AtomicI64,
+    pub_seq: AtomicU64,
+}
+
+impl<T: SnapshotStamp> FeedSlot<T> {
+    pub(super) fn new(initial: T) -> Self {
+        let fetched_at = initial.fetched_at_unix();
+        Self {
+            snapshot: ArcSwap::from_pointee(initial),
+            fetched_at: AtomicI64::new(fetched_at),
+            pub_seq: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn load(&self) -> Guard<Arc<T>> {
+        self.snapshot.load()
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_full(&self) -> Arc<T> {
+        self.snapshot.load_full()
+    }
+
+    pub(super) fn fetched_at(&self) -> i64 {
+        self.fetched_at.load(Ordering::Acquire)
+    }
+
+    pub(super) fn pub_seq(&self) -> u64 {
+        self.pub_seq.load(Ordering::Acquire)
+    }
+
+    pub(super) fn store(&self, snap: Arc<T>) {
+        let fetched_at = snap.fetched_at_unix();
+        self.snapshot.store(snap);
+        self.fetched_at.store(fetched_at, Ordering::Release);
+        self.pub_seq.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn refresh_fetched_at(&self, fetched_at: i64) {
+        self.fetched_at.store(fetched_at, Ordering::Release);
+    }
+}
 
 impl AuthService {
     /// The published key set, unless it is past its window.
@@ -31,7 +97,12 @@ impl AuthService {
     pub(super) fn fresh_policies(&self, now: i64) -> Result<Guard<Arc<PolicySnapshot>>, AuthError> {
         let snap = self.projects.load();
         let window = self.staleness_max_secs();
-        self.refuse_stale(snap.fetched_at_unix, window, now, AuthError::PolicyStale)?;
+        self.refuse_stale(
+            self.projects.fetched_at(),
+            window,
+            now,
+            AuthError::PolicyStale,
+        )?;
         Ok(snap)
     }
 
@@ -39,7 +110,12 @@ impl AuthService {
     pub(super) fn fresh_grants(&self, now: i64) -> Result<Guard<Arc<GrantSnapshot>>, AuthError> {
         let snap = self.credentials.load();
         let window = self.staleness_max_secs();
-        self.refuse_stale(snap.fetched_at_unix, window, now, AuthError::GrantsStale)?;
+        self.refuse_stale(
+            self.credentials.fetched_at(),
+            window,
+            now,
+            AuthError::GrantsStale,
+        )?;
         Ok(snap)
     }
 
@@ -65,8 +141,8 @@ impl AuthService {
     pub(crate) fn unpublished_feeds(&self) -> Vec<&'static str> {
         [
             ("jwks", self.jwks.load().fetched_at_unix),
-            ("policies", self.projects.load().fetched_at_unix),
-            ("grants", self.credentials.load().fetched_at_unix),
+            ("policies", self.projects.fetched_at()),
+            ("grants", self.credentials.fetched_at()),
         ]
         .into_iter()
         .filter(|(_, fetched_at_unix)| *fetched_at_unix == 0)
@@ -188,5 +264,98 @@ mod tests {
                 (Err(LeaseInvalidReason::GrantsStale), true),
             ]
         );
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn unchanged_file_feeds_refresh_freshness_without_replacing_the_snapshots() {
+        let dir = std::env::temp_dir().join(format!("mt-feed-unchanged-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let (kp, pp, gp) = (
+            dir.join("keys.json"),
+            dir.join("policies.json"),
+            dir.join("grants.json"),
+        );
+        std::fs::write(&kp, "{ not json").unwrap();
+        std::fs::write(
+            &pp,
+            "{\"feed_version\":1,\"containers\":[{\"container_id\":\"proj_a\",\"cell_id\":\"cell\",\"policy_version\":1,\"generation\":1,\"kind\":\"streams\",\"status\":\"active\",\"quotas\":{}}]}\n  ",
+        )
+        .unwrap();
+        std::fs::write(
+            &gp,
+            "{\"feed_version\":1,\"credentials\":[{\"credential_id\":\"cred_a\",\"container_id\":\"proj_a\",\"grant_version\":1,\"status\":\"active\",\"scopes\":\"streams.records.read\"}]}\n  ",
+        )
+        .unwrap();
+        let svc =
+            AuthService::new(super::super::AuthMode::Shadow, "issuer".into(), "cell").unwrap();
+        let (ks, ps, gs) = (
+            crate::auth_feed::FileKeySource(kp),
+            crate::auth_feed::FilePolicySource(pp.clone()),
+            crate::auth_feed::FileGrantSource(gp.clone()),
+        );
+        let first = crate::auth_feed::refresh_once(&svc, &ks, &ps, &gs).await;
+        assert_eq!(
+            [first.policies, first.grants],
+            [crate::auth_feed::RefreshOutcome::Published; 2]
+        );
+        let p_arc = svc.projects.load_full();
+        let g_arc = svc.credentials.load_full();
+        let gen_before = svc.auth_generation();
+        svc.projects.refresh_fetched_at(1);
+        svc.credentials.refresh_fetched_at(1);
+
+        let second = crate::auth_feed::refresh_once(&svc, &ks, &ps, &gs).await;
+        assert_eq!(
+            [second.policies, second.grants],
+            [crate::auth_feed::RefreshOutcome::Published; 2]
+        );
+        assert!(
+            Arc::ptr_eq(&p_arc, &svc.projects.load_full()),
+            "unchanged policy file replaced the published snapshot"
+        );
+        assert!(
+            Arc::ptr_eq(&g_arc, &svc.credentials.load_full()),
+            "unchanged grant file replaced the published snapshot"
+        );
+        assert!(svc.projects.fetched_at() > 1, "policy freshness refreshed");
+        assert!(
+            svc.credentials.fetched_at() > 1,
+            "grant freshness refreshed"
+        );
+        assert!(svc.auth_generation() > gen_before);
+
+        // Changing a file triggers a real reparse and publishes the new snapshot.
+        std::fs::write(
+            &pp,
+            r#"{"feed_version":2,"containers":[{"container_id":"proj_a","cell_id":"cell","policy_version":2,"generation":1,"kind":"streams","status":"active","quotas":{}}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &gp,
+            r#"{"feed_version":2,"credentials":[{"credential_id":"cred_a","container_id":"proj_a","grant_version":2,"status":"active","scopes":"streams.records.read"}]}"#,
+        )
+        .unwrap();
+        let third = crate::auth_feed::refresh_once(&svc, &ks, &ps, &gs).await;
+        assert_eq!(
+            [third.policies, third.grants],
+            [crate::auth_feed::RefreshOutcome::Published; 2]
+        );
+        assert!(!Arc::ptr_eq(&p_arc, &svc.projects.load_full()));
+        assert!(!Arc::ptr_eq(&g_arc, &svc.credentials.load_full()));
+        assert_eq!(svc.projects.load().feed_version, 2);
+        assert_eq!(svc.credentials.load().feed_version, 2);
+
+        // Deleting a file fails closed (Unavailable) and never treats it as unchanged.
+        std::fs::remove_file(&pp).unwrap();
+        std::fs::remove_file(&gp).unwrap();
+        let missing = crate::auth_feed::refresh_once(&svc, &ks, &ps, &gs).await;
+        assert_eq!(
+            [missing.policies, missing.grants],
+            [crate::auth_feed::RefreshOutcome::Unavailable; 2]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

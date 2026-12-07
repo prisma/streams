@@ -157,6 +157,15 @@ impl GrantSnapshot {
     }
 }
 
+/// One fetch answer from a snapshot source: a full snapshot, a file-backed
+/// snapshot paired with the SHA-256 of the bytes parsed, or confirmation that
+/// the file on disk still holds the previously published digest.
+pub(crate) enum Fetched<T> {
+    Snapshot(T),
+    WithDigest([u8; 32], T),
+    Unchanged,
+}
+
 /// Injectable snapshot producers (review round: retrieval behind
 /// traits). Stage 5 implements these against the Control Plane
 /// snapshot/delta feed; tests implement them in memory. The refresher
@@ -165,9 +174,23 @@ impl GrantSnapshot {
 #[async_trait::async_trait]
 pub(crate) trait PolicySource: Send + Sync {
     async fn fetch(&self) -> anyhow::Result<PolicySnapshot>;
+
+    async fn fetch_if_changed(
+        &self,
+        _last_digest: Option<[u8; 32]>,
+    ) -> anyhow::Result<Fetched<PolicySnapshot>> {
+        self.fetch().await.map(Fetched::Snapshot)
+    }
 }
 
 #[async_trait::async_trait]
 pub(crate) trait GrantSource: Send + Sync {
     async fn fetch(&self) -> anyhow::Result<GrantSnapshot>;
+
+    async fn fetch_if_changed(
+        &self,
+        _last_digest: Option<[u8; 32]>,
+    ) -> anyhow::Result<Fetched<GrantSnapshot>> {
+        self.fetch().await.map(Fetched::Snapshot)
+    }
 }
