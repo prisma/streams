@@ -26,36 +26,28 @@ use crate::project_policy::{
 
 const HIGH_WATER_MAX: usize = 65_536;
 
-/// Per-project retained feed history (SR-4 + SR2 finding 2).
+/// Per-project omission tombstone (SR-4 + SR2 finding 2). Live projects stay in
+/// `AuthService.projects`, which already holds their monotonic high-water
+/// versions, `kind`, and full content; this table stores only entries omitted
+/// from a full snapshot so reintroduction requires a strictly newer version and
+/// the same `ContainerKind`.
 #[derive(Clone, Debug)]
 struct ProjHw {
-    /// Max (ownership_version, policy_version) ever seen.
+    /// `(ownership_version, policy_version)` at omission.
     o_hw: u64,
     p_hw: u64,
-    /// Version pair at the moment the project was last OMITTED from a
-    /// full snapshot. Reintroduction requires strictly exceeding one
-    /// of them — a replayed pre-omission snapshot cannot resurrect it.
-    omitted_at: Option<(u64, u64)>,
-    /// Semantic fingerprint of the last content seen at (o_hw, p_hw):
-    /// an EQUAL version pair must carry identical content — versions
-    /// pin bytes, and a same-version status or quota flip is a
-    /// publisher defect, refused.
-    fp_at: (u64, u64),
-    fp: [u8; 32],
+    kind: crate::project_policy::ContainerKind,
 }
 
-/// Per-credential retained feed history (SR-4 + SR2 finding 2).
+/// Per-credential omission tombstone (SR-4 + SR2 finding 2). Live credentials
+/// stay in `AuthService.credentials`; this table stores only entries omitted
+/// from a full snapshot.
 #[derive(Clone, Debug)]
 struct CredHw {
-    /// Max grant_version ever seen.
+    /// `grant_version` at omission.
     v_hw: u64,
-    /// Max version ever seen NOT Active (revoked/disabled/expired).
+    /// `grant_version` if the omitted credential was non-Active (revoked/disabled/expired).
     dead: Option<u64>,
-    /// grant_version at the last omission from a full snapshot.
-    omitted_at: Option<u64>,
-    /// Semantic fingerprint of the content at v_hw.
-    fp_at: u64,
-    fp: [u8; 32],
 }
 
 /// PROCESS-LOCAL, BOUNDED (`HIGH_WATER_MAX` FIFO). The durable
@@ -109,10 +101,8 @@ impl std::fmt::Write for ShaWriter<'_> {
     }
 }
 
-/// Canonical semantic fingerprint. Debug formatting is deterministic
-/// for these derive(Debug) scalar/vec types, and the table never
-/// crosses a process boundary, so the encoding cannot skew between
-/// writer and checker.
+/// Canonical semantic fingerprint for test history comparison.
+#[cfg(test)]
 fn feed_fp(debug: impl std::fmt::Debug) -> [u8; 32] {
     use sha2::Digest;
     use std::fmt::Write;
@@ -163,33 +153,13 @@ impl ProjHw {
         if np.project_policy_version < self.p_hw {
             return Err("policy_version below high-water");
         }
-        if let Some((oo, op)) = self.omitted_at
-            && np.ownership_version <= oo
-            && np.project_policy_version <= op
-        {
+        if np.kind != self.kind {
+            return Err("kind changed");
+        }
+        if np.ownership_version <= self.o_hw && np.project_policy_version <= self.p_hw {
             return Err("omitted project reintroduced without a newer version (SR2 tombstone)");
         }
-        if (np.ownership_version, np.project_policy_version) == self.fp_at && feed_fp(np) != self.fp
-        {
-            return Err("same project version with different content");
-        }
         Ok(())
-    }
-
-    fn observe(&mut self, np: &ProjectPolicy) {
-        let vpair = (np.ownership_version, np.project_policy_version);
-        self.o_hw = self.o_hw.max(np.ownership_version);
-        self.p_hw = self.p_hw.max(np.project_policy_version);
-        if vpair >= self.fp_at {
-            self.fp_at = vpair;
-            self.fp = feed_fp(np);
-        }
-        // A strictly newer version clears the tombstone.
-        if let Some((oo, op)) = self.omitted_at
-            && (np.ownership_version > oo || np.project_policy_version > op)
-        {
-            self.omitted_at = None;
-        }
     }
 }
 
@@ -203,6 +173,12 @@ fn check_projects_transition(op: &ProjectPolicy, np: &ProjectPolicy) -> Result<(
     if np.kind != op.kind {
         return Err("kind changed");
     }
+    if (np.ownership_version, np.project_policy_version)
+        == (op.ownership_version, op.project_policy_version)
+        && np != op
+    {
+        return Err("same project version with different content");
+    }
     Ok(())
 }
 
@@ -215,34 +191,34 @@ impl CredHw {
         {
             return Err("revoked credential reactivated without a newer grant_version");
         }
-        if self.omitted_at.is_some_and(|o| nc.grant_version <= o) {
+        if nc.grant_version <= self.v_hw {
             return Err(
                 "omitted credential reintroduced without a newer grant_version (SR2 tombstone)",
             );
         }
-        if nc.grant_version == self.fp_at && feed_fp(nc) != self.fp {
-            return Err("same grant_version with different content");
-        }
         Ok(())
     }
+}
 
-    fn observe(&mut self, nc: &CredentialGrant) {
-        let dead = !matches!(nc.status, CredentialStatus::Active);
-        self.v_hw = self.v_hw.max(nc.grant_version);
-        if dead {
-            self.dead = Some(
-                self.dead
-                    .map_or(nc.grant_version, |d| d.max(nc.grant_version)),
-            );
+fn same_stream_grant(a: &crate::tenant::StreamGrant, b: &crate::tenant::StreamGrant) -> bool {
+    match (a, b) {
+        (crate::tenant::StreamGrant::All, crate::tenant::StreamGrant::All) => true,
+        (crate::tenant::StreamGrant::Prefixes(x), crate::tenant::StreamGrant::Prefixes(y)) => {
+            x == y
         }
-        if nc.grant_version >= self.fp_at {
-            self.fp_at = nc.grant_version;
-            self.fp = feed_fp(nc);
-        }
-        if self.omitted_at.is_some_and(|o| nc.grant_version > o) {
-            self.omitted_at = None;
-        }
+        (crate::tenant::StreamGrant::All, crate::tenant::StreamGrant::Prefixes(_))
+        | (crate::tenant::StreamGrant::Prefixes(_), crate::tenant::StreamGrant::All) => false,
     }
+}
+
+fn same_credential_grant(a: &CredentialGrant, b: &CredentialGrant) -> bool {
+    a.credential_id == b.credential_id
+        && a.project_id == b.project_id
+        && a.grant_version == b.grant_version
+        && a.status == b.status
+        && a.scopes == b.scopes
+        && same_stream_grant(&a.grant, &b.grant)
+        && a.expires_at == b.expires_at
 }
 
 fn check_credentials_transition(
@@ -252,14 +228,16 @@ fn check_credentials_transition(
     if nc.grant_version < oc.grant_version {
         return Err("grant_version regressed");
     }
-    let was_dead = matches!(
-        oc.status,
-        CredentialStatus::Revoked | CredentialStatus::Disabled
-    );
-    if was_dead && nc.status == CredentialStatus::Active && nc.grant_version <= oc.grant_version {
+    if !matches!(oc.status, CredentialStatus::Active)
+        && nc.status == CredentialStatus::Active
+        && nc.grant_version <= oc.grant_version
+    {
         // Un-revocation is an explicit act, never a replay:
         // it must arrive under a STRICTLY newer version.
         return Err("revoked credential reactivated without a newer grant_version");
+    }
+    if nc.grant_version == oc.grant_version && !same_credential_grant(oc, nc) {
+        return Err("same grant_version with different content");
     }
     Ok(())
 }
@@ -297,52 +275,74 @@ fn jwks_digest(snapshot: &JwksSnapshot) -> [u8; 32] {
 }
 
 impl HighWater {
-    fn remember_project(&mut self, pid: &crate::tenant::ProjectId, np: &ProjectPolicy) {
+    fn tombstone_project(&mut self, pid: &crate::tenant::ProjectId, op: &ProjectPolicy) {
         if let Some(entry) = self.projects.get_mut(pid) {
-            entry.observe(np);
+            entry.o_hw = entry.o_hw.max(op.ownership_version);
+            entry.p_hw = entry.p_hw.max(op.project_policy_version);
             return;
         }
-        let vpair = (np.ownership_version, np.project_policy_version);
-        if self.projects.len() >= HIGH_WATER_MAX
-            && let Some(old) = self.p_order.pop_front()
-        {
+        while self.projects.len() >= HIGH_WATER_MAX {
+            let Some(old) = self.p_order.pop_front() else {
+                break;
+            };
             self.projects.remove(&old);
         }
         self.projects.insert(
             pid.clone(),
             ProjHw {
-                o_hw: np.ownership_version,
-                p_hw: np.project_policy_version,
-                omitted_at: None,
-                fp_at: vpair,
-                fp: feed_fp(np),
+                o_hw: op.ownership_version,
+                p_hw: op.project_policy_version,
+                kind: op.kind,
             },
         );
         self.p_order.push_back(pid.clone());
     }
 
-    fn remember_credential(&mut self, id: &Arc<str>, nc: &CredentialGrant) {
+    fn tombstone_credential(&mut self, id: &Arc<str>, oc: &CredentialGrant) {
+        let dead = (!matches!(oc.status, CredentialStatus::Active)).then_some(oc.grant_version);
         if let Some(entry) = self.credentials.get_mut(id) {
-            entry.observe(nc);
+            entry.v_hw = entry.v_hw.max(oc.grant_version);
+            if let Some(d) = dead {
+                entry.dead = Some(entry.dead.map_or(d, |prev| prev.max(d)));
+            }
             return;
         }
-        let dead = !matches!(nc.status, CredentialStatus::Active);
-        if self.credentials.len() >= HIGH_WATER_MAX
-            && let Some(old) = self.c_order.pop_front()
-        {
+        while self.credentials.len() >= HIGH_WATER_MAX {
+            let Some(old) = self.c_order.pop_front() else {
+                break;
+            };
             self.credentials.remove(&old);
         }
         self.credentials.insert(
             id.clone(),
             CredHw {
-                v_hw: nc.grant_version,
-                dead: dead.then_some(nc.grant_version),
-                omitted_at: None,
-                fp_at: nc.grant_version,
-                fp: feed_fp(nc),
+                v_hw: oc.grant_version,
+                dead,
             },
         );
         self.c_order.push_back(id.clone());
+    }
+
+    fn update_policies(&mut self, cur: &PolicySnapshot, next: &PolicySnapshot) {
+        for pid in next.projects.keys() {
+            self.projects.remove(pid);
+        }
+        for (pid, op) in &cur.projects {
+            if !next.projects.contains_key(pid) {
+                self.tombstone_project(pid, op);
+            }
+        }
+    }
+
+    fn update_grants(&mut self, cur: &GrantSnapshot, next: &GrantSnapshot) {
+        for id in next.credentials.keys() {
+            self.credentials.remove(id);
+        }
+        for (id, oc) in &cur.credentials {
+            if !next.credentials.contains_key(id) {
+                self.tombstone_credential(id, oc);
+            }
+        }
     }
 }
 
@@ -479,26 +479,24 @@ impl AuthService {
                 check_projects_transition(op, np)?;
             }
         }
-        for (pid, np) in &snapshot.projects {
-            hw.remember_project(pid, np);
-        }
-        // Tombstone every project the FULL snapshot dropped.
-        for (pid, op) in &cur.projects {
-            if !snapshot.projects.contains_key(pid)
-                && let Some(e) = hw.projects.get_mut(pid)
-            {
-                let (ownership, policy) = e.omitted_at.unwrap_or((0, 0));
-                e.omitted_at = Some((
-                    ownership.max(op.ownership_version),
-                    policy.max(op.project_policy_version),
-                ));
-            }
-        }
+        hw.update_policies(&cur, &snapshot);
         hw.policy_gen = Some((snapshot.feed_version, digest));
         self.projects.store(Arc::new(snapshot));
         self.published();
         drop(hw);
         Ok(())
+    }
+
+    /// Share `ProjectId` `Arc<str>` allocations with the currently published
+    /// policy snapshot and publish the grant snapshot.
+    fn store_grants(&self, mut snapshot: GrantSnapshot) {
+        let cur_policies = self.projects.load();
+        for grant in snapshot.credentials.values_mut() {
+            if let Some((shared, _)) = cur_policies.projects.get_key_value(&grant.project_id) {
+                grant.project_id = shared.clone();
+            }
+        }
+        self.credentials.store(Arc::new(snapshot));
     }
 
     #[expect(
@@ -532,22 +530,9 @@ impl AuthService {
                 check_credentials_transition(oc, nc)?;
             }
         }
-        for (id, nc) in &snapshot.credentials {
-            hw.remember_credential(id, nc);
-        }
-        // Tombstone every credential the FULL snapshot dropped.
-        for (id, oc) in &cur.credentials {
-            if !snapshot.credentials.contains_key(id)
-                && let Some(e) = hw.credentials.get_mut(id.as_ref())
-            {
-                e.omitted_at = Some(
-                    e.omitted_at
-                        .map_or(oc.grant_version, |o| o.max(oc.grant_version)),
-                );
-            }
-        }
+        hw.update_grants(&cur, &snapshot);
         hw.grant_gen = Some((snapshot.feed_version, digest));
-        self.credentials.store(Arc::new(snapshot));
+        self.store_grants(snapshot);
         self.published();
         drop(hw);
         Ok(())

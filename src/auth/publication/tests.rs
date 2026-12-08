@@ -305,18 +305,10 @@ fn omitted_records_require_new_versions_and_keep_one_fifo_entry_per_identity() {
     let mut history = HighWater::default();
     let original = policy(10);
     let credential = grant(10);
-    history.remember_project(&original.project_id, &original);
-    history.remember_credential(&credential.credential_id, &credential);
-    history
-        .projects
-        .get_mut(&original.project_id)
-        .unwrap()
-        .omitted_at = Some((10, 10));
-    history
-        .credentials
-        .get_mut(&credential.credential_id)
-        .unwrap()
-        .omitted_at = Some(10);
+    history.tombstone_project(&original.project_id, &original);
+    history.tombstone_project(&original.project_id, &original);
+    history.tombstone_credential(&credential.credential_id, &credential);
+    history.tombstone_credential(&credential.credential_id, &credential);
     assert!(
         history.projects[&original.project_id]
             .check(&original)
@@ -335,14 +327,94 @@ fn omitted_records_require_new_versions_and_keep_one_fifo_entry_per_identity() {
     history.credentials[&credential.credential_id]
         .check(&next_credential)
         .unwrap();
-    history.remember_project(&next_project.project_id, &next_project);
-    history.remember_credential(&next_credential.credential_id, &next_credential);
-    assert!(history.projects[&original.project_id].omitted_at.is_none());
-    assert!(
-        history.credentials[&credential.credential_id]
-            .omitted_at
-            .is_none()
-    );
     assert_eq!(history.p_order.len(), 1);
     assert_eq!(history.c_order.len(), 1);
+}
+
+fn policy_snap(items: Vec<ProjectPolicy>, feed_version: u64) -> PolicySnapshot {
+    PolicySnapshot {
+        projects: items
+            .into_iter()
+            .map(|p| (p.project_id.clone(), p))
+            .collect(),
+        fetched_at_unix: 100,
+        feed_version,
+    }
+}
+
+fn grant_snap(items: Vec<CredentialGrant>, feed_version: u64) -> GrantSnapshot {
+    GrantSnapshot {
+        credentials: items
+            .into_iter()
+            .map(|g| (g.credential_id.clone(), g))
+            .collect(),
+        fetched_at_unix: 100,
+        feed_version,
+    }
+}
+
+#[test]
+fn live_entries_do_not_duplicate_into_high_water_and_grants_share_policy_project_ids() {
+    let service = service();
+    let p_a = policy(10);
+    let mut p_b = policy(10);
+    p_b.project_id = ProjectId::new("proj-publish-b").unwrap();
+    service
+        .publish_policies(policy_snap(vec![p_a.clone(), p_b.clone()], 1))
+        .unwrap();
+    let g_a = grant(10);
+    let mut g_b = grant(10);
+    g_b.credential_id = Arc::from("cred-publish-b");
+    g_b.project_id = ProjectId::new("proj-publish-b").unwrap();
+    service
+        .publish_grants(grant_snap(vec![g_a.clone(), g_b.clone()], 1))
+        .unwrap();
+    {
+        let hw = service.high_water.lock().unwrap();
+        assert_eq!((hw.projects.len(), hw.p_order.len()), (0, 0));
+        assert_eq!((hw.credentials.len(), hw.c_order.len()), (0, 0));
+    }
+    let (pols, creds) = (service.projects.load(), service.credentials.load());
+    assert!(std::ptr::eq(
+        creds.credentials[g_a.credential_id.as_ref()]
+            .project_id
+            .as_str()
+            .as_ptr(),
+        pols.projects[&p_a.project_id].project_id.as_str().as_ptr(),
+    ));
+
+    // Omitting proj-a and cred-a tombstones only the omitted entries.
+    service
+        .publish_policies(policy_snap(vec![p_b.clone()], 2))
+        .unwrap();
+    service
+        .publish_grants(grant_snap(vec![g_b.clone()], 2))
+        .unwrap();
+    {
+        let hw = service.high_water.lock().unwrap();
+        assert_eq!((hw.projects.len(), hw.credentials.len()), (1, 1));
+    }
+
+    // Reintroducing omitted proj-a at the same version or with a changed kind fails.
+    assert!(
+        service
+            .publish_policies(policy_snap(vec![p_a, p_b.clone()], 3))
+            .is_err()
+    );
+    let mut wrong_kind = policy(11);
+    wrong_kind.kind = ContainerKind::Queues;
+    assert_eq!(
+        service.publish_policies(policy_snap(vec![wrong_kind, p_b.clone()], 3)),
+        Err("kind changed")
+    );
+
+    // Reintroducing at a strictly newer version succeeds and clears the tombstone.
+    service
+        .publish_policies(policy_snap(vec![policy(11), p_b], 3))
+        .unwrap();
+    service
+        .publish_grants(grant_snap(vec![grant(11), g_b], 3))
+        .unwrap();
+    let hw = service.high_water.lock().unwrap();
+    assert_eq!((hw.projects.len(), hw.credentials.len()), (0, 0));
 }

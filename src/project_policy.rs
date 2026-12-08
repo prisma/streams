@@ -42,7 +42,7 @@ pub(crate) enum ProjectStatus {
 /// each bounded field at most at its ceiling, a 0 included
 /// (`auth::ceiling`). An unknown key refuses the whole feed (shared-cells
 /// R3): a misspelled field must not leave the real one at 0.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectQuotas {
     #[serde(default)]
@@ -84,7 +84,7 @@ pub(crate) struct ProjectQuotas {
     pub byte_weight: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProjectPolicy {
     pub project_id: ProjectId,
     pub cell_id: Arc<str>,
