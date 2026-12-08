@@ -8546,6 +8546,19 @@
     "scenarios": []
   },
   {
+    "name": "direct_writes_queued_behind_a_held_pile_take_waiting_places_and_do_not_shed",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "80d39d9be144a5300cfb79301691f08aff5daaadf1be8c7bd6ab6b2186325bfc",
+    "mechanisms": [],
+    "configuration": [
+      "crate::failpoints::park_append_after_resolve(&parked);"
+    ],
+    "file": "src/dst/tests/split_release_hold.rs",
+    "scenarios": []
+  },
+  {
     "name": "dirty_scan_retries_until_it_succeeds",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -10373,7 +10386,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "62ada7c1c4fe492d68b4c1cdbec63c2f178d948a7ead5f9ee0bd64cab074d821",
+    "function_sha256": "846a5743a53954a5a572519806268461bc478d8319d22fd2be916d9bbc9a0da9",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::park_append_after_resolve(&parked);",

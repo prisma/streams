@@ -13,8 +13,8 @@
 //!   (`shard::transaction::pace`). So an append sent after the publication waits behind the pile
 //!   and never overtakes a held append on its stream.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -26,10 +26,21 @@ use crate::shard::CommitOp;
 /// How long after its own arrival a held request waits at the pace at most (A152 (a)).
 pub(crate) const HELD_AT_MOST: Duration = Duration::from_secs(2);
 
+/// RAII token tracking one `Paced::Held` item while it remains queued in a
+/// pace ahead of any `Paced::Direct` writes; drops automatically on pop,
+/// channel drop, or shard close so the counter can never leak.
+pub(crate) struct HeldItem(Arc<AtomicUsize>);
+
+impl Drop for HeldItem {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// One operation entering a paced engine.
 pub(crate) enum Paced {
     /// An append a split's or a merge's pause held, rerouted here.
-    Held(CommitOp),
+    Held(CommitOp, HeldItem),
     /// An operation a request sends this engine while its pace runs.
     Direct(CommitOp),
 }
@@ -38,14 +49,18 @@ impl Paced {
     /// The operation, held or not.
     pub(crate) fn into_op(self) -> CommitOp {
         match self {
-            Paced::Held(op) | Paced::Direct(op) => op,
+            Paced::Held(op, _) | Paced::Direct(op) => op,
         }
     }
 }
 
 /// Where `Release::send` put an operation.
 pub(crate) enum Sent {
-    Queued,
+    Queued {
+        /// True when a `Paced::Direct` write was queued while at least one
+        /// `Paced::Held` item was still queued ahead of it.
+        behind_pile: bool,
+    },
     /// The pace's queue is full: handed back.
     Full(Paced),
     /// No pace runs: handed back, for the committer.
@@ -62,6 +77,8 @@ pub(crate) struct Release {
     begun: AtomicBool,
     /// A pace runs: an engine with none sends to its committer without taking `front`'s lock.
     running: AtomicBool,
+    /// Number of `Paced::Held` items currently queued in this engine's pace.
+    held_queued: Arc<AtomicUsize>,
     /// Tests: the pace's counts once it logged them (`shard::transaction::pace`): released,
     /// placed, bounded, headroom waits, place waits, the longest answer from the park in ms.
     #[cfg(test)]
@@ -134,6 +151,12 @@ impl Release {
         true
     }
 
+    /// Mint a [`HeldItem`] guard for one `Paced::Held` operation entering this pace.
+    pub(crate) fn hold_item(&self) -> HeldItem {
+        self.held_queued.fetch_add(1, Ordering::AcqRel);
+        HeldItem(Arc::clone(&self.held_queued))
+    }
+
     /// `paced` into the front while a pace runs: handed back when none runs (or it ended), or
     /// when the front is full.
     pub(crate) fn send(&self, paced: Paced) -> Sent {
@@ -144,8 +167,11 @@ impl Release {
         let Some(sender) = front.as_ref() else {
             return Sent::NoPace(paced);
         };
+        let is_direct = matches!(paced, Paced::Direct(_));
         match sender.try_send(paced) {
-            Ok(()) => Sent::Queued,
+            Ok(()) => Sent::Queued {
+                behind_pile: is_direct && self.held_queued.load(Ordering::Acquire) > 0,
+            },
             Err(mpsc::error::TrySendError::Full(paced)) => Sent::Full(paced),
             Err(mpsc::error::TrySendError::Closed(paced)) => {
                 *front = None;

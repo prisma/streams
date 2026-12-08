@@ -81,9 +81,14 @@ impl ShardEngine {
             return self.try_command(command);
         }
         match self.gc_state().gate.release.send(Paced::Direct(command)) {
-            Sent::Queued => Ok(()),
+            Sent::Queued { behind_pile } => {
+                if behind_pile {
+                    crate::admission::park::waits_on_owner();
+                }
+                Ok(())
+            }
             Sent::Full(_) => Err(EnqueueError::Full),
-            Sent::NoPace(Paced::Direct(command) | Paced::Held(command)) => {
+            Sent::NoPace(Paced::Direct(command) | Paced::Held(command, _)) => {
                 self.try_command(command)
             }
         }
@@ -115,8 +120,8 @@ pub(super) fn held(
             child.start_pace(pacer.run(rx));
         }
     }
-    match release.send(Paced::Held(op)) {
-        Sent::Queued => None,
+    match release.send(Paced::Held(op, release.hold_item())) {
+        Sent::Queued { .. } => None,
         Sent::Full(paced) | Sent::NoPace(paced) => Some(paced.into_op()),
     }
 }
@@ -155,7 +160,7 @@ impl Pacer {
                     forward(&self.engine, op).await;
                     false
                 }
-                Some(Paced::Held(_)) => {
+                Some(Paced::Held(_, _)) => {
                     self.release_held(&mut rx).await;
                     false
                 }
@@ -242,9 +247,10 @@ impl Pacer {
             }
         }
         for permit in permits {
-            let Some(Paced::Held(op)) = self.queue.pop_front() else {
+            let Some(Paced::Held(op, held)) = self.queue.pop_front() else {
                 break;
             };
+            drop(held);
             self.placed(op, permit).await;
         }
     }
@@ -266,10 +272,10 @@ impl Pacer {
     /// held operation that is not an append); `None` when the head is not a held operation.
     fn head_due(&self) -> Option<Instant> {
         match self.queue.front()? {
-            Paced::Held(CommitOp::Append(req)) => {
+            Paced::Held(CommitOp::Append(req), _) => {
                 Some(Instant::from_std(req.enqueued_at) + HELD_AT_MOST)
             }
-            Paced::Held(_) => Some(Instant::now()),
+            Paced::Held(_, _) => Some(Instant::now()),
             Paced::Direct(_) => None,
         }
     }
@@ -288,7 +294,7 @@ impl Pacer {
         let held = self
             .queue
             .iter()
-            .take_while(|paced| matches!(paced, Paced::Held(_)))
+            .take_while(|paced| matches!(paced, Paced::Held(_, _)))
             .count();
         let mut permits = Vec::new();
         for _ in 0..held {

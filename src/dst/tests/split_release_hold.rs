@@ -34,10 +34,11 @@ const DROP_AFTER: Duration = Duration::from_millis(300);
 type State = Arc<crate::http::AppState>;
 type Addr = std::net::SocketAddr;
 
-/// A stream created outside the leaf `00`: its name.
-async fn stream_outside_00(state: &State, addr: Addr) -> String {
+/// A stream created outside the leaf `00`: its name (distinct `prefix` per test
+/// so parallel tests never share a global failpoint key).
+async fn stream_outside_00(state: &State, addr: Addr, prefix: &str) -> String {
     for n in 0..400 {
-        let name = format!("hook-{n}");
+        let name = format!("{prefix}-{n}");
         raw_put(addr, &name, &[JSON], b"").await;
         let desc = stored(state, &state.deployment.raw_adapter_sref(&name)).await;
         if state
@@ -121,7 +122,7 @@ async fn no_held_append_is_released_while_the_gate_has_no_headroom() {
     let cell = super::fixture_split::cell().await;
     cell.state.admission.set_max_inflight(CAP);
     let line = CAP - CAP / 4;
-    let parked = stream_outside_00(&cell.state, cell.addr).await;
+    let parked = stream_outside_00(&cell.state, cell.addr, "hook").await;
     crate::failpoints::park_append_after_resolve(&parked);
     let (sends, mut handles): (Vec<_>, Vec<_>) = (0..line)
         .map(|k| {
@@ -202,4 +203,143 @@ async fn oldest_first(addr: Addr, name: &str) {
         "{name}: the pile stored in the order it was sent"
     );
     assert_eq!(ns.len(), PILE / 2, "{name}: its half of the pile stored");
+}
+
+async fn send_batch(addr: Addr, streams: &[String], first: usize, count: usize) -> Vec<u16> {
+    futures_util::future::join_all((0..count).map(|k| {
+        let path = format!("/v1/stream/{}", streams[k % streams.len()]);
+        async move {
+            let body = format!(r#"[{{"n":{}}}]"#, first + k);
+            hreq(addr, "POST", &path, &[JSON], body.as_bytes()).await.0
+        }
+    }))
+    .await
+}
+
+async fn wait_for_children_open(state: &State) {
+    let began = Instant::now();
+    while state.shards.open("000").is_none() || state.shards.open("001").is_none() {
+        assert!(began.elapsed() < Duration::from_secs(5), "children open");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+}
+
+async fn drive_split_behind_pile(
+    cell: &super::fixture_split::Cell,
+    parked: &str,
+    direct_first: usize,
+    direct_count: usize,
+) -> (Vec<u16>, Vec<u16>) {
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go) = tokio::sync::oneshot::channel();
+    cell.parent
+        .gc_state()
+        .gate
+        .pause_at_park(crate::topology::gate::PausePoint { reached, go });
+    let clock = cell.state.runtime.clock.clone();
+    let split = crate::topology::split::split(
+        &cell.state.shards,
+        &cell.parent,
+        "op-hol",
+        "inst-a",
+        &*clock,
+    );
+    let streams = [cell.low.clone(), cell.high.clone()];
+    let control = async {
+        reached_rx.await.expect("split parks");
+        let pile_fut = send_batch(cell.addr, &streams, FIRST, 16);
+        let drive = drive_direct_wave(cell, &streams, parked, go_tx, (direct_first, direct_count));
+        futures_util::future::join(pile_fut, drive).await
+    };
+    let (published, res) = futures_util::future::join(split, control).await;
+    published
+        .map_err(|r| r.to_string())
+        .expect("split publishes");
+    res
+}
+
+async fn drive_direct_wave(
+    cell: &super::fixture_split::Cell,
+    streams: &[String],
+    parked: &str,
+    go_tx: tokio::sync::oneshot::Sender<()>,
+    direct: (usize, usize),
+) -> Vec<u16> {
+    let began = Instant::now();
+    while cell.state.admission.waiting_places() < 16 {
+        assert!(began.elapsed() < Duration::from_secs(2), "16 pile park");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(go_tx.send(()).is_ok());
+    wait_for_children_open(&cell.state).await;
+    let direct_fut = send_batch(cell.addr, streams, direct.0, direct.1);
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        crate::failpoints::release_append_after_resolve(parked);
+    };
+    futures_util::future::join(direct_fut, release).await.0
+}
+
+/// **Direct writes queued behind a halted split pile take waiting places and do
+/// not shed (`#261` B4 / `#266` E7 amendment, Carbon Item 3).** With `CAP = 64`
+/// (`line = 48`), 48 appends on a sibling shard hold `judged() == 48` (no
+/// headroom) while a split of `00` parks 16 pile appends and publishes into
+/// `000`/`001`'s `Pacer`s. Sending 20 direct appends to `000`/`001` while the
+/// pile sits halted sheds `4` on the unfixed tree (`48 + 20 > 64`), and `0`
+/// once `try_paced` calls `waits_on_owner()` for `behind_pile` direct writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn direct_writes_queued_behind_a_held_pile_take_waiting_places_and_do_not_shed() {
+    const DIRECT: usize = 20;
+    const DIRECT_FIRST: usize = 2_000;
+    let cell = super::fixture_split::cell().await;
+    cell.state.admission.set_max_inflight(CAP);
+    let line = CAP - CAP / 4;
+    let parked = stream_outside_00(&cell.state, cell.addr, "hol").await;
+    crate::failpoints::park_append_after_resolve(&parked);
+    let blocker = send_batch(
+        cell.addr,
+        std::slice::from_ref(&parked),
+        0,
+        usize::try_from(line).unwrap(),
+    );
+    let run = async {
+        let began = Instant::now();
+        while cell.state.admission.judged() < line {
+            assert!(began.elapsed() < Duration::from_secs(2), "blockers counted");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        drive_split_behind_pile(&cell, &parked, DIRECT_FIRST, DIRECT).await
+    };
+
+    let (block_st, (pile_st, direct_st)) = tokio::time::timeout(
+        Duration::from_secs(30),
+        futures_util::future::join(blocker, run),
+    )
+    .await
+    .expect("all appends finish within 30 s");
+    let sheds = cell.state.admission.snapshot().shed.inflight;
+    assert_eq!(sheds, 0, "no direct write behind a halted pile is shed");
+    assert!(block_st.iter().all(|&s| s == 204), "blockers: {block_st:?}");
+    assert!(pile_st.iter().all(|&s| s == 204), "pile: {pile_st:?}");
+    assert!(direct_st.iter().all(|&s| s == 204), "direct: {direct_st:?}");
+    for name in [&cell.low, &cell.high] {
+        let recs = super::fixture_split::records(cell.addr, name).await;
+        let first = u64::try_from(FIRST).unwrap();
+        let direct_first = u64::try_from(DIRECT_FIRST).unwrap();
+        let ns: Vec<u64> = recs
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["n"].as_u64())
+            .filter(|&n| n >= first)
+            .collect();
+        let (pile_n, direct_n): (Vec<_>, Vec<_>) =
+            ns.iter().copied().partition(|&n| n < direct_first);
+        assert_eq!((pile_n.len(), direct_n.len()), (8, DIRECT / 2), "{name}");
+        let last_pile = ns.iter().rposition(|&n| n < direct_first).unwrap();
+        let first_direct = ns.iter().position(|&n| n >= direct_first).unwrap();
+        assert!(last_pile < first_direct, "{name}: FIFO order: {ns:?}");
+    }
+    super::fixture_http::engine_shutdown(&cell.state).await;
 }

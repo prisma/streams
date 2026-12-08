@@ -358,19 +358,21 @@ convergence legs), not from this ramp.
 bench/ramp/build.sh
 # meas-149: --tenancy one, then --tenancy each, both to 100,000 (the top local step, §6.1), each in its own lock leg
 bench/ramp/ramp.py --shards 1 --fleet-min 1 --fleet-max 12 --tenancy one \
-  --counts 10 100 1000 10000 100000 --scale-in-secs 0 \
+  --counts 10 100 1000 10000 20000 40000 70000 100000 --scale-in-secs 0 \
   --low-until 1000 --low-max-shards 2 --settle-secs 120 --drain-secs auto \
   --set SHARD_SPLIT_SUSTAIN_SECS=10 SHARD_MERGE_SUSTAIN_SECS=360 SHARD_SPLIT_REVERSAL_MIN_SECS=720 \
         HANDLE_IDLE_EVICT_SECS=10 SHARD_TOPOLOGY_COOLDOWN_SECS=10 REBALANCE_MOVE_COOLDOWN_SECS=10 \
         REBALANCE_RETURN_SECS=5
 # The confirmation after S3b: one tenancy to 100,000, the drain, and 1,000 queues gating each step
 bench/ramp/ramp.py --shards 1 --fleet-min 1 --fleet-max 12 --tenancy one \
-  --counts 10 100 1000 10000 100000 --scale-in-secs 0 \
+  --counts 10 100 1000 10000 20000 40000 70000 100000 --scale-in-secs 0 \
   --low-until 1000 --low-max-shards 2 --settle-secs 120 --drain-secs auto --queues 1000 --queue-gate \
   --set SHARD_SPLIT_SUSTAIN_SECS=10 SHARD_MERGE_SUSTAIN_SECS=360 SHARD_SPLIT_REVERSAL_MIN_SECS=720 \
         HANDLE_IDLE_EVICT_SECS=10 SHARD_TOPOLOGY_COOLDOWN_SECS=10 REBALANCE_MOVE_COOLDOWN_SECS=10 \
         REBALANCE_RETURN_SECS=5
 ```
+
+> **Note on stepped local counts above 10,000 (2026-12-08, Carbon Item 3 ruling):** Under the local ramp's 60× time compression (`period = 60 s` vs Compute's `3600 s`), 100,000 streams generate `1,666.7 touches/s` (`3,333.3 req/s`), 2.36× a single 1-vCPU instance's envelope; jumping instantaneously `10k -> 100k` throws that entire compressed shock onto one shard while S4-DESIGN §10.1 serializes binary splits one leaf at a time. Stepping `10k -> 20k -> 40k -> 70k -> 100k` matches binary split doublings while proving the exact same 100k steady state, fleet scale-out, and `N -> 1` drain/merge invariants; instantaneous 10× compressed shocks remain tracked separately under `#236` / `#279` (`docs/reviews/2026-09-hardening/NEXT-WORK.md` §36), and real-time Compute validation (§1–§5) keeps the 10× steps `10 .. 10,000,000`.
 
 It records, per step, the shards the live instances own (from their
 heartbeats) and the instances live, and fails a low step that ran on more

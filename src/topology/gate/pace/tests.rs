@@ -67,9 +67,15 @@ fn the_pace_ends_only_with_its_queue_empty() {
     assert!(release.begin(front), "the first begin begins");
     let (second, _) = mpsc::channel(4);
     assert!(!release.begin(second), "a second begin finds one begun");
-    assert!(matches!(release.send(op()), Sent::Queued));
+    assert!(matches!(
+        release.send(op()),
+        Sent::Queued { behind_pile: false }
+    ));
     assert!(!release.end(|| false), "something still queued: no end");
-    assert!(matches!(release.send(op()), Sent::Queued), "still paced");
+    assert!(
+        matches!(release.send(op()), Sent::Queued { behind_pile: false }),
+        "still paced"
+    );
     let mut drained = 0;
     assert!(
         release.end(|| {
@@ -85,4 +91,39 @@ fn the_pace_ends_only_with_its_queue_empty() {
         matches!(release.send(op()), Sent::NoPace(_)),
         "after the end, sent to the committer"
     );
+}
+
+#[test]
+fn behind_pile_is_true_only_for_direct_writes_while_held_items_are_queued() {
+    let release = Release::default();
+    let (front, mut rx) = mpsc::channel(8);
+    assert!(release.begin(front));
+    assert!(matches!(
+        release.send(op()),
+        Sent::Queued { behind_pile: false }
+    ));
+    let (resp, _) = tokio::sync::oneshot::channel();
+    let held_op = Paced::Held(
+        CommitOp::SealFence(SealFenceReq {
+            hash: [0; 16],
+            generation: 1,
+            resp,
+        }),
+        release.hold_item(),
+    );
+    assert!(matches!(
+        release.send(held_op),
+        Sent::Queued { behind_pile: false }
+    ));
+    assert!(matches!(
+        release.send(op()),
+        Sent::Queued { behind_pile: true }
+    ));
+    // Draining and dropping the Held item clears held_queued, so subsequent
+    // direct writes during the idle window see behind_pile == false.
+    while rx.try_recv().is_ok() {}
+    assert!(matches!(
+        release.send(op()),
+        Sent::Queued { behind_pile: false }
+    ));
 }
