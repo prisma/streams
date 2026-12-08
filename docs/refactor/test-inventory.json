@@ -9203,6 +9203,17 @@
     ]
   },
   {
+    "name": "idle_loop_sweeps_expired_quota_trackers",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "6c32cfdb3cd729dc4761069e1e5de1977adb1068e7059e91687466a51165595f",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/idle_release.rs",
+    "scenarios": []
+  },
+  {
     "name": "idle_rollup_steps_count_no_unowned_meter_event",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

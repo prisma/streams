@@ -452,3 +452,44 @@ async fn a_warm_trim_sweeps_expired_descriptors_and_collects_without_dropping_bl
     );
     rig.shutdown().await;
 }
+
+/// The idle loop periodically sweeps idle container quota trackers past
+/// `IDLE_EVICT_MS` so stale entries do not hold fleet occupancy (and block
+/// scale-in/merge) once traffic stops, while keeping recently active entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn idle_loop_sweeps_expired_quota_trackers() {
+    let rig = http_rig_build(mem(), RigRuntime::first(), idle_rig_options()).await;
+    let (state, clock) = (rig.state.clone(), rig.clock.clone());
+    let now_ms = crate::shard::now_ms();
+    let quotas = crate::project_policy::ProjectQuotas::default();
+    let stale = crate::tenant::ProjectId::new("proj_stale_sweep").unwrap();
+    let fresh = crate::tenant::ProjectId::new("proj_fresh_sweep").unwrap();
+    let stale_guard = state
+        .quotas
+        .admit(
+            &stale,
+            &quotas,
+            now_ms - crate::quota::IDLE_EVICT_MS - 1_000,
+        )
+        .unwrap();
+    drop(stale_guard);
+    let fresh_guard = state.quotas.admit(&fresh, &quotas, now_ms).unwrap();
+    drop(fresh_guard);
+    assert_eq!(state.quotas.stats().0, 2, "both projects tracked");
+
+    crate::bootstrap::idle::start(&state, &rig.tasks);
+    tokio::time::sleep(SPACING).await;
+    tick(&clock, 29).await;
+    assert_eq!(
+        state.quotas.stats().0,
+        2,
+        "quota sweep waits for the 60 s cadence"
+    );
+    assert!(
+        tick_until(&clock, 5, || state.quotas.stats().0 == 1).await,
+        "idle loop swept the expired quota tracker past IDLE_EVICT_MS (remaining: {})",
+        state.quotas.stats().0
+    );
+    assert_eq!(state.quotas.stats().0, 1, "fresh tracker kept");
+    rig.shutdown().await;
+}

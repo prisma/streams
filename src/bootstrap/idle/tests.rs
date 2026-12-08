@@ -2,8 +2,8 @@
 #![cfg(test)]
 
 use super::{
-    COLLECT_EVERY, DRAINED, IdlePolicy, PRESSURE_RELEASE_AFTER, QUIET, REFILL_FLOOR,
-    RERELEASE_AFTER, Reading, WARM_TRIM_AFTER, at_warm_trim_line, over_shed_line,
+    COLLECT_EVERY, DRAINED, IdlePolicy, PRESSURE_RELEASE_AFTER, QUIET, QUOTA_SWEEP_EVERY,
+    REFILL_FLOOR, RERELEASE_AFTER, Reading, WARM_TRIM_AFTER, at_warm_trim_line, over_shed_line,
 };
 use crate::runtime::{Clock, ManualClock};
 use std::time::Duration;
@@ -299,4 +299,15 @@ fn warm_trim_runs_near_the_shed_line_or_after_a_shard_closes_rate_limited() {
         false,
         2
     )));
+}
+
+#[test]
+fn quota_sweep_runs_every_sixty_seconds() {
+    let mut readings = Readings::new();
+    let mut policy = policy(&mut readings);
+    assert!(!policy.quota_sweep_due(readings.at(QUOTA_SWEEP_EVERY - TWO, 0).now));
+    assert!(policy.quota_sweep_due(readings.at(QUOTA_SWEEP_EVERY, 0).now));
+    assert!(!policy.quota_sweep_due(readings.at(QUOTA_SWEEP_EVERY + TWO, 0).now));
+    assert!(!policy.quota_sweep_due(readings.at(2 * QUOTA_SWEEP_EVERY - TWO, 0).now));
+    assert!(policy.quota_sweep_due(readings.at(2 * QUOTA_SWEEP_EVERY, 0).now));
 }

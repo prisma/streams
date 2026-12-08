@@ -4,6 +4,7 @@
 //! line (Q0). The next read refills what it needs.
 use super::AppState;
 use crate::admission::AdmissionController;
+use crate::quota::QuotaRegistry;
 use crate::registry::Registry;
 use crate::runtime::{MonotonicNow, RuntimeCaps};
 use crate::shard_directory::ShardDirectory;
@@ -40,6 +41,9 @@ const PRESSURE_RELEASE_AFTER: Duration = Duration::from_secs(30);
 /// The least time between two warm trims below the shed line (expired
 /// descriptor sweep + allocator collect, keeping warm block caches intact).
 const WARM_TRIM_AFTER: Duration = Duration::from_secs(30);
+/// How often the loop sweeps idle container quota trackers past
+/// `IDLE_EVICT_MS`, so idle cells drop stale occupancy and unblock scale-in.
+const QUOTA_SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// One tick's reading of the instance.
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +82,8 @@ struct IdlePolicy {
     open_shards: usize,
     /// An open shard closed since the last warm trim ran.
     shard_closed: bool,
+    /// The last periodic idle quota-tracker sweep.
+    quota_swept_at: MonotonicNow,
 }
 
 impl IdlePolicy {
@@ -91,6 +97,7 @@ impl IdlePolicy {
             warm_trimmed_at: None,
             open_shards: first.open_shards,
             shard_closed: false,
+            quota_swept_at: first.now,
         }
     }
 
@@ -187,6 +194,25 @@ impl IdlePolicy {
         }
         due
     }
+
+    /// Whether idle container quota trackers are swept at `now`: once every
+    /// `QUOTA_SWEEP_EVERY` regardless of traffic, so stale entries past
+    /// `IDLE_EVICT_MS` do not keep fleet occupancy high once load stops.
+    fn quota_sweep_due(&mut self, now: MonotonicNow) -> bool {
+        let due = now.since(self.quota_swept_at) >= QUOTA_SWEEP_EVERY;
+        if due {
+            self.quota_swept_at = now;
+        }
+        due
+    }
+}
+
+struct IdleTargets {
+    admission: AdmissionController,
+    shards: ShardDirectory,
+    runtime: RuntimeCaps,
+    registry: Arc<Registry>,
+    quotas: QuotaRegistry,
 }
 
 /// Starts the `idle-release` loop under `tasks`, over the instance's
@@ -198,50 +224,51 @@ pub(crate) fn start(state: &AppState, tasks: &TaskSupervisor) {
     state
         .registry
         .set_retain_budget(state.config.registry_retain_bytes());
-    let admission = state.admission.clone();
-    let shards = state.shards.clone();
-    let runtime = state.runtime.clone();
-    let registry = state.registry.clone();
+    let targets = IdleTargets {
+        admission: state.admission.clone(),
+        shards: state.shards.clone(),
+        runtime: state.runtime.clone(),
+        registry: state.registry.clone(),
+        quotas: state.quotas.clone(),
+    };
     if let Err(rejected) = tasks.spawn("idle-release", Policy::Noncritical, move |cancel| {
-        run(admission, shards, runtime, registry, cancel)
+        run(targets, cancel)
     }) {
         tracing::warn!("idle-release not spawned: {rejected:?}");
     }
 }
 
-async fn run(
-    admission: AdmissionController,
-    shards: ShardDirectory,
-    runtime: RuntimeCaps,
-    registry: Arc<Registry>,
-    cancel: Cancellation,
-) -> TaskResult {
-    let mut policy = IdlePolicy::new(&read(&admission, &shards, &runtime));
+async fn run(targets: IdleTargets, cancel: Cancellation) -> TaskResult {
+    let mut policy = IdlePolicy::new(&read(&targets.admission, &targets.shards, &targets.runtime));
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return TaskResult::Done,
-            _ = runtime.clock.sleep(TICK) => {}
+            _ = targets.runtime.clock.sleep(TICK) => {}
         }
-        let reading = read(&admission, &shards, &runtime);
+        let reading = read(&targets.admission, &targets.shards, &targets.runtime);
         if policy.release_due(&reading) {
             tokio::select! {
                 _ = cancel.cancelled() => return TaskResult::Done,
-                () = flush_memtables(&shards) => {}
+                () = flush_memtables(&targets.shards) => {}
             }
             // A request that arrived during the flush ends the quiet period,
             // and with it this release and its collect rounds.
-            if !policy.arrived(&read(&admission, &shards, &runtime)) {
-                release(&runtime, &registry, "idle");
+            if !policy.arrived(&read(&targets.admission, &targets.shards, &targets.runtime)) {
+                release(&targets.runtime, &targets.registry, "idle");
             }
         }
         // Under load the workers are not held for a collect: each collects
         // its empty pages at its next park.
         if policy.pressure_release_due(&reading) {
-            release(&runtime, &registry, "over the shed line");
+            release(&targets.runtime, &targets.registry, "over the shed line");
             super::allocator::request_collect();
         }
         if policy.warm_trim_due(&reading) {
-            warm_trim(&registry, reading.open_shards).await;
+            warm_trim(&targets.registry, &targets.quotas, reading.open_shards).await;
+        }
+        if policy.quota_sweep_due(reading.now) {
+            let evicted = targets.quotas.sweep_idle(crate::shard::now_ms());
+            tracing::debug!(evicted, "swept idle container quota trackers");
         }
         if policy.collect_due(reading.now) {
             super::allocator::request_collect();
@@ -291,13 +318,15 @@ fn at_warm_trim_line(rss_mb: u64, line_mb: u64) -> bool {
 /// held (each collects on its next park and the running thread collects here);
 /// the storage runtime's workers are collected explicitly so a parked worker
 /// does not hold closed-shard pages.
-async fn warm_trim(registry: &Registry, open_shards: usize) {
+async fn warm_trim(registry: &Registry, quotas: &QuotaRegistry, open_shards: usize) {
     let descriptors = registry.sweep_cache();
+    let quota_trackers = quotas.sweep_idle(crate::shard::now_ms());
     super::allocator::request_collect();
     super::allocator::collect_if_requested();
     super::allocator::collect_on_every_worker(super::slatedb_runtime().handle()).await;
     tracing::info!(
         descriptor_slots = descriptors,
+        quota_trackers,
         open_shards,
         "warm-trimmed expired descriptors and collected allocator pages"
     );

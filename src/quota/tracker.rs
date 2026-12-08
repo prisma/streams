@@ -62,13 +62,27 @@ impl QuotaRegistry {
         }
         self
     }
+
+    /// Evicts tracked projects that are no longer in use at `now_ms` (past
+    /// `IDLE_EVICT_MS` with no live holder or active pressure), shrinking
+    /// excess map capacity. Same safety rule as `track`: an in-use entry is
+    /// never evicted. Returns the number evicted.
+    pub(crate) fn sweep_idle(&self, now_ms: i64) -> usize {
+        let Ok(mut tracked) = self.projects.lock() else {
+            return 0;
+        };
+        let before = tracked.len();
+        tracked.retain(|_, a| a.in_use(now_ms));
+        tracked.shrink_to_fit();
+        before - tracked.len()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{MAX_TRACKED_PROJECTS, QuotaRegistry};
     use crate::project_policy::ProjectQuotas;
-    use crate::quota::QuotaRefusal;
+    use crate::quota::{IDLE_EVICT_MS, QuotaRefusal};
     use crate::tenant::ProjectId;
 
     fn name(i: usize) -> ProjectId {
@@ -98,5 +112,32 @@ mod tests {
         assert_eq!(registry.sized_to(4).tracker_cap(), 4);
         assert!(clone.admit(&name(3), &quotas, 1_000).is_ok());
         assert_eq!(clone.stats().0, 4);
+    }
+
+    #[test]
+    fn sweep_idle_evicts_expired_entries_and_keeps_in_use_ones() {
+        let registry = QuotaRegistry::default();
+        let quotas = ProjectQuotas::default();
+        let t0 = 10_000;
+        let pinned = registry.admit(&name(0), &quotas, t0).unwrap();
+        drop(registry.admit(&name(1), &quotas, t0).unwrap());
+        drop(registry.admit(&name(2), &quotas, t0).unwrap());
+        assert_eq!(registry.stats().0, 3);
+        assert_eq!(
+            registry.sweep_idle(t0 + IDLE_EVICT_MS - 1),
+            0,
+            "nothing evicted before IDLE_EVICT_MS"
+        );
+        assert_eq!(registry.stats().0, 3);
+        assert_eq!(
+            registry.sweep_idle(t0 + IDLE_EVICT_MS),
+            2,
+            "both idle entries evicted while pinned stays"
+        );
+        assert_eq!(registry.stats().0, 1);
+        assert_eq!(registry.sweep_idle(t0 + IDLE_EVICT_MS), 0);
+        drop(pinned);
+        assert_eq!(registry.sweep_idle(t0 + IDLE_EVICT_MS), 1);
+        assert_eq!(registry.stats().0, 0);
     }
 }
