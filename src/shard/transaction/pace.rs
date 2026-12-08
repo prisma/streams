@@ -80,7 +80,8 @@ impl ShardEngine {
         if self.is_closed() {
             return self.try_command(command);
         }
-        match self.gc_state().gate.release.send(Paced::Direct(command)) {
+        let parked = crate::admission::park::holds_waiting_place();
+        match self.gc_state().gate.release.send_direct(command, parked) {
             Sent::Queued { behind_pile } => {
                 if behind_pile {
                     crate::admission::park::waits_on_owner();
@@ -88,9 +89,7 @@ impl ShardEngine {
                 Ok(())
             }
             Sent::Full(_) => Err(EnqueueError::Full),
-            Sent::NoPace(Paced::Direct(command) | Paced::Held(command, _)) => {
-                self.try_command(command)
-            }
+            Sent::NoPace(paced) => self.try_command(paced.into_op()),
         }
     }
 }
@@ -155,12 +154,12 @@ impl Pacer {
             }
             let ended = match self.queue.front() {
                 None => self.idle(&mut rx).await,
-                Some(Paced::Direct(_)) => {
+                Some(Paced::Direct(_, None)) => {
                     let op = self.queue.pop_front().map(Paced::into_op);
                     forward(&self.engine, op).await;
                     false
                 }
-                Some(Paced::Held(_, _)) => {
+                Some(Paced::Held(_, _) | Paced::Direct(_, Some(_))) => {
                     self.release_held(&mut rx).await;
                     false
                 }
@@ -198,6 +197,33 @@ impl Pacer {
         self.woke(woke)
     }
 
+    /// Pops the head if it is a paced item (`Held` or piled `Direct`), dropping its `HeldItem`
+    /// guard and returning `(op, is_held)`.
+    fn pop_paced(&mut self) -> Option<(CommitOp, bool)> {
+        if !self.queue.front().is_some_and(Paced::is_paced) {
+            return None;
+        }
+        let item = self.queue.pop_front()?;
+        let is_held = matches!(item, Paced::Held(_, _));
+        Some((item.into_op(), is_held))
+    }
+
+    /// Drains leading paced items whose own deadline has passed.
+    async fn release_bounded(&mut self) {
+        while self.head_due().is_some_and(|due| Instant::now() >= due) {
+            let Some((op, is_held)) = self.pop_paced() else {
+                break;
+            };
+            if is_held {
+                #[cfg(test)]
+                self.note_released(Some(&op));
+                self.tally.released += 1;
+                self.tally.bounded += 1;
+            }
+            forward(&self.engine, Some(op)).await;
+        }
+    }
+
     /// Held appends at the head: those whose own deadline came go now; otherwise, with headroom,
     /// as many as places are free now (waiting for one when none is), the oldest first.
     async fn release_held(&mut self, rx: &mut mpsc::Receiver<Paced>) {
@@ -205,14 +231,7 @@ impl Pacer {
             return;
         };
         if Instant::now() >= due {
-            while self.head_due().is_some_and(|due| Instant::now() >= due) {
-                let op = self.queue.pop_front().map(Paced::into_op);
-                #[cfg(test)]
-                self.note_released(op.as_ref());
-                self.tally.released += 1;
-                self.tally.bounded += 1;
-                forward(&self.engine, op).await;
-            }
+            self.release_bounded().await;
             return;
         }
         if !self.spec.admission.has_headroom() {
@@ -247,11 +266,10 @@ impl Pacer {
             }
         }
         for permit in permits {
-            let Some(Paced::Held(op, held)) = self.queue.pop_front() else {
+            let Some((op, is_held)) = self.pop_paced() else {
                 break;
             };
-            drop(held);
-            self.placed(op, permit).await;
+            self.placed(op, permit, is_held).await;
         }
     }
 
@@ -268,15 +286,17 @@ impl Pacer {
         false
     }
 
-    /// The deadline of the held append at the head: its arrival plus `HELD_AT_MOST` (now, for a
-    /// held operation that is not an append); `None` when the head is not a held operation.
+    /// The deadline of the paced operation at the head: its arrival/enqueue plus `HELD_AT_MOST`
+    /// (now, for a paced operation that is not an append); `None` when the head is an un-paced
+    /// direct operation.
     fn head_due(&self) -> Option<Instant> {
         match self.queue.front()? {
             Paced::Held(CommitOp::Append(req), _) => {
                 Some(Instant::from_std(req.enqueued_at) + HELD_AT_MOST)
             }
-            Paced::Held(_, _) => Some(Instant::now()),
-            Paced::Direct(_) => None,
+            Paced::Direct(CommitOp::Append(_), Some((at, _))) => Some(*at + HELD_AT_MOST),
+            Paced::Held(_, _) | Paced::Direct(_, Some(_)) => Some(Instant::now()),
+            Paced::Direct(_, None) => None,
         }
     }
 
@@ -289,12 +309,12 @@ impl Pacer {
         }
     }
 
-    /// The places free now, at most one per held append at the head.
+    /// The places free now, at most one per paced operation at the head.
     fn free_places(&self) -> Vec<OwnedSemaphorePermit> {
         let held = self
             .queue
             .iter()
-            .take_while(|paced| matches!(paced, Paced::Held(_, _)))
+            .take_while(|paced| paced.is_paced())
             .count();
         let mut permits = Vec::new();
         for _ in 0..held {
@@ -306,13 +326,15 @@ impl Pacer {
         permits
     }
 
-    /// A held append with its place: to the committer, the place kept until its answer, which is
-    /// passed on to its request unchanged.
-    async fn placed(&mut self, op: CommitOp, permit: OwnedSemaphorePermit) {
-        #[cfg(test)]
-        self.note_released(Some(&op));
-        self.tally.released += 1;
-        self.tally.placed += 1;
+    /// A paced append with its place: to the committer, the place kept until its answer, which is
+    /// passed on to its request unchanged. `count_held` records `Paced::Held` tallies.
+    async fn placed(&mut self, op: CommitOp, permit: OwnedSemaphorePermit, count_held: bool) {
+        if count_held {
+            #[cfg(test)]
+            self.note_released(Some(&op));
+            self.tally.released += 1;
+            self.tally.placed += 1;
+        }
         let CommitOp::Append(mut req) = op else {
             drop(permit);
             return forward(&self.engine, Some(op)).await;

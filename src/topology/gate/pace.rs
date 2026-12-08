@@ -26,9 +26,9 @@ use crate::shard::CommitOp;
 /// How long after its own arrival a held request waits at the pace at most (A152 (a)).
 pub(crate) const HELD_AT_MOST: Duration = Duration::from_secs(2);
 
-/// RAII token tracking one `Paced::Held` item while it remains queued in a
-/// pace ahead of any `Paced::Direct` writes; drops automatically on pop,
-/// channel drop, or shard close so the counter can never leak.
+/// RAII token tracking one paced item (`Paced::Held` or a piled `Paced::Direct`)
+/// while it remains queued in a pace; drops automatically on pop, channel drop,
+/// or shard close so the counter can never leak.
 pub(crate) struct HeldItem(Arc<AtomicUsize>);
 
 impl Drop for HeldItem {
@@ -41,16 +41,32 @@ impl Drop for HeldItem {
 pub(crate) enum Paced {
     /// An append a split's or a merge's pause held, rerouted here.
     Held(CommitOp, HeldItem),
-    /// An operation a request sends this engine while its pace runs.
-    Direct(CommitOp),
+    /// An operation a request sends this engine while its pace runs; carries
+    /// `Some((enqueued_at, held))` when queued behind an active pile or while
+    /// holding a waiting place so it drains through the release budget before
+    /// subsequent arrivals stop parking.
+    Direct(CommitOp, Option<(Instant, HeldItem)>),
 }
 
 impl Paced {
     /// The operation, held or not.
     pub(crate) fn into_op(self) -> CommitOp {
         match self {
-            Paced::Held(op, _) | Paced::Direct(op) => op,
+            Paced::Held(op, held) => {
+                drop(held);
+                op
+            }
+            Paced::Direct(op, held) => {
+                drop(held);
+                op
+            }
         }
+    }
+
+    /// Whether this item must drain through the release budget (`has_headroom` +
+    /// `release_places`, bounded by `HELD_AT_MOST`).
+    pub(crate) fn is_paced(&self) -> bool {
+        matches!(self, Paced::Held(_, _) | Paced::Direct(_, Some(_)))
     }
 }
 
@@ -157,21 +173,17 @@ impl Release {
         HeldItem(Arc::clone(&self.held_queued))
     }
 
-    /// `paced` into the front while a pace runs: handed back when none runs (or it ended), or
-    /// when the front is full.
-    pub(crate) fn send(&self, paced: Paced) -> Sent {
-        if !self.running.load(Ordering::Acquire) {
-            return Sent::NoPace(paced);
-        }
-        let mut front = lock(&self.front);
+    fn send_locked(
+        &self,
+        front: &mut Option<mpsc::Sender<Paced>>,
+        paced: Paced,
+        behind_pile: bool,
+    ) -> Sent {
         let Some(sender) = front.as_ref() else {
             return Sent::NoPace(paced);
         };
-        let is_direct = matches!(paced, Paced::Direct(_));
         match sender.try_send(paced) {
-            Ok(()) => Sent::Queued {
-                behind_pile: is_direct && self.held_queued.load(Ordering::Acquire) > 0,
-            },
+            Ok(()) => Sent::Queued { behind_pile },
             Err(mpsc::error::TrySendError::Full(paced)) => Sent::Full(paced),
             Err(mpsc::error::TrySendError::Closed(paced)) => {
                 *front = None;
@@ -179,6 +191,35 @@ impl Release {
                 Sent::NoPace(paced)
             }
         }
+    }
+
+    /// `paced` into the front while a pace runs: handed back when none runs (or it ended), or
+    /// when the front is full.
+    pub(crate) fn send(&self, paced: Paced) -> Sent {
+        if !self.running.load(Ordering::Acquire) {
+            return Sent::NoPace(paced);
+        }
+        let mut front = lock(&self.front);
+        self.send_locked(&mut front, paced, false)
+    }
+
+    /// Sends a direct operation into the running pace: if a paced pile is active
+    /// (`held_queued > 0`) or the caller already holds a waiting place (`parked`,
+    /// e.g. after waiting on child open), it mints a `HeldItem` under `front`'s
+    /// lock so it drains through the release budget and keeps subsequent arrivals
+    /// parked until the backlog clears.
+    pub(crate) fn send_direct(&self, op: CommitOp, parked: bool) -> Sent {
+        if !self.running.load(Ordering::Acquire) {
+            return Sent::NoPace(Paced::Direct(op, None));
+        }
+        let mut front = lock(&self.front);
+        let behind_pile = self.held_queued.load(Ordering::Acquire) > 0;
+        let paced = if behind_pile || parked {
+            Paced::Direct(op, Some((Instant::now(), self.hold_item())))
+        } else {
+            Paced::Direct(op, None)
+        };
+        self.send_locked(&mut front, paced, behind_pile)
     }
 
     /// Tests: a held append from the source `source` arrived for this engine's pace.

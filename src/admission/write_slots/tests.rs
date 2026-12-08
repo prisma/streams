@@ -168,3 +168,17 @@ async fn a_served_request_that_begins_a_forward_is_counted_until_it_is_answered(
     drop(forwarded.await);
     assert_eq!(c.judged(), 0, "answered: out of the count");
 }
+
+#[tokio::test(crate = "crate::test_rt")]
+async fn holds_waiting_place_tracks_waits_on_owner_for_the_served_request() {
+    assert!(!crate::admission::park::holds_waiting_place());
+    let c = controller(4);
+    let resp = c.enter(true).serve(true, async {
+        assert!(!crate::admission::park::holds_waiting_place());
+        crate::admission::park::waits_on_owner();
+        assert!(crate::admission::park::holds_waiting_place());
+        axum::response::IntoResponse::into_response(())
+    });
+    drop(resp.await);
+    assert!(!crate::admission::park::holds_waiting_place());
+}

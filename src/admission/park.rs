@@ -168,6 +168,14 @@ pub(crate) fn waits_on_owner() {
     });
 }
 
+/// Whether the served request currently holds a waiting place (`waits_on_owner`); false outside a
+/// served request.
+pub(crate) fn holds_waiting_place() -> bool {
+    REQUEST
+        .try_with(|request| request.waiting.get().is_some())
+        .unwrap_or(false)
+}
+
 /// The admission controller of the served request: the instance's (a split's paced release reads
 /// its headroom, `admission::release`); `None` outside a served request.
 pub(crate) fn controller() -> Option<super::AdmissionController> {

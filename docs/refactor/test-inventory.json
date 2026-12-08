@@ -11013,6 +11013,19 @@
     "scenarios": []
   },
   {
+    "name": "piled_direct_writes_wait_for_headroom_after_held_pile_drains",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "bbe96a178668d935fb8e9e96af8f20a7275c894aed56ae63636905916a7fafb5",
+    "mechanisms": [],
+    "configuration": [
+      "crate::failpoints::park_append_after_resolve(&parked);"
+    ],
+    "file": "src/dst/tests/split_release_hold.rs",
+    "scenarios": []
+  },
+  {
     "name": "post_split_throughput_scales",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 8, crate = \"crate::test_rt\")]"

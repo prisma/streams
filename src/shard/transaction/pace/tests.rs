@@ -8,11 +8,14 @@ use crate::topology::gate::pace::Paced;
 /// An operation for the queue: a seal fence, the smallest `CommitOp` to build.
 fn op() -> Paced {
     let (resp, _) = tokio::sync::oneshot::channel();
-    Paced::Direct(CommitOp::SealFence(SealFenceReq {
-        hash: [0; 16],
-        generation: 1,
-        resp,
-    }))
+    Paced::Direct(
+        CommitOp::SealFence(SealFenceReq {
+            hash: [0; 16],
+            generation: 1,
+            resp,
+        }),
+        None,
+    )
 }
 
 /// **Ending the pace takes what is still in its queue** (pr206's `queued` survivor): an operation

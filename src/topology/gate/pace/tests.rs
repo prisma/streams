@@ -23,13 +23,17 @@ fn admission() -> AdmissionController {
     })
 }
 
-fn op() -> Paced {
+fn raw_op() -> CommitOp {
     let (resp, _) = tokio::sync::oneshot::channel();
-    Paced::Direct(CommitOp::SealFence(SealFenceReq {
+    CommitOp::SealFence(SealFenceReq {
         hash: [0; 16],
         generation: 1,
         resp,
-    }))
+    })
+}
+
+fn op() -> Paced {
+    Paced::Direct(raw_op(), None)
 }
 
 /// **A source's pace is read from its park and its release** (pr206's `note_parked` and
@@ -94,36 +98,64 @@ fn the_pace_ends_only_with_its_queue_empty() {
 }
 
 #[test]
-fn behind_pile_is_true_only_for_direct_writes_while_held_items_are_queued() {
+fn send_direct_paces_behind_pile_and_parked_waiters_and_clears_when_drained() {
     let release = Release::default();
+    assert!(matches!(
+        release.send_direct(raw_op(), false),
+        Sent::NoPace(Paced::Direct(_, None))
+    ));
     let (front, mut rx) = mpsc::channel(8);
     assert!(release.begin(front));
+
+    // Steady-state direct write (no pile, not parked): un-paced Direct(_, None).
     assert!(matches!(
-        release.send(op()),
+        release.send_direct(raw_op(), false),
         Sent::Queued { behind_pile: false }
     ));
-    let (resp, _) = tokio::sync::oneshot::channel();
-    let held_op = Paced::Held(
-        CommitOp::SealFence(SealFenceReq {
-            hash: [0; 16],
-            generation: 1,
-            resp,
-        }),
-        release.hold_item(),
-    );
+    let first = rx.try_recv().unwrap();
+    assert!(!first.is_paced());
+
+    // Direct write behind a Held item gets behind_pile=true and carries its own
+    // HeldItem, so even after the Held item pops, subsequent direct writes stay behind_pile.
+    let held_op = Paced::Held(raw_op(), release.hold_item());
+    assert!(held_op.is_paced());
     assert!(matches!(
         release.send(held_op),
         Sent::Queued { behind_pile: false }
     ));
     assert!(matches!(
-        release.send(op()),
+        release.send_direct(raw_op(), false),
         Sent::Queued { behind_pile: true }
     ));
-    // Draining and dropping the Held item clears held_queued, so subsequent
-    // direct writes during the idle window see behind_pile == false.
-    while rx.try_recv().is_ok() {}
+    drop(rx.try_recv().unwrap()); // pop Held item
     assert!(matches!(
-        release.send(op()),
+        release.send_direct(raw_op(), false),
+        Sent::Queued { behind_pile: true }
+    ));
+    let queued_direct = rx.try_recv().unwrap();
+    assert!(queued_direct.is_paced());
+    drop(queued_direct);
+    drop(rx.try_recv().unwrap());
+
+    // Empty pile + parked caller (e.g. OpenGate waiter): behind_pile=false, still paced
+    // with a HeldItem so the next unparked direct write sees behind_pile=true.
+    assert!(matches!(
+        release.send_direct(raw_op(), true),
         Sent::Queued { behind_pile: false }
     ));
+    assert!(matches!(
+        release.send_direct(raw_op(), false),
+        Sent::Queued { behind_pile: true }
+    ));
+    let parked_direct = rx.try_recv().unwrap();
+    assert!(parked_direct.is_paced());
+    drop(parked_direct);
+    drop(rx.try_recv().unwrap());
+
+    // Once every paced item has drained and dropped, direct writes are un-paced again.
+    assert!(matches!(
+        release.send_direct(raw_op(), false),
+        Sent::Queued { behind_pile: false }
+    ));
+    assert!(!rx.try_recv().unwrap().is_paced());
 }

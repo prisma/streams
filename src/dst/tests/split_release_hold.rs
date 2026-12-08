@@ -343,3 +343,130 @@ async fn direct_writes_queued_behind_a_held_pile_take_waiting_places_and_do_not_
     }
     super::fixture_http::engine_shutdown(&cell.state).await;
 }
+
+async fn send_timed(addr: Addr, stream: &str, first: usize, count: usize) -> Vec<(u16, Instant)> {
+    futures_util::future::join_all((0..count).map(|k| {
+        let path = format!("/v1/stream/{stream}");
+        async move {
+            let body = format!(r#"[{{"n":{}}}]"#, first + k);
+            let status = hreq(addr, "POST", &path, &[JSON], body.as_bytes()).await.0;
+            (status, Instant::now())
+        }
+    }))
+    .await
+}
+
+async fn run_piled_direct_after_held(
+    cell: &super::fixture_split::Cell,
+    parked: &str,
+) -> (Vec<(u16, Instant)>, Vec<(u16, Instant)>, Instant) {
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go) = tokio::sync::oneshot::channel();
+    cell.parent
+        .gc_state()
+        .gate
+        .pause_at_park(crate::topology::gate::PausePoint { reached, go });
+    let clock = cell.state.runtime.clock.clone();
+    let split = crate::topology::split::split(
+        &cell.state.shards,
+        &cell.parent,
+        "op-pdr",
+        "inst-a",
+        &*clock,
+    );
+    let control = async {
+        reached_rx.await.expect("split parks");
+        let held_fut = send_timed(cell.addr, &cell.low, FIRST, 2);
+        let drive = async {
+            let began = Instant::now();
+            while cell.state.admission.waiting_places() < 2 {
+                assert!(began.elapsed() < Duration::from_secs(2), "2 held park");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert!(go_tx.send(()).is_ok());
+            wait_for_children_open(&cell.state).await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let direct_fut = send_timed(cell.addr, &cell.low, 3_000, 4);
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(1_550)).await;
+                let fell = Instant::now();
+                crate::failpoints::release_append_after_resolve(parked);
+                fell
+            };
+            futures_util::future::join(direct_fut, release).await
+        };
+        let (held_res, (direct_res, fell)) = futures_util::future::join(held_fut, drive).await;
+        (held_res, direct_res, fell)
+    };
+    let (published, res) = futures_util::future::join(split, control).await;
+    published
+        .map_err(|r| r.to_string())
+        .expect("split publishes");
+    res
+}
+
+/// **Piled `Paced::Direct` writes stay paced behind `has_headroom()` after the
+/// `Paced::Held` prefix drains.** Two held appends park at `t=0`, split into
+/// `000` with `judged() == line` (no headroom), and four direct appends queue
+/// behind them at `t=~0.8 s`. Once the two held appends expire past their 2 s
+/// deadline and drain while `judged() == line`, the unfixed `Pacer` dumped all
+/// four `Paced::Direct` writes immediately without headroom gating; with piled
+/// direct writes carrying their own `HeldItem` + 2 s deadline, none answer
+/// before headroom returns (`fell`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn piled_direct_writes_wait_for_headroom_after_held_pile_drains() {
+    let cell = super::fixture_split::cell().await;
+    cell.state.admission.set_max_inflight(CAP);
+    let line = CAP - CAP / 4;
+    let parked = stream_outside_00(&cell.state, cell.addr, "pdr").await;
+    crate::failpoints::park_append_after_resolve(&parked);
+    let blocker = send_batch(
+        cell.addr,
+        std::slice::from_ref(&parked),
+        0,
+        usize::try_from(line).unwrap(),
+    );
+    let run = async {
+        let began = Instant::now();
+        while cell.state.admission.judged() < line {
+            assert!(began.elapsed() < Duration::from_secs(2), "blockers counted");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        run_piled_direct_after_held(&cell, &parked).await
+    };
+    let (block_st, (held_res, direct_res, fell)) = tokio::time::timeout(
+        Duration::from_secs(30),
+        futures_util::future::join(blocker, run),
+    )
+    .await
+    .expect("all appends finish within 30 s");
+    assert!(block_st.iter().all(|&s| s == 204), "blockers: {block_st:?}");
+    assert!(
+        held_res.iter().all(|&(s, t)| s == 204 && t < fell),
+        "held appends drained at their 2 s bound before fell: {held_res:?}"
+    );
+    let early = direct_res.iter().filter(|&&(_, t)| t < fell).count();
+    assert_eq!(
+        early, 0,
+        "piled direct writes answered before headroom returned: {direct_res:?}"
+    );
+    assert!(
+        direct_res.iter().all(|&(s, _)| s == 204),
+        "direct writes acked once headroom returned: {direct_res:?}"
+    );
+    let child = cell.state.shards.open("000").expect("child 000 open");
+    let wait = Instant::now();
+    let counts = loop {
+        if let Some(counts) = child.gc_state().gate.release.reported() {
+            break counts;
+        }
+        assert!(wait.elapsed() < Duration::from_secs(4), "pace logs report");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        [counts[0], counts[1], counts[2]],
+        [2, 0, 2],
+        "piled direct writes are paced without inflating held-append tallies: {counts:?}"
+    );
+    super::fixture_http::engine_shutdown(&cell.state).await;
+}
