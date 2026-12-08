@@ -6,9 +6,9 @@
       "covers_satisfied": 4,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "88505c34ff315cb33b697384c0ce8208f5262d56d98feb6e5d6649e98b458955",
+      "log_sha256": "3b28afdae43bf7c1e74fcabe4abdc8a6439fe81c520bcb606c857d1352bf69e0",
       "role": "baseline",
-      "seconds": 187.7,
+      "seconds": 76.3,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a sealed span below the tail holds only positions before its end\""
       ],
-      "log_sha256": "ba7a0e45a4f1c11e189f7d35bfea679f5a66dfbf0c22ab49844763dd85931be7",
+      "log_sha256": "367fac211dbb03d8149d68c1d5391f3fa912df946b86c8ddc7d1ddbaf4410b43",
       "mutated": {
         "src/sse/source/spans.rs": {
           "baseline": "a23a4ffcd7726ef863cda91e7e86e3d9cc560d100756dc887a21201e27bb5fec",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 140.5,
+      "seconds": 322.4,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"the local offset is relative to its span's start\""
       ],
-      "log_sha256": "21c6cc65f85ad1bb34eb4c8a9e8636478608dfd3723d2f0836c4bb1f2d0b98f2",
+      "log_sha256": "4bd287a12b708cd24531ba82112c3e2dec61c30848374eb68dfc8a02c0acaed7",
       "mutated": {
         "src/sse/source/spans.rs": {
           "baseline": "a23a4ffcd7726ef863cda91e7e86e3d9cc560d100756dc887a21201e27bb5fec",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 136.6,
+      "seconds": 239.3,
       "verdict": "fail"
     }
   ],
@@ -59,8 +59,8 @@
       "ASM-LINEAGE-CONTRACT": "ce6f37d8d180ff751216f81cd4f7df089b1a743437c7fd52e895f1266c41ad90"
     },
     "files": {
-      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
-      "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
+      "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
+      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -165,18 +165,26 @@
           {
             "docs": true,
             "fork": "0c76379052ff287075497dc5da0f5782dda82b32"
+          },
+          {
+            "fork": "3aec35a40d836d6d078974c65ce2984c899e81d2",
+            "issue": 2239
+          },
+          {
+            "docs": true,
+            "fork": "d53f98f3c2485602f9e4ef69413675656fadd663"
           }
         ],
         "git": "https://github.com/prisma/slatedb.git",
-        "rev": "0c76379052ff287075497dc5da0f5782dda82b32",
+        "rev": "d53f98f3c2485602f9e4ef69413675656fadd663",
         "upstream": "https://github.com/slatedb/slatedb.git"
       }
     }
   },
-  "inputs_sha256": "408bf2f2d1438739b342f0621378938b4a33f13a5ee1f8e870c8bad25ce02717",
+  "inputs_sha256": "7361863e2e40fb2e1bcb53ff2fad8087dd0888d602a7c384718c2c44bfe3ee62",
   "run_on": {
     "dirty_tree": false,
-    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
+    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
   },
   "schema": 2,
   "tools": {

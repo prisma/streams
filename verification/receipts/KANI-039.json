@@ -6,9 +6,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "d129b5394b10b2ea4f1490345858847181b368c7ca4135be38aeca6027716a55",
+      "log_sha256": "ac1ece7ec3d362cb9f322b43c02e1d9f517bb3edf9def382ff1d9ecdc39e890d",
       "role": "baseline",
-      "seconds": 31.7,
+      "seconds": 34.9,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a tagged operation is authorized exactly at or above the fence\""
       ],
-      "log_sha256": "ee2aaebd84bc690248599bb3a9f62fcf7c2311f8246559a970f07f963d3ba438",
+      "log_sha256": "47f9a20c7c6c2381a30e1ad54c83362dfe1c8fed3994850fe261ae170d5d1506",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 207.1,
+      "seconds": 249.9,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"an untagged close is refused once a fence exists\""
       ],
-      "log_sha256": "8c375f4dda4d9c570c086fa98832427c763bf01d9781ab4d4d34d63093246f50",
+      "log_sha256": "c631f062eb2a4ed917dfc7d677c9ded20bfb63fd34fd0f17c09ca67c3d76aa9c",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 223.6,
+      "seconds": 210.5,
       "verdict": "fail"
     }
   ],
@@ -58,8 +58,8 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
-      "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
+      "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
+      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -164,18 +164,26 @@
           {
             "docs": true,
             "fork": "0c76379052ff287075497dc5da0f5782dda82b32"
+          },
+          {
+            "fork": "3aec35a40d836d6d078974c65ce2984c899e81d2",
+            "issue": 2239
+          },
+          {
+            "docs": true,
+            "fork": "d53f98f3c2485602f9e4ef69413675656fadd663"
           }
         ],
         "git": "https://github.com/prisma/slatedb.git",
-        "rev": "0c76379052ff287075497dc5da0f5782dda82b32",
+        "rev": "d53f98f3c2485602f9e4ef69413675656fadd663",
         "upstream": "https://github.com/slatedb/slatedb.git"
       }
     }
   },
-  "inputs_sha256": "0e42814b39c9ad5020fdf24bc01326f8df4291fcdd56b6ff63655750a0cc2363",
+  "inputs_sha256": "ebf0860def238a3cb7b48e3f8269405953856e2c3eaab4a5a9928d3cdc29be14",
   "run_on": {
     "dirty_tree": false,
-    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
+    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
   },
   "schema": 2,
   "tools": {

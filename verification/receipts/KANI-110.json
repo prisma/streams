@@ -6,9 +6,9 @@
       "covers_satisfied": 5,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "b654313cbb9fced7dc8734a2fa8b917d0999838801ea557baf62e00f675ff37e",
+      "log_sha256": "7357eaecfcc2862b73086af4b3b8e84254db55e0c0a24c2934ab70fed74925ec",
       "role": "baseline",
-      "seconds": 180.1,
+      "seconds": 39.8,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a message is leased only before its retention end\""
       ],
-      "log_sha256": "b18b3dad72b0e4658a5ab33728f36df932fc5f144e9c5e21b72c7739b45286d9",
+      "log_sha256": "8c4091891346dd29ceeb688b89cec786bdb69521814f665e6a585da936f14101",
       "mutated": {
         "src/native_queue/frontier.rs": {
           "baseline": "81d640803db29dae08efbe1594f86c599d438e20a4cc62ff4fca857d0ea7abc9",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 57.4,
+      "seconds": 242.7,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"only a cancel bit, and no skip bit, passes it as cancelled\""
       ],
-      "log_sha256": "340309693d99e9f681a22518a38b6304f7b3fa005cbae302ae4f35fac9e57f6f",
+      "log_sha256": "016acf9f21fb967c80852307004247907b04bfbdb46c53100717f0c8aa6aa573",
       "mutated": {
         "src/native_queue/frontier.rs": {
           "baseline": "81d640803db29dae08efbe1594f86c599d438e20a4cc62ff4fca857d0ea7abc9",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 109.5,
+      "seconds": 288.1,
       "verdict": "fail"
     },
     {
@@ -58,7 +58,7 @@
         "\"a message is leased only before its retention end\"",
         "\"a message enters the gap only from its retention end\""
       ],
-      "log_sha256": "53c2e8f91725f6cf7060896478dc833268d82fe31c411c19a46c256f52c36f77",
+      "log_sha256": "61031d4266b239618ac3b7f70f1485d80039ab2778c4d8392632b03cfa424813",
       "mutated": {
         "src/native_queue/frontier.rs": {
           "baseline": "81d640803db29dae08efbe1594f86c599d438e20a4cc62ff4fca857d0ea7abc9",
@@ -66,7 +66,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 145.2,
+      "seconds": 202.3,
       "verdict": "fail"
     }
   ],
@@ -78,8 +78,8 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
-      "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
+      "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
+      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -186,18 +186,26 @@
           {
             "docs": true,
             "fork": "0c76379052ff287075497dc5da0f5782dda82b32"
+          },
+          {
+            "fork": "3aec35a40d836d6d078974c65ce2984c899e81d2",
+            "issue": 2239
+          },
+          {
+            "docs": true,
+            "fork": "d53f98f3c2485602f9e4ef69413675656fadd663"
           }
         ],
         "git": "https://github.com/prisma/slatedb.git",
-        "rev": "0c76379052ff287075497dc5da0f5782dda82b32",
+        "rev": "d53f98f3c2485602f9e4ef69413675656fadd663",
         "upstream": "https://github.com/slatedb/slatedb.git"
       }
     }
   },
-  "inputs_sha256": "66e253fe14565f48de00b5151c4cb9f2545154d46adb7d1de331a0c2549157c1",
+  "inputs_sha256": "7ae1da82c3f3fa64b89ad5e773b4537e0d235bab9c0701320087ce73d7ed2f59",
   "run_on": {
     "dirty_tree": false,
-    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
+    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
   },
   "schema": 2,
   "tools": {

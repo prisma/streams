@@ -6,9 +6,9 @@
       "covers_satisfied": 5,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "cdc803808494a187384229accbee0ff33fe628975302bc1b94ea5c808eaca851",
+      "log_sha256": "d39709e38f887b0392fb203a253921ee45db9148c1a524d669a1ace3abf3b37c",
       "role": "baseline",
-      "seconds": 48.6,
+      "seconds": 38.6,
       "verdict": "pass"
     },
     {
@@ -20,7 +20,7 @@
         "\"a known hash conflict at the remembered sequence is refused\"",
         "\"a duplicate is answered, not admitted or refused\""
       ],
-      "log_sha256": "0781476479dea030b9052a1264124e04151b989c39fe837938f1f6978b8b93ab",
+      "log_sha256": "da7de8d028cd541ca55bb288d2b88f44a7f0fdb5fdc7c9bea45e0829c106f246",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -28,7 +28,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 189.8,
+      "seconds": 235.2,
       "verdict": "fail"
     },
     {
@@ -39,7 +39,7 @@
       "failed_checks": [
         "\"a known hash conflict at the remembered sequence is refused\""
       ],
-      "log_sha256": "4da2c0c51e0bb7359952f75d0e5be4786dba11dd0209021f1f38452aa1981f45",
+      "log_sha256": "cbde75916767a6502d27a8f584733e17d83f3765cd046b736ac829b8afc8545b",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -47,7 +47,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 212.2,
+      "seconds": 179.6,
       "verdict": "fail"
     },
     {
@@ -58,7 +58,7 @@
       "failed_checks": [
         "\"a duplicate is answered, not admitted or refused\""
       ],
-      "log_sha256": "4e39347f299a1f59e1cc08d43d7194b1794302634e963c8f1946ffcc336664f1",
+      "log_sha256": "517abc9ee0f54bba4aef8a66b7ceb12845ec44f48cc00dd9f2390b00ce50ccce",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -66,7 +66,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 229.7,
+      "seconds": 262.2,
       "verdict": "fail"
     }
   ],
@@ -79,8 +79,8 @@
       "ASM-PRODUCER-ROW": "bf02f39f80c7bc9a81911b57a7923e77dfc913a0720422f22701974a94ab335c"
     },
     "files": {
-      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
-      "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
+      "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
+      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -186,18 +186,26 @@
           {
             "docs": true,
             "fork": "0c76379052ff287075497dc5da0f5782dda82b32"
+          },
+          {
+            "fork": "3aec35a40d836d6d078974c65ce2984c899e81d2",
+            "issue": 2239
+          },
+          {
+            "docs": true,
+            "fork": "d53f98f3c2485602f9e4ef69413675656fadd663"
           }
         ],
         "git": "https://github.com/prisma/slatedb.git",
-        "rev": "0c76379052ff287075497dc5da0f5782dda82b32",
+        "rev": "d53f98f3c2485602f9e4ef69413675656fadd663",
         "upstream": "https://github.com/slatedb/slatedb.git"
       }
     }
   },
-  "inputs_sha256": "3940b6748239850994582d39a55ccf3fb932453f9a57a9b6cb8da5949fce5a4b",
+  "inputs_sha256": "e91df2b7687f7ecc329daed078ff4837efd033c9f3168e59d8114a1f2b5f5d24",
   "run_on": {
     "dirty_tree": false,
-    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
+    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
   },
   "schema": 2,
   "tools": {

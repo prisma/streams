@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "1c11aa1b92d2d3de26eecd305e81345fd7a59e24ac4dac3582c9b93fed40e8ab",
+      "log_sha256": "c0b94d8c664bd415bdf34bcc191321999eaeee57e27040e6ca746f7c7ea8a288",
       "role": "baseline",
-      "seconds": 171.9,
+      "seconds": 65.6,
       "verdict": "pass"
     },
     {
@@ -17,9 +17,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "093fbfea5833c4c8233ebf1ca2bec484fdf88f14caedfeabc70f6d509287d8e5",
+      "log_sha256": "92d83652712244719794657c8c57ecfa5b7a8b716b0f41fefa06aa2675dead18",
       "role": "baseline",
-      "seconds": 115.3,
+      "seconds": 183.2,
       "verdict": "pass"
     },
     {
@@ -28,9 +28,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "dcdcad23d590b61a8fb2397a1c31d6da20da517c916a8ad54f23bca4f66305e9",
+      "log_sha256": "73c165d74f75bdeb39e61daa1e8287c313972c7aec41b827d1b683e0236ca56d",
       "role": "baseline",
-      "seconds": 176.6,
+      "seconds": 152.1,
       "verdict": "pass"
     },
     {
@@ -39,9 +39,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "80d71bbc77cccb844df74ad555bc77cb4de717e5dd7a58cd3c40a7dd2b8f8d6a",
+      "log_sha256": "ddfda93d72bf6baffc583979c5ea2bebfd5be4a33b29ff8df022ea18a132e599",
       "role": "baseline",
-      "seconds": 233.5,
+      "seconds": 120.3,
       "verdict": "pass"
     },
     {
@@ -52,7 +52,7 @@
       "failed_checks": [
         "\"every key lies in exactly one terminal segment\""
       ],
-      "log_sha256": "f25c2f11759d7563ffb8995b14d8f8b91155cd94e02a171d7c962c0a64a9ea27",
+      "log_sha256": "c3917386c2c62568c423449d59cc0e1772c8b27e3f1c3388873ca858c8497fc8",
       "mutated": {
         "src/segmap.rs": {
           "baseline": "82ca57379a09ee725edc6dfcc21eab18574712e95a8ed834920227ad62edd202",
@@ -60,7 +60,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 70.6,
+      "seconds": 93.9,
       "verdict": "fail"
     },
     {
@@ -71,7 +71,7 @@
       "failed_checks": [
         "\"every key lies in exactly one terminal segment\""
       ],
-      "log_sha256": "50e6f314540fd4dc41ec87f6ce4423a98cd1bf778c887f3af6bce16786c4e699",
+      "log_sha256": "c136738829d5377b72497d70b2632b9f7d03fbc2541baef7cc1d3190477c2ce0",
       "mutated": {
         "src/segmap.rs": {
           "baseline": "82ca57379a09ee725edc6dfcc21eab18574712e95a8ed834920227ad62edd202",
@@ -79,7 +79,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 173.8,
+      "seconds": 47.1,
       "verdict": "fail"
     },
     {
@@ -90,7 +90,7 @@
       "failed_checks": [
         "\"the route answers every key with the segment that holds it\""
       ],
-      "log_sha256": "858561d5c66b58e8a1e5e102cbf507bf6dd0c72e1b1100edcb554eaacf7de0f5",
+      "log_sha256": "7f57e1185a5d28d347455cd9a9c88dfbd94c38cb23c57caaefa804c0f99b0588",
       "mutated": {
         "src/segmap.rs": {
           "baseline": "82ca57379a09ee725edc6dfcc21eab18574712e95a8ed834920227ad62edd202",
@@ -98,7 +98,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 197.8,
+      "seconds": 50.8,
       "verdict": "fail"
     }
   ],
@@ -110,8 +110,8 @@
       "ASM-KANI-SCOPE": "f8bee221cf99dfb72e0d23597add861c686dd71e8afc0ea71ff7b3e8d9cc7b16"
     },
     "files": {
-      "Cargo.lock": "e01376d77513ad84e4203de93c58d40deca2a80129b47c5c75e685137d00807f",
-      "Cargo.toml": "b9758df2570657de852e6d8d45826db5d7e6a0b1842cf3d522decffcff90857a",
+      "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
+      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -217,18 +217,26 @@
           {
             "docs": true,
             "fork": "0c76379052ff287075497dc5da0f5782dda82b32"
+          },
+          {
+            "fork": "3aec35a40d836d6d078974c65ce2984c899e81d2",
+            "issue": 2239
+          },
+          {
+            "docs": true,
+            "fork": "d53f98f3c2485602f9e4ef69413675656fadd663"
           }
         ],
         "git": "https://github.com/prisma/slatedb.git",
-        "rev": "0c76379052ff287075497dc5da0f5782dda82b32",
+        "rev": "d53f98f3c2485602f9e4ef69413675656fadd663",
         "upstream": "https://github.com/slatedb/slatedb.git"
       }
     }
   },
-  "inputs_sha256": "8c2f09f849330b41dd565f2842e272c104b9105db324c9c2ebece5677898071a",
+  "inputs_sha256": "076ef6cda4e0f04253505dfb73542258249055285c2d9f73594c687dcd37ee73",
   "run_on": {
     "dirty_tree": false,
-    "revision": "57edc7a69a4ee4eab319e44e12a4120374a428d4"
+    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
   },
   "schema": 2,
   "tools": {
