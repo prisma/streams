@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..971f3a5
 --- /dev/null
 +++ b/bench/population_mode.rs
-@@ -0,0 +1,595 @@
+@@ -0,0 +1,598 @@
 +//! `--mode population`: many tiny streams or queues for Habanero's services
 +//! bench. Not part of Streams: the bench applies it to a clone.
 +//!
@@ -292,7 +292,7 @@ index 0000000..971f3a5
 +
 +    /// Create entity `i`, learning its owner. Whether it exists after.
 +    async fn create(&self, i: usize) -> bool {
-+        for _ in 0..5 {
++        for attempt in 0..10 {
 +            let rb = self.dress(i, reqwest::Client::put(&self.client, self.path(i)));
 +            let rb = if self.run.queue {
 +                rb.json(&serde_json::json!({}))
@@ -313,6 +313,9 @@ index 0000000..971f3a5
 +                        return true;
 +                    }
 +                    if status == reqwest::StatusCode::CONFLICT && replay {
++                        if attempt > 0 {
++                            tokio::time::sleep(Duration::from_millis(250)).await;
++                        }
 +                        continue;
 +                    }
 +                    let body = r.text().await.unwrap_or_default();

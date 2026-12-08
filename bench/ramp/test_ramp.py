@@ -264,8 +264,10 @@ class Bookkeeping(unittest.TestCase):
 
     def test_create_retries_409_only_on_replay_header(self):
         mode = patch_file("bench/population_mode.rs")
+        self.assertIn("for attempt in 0..10 {", mode)
         self.assertIn('let replay = r.headers().contains_key("streams-replay-to");', mode)
         self.assertIn("if status == reqwest::StatusCode::CONFLICT && replay {", mode)
+        self.assertIn("tokio::time::sleep(Duration::from_millis(250)).await;", mode)
 
     @unittest.skipUnless(shutil.which("bun"), "needs bun")
     def test_tenants_sh_admits_queue_containers_and_mints_queue_tokens(self):
