@@ -102,9 +102,10 @@ impl IdlePolicy {
     }
 
     /// Whether the caches are released for memory pressure at `reading`:
-    /// RSS is over the shed line, so writes are being shed, and no pressure
-    /// release came in the last `PRESSURE_RELEASE_AFTER`. Quiet or not: a
-    /// shed must lower what the instance holds, and the caches are the
+    /// RSS is at or above the pressure-release line (95% of a set shed line,
+    /// before write shedding begins above the line), and no pressure release
+    /// came in the last `PRESSURE_RELEASE_AFTER`. Quiet or not: memory
+    /// pressure must lower what the instance holds, and the caches are the
     /// memory it can let go of at once.
     fn pressure_release_due(&mut self, reading: &Reading) -> bool {
         let due = reading.over_line
@@ -260,7 +261,7 @@ async fn run(targets: IdleTargets, cancel: Cancellation) -> TaskResult {
         // Under load the workers are not held for a collect: each collects
         // its empty pages at its next park.
         if policy.pressure_release_due(&reading) {
-            release(&targets.runtime, &targets.registry, "over the shed line");
+            release(&targets.runtime, &targets.registry, "memory pressure");
             super::allocator::request_collect();
         }
         if policy.warm_trim_due(&reading) {
@@ -294,17 +295,20 @@ fn read(
             .map(|cache| cache.inserted_bytes())
             .iter()
             .sum(),
-        over_line: over_shed_line(rss_mb, line_mb),
+        over_line: at_pressure_release_line(rss_mb, line_mb),
         warm_trim: at_warm_trim_line(rss_mb, line_mb),
         open_shards: shards.open_count(),
     }
 }
 
-/// Whether a sampled RSS of `rss_mb` is over a shed line of `line_mb` (0:
-/// no line), as the write gate measures it without the absorber's
-/// reservation: strictly above.
-fn over_shed_line(rss_mb: u64, line_mb: u64) -> bool {
-    line_mb > 0 && rss_mb > line_mb
+/// Whether a sampled RSS of `rss_mb` is at or above the pressure-release line
+/// (95% of a set shed line `line_mb`, releasing block caches before write
+/// shedding begins strictly above `line_mb`; for small lines `< 20` without a
+/// 5% margin, strictly above `line_mb`; 0: no line).
+fn at_pressure_release_line(rss_mb: u64, line_mb: u64) -> bool {
+    line_mb > 0
+        && (rss_mb > line_mb
+            || (line_mb >= 20 && u128::from(rss_mb) * 20 >= u128::from(line_mb) * 19))
 }
 
 /// Whether a sampled RSS of `rss_mb` is at or above three quarters of a set

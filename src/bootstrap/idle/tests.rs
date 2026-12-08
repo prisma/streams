@@ -3,7 +3,8 @@
 
 use super::{
     COLLECT_EVERY, DRAINED, IdlePolicy, PRESSURE_RELEASE_AFTER, QUIET, QUOTA_SWEEP_EVERY,
-    REFILL_FLOOR, RERELEASE_AFTER, Reading, WARM_TRIM_AFTER, at_warm_trim_line, over_shed_line,
+    REFILL_FLOOR, RERELEASE_AFTER, Reading, WARM_TRIM_AFTER, at_pressure_release_line,
+    at_warm_trim_line,
 };
 use crate::runtime::{Clock, ManualClock};
 use std::time::Duration;
@@ -231,17 +232,21 @@ fn rss_over_the_shed_line_releases_the_caches_every_thirty_seconds_busy_or_quiet
     assert!(!policy.release_due(&pressed(at(&mut readings, next + 2, 6), true)));
 }
 
-/// RSS is over the line only strictly above a set line; no line, no
-/// pressure.
+/// Pressure release triggers at 95% of a set shed line (before write shedding
+/// begins at `> line_mb`), falling back to strictly above `line_mb` when
+/// `line_mb < 20` has no 5% margin; no line, no pressure.
 #[test]
-fn rss_is_over_the_shed_line_only_strictly_above_a_set_line() {
-    let rss = [0, 499, 500, 501, u64::MAX];
+fn pressure_release_line_is_ninety_five_percent_of_a_set_shed_line() {
+    let rss = [0, 474, 475, 500, 501, u64::MAX];
     assert_eq!(
-        rss.map(|mb| over_shed_line(mb, 500)),
-        [false, false, false, true, true]
+        rss.map(|mb| at_pressure_release_line(mb, 500)),
+        [false, false, true, true, true, true]
     );
-    assert_eq!(rss.map(|mb| over_shed_line(mb, 0)), [false; 5]);
-    assert!(over_shed_line(2, 1) && !over_shed_line(1, 1));
+    assert_eq!(rss.map(|mb| at_pressure_release_line(mb, 0)), [false; 6]);
+    assert!(!at_pressure_release_line(18, 20) && at_pressure_release_line(19, 20));
+    assert!(!at_pressure_release_line(19, 19) && at_pressure_release_line(20, 19));
+    assert!(!at_pressure_release_line(19, 21) && at_pressure_release_line(20, 21));
+    assert!(at_pressure_release_line(2, 1) && !at_pressure_release_line(1, 1));
 }
 
 #[test]
