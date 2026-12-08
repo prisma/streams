@@ -334,8 +334,9 @@ async fn serve(state: &AppState, request: Request, next: Next) -> Response {
 }
 
 /// Whether the layer takes part in serving `request`: a request on a stream
-/// route (`/v1/stream*`; the multiplexed wait answers each subscription
-/// itself and is never forwarded), on an instance the fleet has given
+/// or per-queue route (`/v1/stream*`, `/v1/queues/{name}...`; `GET /v1/queues`
+/// lists the catalog and the multiplexed wait answers each subscription
+/// itself, so neither is forwarded), on an instance the fleet has given
 /// peers, and either not forwarded already or forwarded once by an instance
 /// whose topology `version` is older than this one's. A fleet-off cell,
 /// which has none, passes every request to its handler untouched: no copies
@@ -343,7 +344,9 @@ async fn serve(state: &AppState, request: Request, next: Next) -> Response {
 fn engaged(peers: &crate::peer::PeerClient, request: &Request, version: u64) -> bool {
     let unforwarded = !request.headers().contains_key(FORWARDED);
     let behind = matches!(hop(request.headers()), Some((seen, false)) if seen < version);
-    request.uri().path().starts_with("/v1/stream") && (unforwarded || behind) && peers.has_peers()
+    let path = request.uri().path();
+    let routed = path.starts_with("/v1/stream") || path.starts_with("/v1/queues/");
+    routed && (unforwarded || behind) && peers.has_peers()
 }
 
 fn lock(slot: &Mutex<Slot>) -> MutexGuard<'_, Slot> {
@@ -478,15 +481,15 @@ fn answer_bound(uri: &Uri, open_wait: Duration) -> Duration {
 /// The wait a request asks of its owner: a long-poll's `timeout` (raw) or
 /// `waitMs`, a watch's `timeoutMs`, at most the longest any route grants
 /// (25 s), and that longest when a waiting request names none (a consumer
-/// pull carries its wait in its body). Any other request waits for
-/// nothing, a live feed included: its owner answers the head at once.
+/// pull or queue claim carries its wait in its body). Any other request waits
+/// for nothing, a live feed included: its owner answers the head at once.
 fn requested_wait(uri: &Uri) -> Duration {
     let path = uri.path();
     let query = uri.query().unwrap_or("");
     let waits = query.split('&').any(|pair| pair == "live=long-poll")
         || path
             .rsplit_once(':')
-            .is_some_and(|(_, verb)| matches!(verb, "long-poll" | "pull"))
+            .is_some_and(|(_, verb)| matches!(verb, "long-poll" | "pull" | "claim"))
         || (path.contains("/watches/") && path.contains("/keys/"));
     if !waits {
         return Duration::ZERO;
@@ -565,6 +568,7 @@ mod tests {
             ("/v1/containers/p/live:wait", false),
             ("/v1/stream/s", true),
             ("/v1/queues/q/messages", false),
+            ("/v1/queues", false),
             ("/health", false),
         ];
         let engaging = |peers: &crate::peer::PeerClient| -> Vec<bool> {
@@ -574,11 +578,11 @@ mod tests {
                 .collect()
         };
         let peers = crate::peer::PeerClient::new(None, None);
-        assert_eq!(engaging(&peers), [false; 6], "a fleet-off cell");
+        assert_eq!(engaging(&peers), [false; 7], "a fleet-off cell");
         peers.set_peer("inst-b", "http://inst-b:1");
         assert_eq!(
             engaging(&peers),
-            [true, true, false, false, false, false],
+            [true, true, false, false, true, false, false],
             "an instance with a peer"
         );
     }
@@ -607,6 +611,8 @@ mod tests {
             ("/v1/streams/a/records:long-poll?waitMs=1500", millis(1500)),
             ("/v1/streams/a/records:long-poll?waitMs=99000", secs(25)),
             ("/v1/streams/a/consumers/c:pull", secs(25)),
+            ("/v1/queues/q/groups/default:claim", secs(25)),
+            ("/v1/queues/q/messages", secs(0)),
             ("/v1/streams/a/watches/w/keys/k?timeoutMs=100", millis(100)),
             // A watch itself, or a collection named `keys`, waits for nothing.
             ("/v1/streams/a/watches/w?timeoutMs=100", secs(0)),

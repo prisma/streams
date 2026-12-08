@@ -4153,6 +4153,25 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-07.
 - **Check against commit:** written with the change.
 
+### #284 (this record's commit) — Per-queue routes (`/v1/queues/{name}...`) transparently forward to their shard owner under #235/#250 semantics, with `:claim` carrying the 25 s wait bound
+
+- **Program item:** prisma/streams#149 multi-instance queue routing (owner-approved 2026-12-08, Option A).
+- **Surface:** product HTTP: every per-queue route under `/v1/queues/{name}...` (`GET /v1/queues` catalog list stays local and unengaged).
+- **Endpoint:** `src/http/forward.rs` (`engaged`, `requested_wait`).
+- **Condition:** a fleet-mode cell (`peers.has_peers()`) where a `/v1/queues/{name}...` request arrives on an instance that does not own the queue's shard (`409 not_ring_owner` on create or `409 not_stream_owner` on other queue ops, with `Streams-Replay-To: <owner>`), without a client `Streams-Forwarded` opt-out (or on a first hop from an older topology version, #250). Fleet-off cells pay nothing and are untouched.
+- **Before:** `forward::engaged` matched only `/v1/stream*`, so every `/v1/queues/{name}...` request on a non-owning fleet instance answered `409 not_ring_owner` / `409 not_stream_owner` with `Streams-Replay-To`, requiring client replay.
+- **After:** `forward::engaged` also matches `/v1/queues/` (excluding `GET /v1/queues`), forwarding per-queue requests through the same #235/#250 single/two-hop layer (`Streams-Forwarded: v=<n>` / `last`, `Streams-Overrides-Version`, `Streams-Forwarded-To: <owner>`, 64 KiB kept-body bound, 1 s connect timeout, `ADMIT_MAX_INFLIGHT / 4` forward cap, `503 forward_failed` on non-GET/HEAD post-send failure). `requested_wait` recognizes `:claim` alongside `:long-poll` and `:pull`, giving forwarded waiting claims the full `open_wait + 25 s + 5 s` answer bound. Sending `Streams-Forwarded` still opts out and yields `409` with `Streams-Replay-To` and `Retry-After: 1`.
+- **Retry semantics:** unchanged (#235/#250/#264): forwarded requests return the owner's answer (or `503 forward_failed` on post-send write failure; `409` on connect failure, cap saturation, or `> 64 KiB` read body).
+- **Who is affected:** clients and load balancers addressing `/v1/queues/{name}...` on multi-instance fleets: non-owning instances now serve per-queue operations transparently instead of bouncing `409`.
+- **Pinning tests:**
+  - `dst::dst_tests::forward_hops::a_non_owner_forwards_queue_create_send_claim_settle_and_stats_to_the_owner` (red before: `queue create forwarded: 409 not_ring_owner`).
+  - `dst::dst_tests::forward_hops::a_queue_request_through_a_split_takes_two_hops_to_its_owner` (red before: `queue send served by C through B: 409 not_stream_owner`).
+  - `dst::dst_tests::forward_to_owner::a_forwarded_create_is_admitted_only_at_the_owner` (updated: queue create forwards to owner with `Streams-Forwarded-To: inst-b`, tracked projects `(0, 1)`; opt-out still yields `409` naming owner).
+  - `http::forward::tests::{only_stream_requests_on_an_instance_with_peers_engage, the_answer_bound_adds_the_requests_own_wait}` (pins `/v1/queues/q/messages` engaged, `/v1/queues` unengaged, and `:claim` wait bound = 25 s).
+- **Risk reason:** low. Reuses the proven, bounded #235/#250 forwarding middleware already layered over `product::queues::routes()`; fleet-off shared cells are untouched.
+- **Status:** RATIFIED by the owner on 2026-12-08.
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

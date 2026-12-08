@@ -776,12 +776,26 @@ async fn a_forwarded_create_is_admitted_only_at_the_owner() {
         "the product create is forwarded: {}",
         String::from_utf8_lossy(&body)
     );
-    // Queue routes are not forwarded: the client replays to the owner.
-    let (status, h, _) = preq(addr_a, "PUT", "/v1/queues/jobs", &headers, b"").await;
+    // Queue creates are also forwarded to the owner (edge #284) without
+    // admitting at the non-owner: project 0 is a streams container, so the
+    // owner answers 409 container_kind_mismatch with Streams-Forwarded-To.
+    let (status, h, body) = preq(addr_a, "PUT", "/v1/queues/jobs", &headers, b"").await;
+    assert_eq!(
+        (status, h.get("streams-forwarded-to").map(String::as_str)),
+        (409, Some("inst-b")),
+        "the queue create is forwarded to its owner: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let opt_out = [
+        ("authorization", bearer.as_str()),
+        ("prisma-encryption-key", PRISMA_KEY),
+        ("streams-forwarded", "opt-out"),
+    ];
+    let (status, h, _) = preq(addr_a, "PUT", "/v1/queues/jobs", &opt_out, b"").await;
     assert_eq!(
         (status, h.get("streams-replay-to").map(String::as_str)),
         (409, Some("inst-b")),
-        "the queue create names its owner"
+        "the opted-out queue create names its owner without admitting"
     );
     assert_eq!(
         (a.quotas.stats().0, b.quotas.stats().0),

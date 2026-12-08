@@ -243,3 +243,136 @@ async fn an_owners_409_from_a_newer_topology_makes_the_forwarder_revalidate() {
     );
     shutdown(cell).await;
 }
+
+/// **A non-owner forwards queue routes (`/v1/queues/{name}...`) to the owner (edge #284).**
+/// Create, send, claim (with `waitMs`), settle, and stats sent to non-owner A all succeed
+/// with `Streams-Forwarded-To: inst-b`, exact payload round-tripped, and final `queuedMessages`
+/// back to 0; sending `Streams-Forwarded` opts out and yields `409 not_stream_owner` with
+/// `Streams-Replay-To: inst-b` and `Retry-After: 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_non_owner_forwards_queue_create_send_claim_settle_and_stats_to_the_owner() {
+    use super::fixture_requests::{PRISMA_KEY, preq};
+    let store = mem();
+    let a = http_rig_named_at(store.clone(), "inst-a", RigRuntime::first()).await;
+    let b = http_rig_named_at(store, "inst-b", RigRuntime::incarnation(1)).await;
+    owned_by(&a.0, "inst-b");
+    owned_by(&b.0, "inst-b");
+    a.0.peer.set_peer("inst-b", &format!("http://{}", b.1));
+    let key = [("prisma-encryption-key", PRISMA_KEY)];
+
+    let (st, h, body) = preq(a.1, "PUT", "/v1/queues/q1", &key, b"").await;
+    assert_eq!(
+        (st, h.get("streams-forwarded-to").map(String::as_str)),
+        (201, Some("inst-b")),
+        "queue create forwarded: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let send = br#"{"body":{"hello":"world"}}"#;
+    let (st, h, body) = preq(a.1, "POST", "/v1/queues/q1/messages", &key, send).await;
+    assert_eq!(
+        (st, h.get("streams-forwarded-to").map(String::as_str)),
+        (201, Some("inst-b")),
+        "queue send forwarded: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let claim_req = br#"{"max":1,"waitMs":500}"#;
+    let (st, h, body) = preq(
+        a.1,
+        "POST",
+        "/v1/queues/q1/groups/default:claim",
+        &key,
+        claim_req,
+    )
+    .await;
+    assert_eq!(
+        (st, h.get("streams-forwarded-to").map(String::as_str)),
+        (200, Some("inst-b")),
+        "queue claim forwarded: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let claimed: serde_json::Value = serde_json::from_slice(&body).expect("claimed json");
+    let msgs = claimed["messages"].as_array().expect("messages array");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["body"]["hello"].as_str(), Some("world"));
+    let token = msgs[0]["token"].as_str().expect("lease token");
+
+    let settle = format!(r#"{{"ops":[{{"token":"{token}","op":"ack"}}]}}"#);
+    let (st, h, body) = preq(
+        a.1,
+        "POST",
+        "/v1/queues/q1/groups/default:settle",
+        &key,
+        settle.as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        (st, h.get("streams-forwarded-to").map(String::as_str)),
+        (200, Some("inst-b")),
+        "queue settle forwarded: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let (st, h, body) = preq(a.1, "GET", "/v1/queues/q1", &key, b"").await;
+    assert_eq!(
+        (st, h.get("streams-forwarded-to").map(String::as_str)),
+        (200, Some("inst-b")),
+        "queue stats forwarded: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let stats: serde_json::Value = serde_json::from_slice(&body).expect("stats json");
+    assert_eq!(stats["stats"]["queuedMessages"].as_u64(), Some(0));
+
+    let opt_out = [
+        ("prisma-encryption-key", PRISMA_KEY),
+        ("streams-forwarded", "client-opt-out"),
+    ];
+    let (st, h, body) = preq(a.1, "GET", "/v1/queues/q1", &opt_out, b"").await;
+    assert_eq!(
+        (
+            st,
+            h.get("streams-replay-to").map(String::as_str),
+            h.get("retry-after").map(String::as_str),
+        ),
+        (409, Some("inst-b"), Some("1")),
+        "opt-out answers 409 not_stream_owner: {}",
+        String::from_utf8_lossy(&body)
+    );
+    engine_shutdown(&a.0).await;
+    engine_shutdown(&b.0).await;
+}
+
+/// **A queue request through a split takes two hops to its owner (edge #284 + #250).**
+/// A at version 1 forwards to B at version 2; B forwards once more (`last`) to owner C.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_queue_request_through_a_split_takes_two_hops_to_its_owner() {
+    use super::fixture_requests::{PRISMA_KEY, preq};
+    let cell = cell(1, 2, 2).await;
+    let key = [("prisma-encryption-key", PRISMA_KEY)];
+    let (st, _, body) = preq(cell.c.1, "PUT", "/v1/queues/qhop", &key, b"").await;
+    assert_eq!(
+        st,
+        201,
+        "create queue at C: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let send = br#"{"body":{"hop":2}}"#;
+    let (st, h, body) = preq(cell.a.1, "POST", "/v1/queues/qhop/messages", &key, send).await;
+    assert_eq!(
+        (st, h.get("streams-forwarded-to").map(String::as_str)),
+        (201, Some("inst-b")),
+        "queue send served by C through B: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let claim_req = br#"{"max":1}"#;
+    let (st, _, body) = preq(
+        cell.c.1,
+        "POST",
+        "/v1/queues/qhop/groups/default:claim",
+        &key,
+        claim_req,
+    )
+    .await;
+    assert_eq!(st, 200, "claim at C: {}", String::from_utf8_lossy(&body));
+    let claimed: serde_json::Value = serde_json::from_slice(&body).expect("claimed");
+    assert_eq!(claimed["messages"][0]["body"]["hop"].as_u64(), Some(2));
+    shutdown(cell).await;
+}

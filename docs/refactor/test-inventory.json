@@ -1800,7 +1800,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4)]"
     ],
-    "function_sha256": "bb3ddb9775083a2bb414e41e8287af147d710868d79ff268536b14b1c59b29bc",
+    "function_sha256": "55d1afa4163ebca15ac234dd834d3a71d15362bd279e8f817e2939ae2b48308b",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/forward_to_owner.rs",
@@ -3257,6 +3257,17 @@
     "scenarios": []
   },
   {
+    "name": "a_non_owner_forwards_queue_create_send_claim_settle_and_stats_to_the_owner",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "92f614c0eca28543d96dedf4568f49ccabe308710ac15f3421af8688fbe6c3fa",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/forward_hops.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_non_owner_raw_close_takeover_installs_then_forwards",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -4006,6 +4017,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/queue_overload.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_queue_request_through_a_split_takes_two_hops_to_its_owner",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "214d353f9d9e5665119b28449018d09a086b10f86f7b619553de81afdb6e8f1b",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/forward_hops.rs",
     "scenarios": []
   },
   {
