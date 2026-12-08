@@ -67,6 +67,7 @@ fn refusals_or_rss_near_its_shed_line_count_as_hot_once_sustained() {
     };
     let full = Loads {
         max_rss_mb: 400.0,
+        max_movable_rss_mb: 400.0,
         ..quiet(64)
     };
     for hot in [refusing, full] {
@@ -75,6 +76,7 @@ fn refusals_or_rss_near_its_shed_line_count_as_hot_once_sustained() {
     let near = Loads {
         max_refusal_beats: REFUSAL_BEATS_HOT - 1,
         max_rss_mb: 399.0,
+        max_movable_rss_mb: 399.0,
         ..quiet(64)
     };
     assert_eq!(sustained(&near), ((2, 3, 0), (2, 3, 0)));
@@ -89,6 +91,75 @@ fn refusals_or_rss_near_its_shed_line_count_as_hot_once_sustained() {
         n(&demand.plan(&full, &unbounded, start + unbounded.cpu_sustain)),
         (2, 3, 0)
     );
+}
+
+/// **#243 Amendment A2:** `rss_hot` fires only for members holding at least
+/// two shards (movable shard memory) and never drives `split_demand`. A
+/// single-shard member at 450 MB still reports `rss_max=450MB (0)` in
+/// `reason` without scaling out or asking for a split; a two-shard member at
+/// 400 MB scales out when extra shards exist and holds shrink when `live ==
+/// shards` (`split == 0`), while `refusal_beats` and `hot_cpu` still request
+/// a split (`split == 1`).
+#[test]
+fn rss_hot_requires_two_shards_and_never_requests_a_split() {
+    let fold_beat = |extra: &str| -> Loads {
+        let mut loads = Loads {
+            cores_used: 0.9,
+            loaded_cores: 0.9,
+            rps: 300.0,
+            live: 3,
+            max_loaded_cpu: 30.0,
+            shards: 4,
+            ..Loads::default()
+        };
+        let beat: crate::fleet::Heartbeat = serde_json::from_str(&format!(
+            r#"{{"instance":"streams-1","ts_ms":0,"rps":100.0,"cpu_pct":30.0,"draining":false,"rss_mb":450.0{extra}}}"#
+        ))
+        .unwrap();
+        loads.fold(&beat);
+        loads
+    };
+    // Single-shard hot member: max_rss_mb is 450, but does not trigger rss_hot.
+    let one_shard = fold_beat(r#","owned_shards":["0"],"shards_resident":1"#);
+    assert_eq!(one_shard.max_rss_mb, 450.0);
+    let at = thresholds();
+    let start = Instant::now();
+    let mut demand = Demand::default();
+    demand.plan(&one_shard, &at, start);
+    let plan = demand.plan(&one_shard, &at, start + at.cpu_sustain);
+    assert_eq!(n(&plan), (2, 3, 0));
+    assert!(
+        plan.reason.contains(" rss_max=450MB (0) "),
+        "reason: {}",
+        plan.reason
+    );
+
+    // Two-shard hot member (via owned_shards OR shards_resident): holds shrink
+    // at live=4/shards=4 with split=0, and scales to 5 when shards=5 with split=0.
+    for extra in [
+        r#","owned_shards":["0","1"],"shards_resident":0"#,
+        r#","owned_shards":[],"shards_resident":2"#,
+    ] {
+        let two_at_4 = fold_beat(extra);
+        assert_eq!(sustained(&two_at_4), ((2, 3, 0), (4, 4, 0)), "{extra}");
+        let two_at_5 = Loads {
+            shards: 5,
+            ..two_at_4
+        };
+        assert_eq!(sustained(&two_at_5), ((2, 3, 0), (5, 5, 0)), "{extra}");
+    }
+
+    // Refusals and hot CPU still drive split_demand = 1 when live == shards == 4.
+    let refusing = Loads {
+        max_refusal_beats: REFUSAL_BEATS_HOT,
+        ..quiet(4)
+    };
+    assert_eq!(sustained(&refusing), ((2, 3, 0), (4, 4, 1)));
+    let cpu_hot = Loads {
+        max_loaded_cpu: at.hot_cpu_pct,
+        ..quiet(4)
+    };
+    assert_eq!(sustained(&cpu_hot), ((2, 3, 0), (4, 4, 1)));
 }
 
 /// A fleet of idle members at 40 % of the shed line each is not full: RSS

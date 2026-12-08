@@ -204,10 +204,12 @@ pub(super) struct Loads {
     pub(super) max_loaded_p50: f64,
     pub(super) max_loaded_cpu: f64,
     pub(super) edge_p50: f64,
-    /// The longest refusal streak any member reports, and the highest RSS
-    /// (MB), whatever its rate.
+    /// The longest refusal streak any member reports, the highest RSS (MB)
+    /// across all members (for `reason`), and the highest RSS among members
+    /// holding at least two shards (movable shard memory; #243 Amendment A2).
     pub(super) max_refusal_beats: u32,
     pub(super) max_rss_mb: f64,
+    pub(super) max_movable_rss_mb: f64,
     /// The members' descriptor-cache entries and tracked projects, summed:
     /// the instance resources a fleet fills (occupancy).
     pub(super) cached_streams: u64,
@@ -237,6 +239,9 @@ impl Loads {
         self.max_inflight_peak = self.max_inflight_peak.max(peak);
         self.max_refusal_beats = self.max_refusal_beats.max(beat.refusal_beats);
         self.max_rss_mb = self.max_rss_mb.max(beat.rss_mb);
+        if beat.owned_shards.len() >= 2 || beat.shards_resident >= 2 {
+            self.max_movable_rss_mb = self.max_movable_rss_mb.max(beat.rss_mb);
+        }
         self.cached_streams = self.cached_streams.saturating_add(beat.cached_streams);
         self.tracked_projects = self.tracked_projects.saturating_add(beat.tracked_projects);
         self.topology_busy |= beat.topology_intent.is_some();
@@ -323,9 +328,37 @@ pub(super) struct Need {
 pub(super) struct Demand {
     latency_since: Option<std::time::Instant>,
     hot_since: Option<std::time::Instant>,
+    load_hot_since: Option<std::time::Instant>,
 }
 
 impl Demand {
+    /// Sustained hot demand: `(need_hot, need_split_hot)`. `rss_hot` counts
+    /// only multi-shard members (`max_movable_rss_mb`) and feeds `need_hot`
+    /// without requesting splits (`need_split_hot`; #243 Amendment A2).
+    fn hot_needs(&mut self, loads: &Loads, at: &Thresholds, now: std::time::Instant) -> (u64, u64) {
+        let live_plus_one = loads.live + 1;
+        let rss_hot =
+            at.rss_shed_mb > 0 && loads.max_movable_rss_mb >= RSS_HOT_SHARE * at.rss_shed_mb as f64;
+        let load_hot =
+            loads.max_loaded_cpu >= at.hot_cpu_pct || loads.max_refusal_beats >= REFUSAL_BEATS_HOT;
+        let need_hot = if sustained(
+            &mut self.hot_since,
+            load_hot || rss_hot,
+            at.cpu_sustain,
+            now,
+        ) {
+            live_plus_one
+        } else {
+            0
+        };
+        let need_split_hot = if sustained(&mut self.load_hot_since, load_hot, at.cpu_sustain, now) {
+            live_plus_one
+        } else {
+            0
+        };
+        (need_hot, need_split_hot)
+    }
+
     /// The pass's plan at `now`, the maximum over the dimensions (§4.1/§4.2):
     /// - utilization (primary): ceil(cores in use / target_util), so scale-out
     ///   begins when the fleet nears 75 % of its maximum;
@@ -372,16 +405,7 @@ impl Demand {
         };
         let edge_hot = loads.edge_p50 > at.edge_latency_ms as f64 && loads.rps >= 5.0;
         let need_edge = if edge_hot { live_plus_one } else { 0 };
-        let rss_hot =
-            at.rss_shed_mb > 0 && loads.max_rss_mb >= RSS_HOT_SHARE * at.rss_shed_mb as f64;
-        let hot = loads.max_loaded_cpu >= at.hot_cpu_pct
-            || loads.max_refusal_beats >= REFUSAL_BEATS_HOT
-            || rss_hot;
-        let need_hot = if sustained(&mut self.hot_since, hot, at.cpu_sustain, now) {
-            live_plus_one
-        } else {
-            0
-        };
+        let (need_hot, need_split_hot) = self.hot_needs(loads, at, now);
         let need_slots = slots(at.target_util);
         let need_headroom = headroom(loads, at);
         let need_occupancy = occupancy(loads, at, at.target_util);
@@ -419,12 +443,13 @@ impl Demand {
                 .max(waiting)
                 .clamp(1, at.max)
         };
-        // The split demand counts load (#243 as amended): CPU only from loaded members, and not
-        // a split's own wait for an instance, which would otherwise keep that ask alive.
+        // The split demand counts load (#243 as amended A1/A2): CPU only from loaded members,
+        // no rss_hot (which moves existing shards off multi-shard nodes without splitting), and
+        // not a split's own wait for an instance, which would otherwise keep that ask alive.
         let split_wanted = ceil_count(loads.loaded_cores / at.target_util)
             .max(need_slots)
             .max(need_latency)
-            .max(need_hot)
+            .max(need_split_hot)
             .max(need_edge)
             .max(need_occupancy);
         let split_demand = split_wanted.min(at.max).saturating_sub(shards);

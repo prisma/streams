@@ -289,23 +289,49 @@ async fn plan_once(
     (desired, beat)
 }
 
-/// A member whose RSS stays at 85 % of the shed line counts as hot (item 6,
-/// the lead's ruling): live + 1. A fleet of idle members at 40 % each is not
-/// full: RSS is judged per member, never summed, so it changes nothing.
+/// A multi-shard member whose RSS stays at 85 % of the shed line counts as hot
+/// (item 6, #243 Amendment A2): live + 1. A single-shard member at 85 % RSS
+/// (per-process baseline memory that adding a server cannot move) and idle
+/// members at 40 % each change nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_member_near_its_rss_shed_line_scales_the_fleet_out_and_idle_ones_do_not() {
     let near = [
-        ("streams-2", 40.0, r#","rss_mb":85000.0"#),
-        ("streams-3", 40.0, r#","rss_mb":1000.0"#),
+        (
+            "streams-2",
+            40.0,
+            r#","shards_resident":2,"rss_mb":85000.0"#,
+        ),
+        ("streams-3", 40.0, r#","shards_resident":1,"rss_mb":1000.0"#),
     ];
     let (desired, _) = plan_once(3, &near, 100_000, 16, PUBLISHES_WITHIN).await;
     assert!(
         wanted_by(&desired, 4, " rss_max=85000MB (4) "),
         "{desired:?}"
     );
+    let single_shard = [
+        (
+            "streams-2",
+            40.0,
+            r#","shards_resident":1,"rss_mb":85000.0"#,
+        ),
+        ("streams-3", 40.0, r#","shards_resident":1,"rss_mb":1000.0"#),
+    ];
+    let (desired, _) = plan_once(3, &single_shard, 100_000, 16, Duration::from_secs(6)).await;
+    assert!(
+        desired.epoch == 1 || desired.reason.contains(" rss_max=85000MB (0) "),
+        "a single-shard member at 85 % RSS does not scale out: {desired:?}"
+    );
     let idle = [
-        ("streams-2", 40.0, r#","rss_mb":40000.0"#),
-        ("streams-3", 40.0, r#","rss_mb":40000.0"#),
+        (
+            "streams-2",
+            40.0,
+            r#","shards_resident":2,"rss_mb":40000.0"#,
+        ),
+        (
+            "streams-3",
+            40.0,
+            r#","shards_resident":2,"rss_mb":40000.0"#,
+        ),
     ];
     // Three ticks of nothing: this waits out its bound, so the bound is short.
     let (desired, _) = plan_once(3, &idle, 100_000, 16, Duration::from_secs(6)).await;
