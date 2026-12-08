@@ -1,22 +1,24 @@
 #![cfg(test)]
 //! A split's or a merge's seeded clone whose clock runs behind its sources' (`topology::clone`).
 //!
-//! Every clone in the rig's store builds with a SlateDB clock 300 ms behind its sources'
-//! (`clone::Lag`), as when a source engine opened long ago mints ahead of a fresh clock. The
-//! operation publishes, through `clone::seeded`, on this tree and on the one before the retry: the
-//! fork does not refuse a seed minted behind, so this rules that out as the cause of the clock
-//! refusal NEXT-WORK §19 still has to name, and pins that both clones build through the retry.
+//! Every clone in the rig's store builds with a SlateDB clock 3 s behind its sources'
+//! (`clone::Lag`), well beyond `clone::SKEW_BUDGET` (1 s), as when a source engine's monotonic
+//! clock runs ahead of the clone's wall clock. `prisma/slatedb` patch 15 (`streams-20261208-d53f98f`,
+//! NEXT-WORK §19) forwards `Admin`'s `system_clock` into `CloneBuilder` and clamps `write_seed`'s
+//! seed L0 SST ULID timestamp to `core.max_l0_ulid_timestamp_across_trees()`, so both operations
+//! publish on the first attempt without hitting `InvalidClockTick` or waiting on `clone::seeded`.
 
 use std::time::Duration;
 
 use super::merge_k::{Rig, append_to, halves_of_00, records, rig, split_00};
 
-/// How far the clones' clocks run behind their sources'.
-const LAG: Duration = Duration::from_millis(300);
+/// How far the clones' clocks run behind their sources' (3x `SKEW_BUDGET`, so retry cannot mask a
+/// missing seed ULID clamp).
+const LAG: Duration = Duration::from_millis(3_000);
 
 /// **A merge whose clone's clock runs behind its sources' publishes** (S6 §7.2). After a split
 /// of `00`, one more append to each half's stream, so each source's checkpoint flushes an L0
-/// table at the merge; `M`'s seed is minted 300 ms behind it. The merge publishes `00` at the
+/// table at the merge; `M`'s clone clock runs 3 s behind it. The merge publishes `00` at the
 /// next version, and both streams read back their records with the new ones, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_merge_whose_clone_clock_runs_behind_its_sources_publishes() {
@@ -61,7 +63,7 @@ async fn a_merge_whose_clone_clock_runs_behind_its_sources_publishes() {
 
 /// **A split whose children's clones' clock runs behind the parent's publishes** (S4 §6.2 step
 /// 2.4). One more append to each half's stream of `00`, so the parent's checkpoint flushes an
-/// L0 table at the split; each child's seed is minted 300 ms behind it. The split publishes `000`
+/// L0 table at the split; each child's clone clock runs 3 s behind it. The split publishes `000`
 /// and `001` at the next version, and both streams read back their records, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_split_whose_clone_clock_runs_behind_its_parent_publishes() {

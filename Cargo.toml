@@ -120,7 +120,7 @@ path = "src/bin/cryptobench.rs"
 
 [patch.crates-io]
 # Prisma's public SlateDB fork (prisma/slatedb, owner's direction 2026-11-01),
-# tag streams-20261130-0c76379: upstream main 0c22c032 (our merged #2193 and
+# tag streams-20261208-d53f98f: upstream main 0c22c032 (our merged #2193 and
 # #2208; #2181; #2120; #2063) plus FORK.md and the patches it lists: #2190,
 # #2191, #2010, the uncached-run coalescing of issue #2211, the bounded
 # point-lookup lookahead of issue #2213, the single WAL freeze per explicit
@@ -131,11 +131,13 @@ path = "src/bin/cryptobench.rs"
 # last L0 sequence number (FORK.md patch 10, upstream issue #2263, fixing known issue K1), a union
 # clone's concurrent loads of its external databases' manifests (FORK.md patch 13, upstream issue
 # #2304), a writer's embedded compactor claiming its epoch only on a manifest that still carries
-# the writer's epoch (FORK.md patch 14, upstream issue #2307), and FORK.md as on the fork's main
-# (patches 11 and 12 are on `streams`, not in this pin).
+# the writer's epoch (FORK.md patch 14, upstream issue #2307), seeded clone L0 ULID clamping to the
+# source watermark and Admin::create_clone_builder_from_source forwarding system_clock (FORK.md
+# patch 15, NEXT-WORK §19), and FORK.md as on the fork's main (patches 11 and 12 are on `streams`,
+# not in this pin).
 # Every change goes upstream; FORK.md says how a pin moves.
-slatedb = { git = "https://github.com/prisma/slatedb.git", rev = "0c76379052ff287075497dc5da0f5782dda82b32" }
-slatedb-common = { git = "https://github.com/prisma/slatedb.git", rev = "0c76379052ff287075497dc5da0f5782dda82b32" }
+slatedb = { git = "https://github.com/prisma/slatedb.git", rev = "d53f98f3c2485602f9e4ef69413675656fadd663" }
+slatedb-common = { git = "https://github.com/prisma/slatedb.git", rev = "d53f98f3c2485602f9e4ef69413675656fadd663" }
 # foyer v0.22.6 plus exactly two unreleased upstream fixes, carried on a
 # fork until a foyer release has both (then `cargo update -p foyer` and drop
 # these lines): foyer-rs/foyer#1345 (release the inflight lock before

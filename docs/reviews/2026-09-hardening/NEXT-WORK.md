@@ -2970,11 +2970,14 @@ EDGE-261-RATIFICATION.md) left these:
        `src/dst/tests/topology_clone_clock.rs` (its lagging `300 ms` / `5 s` clock on
        `AdminBuilder` never reached `write_seed`), which is why earlier investigation falsely
        ruled out the seed table's ULID.
-  - **Next (owner decision):** land both fixes in `prisma/slatedb` (clamp `write_seed`'s
-    ULID timestamp to `>= core.max_l0_ulid_timestamp_across_trees()`, and forward
-    `self.system_clock` in `Admin::create_clone_builder_from_source`), then bump the
-    `streams-*` pin after #149 (and verify `topology_clone_clock` catches the unfixed fork
-    red-first).
+  - **Fixed 2026-12-08 (`prisma/slatedb` patch 15, tag `streams-20261208-d53f98f`, rev `d53f98f`):**
+    landed both fixes in `prisma/slatedb` (`write_seed` clamps its minted ULID timestamp to
+    `core.max_l0_ulid_timestamp_across_trees()`; `Admin::create_clone_builder_from_source`
+    forwards `self.system_clock` to `CloneBuilder`, tested red-first by
+    `clone::tests::should_clamp_seed_ulid_when_clock_lags_and_forward_admin_clock`), bumped the
+    pin in `Cargo.toml`/`Cargo.lock`, and widened `src/dst/tests/topology_clone_clock.rs` `LAG`
+    to `3_000 ms` (3× `SKEW_BUDGET`, so retry cannot mask an unclamped seed ULID).
+    `topology::clone::seeded` remains as defense-in-depth.
   - Nothing is filed upstream without the owner's OK in chat.
 - **Collection passes that straddle a split's or a merge's `prepare`** (Fable 5.2,
   `DESIGN-DECISION-c3-incomplete-rig-2026-11-11.md` Addendum 8 §5; package 6). `prepare` stands

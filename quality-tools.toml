@@ -11,12 +11,13 @@ cargo-mutants = "27.1.0"
 
 [slatedb]
 git = "https://github.com/prisma/slatedb.git"
-rev = "0c76379052ff287075497dc5da0f5782dda82b32"
+rev = "d53f98f3c2485602f9e4ef69413675656fadd663"
 upstream = "https://github.com/slatedb/slatedb.git"
 base = "0c22c032bb1af4e53d92b2098c83a34b11d2d710"
-# Tag streams-20261130-0c76379: FORK.md, the ten patches of streams-20261114-e14e58d, then patch 13
-# (issue #2304), FORK.md, patch 14 (issue #2307) and FORK.md as on main (patches 11 and 12 are not
-# carried).
+# Tag streams-20261208-d53f98f: FORK.md, the ten patches of streams-20261114-e14e58d, then patch 13
+# (issue #2304), FORK.md, patch 14 (issue #2307), FORK.md, patch 15 (follow-up to issue #2239:
+# seed ULID clamp + Admin::system_clock forwarding) and FORK.md as on main (patches 11 and 12 are
+# not carried).
 carries = [
   { docs = true, fork = "ab50eaf52c6a244d806ab58c6f6e564773e76e10" },
   { pr = 2190, pr_diff = true, fork = "609038fdb2ce137ebf90a75e1c173717fb2e4c32" },
@@ -39,6 +40,8 @@ carries = [
   { docs = true, fork = "acf01057054d836b0773f49c433c5fd556ba239e" },
   { issue = 2307, fork = "4b83119d0257a626daf2206445fc214bdd1cc18c" },
   { docs = true, fork = "0c76379052ff287075497dc5da0f5782dda82b32" },
+  { issue = 2239, fork = "3aec35a40d836d6d078974c65ce2984c899e81d2" },
+  { docs = true, fork = "d53f98f3c2485602f9e4ef69413675656fadd663" },
 ]
 
 # A fork pin (docs/quality/dependencies.md): `rev` must be `base` plus exactly

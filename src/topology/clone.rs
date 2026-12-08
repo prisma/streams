@@ -1,12 +1,13 @@
 //! A seeded clone (the fork's `CloneBuilder::with_initial_rows`, a split's child or a merge's
 //! `M`), built again when the fork refuses it for a clock skew.
 //!
-//! The fork has refused a merge's clone with `InvalidClockTick` (`invalid clock tick, must be
-//! monotonic. last_tick=…, next_tick=…`, 1 ms apart): its `l0_ulid_cutoff` manifest invariant,
-//! which every manifest update checks, refused an L0 table newly added below the current
-//! manifest's newest. The refused update is not yet named (NEXT-WORK §19): a seed minted behind
-//! its sources' clocks is not it, as `dst_tests::topology_clone_clock` shows. A refused clone was
-//! a rolled-back split or merge, which is safe; this retry is defensive.
+//! The fork previously refused a merge's clone with `InvalidClockTick` (`invalid clock tick, must
+//! be monotonic. last_tick=…, next_tick=…`, 1 ms apart): its `l0_ulid_cutoff` manifest invariant,
+//! which every manifest update checks, refused a seed L0 table minted behind the source manifest's
+//! newest L0 ULID (`FORK.md` patch 15, NEXT-WORK §19). Patch 15 clamps `write_seed`'s ULID
+//! timestamp to `core.max_l0_ulid_timestamp_across_trees()` and forwards `Admin`'s `system_clock`
+//! into `CloneBuilder`; this retry stays as defense-in-depth. A refused clone is a rolled-back
+//! split or merge, which is safe.
 //!
 //! [`seeded`] builds the clone again, with a fresh SlateDB clock, after the skew's wait: twice the
 //! gap plus 1 ms (`MonotonicClock::now`'s rule), within [`SKEW_BUDGET`] in all. A retry finds
