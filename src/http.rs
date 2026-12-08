@@ -1552,13 +1552,13 @@ pub(crate) async fn product_entry_axum_inner(
             Err(r) => return crate::product::with_product_cors(r),
         };
     let principal = authorization.principal();
-    // §17.3: acquire project admission BEFORE reading the body. Only
-    // enforce-mode requests carry a verified project; the guard holds
-    // the inflight slot for the handler's lifetime.
-    let _quota_guard = match crate::product::ownership::admit(&state, principal, &method, &name) {
-        Ok(g) => g,
-        Err(r) => return crate::product::with_product_cors(*r),
-    };
+    // §17.3: acquire project admission BEFORE reading the body (enforce mode
+    // only); the guard holds the inflight slot for the handler's lifetime.
+    let _quota_guard =
+        match crate::product::ownership::admit(&state, principal, &method, &name).await {
+            Ok(g) => g,
+            Err(r) => return crate::product::with_product_cors(*r),
+        };
     crate::admission::park::bind_principal(&state.quotas, principal);
     // Round-13 and H3: the memory backstops, after ordinary project
     // admission and before body work — a write's project pressure gate,

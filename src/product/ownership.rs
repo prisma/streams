@@ -1,15 +1,17 @@
-//! The ownership a create meets before its project is admitted (tuning
-//! P2 item 3a, edge change pending). A create's stream lives on the shard
-//! its stream route maps to, so whether this instance may create it is
-//! known from the ring without a store read
-//! (`CreationService::foreign_create`). A create of a shard the ring gives
-//! another instance is answered here, `409 not_ring_owner` with
-//! `Streams-Replay-To`, before project admission: the forwarding layer
-//! sends it to the owner (`http::forward`) and the owner admits the
-//! project, so a fleet tracks and debits a project on its owner alone.
-//! Only creates are decided here: any other request may address a segment
-//! of a split stream that this instance owns, which only the descriptor
-//! says.
+//! The ownership a product or queue request meets before its project is
+//! admitted (edge changes #241 and #285).
+//!
+//! A create's stream lives on the shard its stream route maps to, so whether
+//! this instance may create it is known from the ring without a store read
+//! (`CreationService::foreign_create`). A queue never splits, so any queue
+//! request for a foreign shard is refused from the ring alone (`foreign_queue`).
+//! A non-create stream request (`Append`, `AppendBatch`, `Read`, `Subscribe`,
+//! `Scan`, `ConsumerPull`, `ConsumerSettle`, `WatchWait`) whose default shard
+//! is foreign checks its descriptor once: if the stream is alive, not a queue
+//! stream, and no segment of it belongs to this instance, it answers
+//! `409 not_stream_owner` with `Streams-Replay-To` and `Retry-After: 1` before
+//! project admission. The forwarding layer (`http::forward`) sends it to the
+//! owner, so a fleet tracks and debits a project on its owning instance alone.
 
 use std::sync::Arc;
 
@@ -21,9 +23,10 @@ use crate::application::creation::CreationError;
 use crate::auth::RequestPrincipal;
 use crate::quota::{QuotaGuard, QuotaRefusal};
 
-/// Project admission for a product request on `path`, after a create of a
-/// shard another instance owns is refused without it.
-pub(crate) fn admit(
+/// Project admission for a product request on `path`, after a create or a
+/// shard-bound operation for another instance's shard is refused without
+/// admitting or tracking the project here.
+pub(crate) async fn admit(
     state: &Arc<AppState>,
     principal: Option<&RequestPrincipal>,
     method: &Method,
@@ -32,7 +35,111 @@ pub(crate) fn admit(
     if let Some(refusal) = foreign_create(state, principal, method, path) {
         return Err(Box::new(refusal));
     }
+    if let Some(refusal) = foreign_stream_op(state, principal, method, path).await {
+        return Err(Box::new(refusal));
+    }
     project_admission(state, principal).map_err(Box::new)
+}
+
+/// The `409 not_stream_owner` for a non-create queue request whose shard the
+/// ring gives another instance, answered before project admission (edge #285).
+/// Queues never split, so the ring alone decides ownership with no store read.
+// mt-lint: allow(name-param-shared-core): queue ingress name, qualified with the verified principal's project immediately below
+pub(crate) fn foreign_queue(
+    state: &AppState,
+    principal: &RequestPrincipal,
+    name: &str,
+) -> Option<Response> {
+    // mt-lint: allow(stream-ref-construction): ingress — the queue's name qualified with the verified principal's project, as product::queues does
+    let sref = principal.project_id.stream_ref(name);
+    let owner = foreign_shard(state, &sref)?;
+    Some(not_stream_owner(&owner))
+}
+
+/// The owning instance when `sref`'s default shard belongs to another member
+/// of the active ring; `None` on the owner or on a fleet-off cell.
+fn foreign_shard(state: &AppState, sref: &crate::tenant::TenantStreamRef) -> Option<String> {
+    let prefix = state
+        .shards
+        .prefix_for(&crate::crypto::RouteHash::for_stream(sref).0);
+    state.ownership.foreign_owner(&prefix)
+}
+
+/// The stream name when `(route, op)` is a shard-bound non-create operation
+/// that a non-owner should hand to the owning instance before project admission.
+fn shard_bound_stream(route: &super::ProductRoute, op: ProductOperation) -> Option<&str> {
+    use ProductOperation as Op;
+    if !matches!(
+        op,
+        Op::Append
+            | Op::AppendBatch
+            | Op::Read
+            | Op::Subscribe
+            | Op::Scan
+            | Op::ConsumerPull
+            | Op::ConsumerSettle
+            | Op::WatchWait
+    ) {
+        return None;
+    }
+    match route {
+        super::ProductRoute::Collection { name }
+        | super::ProductRoute::Records { name }
+        | super::ProductRoute::Consumer { name, .. }
+        | super::ProductRoute::WatchWait { name, .. } => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+/// Whether this instance owns any explicit segment of a split stream.
+fn owns_any_segment(state: &AppState, desc: &crate::registry::StreamDesc) -> bool {
+    desc.segments.as_ref().is_some_and(|map| {
+        map.segments.iter().any(|seg| {
+            let prefix = state.shards.prefix_for(&desc.segment_route(seg));
+            state.ownership.foreign_owner(&prefix).is_none()
+        })
+    })
+}
+
+/// The canonical `#264` product non-owner refusal: `409 not_stream_owner`,
+/// `"retryable": true`, `Streams-Replay-To: <owner>`, `Retry-After: 1`.
+fn not_stream_owner(owner: &str) -> Response {
+    let mut response = perr(
+        StatusCode::CONFLICT,
+        "not_stream_owner",
+        "another instance owns the stream's shard; retry through the router",
+        None,
+        true,
+    );
+    if let Ok(value) = owner.parse() {
+        response.headers_mut().insert("streams-replay-to", value);
+    }
+    super::answers::retry_unavailable("not_stream_owner", response)
+}
+
+/// The refusal of a non-create shard-bound product operation whose stream lives
+/// entirely on another instance, answered before project admission (edge #285).
+async fn foreign_stream_op(
+    state: &AppState,
+    principal: Option<&RequestPrincipal>,
+    method: &Method,
+    path: &str,
+) -> Option<Response> {
+    let p = principal?;
+    let route = classify_route(path).ok()?;
+    let op = ProductOperation::resolve(&route, strip_verb(path).1, method)?;
+    let name = shard_bound_stream(&route, op)?;
+    // mt-lint: allow(stream-ref-construction): ingress — the stream's name qualified with the verified principal's project, as the product entry resolves its path
+    let sref = p.project_id.stream_ref(name);
+    let owner = foreign_shard(state, &sref)?;
+    let desc = state.registry.get(&sref).await.ok().flatten()?;
+    if !crate::application::creation::desc_alive(&desc)
+        || crate::native_queue::is_queue_kind(&desc.content_type)
+        || owns_any_segment(state, &desc)
+    {
+        return None;
+    }
+    Some(not_stream_owner(&owner))
 }
 
 /// The refusal of a product create (a create or a fork of the collection
@@ -172,5 +279,79 @@ mod tests {
             (status, retry, body),
             (503, Some("1".parse().unwrap()), want)
         );
+    }
+
+    #[test]
+    fn shard_bound_stream_matches_only_shard_owned_non_create_ops() {
+        use super::super::ProductRoute as R;
+        use super::{ProductOperation as Op, shard_bound_stream};
+        let col = R::Collection { name: "s".into() };
+        let recs = R::Records { name: "s".into() };
+        let cons = R::Consumer {
+            name: "s".into(),
+            consumer: "c".into(),
+        };
+        let wait = R::WatchWait {
+            name: "s".into(),
+            watch: "w".into(),
+            key: "k".into(),
+        };
+        let usage = R::Usage { name: "s".into() };
+        let watches = R::Watches { name: "s".into() };
+        let watch = R::Watch {
+            name: "s".into(),
+            watch: "w".into(),
+        };
+        for (route, op) in [
+            (&recs, Op::Append),
+            (&recs, Op::AppendBatch),
+            (&recs, Op::Read),
+            (&recs, Op::Subscribe),
+            (&col, Op::Scan),
+            (&cons, Op::ConsumerPull),
+            (&cons, Op::ConsumerSettle),
+            (&wait, Op::WatchWait),
+        ] {
+            assert_eq!(shard_bound_stream(route, op), Some("s"), "{op:?}");
+        }
+        for (route, op) in [
+            (&col, Op::Create),
+            (&col, Op::Metadata),
+            (&col, Op::Delete),
+            (&col, Op::Seal),
+            (&cons, Op::ConsumerPut),
+            (&cons, Op::ConsumerGet),
+            (&cons, Op::ConsumerDelete),
+            (&watches, Op::WatchList),
+            (&watch, Op::WatchGet),
+            (&usage, Op::Usage),
+            (&usage, Op::Append),
+        ] {
+            assert_eq!(shard_bound_stream(route, op), None, "{op:?}");
+        }
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn not_stream_owner_renders_canonical_409_with_headers() {
+        let resp = super::not_stream_owner("streams-2");
+        assert_eq!(resp.status().as_u16(), 409);
+        assert_eq!(
+            resp.headers()
+                .get("streams-replay-to")
+                .and_then(|v| v.to_str().ok()),
+            Some("streams-2")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["code"].as_str(), Some("not_stream_owner"));
+        assert_eq!(json["error"]["retryable"].as_bool(), Some(true));
     }
 }

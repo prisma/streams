@@ -9055,6 +9055,17 @@
     "scenarios": []
   },
   {
+    "name": "forwarded_stream_and_queue_ops_track_projects_at_the_owner_only",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "29ec7a9b9fc40c9f27d9b19d48443e8967fa9180725bf337186f2bb9eb4de016",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/quota_tracker.rs",
+    "scenarios": []
+  },
+  {
     "name": "forwards_to_a_silent_owner_leave_the_non_owners_own_streams_served",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -10391,6 +10402,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_isolation.rs",
+    "scenarios": []
+  },
+  {
+    "name": "non_owner_skips_deleted_queue_and_locally_owned_split_streams",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "7c648fda5b438410629249093dd62d562bba86883c4224e1c0f22c8927831194",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/quota_tracker.rs",
     "scenarios": []
   },
   {

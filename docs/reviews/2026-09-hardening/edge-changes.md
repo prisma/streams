@@ -4172,6 +4172,26 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-08.
 - **Check against commit:** written with the change.
 
+### #285 (this record's commit) — Non-owning fleet peers refuse foreign shard-bound product and queue operations before project admission, so projects are tracked and debited on their owning instance alone
+
+- **Program item:** prisma/streams#149 multi-tenant (`--tenancy each`) 70k–100k tracker capacity (`503 container_tracker_capacity` saturation from cross-instance round-robin tracking; owner-approved 2026-12-08, Option A).
+- **Surface:** product HTTP: shard-bound non-create operations under `/v1/streams/{name}...` (`Append`, `AppendBatch`, `Read`, `Subscribe`, `Scan`, `ConsumerPull`, `ConsumerSettle`, `WatchWait`) and all non-create operations under `/v1/queues/{name}...`. Fleet-off / 1-server shared cells are untouched (`foreign_owner` is always `None`).
+- **Endpoint:** `src/product/ownership.rs` (`admit`, `foreign_stream_op`, `foreign_queue`, `owns_any_segment`), `src/product/queues.rs` (`queue_entry_inner`), `src/http.rs` (`product_entry_axum_inner`).
+- **Condition:** a fleet-mode enforce instance (`principal = Some(p)`) receives a shard-bound product or queue request whose default shard belongs to another member of the active ring.
+- **Before:** only creates (`PUT /v1/streams/{name}` and `PUT /v1/queues/{name}`, #241) bypassed `project_admission` on non-owning peers. Every non-create append, read, or queue operation admitted and tracked the project in the receiving peer's `QuotaRegistry` (holding an entry for `IDLE_EVICT_MS = 300 s`), and `GET /v1/streams/{name}/records` served via `/v1/internal/segment-read` on the non-owner. On a 12-instance fleet at 70k distinct tenants, round-robin forwarding tracked each tenant on ~3.8 instances (`263,090` entries), saturating `MAX_TRACKED_PROJECTS = 32,768` (`503 container_tracker_capacity`).
+- **After:**
+  - **Queues (`/v1/queues/{name}...`):** queues never split, so a non-owner checks ring ownership in memory (zero store reads) and answers `409 not_stream_owner` (`retryable: true`, `Streams-Replay-To: <owner>`, `Retry-After: 1`) before `project_admission` and body buffering; `#284` forwards the request directly to the owner, which admits and tracks the project once.
+  - **Streams (`/v1/streams/{name}...`):** for shard-bound non-create operations whose default shard is foreign, the non-owner reads the descriptor once; if the stream is alive, not a queue stream, and no explicit segment of a split stream is owned by this instance (`!owns_any_segment`), it answers the same `409 not_stream_owner` before `project_admission` and body buffering, and `http::forward` forwards it to the owner (including unsplit `GET /records`, which now runs directly on the owner instead of admitting on the non-owner and relaying via `/v1/internal/segment-read`). Split streams with any local segment, missing/deleted streams, queue streams on `/v1/streams`, and registry-only routes (`Metadata`, `Usage`, `Delete`, `Seal`, `WatchList`, `WatchGet`, `ConsumerPut`/`Get`/`Delete`) fall through unchanged.
+- **Retry semantics:** unchanged (#235/#250/#264/#284). With forwarding engaged, clients receive the owner's answer with `Streams-Forwarded-To: <owner>`; with forwarding opted out (`Streams-Forwarded`), clients receive the retryable `409 not_stream_owner` with `Streams-Replay-To` and `Retry-After: 1`.
+- **Who is affected:** multi-instance fleets serving many distinct containers: per-instance `QuotaRegistry` tracker residency drops by `~N×` (tracking only locally owned containers), eliminating `503 container_tracker_capacity` under cross-instance load balancing; per-container quotas are debited once on the owner rather than twice.
+- **Pinning tests:**
+  - `dst::dst_tests::quota_tracker::forwarded_stream_and_queue_ops_track_projects_at_the_owner_only` (red before: `stream read` served locally `(200, None)` and non-owner tracked projects `(2, 2)` instead of `(0, 2)`).
+  - `dst::dst_tests::quota_tracker::non_owner_skips_deleted_queue_and_locally_owned_split_streams` (pins deleted streams -> 404, queue-on-stream -> 409 `queue_via_queue_routes`, and split streams with a local segment -> served locally without forwarding).
+  - `product::ownership::tests::{shard_bound_stream_matches_only_shard_owned_non_create_ops, not_stream_owner_renders_canonical_409_with_headers_and_project_tag}`.
+- **Risk reason:** low. Extends #241's proven pre-admission ownership check to non-create shard-bound operations while preserving split-stream local serving, missing/deleted responses, and fleet-off shared cells.
+- **Status:** RATIFIED by the owner on 2026-12-08.
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).
