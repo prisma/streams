@@ -470,4 +470,35 @@ describe("the drain at a project's own rate", () => {
     // verified token: about 0.5 s on an idle host, 5 to 6 s at a load
     // average of 25, past bun's 5 s default.
   }, 60_000);
+
+  test("offboards a queues container via DELETE /v1/queues/{name} (202 Accepted) and pauses between async walks", async () => {
+    const c = await initCell();
+    expect((await run("admit", "--state", c.state, "--project", "proj_q", "--workspace", "wksp_q", "--kind", "queues")).code)
+      .toBe(0);
+    expect((await run("offboard", "--state", c.state, "--project", "proj_q")).code).toBe(0);
+    fake = new FakeCell();
+    fake.publish(readBundle(c.state));
+    fake.asyncQueueDelete = true;
+    fake.queues.set("proj_q", new Set(["jobs", "team/emails"]));
+    const sleeps: number[] = [];
+    const sk = loadSigningKey(c.key);
+    const deleted = await drainProject(readState(c.state), "proj_q", {
+      base: fake.url,
+      mint: (s, credential, ttl) => signJwt(sk, customerClaims(s, credential, ttl, "test")),
+      maxWalks: 10,
+      settleMs: 0,
+      walkSleepMs: 50,
+      log: () => {},
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    expect(deleted).toBe(2);
+    expect(fake.queues.get("proj_q")!.size).toBe(0);
+    expect(fake.requests.filter((r) => r.method === "DELETE").map((r) => [r.path, r.status])).toEqual([
+      ["/v1/queues/jobs", 202],
+      ["/v1/queues/team/emails", 202],
+    ]);
+    expect(sleeps).toEqual([50]);
+  });
 });

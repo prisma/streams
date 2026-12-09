@@ -119,13 +119,23 @@ export async function call(
 export interface Walk {
   listed: number;
   deleted: number;
+  /// Deletes answered `202 Accepted` (asynchronous queue erasure), which need a
+  /// brief pause before the next catalog walk re-lists `/v1/streams`.
+  asyncDeletes: number;
 }
+
+/// The content-type media type identifying a native queue descriptor in
+/// `GET /v1/streams` (`src/native_queue/mod.rs::QUEUE_CONTENT_TYPE`).
+export const QUEUE_CONTENT_TYPE = "application/vnd.prisma.queue+json";
+
+const isQueueContentType = (contentType?: string) =>
+  (contentType ?? "").split(";")[0].trim().toLowerCase() === QUEUE_CONTENT_TYPE;
 
 /// The largest catalog page a walk asks for.
 export const WALK_PAGE_MAX = 1000;
 
-/// One full catalog walk that deletes every stream it lists, a page of at
-/// most `pageLimit` at a time, each page deleted before the next is listed.
+/// One full catalog walk that deletes every stream or queue it lists, a page of
+/// at most `pageLimit` at a time, each page deleted before the next is listed.
 /// `token` mints the bearer of each request (each page's listing and each
 /// delete), so a walk may outlast any one token: at the free tier's 10
 /// requests a second under phase B's store bucket a walk takes about
@@ -137,7 +147,7 @@ export async function walkAndDelete(
   log: (line: string) => void,
   opts: Waits & { pageLimit?: number } = {},
 ): Promise<Walk> {
-  const walk: Walk = { listed: 0, deleted: 0 };
+  const walk: Walk = { listed: 0, deleted: 0, asyncDeletes: 0 };
   const limit = `limit=${opts.pageLimit ?? WALK_PAGE_MAX}`;
   let cursor: string | undefined;
   do {
@@ -146,13 +156,19 @@ export async function walkAndDelete(
     if (page.status !== 200) {
       throw new AdminError(`catalog walk answered ${describeReply(page)}`);
     }
-    const body = page.body as { streams?: { name: string }[]; cursor?: string };
+    const body = page.body as { streams?: { name: string; contentType?: string }[]; cursor?: string };
     for (const s of body.streams ?? []) {
       walk.listed += 1;
-      const del = await call(base, "DELETE", `/v1/streams/${encName(s.name)}`, token(), opts);
-      if (del.status === 204) walk.deleted += 1;
-      else if (del.status !== 404 && del.status !== 410) {
-        throw new AdminError(`DELETE of a listed stream answered ${describeReply(del)}`);
+      const queue = isQueueContentType(s.contentType);
+      const path = queue ? `/v1/queues/${encName(s.name)}` : `/v1/streams/${encName(s.name)}`;
+      const del = await call(base, "DELETE", path, token(), opts);
+      if (del.status === 204) {
+        walk.deleted += 1;
+      } else if (queue && del.status === 202) {
+        walk.deleted += 1;
+        walk.asyncDeletes += 1;
+      } else if (del.status !== 404 && del.status !== 410) {
+        throw new AdminError(`DELETE of a listed ${queue ? "queue" : "stream"} answered ${describeReply(del)}`);
       }
     }
     cursor = body.cursor;

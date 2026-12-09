@@ -333,4 +333,27 @@ describe("the offboarding job", () => {
     }
     expect(cellState(cell).projects[id].phase).toBe("offboarded");
   });
+
+  test("drains a deleted queues container via DELETE /v1/queues/{name} and omits it", async () => {
+    const cell = await issuerCell();
+    await admin(cell, "allow", "--workspace", "ws_a");
+    const fake = new FakeCell();
+    fakes.push(fake);
+    const m = await managed(cell, envWith(cell, { STREAMS_CELL_ORIGIN: fake.url }));
+    const a = m.signIn("ws_a");
+    const made = await (await m.send("POST", PROJECTS, a, { displayName: "Jobs", kind: "queues" })).json();
+    const id: string = made.container.id;
+    await m.cache.refresh();
+    fake.publish(readBundle(cell.state));
+    fake.queues.set(id, new Set(["jobs", "mail/outbox"]));
+    expect((await m.send("DELETE", `${PROJECTS}/${id}`, a)).status).toBe(202);
+    fake.publish(readBundle(cell.state));
+    await m.issuer.offboarding.runDue();
+    expect([...fake.queues.get(id)!]).toEqual([]);
+    expect(fake.requests.filter((r) => r.method === "DELETE").map((r) => [r.path, r.status])).toEqual([
+      ["/v1/queues/jobs", 202],
+      ["/v1/queues/mail/outbox", 202],
+    ]);
+    expect(cellState(cell).projects[id].phase).toBe("offboarded");
+  });
 });

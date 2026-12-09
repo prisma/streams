@@ -13,6 +13,16 @@ import { verifiedClaims } from "./test-rig";
 export class FakeCell {
   live?: Bundle;
   streams = new Map<string, Set<string>>();
+  /// Native queues held by each project (listed in `GET /v1/streams` with
+  /// `contentType: "application/vnd.prisma.queue+json"` and deleted via
+  /// `DELETE /v1/queues/{name}` returning `202 Accepted`).
+  queues = new Map<string, Set<string>>();
+  /// Queues currently erasing asynchronously (removed on the next catalog walk
+  /// after `DELETE /v1/queues/{name}` returns `202`, mirroring `QueueDeletion`).
+  private deletingQueues = new Map<string, Set<string>>();
+  /// When true, `DELETE /v1/queues/{name}` removes the queue only after a pause
+  /// (one walk delay) rather than immediately, to test async `202` drain loops.
+  asyncQueueDelete = false;
   pageSize = 2;
   /// Every request, with the credential of its token when its signature
   /// verified.
@@ -134,16 +144,29 @@ export class FakeCell {
   private serve(req: Request, url: URL, project: string): { response: Response; weight: number } {
     const mine = this.streams.get(project) ?? new Set<string>();
     this.streams.set(project, mine);
+    const myQueues = this.queues.get(project) ?? new Set<string>();
+    this.queues.set(project, myQueues);
+    const myDeleting = this.deletingQueues.get(project) ?? new Set<string>();
+    this.deletingQueues.set(project, myDeleting);
     if (req.method === "GET" && url.pathname === "/v1/streams") {
       // Offboarding's probes ask for one item, its walks for more: a walk
       // ends at the first walk request answered without a cursor.
       const limit = Number(url.searchParams.get("limit") ?? "100");
       const after = url.searchParams.get("cursor") ?? "";
-      const names = [...mine].sort().filter((n) => n > after);
-      const page = names.slice(0, Math.min(this.pageSize, limit));
-      const more = names.length > page.length;
-      const body = { streams: page.map((name) => ({ name, contentType: "application/json", sealed: false })) };
-      const answer = this.reply(200, undefined, more ? { ...body, cursor: page[page.length - 1] } : body);
+      if (limit > 1 && after === "" && myDeleting.size > 0) {
+        for (const q of myDeleting) myQueues.delete(q);
+        myDeleting.clear();
+      }
+      const entries = [
+        ...[...mine].map((name) => ({ name, contentType: "application/json", sealed: false })),
+        ...[...myQueues].map((name) => ({ name, contentType: "application/vnd.prisma.queue+json", sealed: false })),
+      ]
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+        .filter((e) => e.name > after);
+      const page = entries.slice(0, Math.min(this.pageSize, limit));
+      const more = entries.length > page.length;
+      const body = { streams: page };
+      const answer = this.reply(200, undefined, more ? { ...body, cursor: page[page.length - 1].name } : body);
       if (!more && limit > 1) {
         this.walks += 1;
         this.afterWalk?.(this.walks);
@@ -152,7 +175,19 @@ export class FakeCell {
     }
     if (req.method === "DELETE" && url.pathname.startsWith("/v1/streams/")) {
       const name = url.pathname.slice("/v1/streams/".length).split("/").map(decodeURIComponent).join("/");
+      if (myQueues.has(name)) {
+        return { response: this.reply(409, "queue_via_queue_routes"), weight: 11 };
+      }
       return { response: mine.delete(name) ? new Response(null, { status: 204 }) : this.reply(404, "not_found"), weight: 11 };
+    }
+    if (req.method === "DELETE" && url.pathname.startsWith("/v1/queues/")) {
+      const name = url.pathname.slice("/v1/queues/".length).split("/").map(decodeURIComponent).join("/");
+      if (!myQueues.has(name)) {
+        return { response: this.reply(404, "not_found"), weight: 11 };
+      }
+      if (this.asyncQueueDelete) myDeleting.add(name);
+      else myQueues.delete(name);
+      return { response: this.reply(202, undefined, { deleting: true }), weight: 11 };
     }
     return { response: this.reply(404, "unknown_route"), weight: 0 };
   }

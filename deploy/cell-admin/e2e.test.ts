@@ -301,3 +301,55 @@ maybe("the S3 store's preconditions hold on s3lite, and concurrent writers lose 
   expect((await run("suspend", ...at, "--project", "proj_a")).code).toBe(0);
   expect((await store.loadChanged(loaded.etag))?.state.projects.proj_a.status).toBe("suspended");
 }, 60_000);
+
+maybe("a shared cell admits, serves and offboards a queues container on the real binary", async () => {
+  const c = await initCell();
+  const feeds = join(scratchDir(), "feeds");
+  mkdirSync(feeds);
+  expect((await run("admit", "--state", c.state, "--project", "proj_q", "--workspace", "wksp_q", "--kind", "queues")).code)
+    .toBe(0);
+  publish(c.state, feeds);
+  const { cell, operator } = await boot(c, feeds);
+  const out = join(c.root, "proj_q.jwt");
+  expect((await run("token", "--state", c.state, "--credential", customerCredential(c.state, "proj_q"),
+    "--key-file", c.key, "--out", out)).code).toBe(0);
+  const token = readFileSync(out, "utf8");
+  const req = (method: string, path: string, body?: string) =>
+    fetch(`${cell}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "streams-encryption-key": KEY },
+      body,
+    });
+  const answered = async (res: Response, want: number) =>
+    res.status === want ? `${want}` : `${res.status} ${await res.text()}`;
+
+  expect(await answered(await req("PUT", "/v1/queues/jobs", JSON.stringify({})), 201)).toBe("201");
+  const shardOpens = async () =>
+    (await (await fetch(`${cell}/v1/debug/store`, { headers: { authorization: `Bearer ${operator}` } })).json())
+      .shard_opens as { completed: number; in_flight: number };
+  await until("the shard to serve after boot sweep", 30, async () => {
+    const opens = await shardOpens();
+    const res = await req("GET", "/v1/queues/jobs");
+    await res.arrayBuffer();
+    return opens.completed >= 1 && opens.in_flight === 0 && res.status === 200 ? true : undefined;
+  });
+  expect(await answered(await req("POST", "/v1/queues/jobs/messages", JSON.stringify({ body: { job: 1 } })), 201))
+    .toBe("201");
+
+  expect((await run("offboard", "--state", c.state, "--project", "proj_q")).code).toBe(0);
+  publish(c.state, feeds);
+  const done = await until("queues offboarding to finish", 60, async () => {
+    const r = await run("offboard", "--state", c.state, "--project", "proj_q", "--cell-url", cell,
+      "--key-file", c.key, "--settle-secs", "2");
+    if (r.code === 3) return undefined;
+    return r;
+  });
+  expect([done.code, done.err]).toEqual([0, ""]);
+  const walks = done.out.split("\n").filter((l) => l.startsWith("walk "));
+  expect(walks[0]).toBe("walk 1: listed 1, deleted 1");
+  expect(walks[walks.length - 1]).toMatch(/^walk \d+: listed 0, deleted 0$/);
+  expect(statusIn(c.state, "proj_q")).toBe("omitted");
+  publish(c.state, feeds);
+  await until("omission to reach the cell", 30, async () =>
+    (await catalogAnswer(cell, token)) === "421 wrong_cell" ? true : undefined);
+}, 240_000);

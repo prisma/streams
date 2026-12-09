@@ -281,6 +281,9 @@ async function proveRevocation(state: CellState, project: string, r: Reach, wait
 export interface Drain extends Reach {
   maxWalks: number;
   settleMs: number;
+  /// Pause between walks after asynchronous `202 Accepted` queue deletions
+  /// (`POLL_MS` unless a test shortens it).
+  walkSleepMs?: number;
 }
 
 async function drain(
@@ -289,6 +292,7 @@ async function drain(
   d: Drain,
   walking: Waits & { pageLimit: number },
 ): Promise<number> {
+  const pause = d.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
   const proven = Date.now();
   let deleted = 0;
   for (let walk = 1; walk <= d.maxWalks; walk++) {
@@ -299,6 +303,8 @@ async function drain(
     if (w.listed === 0 && settled) return deleted;
     if (w.listed === 0) {
       await new Promise((r) => setTimeout(r, Math.max(0, d.settleMs - (Date.now() - proven))));
+    } else if (w.asyncDeletes > 0 && walk < d.maxWalks) {
+      await pause(d.walkSleepMs ?? POLL_MS);
     }
   }
   throw notYet(`the catalog of ${project} was not empty after ${d.maxWalks} walks; run again`);
