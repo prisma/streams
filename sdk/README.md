@@ -481,6 +481,67 @@ you want the key without the URL.
 encryption key: dead-letter records are written with the source
 collection's key. The link is checked when the consumer is configured.
 
+## Native queues
+
+A container admitted with `kind: "queues"` holds native queues (`/v1/queues`),
+where messages are encrypted with the queue's 32-byte key, leased to workers
+and settled by lease token (first release: the `default` group).
+
+```ts
+import { RetryLater, StreamsClient } from "@prisma/streams";
+
+const emails = client.queue<{ to: string; template: string }>("emails", {
+  encryptionKey: process.env.PRISMA_STREAMS_KEY!,
+});
+
+await emails.create({
+  group: { maxAttempts: 5, leaseMs: 60_000 },
+  maxQueuedMessages: 100_000,
+});
+await emails.update({ maxQueuedMessages: 200_000 });
+
+// List the container's queues:
+for await (const q of client.listQueues()) console.log(q.name);
+
+// Send one message (with optional dedupKey, delay/deliverAt, key, headers) or an atomic batch (<= 1,000):
+await emails.send({ to: "ada@example.com", template: "welcome" }, { dedupKey: "welcome-42", delay: "30s" });
+await emails.sendBatch([
+  { body: { to: "a@example.com", template: "digest" }, dedupKey: "digest-1" },
+  { body: { to: "b@example.com", template: "digest" }, dedupKey: "digest-2" },
+]);
+
+// Run a long-lived worker: return -> ack; throw RetryLater -> delayed retry;
+// throw anything else -> retry with queue backoff; return msg.fail() / msg.discard().
+// Workers back off automatically when a shard signals `limited: "shard_queue_state"`
+// or on transient refusals.
+const worker = emails.process(
+  async (msg, { signal }) => {
+    await deliver(msg.body, { signal });
+    if (temporarilyDown) throw new RetryLater({ after: "30s" });
+  },
+  { concurrency: 10, lease: "2m" },
+);
+await worker.stop();
+```
+
+For serverless runtimes (such as Cloudflare Workers), subscribe a receiver URL
+with `await emails.setWakeup(url)` and verify + drain wake-up notifications
+inside your `fetch` handler with `emails.handleWakeup(request, handler, { secret, waitUntil })`:
+
+```ts
+export default {
+  fetch: (request: Request, env: Env, ctx: ExecutionContext) =>
+    emails.handleWakeup(request, handler, {
+      secret: env.WAKEUP_SECRET,
+      waitUntil: (work) => ctx.waitUntil(work),
+    }),
+};
+```
+
+Operator and inspection helpers on `Queue`: `get()`, `delete()`, `pause()`,
+`resume()`, `message(id)`, `deadLetters()`, `peek()`, `redrive()`, `discard()`,
+`cancel()`, `republish()`, `claim()`, `settle()`, and `deleteWakeup()`.
+
 ## Usage
 
 The beta is metered, not charged: the service counts what each container

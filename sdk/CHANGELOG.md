@@ -6,6 +6,16 @@ the same version, and published from that candidate's tarball.
 
 ## Unreleased
 
+### Added
+
+- Native queues SDK (`client.queue()`, `client.listQueues()`, `queue.create()`,
+  `queue.get()`, `queue.update()`, `queue.delete()`, `queue.send()`,
+  `queue.sendBatch()`, `queue.claim()`, `queue.settle()`, `queue.process()`
+  with `RetryLater` and automatic backoff when the server reports
+  `limited: "shard_queue_state"`, `queue.setWakeup()` / `queue.handleWakeup()`,
+  plus `pause()`, `resume()`, `message()`, `deadLetters()`, `peek()`,
+  `redrive()`, `discard()`, `cancel()`, and `republish()`).
+
 ### Changed
 
 - A `409` `not_stream_owner` (the instance that answered does not own the
@@ -25,16 +35,18 @@ the same version, and published from that candidate's tarball.
   may come back shorter under the server's read-memory pressure; the next
   read continues from its cursor, as before (edge change #240).
 
-- A client with a `project` and a token (every `connect()` client) waits
+- A client with a `container` and a token (every `connect()` client) waits
   for all its subscriptions through ONE long-poll,
-  `POST /v1/projects/{project}/live:wait`: every `subscribe()` tail past
-  its catch-up (`deliver: "durable"`), every consumer iterator
-  (`messages()`, `for await`) and every `Watch.subscribe()`. A client
-  waiting on twenty streams holds one connection for its waits, not
-  twenty; the iterators, their signatures and what they deliver are
-  unchanged. A cell without the route (`404`) is waited on per stream for
-  the client's life, and so is a stream the cell does not serve there;
-  `liveMux: false` keeps per-stream waits (edge change #203).
+  `POST /v1/containers/{container}/live:wait` (renamed from
+  `/v1/projects/{project}/live:wait` in edge change #253): every
+  `subscribe()` tail past its catch-up (`deliver: "durable"`), every
+  consumer iterator (`messages()`, `for await`) and every
+  `Watch.subscribe()`. A client waiting on twenty streams holds one
+  connection for its waits, not twenty; the iterators, their signatures
+  and what they deliver are unchanged. A cell without the route (`404`) is
+  waited on per stream for the client's life, and so is a stream the cell
+  does not serve there; `liveMux: false` keeps per-stream waits (edge
+  change #203).
 
 ## 0.3.0-beta.1
 
