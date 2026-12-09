@@ -136,9 +136,9 @@ async fn foreign_stream_op(
     // mt-lint: allow(stream-ref-construction): ingress — the stream's name qualified with the verified principal's project, as the product entry resolves its path
     let sref = p.project_id.stream_ref(name);
     let owner = foreign_shard(state, &sref)?;
-    if crate::peer::is_forward_eligible()
-        && state.peer.has_peer(&owner)
+    if state.peer.has_peer(&owner)
         && state.registry.cached_unsplit_stream(&sref)
+        && crate::peer::record_forward_skip(&sref)
     {
         return Some(not_stream_owner(&owner));
     }

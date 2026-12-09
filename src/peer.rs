@@ -271,23 +271,40 @@ pub(crate) fn client() -> &'static reqwest::Client {
 }
 
 tokio::task_local! {
-    /// True while `http::forward::serve` is running a first-hop request that
-    /// can be forwarded to its stream's owner on `409 not_stream_owner`.
-    static FORWARD_ELIGIBLE: bool;
+    /// Scoped while `http::forward::serve` runs a first-hop request eligible
+    /// for single-hop peer forwarding. When `foreign_stream_op` short-circuits
+    /// on a cached unsplit descriptor, it records that `TenantStreamRef` here
+    /// so `forward::serve` can invalidate the stale cache entry if the peer
+    /// answers `409` (e.g. after a stream split).
+    static FORWARD_ELIGIBLE: std::cell::RefCell<Option<crate::tenant::TenantStreamRef>>;
 }
 
-/// Scope `fut` as eligible for single-hop peer forwarding.
-pub(crate) async fn scope_forward_eligible<F, R>(fut: F) -> R
+/// Scope `fut` as eligible for single-hop peer forwarding, returning its
+/// result alongside any stream whose descriptor revalidation was skipped.
+pub(crate) async fn scope_forward_eligible<F, R>(
+    fut: F,
+) -> (R, Option<crate::tenant::TenantStreamRef>)
 where
     F: Future<Output = R>,
 {
-    FORWARD_ELIGIBLE.scope(true, fut).await
+    FORWARD_ELIGIBLE
+        .scope(std::cell::RefCell::new(None), async move {
+            let out = fut.await;
+            let skipped = FORWARD_ELIGIBLE.with(|cell| cell.borrow_mut().take());
+            (out, skipped)
+        })
+        .await
 }
 
-/// Whether the current request is eligible for single-hop forwarding to its
-/// stream's owner.
-pub(crate) fn is_forward_eligible() -> bool {
-    FORWARD_ELIGIBLE.try_with(|v| *v).unwrap_or(false)
+/// If the current request is eligible for single-hop forwarding, record `sref`
+/// as having skipped descriptor revalidation and return `true`.
+pub(crate) fn record_forward_skip(sref: &crate::tenant::TenantStreamRef) -> bool {
+    FORWARD_ELIGIBLE
+        .try_with(|cell| {
+            *cell.borrow_mut() = Some(sref.clone());
+            true
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

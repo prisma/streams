@@ -939,6 +939,18 @@ async fn a_forward_eligible_non_owner_skips_revalidating_an_expired_cached_strea
         Some("inst-b")
     );
 
+    // If the peer rejects a fast-path forward with 409 (e.g. post-split ownership
+    // change), A must invalidate its stale cached descriptor so retries do not livelock.
+    ring(&b, "inst-a");
+    let (s, _, _) = preq(addr_a, "POST", p_skip, &auth, br#"{"k":20}"#).await;
+    assert_eq!(s, 409);
+    assert!(a.registry.held_descriptor(&sref).is_none());
+    ring(&b, "inst-b");
+    let (s, _, body) = preq(addr_a, "POST", p_skip, &auth, br#"{"k":21}"#).await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    a.registry.expire_cache_for_tests(&sref);
+    a.registry.fail_next_get("fwdskip");
+
     // An uncached stream must not use the fast path (its armed `fail_next_get` is consumed).
     a.registry.fail_next_get("fwdmiss");
     let _ = preq(

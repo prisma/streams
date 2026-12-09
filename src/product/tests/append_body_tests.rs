@@ -83,6 +83,39 @@ fn parse_append_body_preparses_json_arrays_batches_and_fallbacks() {
     assert_eq!(fallback.wire, Bytes::from_static(b"[1e400]"));
     assert_eq!(fallback.entries, None);
     assert!(fallback.over_capacity.is_some());
+
+    // Batch ceiling boundary: 10,000 accepted; 10,001 and 10,002 rejected with 400.
+    let batch_of = |n: usize| {
+        let mut buf = String::with_capacity(n * 2 + 2);
+        buf.push('[');
+        for i in 0..n {
+            if i > 0 {
+                buf.push(',');
+            }
+            buf.push('1');
+        }
+        buf.push(']');
+        Bytes::from(buf)
+    };
+    let big_usage = usage_with(100_000.0, 100_000.0);
+    let at_max = parse_append_body(&big_usage, &desc, &batch_of(10_000), true)
+        .ok()
+        .unwrap();
+    assert_eq!(at_max.count, 10_000);
+    assert_eq!(
+        parse_append_body(&big_usage, &desc, &batch_of(10_001), true)
+            .err()
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        parse_append_body(&big_usage, &desc, &batch_of(10_002), true)
+            .err()
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test(crate = "crate::test_rt")]

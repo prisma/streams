@@ -337,10 +337,10 @@ async fn serve(state: &AppState, request: Request, next: Next) -> Response {
         let slot = Arc::clone(&deferred.slot);
         (Some(slot), Request::from_parts(parts, Body::new(deferred)))
     };
-    let answer = if !last {
+    let (answer, skipped_sref) = if !last {
         crate::peer::scope_forward_eligible(next.run(inner)).await
     } else {
-        next.run(inner).await
+        (next.run(inner).await, None)
     };
     if answer.status() != StatusCode::CONFLICT {
         return answer;
@@ -368,6 +368,9 @@ async fn serve(state: &AppState, request: Request, next: Next) -> Response {
     };
     let answer = forward(state, held, (&owner, &base), last, answer).await;
     if answer.status() == StatusCode::CONFLICT {
+        if let Some(sref) = skipped_sref {
+            state.registry.invalidate(&sref);
+        }
         let seen = answer.headers().get(TOPOLOGY_VERSION);
         if let Some(seen) = seen.and_then(|v| v.to_str().ok()?.parse().ok()) {
             catch_up(state, seen).await;
@@ -469,8 +472,11 @@ async fn forward(
         .map_or("/", |target| target.as_str());
     let mut request = client.request(held.method, format!("{base}{target}"));
     // The incoming forward's own header is replaced by this hop's.
+    // For Empty/Single bodies, omit any stale incoming `content-length` so
+    // `reqwest`/`hyper` frames `Empty` with no body (even if a client sent a
+    // bogus Content-Length on GET/HEAD) and sets the exact length on `Single`.
     for (name, value) in &held.headers {
-        if !hop_by_hop(name) && name.as_str() != FORWARDED {
+        if forward_header(name, &held.body) {
             request = request.header(name, value);
         }
     }
@@ -576,9 +582,9 @@ async fn relayed(answer: reqwest::Response, owner: &str) -> Response {
         .content_length()
         .is_some_and(|n| n <= KEPT_BYTES as u64)
     {
-        match answer.bytes().await {
-            Ok(bytes) => Body::from(bytes),
-            Err(_) => return failed(),
+        match tokio::time::timeout(ANSWER_MARGIN, answer.bytes()).await {
+            Ok(Ok(bytes)) => Body::from(bytes),
+            Ok(Err(_)) | Err(_) => return failed(),
         }
     } else {
         Body::from_stream(answer.bytes_stream())
@@ -587,6 +593,13 @@ async fn relayed(answer: reqwest::Response, owner: &str) -> Response {
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
+}
+
+fn forward_header(name: &HeaderName, body: &ReplayBody) -> bool {
+    !hop_by_hop(name)
+        && name.as_str() != FORWARDED
+        && !(*name == header::CONTENT_LENGTH
+            && matches!(body, ReplayBody::Empty | ReplayBody::Single(_)))
 }
 
 /// The headers that describe one connection, not the request (RFC 9110
@@ -736,6 +749,23 @@ mod tests {
         assert!(!super::uses_deferred(&axum::http::Method::GET));
         assert!(!super::uses_deferred(&axum::http::Method::HEAD));
         assert!(super::uses_deferred(&axum::http::Method::POST));
+
+        assert!(!super::forward_header(
+            &axum::http::header::CONTENT_LENGTH,
+            &super::ReplayBody::Empty
+        ));
+        assert!(!super::forward_header(
+            &axum::http::header::CONTENT_LENGTH,
+            &super::ReplayBody::Single(bytes::Bytes::from_static(b"x"))
+        ));
+        assert!(super::forward_header(
+            &axum::http::header::CONTENT_LENGTH,
+            &super::ReplayBody::Stream(axum::body::Body::empty())
+        ));
+        assert!(super::forward_header(
+            &axum::http::header::CONTENT_TYPE,
+            &super::ReplayBody::Empty
+        ));
 
         let mut empty = super::Slot {
             ended: true,
