@@ -22,18 +22,48 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::shard::{CommitOp, EnqueueError, ShardEngine};
-use crate::topology::gate::pace::{HELD_AT_MOST, Paced, Sent, Spec};
+use crate::topology::gate::pace::{HELD_AT_MOST, Paced, Release, Sent, Spec};
 
 /// The pace's queue: as long as the committer's.
 const FRONT: usize = 65_536;
+
+/// How long a released append keeps its release permit after answering its
+/// client (clamped to the pace's deadline) so a closed-loop client's 1-RTT
+/// follow-up read registers in `judged()` before the next wave fires.
+const POST_ACK_HOLD: Duration = Duration::from_millis(50);
+
+/// Lightweight handle a `Pacer` holds onto its engine without requiring an `Arc<ShardEngine>`.
+struct EngineTarget {
+    prefix: String,
+    tx: mpsc::Sender<CommitOp>,
+    closed: watch::Receiver<bool>,
+    release: Release,
+}
+
+impl EngineTarget {
+    fn from_engine(engine: &ShardEngine) -> Self {
+        Self {
+            prefix: engine.prefix.clone(),
+            tx: engine.tx.clone(),
+            closed: engine.close_tx.subscribe(),
+            release: engine.gc_state().gate.release.clone(),
+        }
+    }
+
+    async fn closed(&self) {
+        let mut closed = self.closed.clone();
+        drop(closed.wait_for(|&is_closed| is_closed).await);
+    }
+}
 
 /// How one engine's pile was released.
 #[derive(Default)]
@@ -58,12 +88,29 @@ enum Woke {
 
 /// One engine's pace while it runs.
 struct Pacer {
-    engine: Arc<ShardEngine>,
+    engine: EngineTarget,
     spec: Spec,
     places: Arc<Semaphore>,
     queue: VecDeque<Paced>,
     answering: FuturesUnordered<BoxFuture<'static, u64>>,
     tally: Tally,
+}
+
+fn start_engine_pace(engine: &ShardEngine, spec: Spec) {
+    let release = &engine.gc_state().gate.release;
+    release.adopt_window(spec.parked, spec.until);
+    let (front, rx) = mpsc::channel(FRONT);
+    if release.begin(front) {
+        let pacer = Pacer {
+            engine: EngineTarget::from_engine(engine),
+            places: spec.admission.release_places(),
+            spec,
+            queue: VecDeque::new(),
+            answering: FuturesUnordered::new(),
+            tally: Tally::default(),
+        };
+        engine.start_pace(pacer.run(rx));
+    }
 }
 
 impl ShardEngine {
@@ -76,21 +123,40 @@ impl ShardEngine {
     }
 
     /// `command` for this engine: into its pace's queue while one runs, to its committer otherwise.
+    /// If the caller holds a waiting place (e.g. an `OpenGate` waiter woken before `pace::held`
+    /// started the child's pace), auto-start the pace so the waiter drains under the release budget.
     pub(in crate::shard) fn try_paced(&self, command: CommitOp) -> Result<(), EnqueueError> {
         if self.is_closed() {
             return self.try_command(command);
         }
         let parked = crate::admission::park::holds_waiting_place();
-        match self.gc_state().gate.release.send_direct(command, parked) {
+        let command = match self.gc_state().gate.release.send_direct(command, parked) {
             Sent::Queued { behind_pile } => {
                 if behind_pile {
                     crate::admission::park::waits_on_owner();
                 }
-                Ok(())
+                return Ok(());
             }
-            Sent::Full(_) => Err(EnqueueError::Full),
-            Sent::NoPace(paced) => self.try_command(paced.into_op()),
+            Sent::Full(_) => return Err(EnqueueError::Full),
+            Sent::NoPace(paced) => paced.into_op(),
+        };
+        if parked && let Some(admission) = crate::admission::park::controller() {
+            let now = Instant::now();
+            start_engine_pace(
+                self,
+                Spec {
+                    admission,
+                    parked: now,
+                    until: now + HELD_AT_MOST,
+                },
+            );
+            return match self.gc_state().gate.release.send_direct(command, true) {
+                Sent::Queued { .. } => Ok(()),
+                Sent::Full(_) => Err(EnqueueError::Full),
+                Sent::NoPace(paced) => self.try_command(paced.into_op()),
+            };
         }
+        self.try_command(command)
     }
 }
 
@@ -106,18 +172,7 @@ pub(super) fn held(
     #[cfg(test)]
     release.note_arrival(&source.prefix);
     if let Some(spec) = source.gc_state().gate.release.spec() {
-        let (front, rx) = mpsc::channel(FRONT);
-        if release.begin(front) {
-            let pacer = Pacer {
-                engine: child.clone(),
-                places: spec.admission.release_places(),
-                spec,
-                queue: VecDeque::new(),
-                answering: FuturesUnordered::new(),
-                tally: Tally::default(),
-            };
-            child.start_pace(pacer.run(rx));
-        }
+        start_engine_pace(child, spec);
     }
     match release.send(Paced::Held(op, release.hold_item())) {
         Sent::Queued { .. } => None,
@@ -126,7 +181,7 @@ pub(super) fn held(
 }
 
 /// `op` to `engine`'s committer; a closed engine drops it, and its request sees the engine gone.
-async fn forward(engine: &ShardEngine, op: Option<CommitOp>) {
+async fn forward(engine: &EngineTarget, op: Option<CommitOp>) {
     if let Some(op) = op {
         drop(engine.tx.send(op).await);
     }
@@ -141,6 +196,20 @@ fn queued(rx: &mut mpsc::Receiver<Paced>, left: &mut Vec<Paced>) -> bool {
 }
 
 impl Pacer {
+    fn earliest_parked(&self) -> Instant {
+        self.engine
+            .release
+            .window()
+            .map_or(self.spec.parked, |(parked, _)| parked)
+    }
+
+    fn latest_until(&self) -> Instant {
+        self.engine
+            .release
+            .window()
+            .map_or(self.spec.until, |(_, until)| until)
+    }
+
     async fn run(mut self, mut rx: mpsc::Receiver<Paced>) {
         loop {
             // Each turn spends the task's cooperative budget, so a turn that waits on nothing still
@@ -149,7 +218,7 @@ impl Pacer {
             while let Ok(paced) = rx.try_recv() {
                 self.queue.push_back(paced);
             }
-            if self.engine.is_closed() {
+            if *self.engine.closed.borrow() {
                 break;
             }
             let ended = match self.queue.front() {
@@ -177,21 +246,17 @@ impl Pacer {
     /// Nothing queued: past the deadline the pace ends (true); before it, waits for an operation,
     /// an answer or the deadline.
     async fn idle(&mut self, rx: &mut mpsc::Receiver<Paced>) -> bool {
-        if Instant::now() >= self.spec.until {
+        let until = self.latest_until();
+        if Instant::now() >= until {
             let mut left = Vec::new();
-            let ended = self
-                .engine
-                .gc_state()
-                .gate
-                .release
-                .end(|| queued(rx, &mut left));
+            let ended = self.engine.release.end(|| queued(rx, &mut left));
             self.queue.extend(left);
             return ended;
         }
         let woke = tokio::select! {
             got = rx.recv() => Woke::Op(got.map(Box::new)),
             Some(ms) = self.answering.next() => Woke::Answered(ms),
-            () = tokio::time::sleep_until(self.spec.until) => Woke::Other,
+            () = tokio::time::sleep_until(until) => Woke::Other,
             () = self.engine.closed() => Woke::Op(None),
         };
         self.woke(woke)
@@ -225,7 +290,7 @@ impl Pacer {
     }
 
     /// Held appends at the head: those whose own deadline came go now; otherwise, with headroom,
-    /// as many as places are free now (waiting for one when none is), the oldest first.
+    /// as many as the dynamic budget and free places allow (waiting when none is), the oldest first.
     async fn release_held(&mut self, rx: &mut mpsc::Receiver<Paced>) {
         let Some(due) = self.head_due() else {
             return;
@@ -234,18 +299,19 @@ impl Pacer {
             self.release_bounded().await;
             return;
         }
-        if !self.spec.admission.has_headroom() {
+        let budget = self.spec.admission.release_budget();
+        if budget == 0 {
             self.tally.headroom_waits += 1;
             let admission = self.spec.admission.clone();
             let woke = tokio::select! {
-                _ = admission.headroom_by(due) => Woke::Other,
+                _ = admission.budget_by(due) => Woke::Other,
                 Some(ms) = self.answering.next() => Woke::Answered(ms),
                 got = rx.recv() => Woke::Op(got.map(Box::new)),
             };
             self.woke(woke);
             return;
         }
-        let mut permits = self.free_places();
+        let mut permits = self.free_places(budget);
         if permits.is_empty() {
             let places = self.places.clone();
             let woke = tokio::select! {
@@ -304,18 +370,20 @@ impl Pacer {
     #[cfg(test)]
     fn note_released(&self, op: Option<&CommitOp>) {
         if let Some(CommitOp::Append(req)) = op {
-            let release = &self.engine.gc_state().gate.release;
-            release.note_released(Instant::from_std(req.enqueued_at));
+            self.engine
+                .release
+                .note_released(Instant::from_std(req.enqueued_at));
         }
     }
 
-    /// The places free now, at most one per paced operation at the head.
-    fn free_places(&self) -> Vec<OwnedSemaphorePermit> {
+    /// The places free now, at most one per paced operation at the head and at most `budget`.
+    fn free_places(&self, budget: usize) -> Vec<OwnedSemaphorePermit> {
         let held = self
             .queue
             .iter()
             .take_while(|paced| paced.is_paced())
-            .count();
+            .count()
+            .min(budget);
         let mut permits = Vec::new();
         for _ in 0..held {
             match self.places.clone().try_acquire_owned() {
@@ -326,8 +394,9 @@ impl Pacer {
         permits
     }
 
-    /// A paced append with its place: to the committer, the place kept until its answer, which is
-    /// passed on to its request unchanged. `count_held` records `Paced::Held` tallies.
+    /// A paced append with its place: to the committer, the place kept until its answer plus
+    /// `POST_ACK_HOLD` (clamped to the pace's deadline) so a closed-loop client's follow-up read
+    /// lands in `judged()` before the permit recycles. The client receives its answer immediately.
     async fn placed(&mut self, op: CommitOp, permit: OwnedSemaphorePermit, count_held: bool) {
         if count_held {
             #[cfg(test)]
@@ -341,13 +410,18 @@ impl Pacer {
         };
         let (answer, answered) = oneshot::channel();
         let client = std::mem::replace(&mut req.resp, answer);
-        let parked = self.spec.parked;
+        let parked = self.earliest_parked();
+        let until = self.latest_until();
+        let admission = self.spec.admission.clone();
         self.answering.push(Box::pin(async move {
             if let Ok(result) = answered.await {
                 drop(client.send(result));
             }
+            let waited = u64::try_from(parked.elapsed().as_millis()).unwrap_or(u64::MAX);
+            tokio::time::sleep_until((Instant::now() + POST_ACK_HOLD).min(until)).await;
             drop(permit);
-            u64::try_from(parked.elapsed().as_millis()).unwrap_or(u64::MAX)
+            admission.release_returned();
+            waited
         }));
         forward(&self.engine, Some(CommitOp::Append(req))).await;
     }
@@ -359,7 +433,7 @@ impl Pacer {
     fn log(&self) {
         let t = &self.tally;
         #[cfg(test)]
-        self.engine.gc_state().gate.release.report([
+        self.engine.release.report([
             t.released,
             t.placed,
             t.bounded,

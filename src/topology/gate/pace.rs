@@ -84,11 +84,17 @@ pub(crate) enum Sent {
 }
 
 /// What a paced release reads (its sources' side) and where it is fed (its child's side).
+#[derive(Clone, Default)]
+pub(crate) struct Release(Arc<ReleaseInner>);
+
 #[derive(Default)]
-pub(crate) struct Release {
+struct ReleaseInner {
     admission: OnceLock<AdmissionController>,
     parked_at: Mutex<Option<Instant>>,
     retired_at: Mutex<Option<Instant>>,
+    /// Merged `(earliest_parked, latest_until)` across auto-started direct waiters
+    /// and rerouted `pace::held` sources.
+    window: Mutex<Option<(Instant, Instant)>>,
     front: Mutex<Option<mpsc::Sender<Paced>>>,
     begun: AtomicBool,
     /// A pace runs: an engine with none sends to its committer without taking `front`'s lock.
@@ -126,25 +132,40 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Release {
     /// A held request names the instance's admission controller (the first one keeps it).
     pub(crate) fn note_admission(&self, admission: AdmissionController) {
-        drop(self.admission.set(admission));
+        drop(self.0.admission.set(admission));
     }
 
     /// The barrier parked.
     pub(super) fn note_parked(&self) {
-        *lock(&self.parked_at) = Some(Instant::now());
+        *lock(&self.0.parked_at) = Some(Instant::now());
     }
 
     /// The source was retired: its held operations are released.
     pub(super) fn note_retired(&self) {
-        *lock(&self.retired_at) = Some(Instant::now());
+        *lock(&self.0.retired_at) = Some(Instant::now());
+    }
+
+    /// Merge `(parked, until)` into the running pace's window: earliest `parked`,
+    /// latest `until`.
+    pub(crate) fn adopt_window(&self, parked: Instant, until: Instant) {
+        let mut window = lock(&self.0.window);
+        *window = Some(match *window {
+            Some((earliest, latest)) => (earliest.min(parked), latest.max(until)),
+            None => (parked, until),
+        });
+    }
+
+    /// The merged `(earliest_parked, latest_until)` window adopted so far.
+    pub(crate) fn window(&self) -> Option<(Instant, Instant)> {
+        *lock(&self.0.window)
     }
 
     /// The pace this source's children run, once a held request named the admission controller:
     /// it lasts until the release + `HELD_AT_MOST`, the latest deadline a held request can have.
     pub(crate) fn spec(&self) -> Option<Spec> {
-        let admission = self.admission.get()?.clone();
-        let released = lock(&self.retired_at).unwrap_or_else(Instant::now);
-        let parked = lock(&self.parked_at).unwrap_or(released);
+        let admission = self.0.admission.get()?.clone();
+        let released = lock(&self.0.retired_at).unwrap_or_else(Instant::now);
+        let parked = lock(&self.0.parked_at).unwrap_or(released);
         Some(Spec {
             admission,
             parked,
@@ -153,24 +174,25 @@ impl Release {
     }
 
     /// Begins this engine's pace once: its front is `front` from now. False when one already
-    /// began (a merge's second source finds its product paced already).
+    /// began (a merge's second source or racing parked direct waiter finds its product paced already).
     pub(crate) fn begin(&self, front: mpsc::Sender<Paced>) -> bool {
-        if self.begun.swap(true, Ordering::SeqCst) {
+        let mut slot = lock(&self.0.front);
+        if self.0.begun.swap(true, Ordering::SeqCst) {
             return false;
         }
-        *lock(&self.front) = Some(front);
-        self.running.store(true, Ordering::Release);
+        *slot = Some(front);
+        self.0.running.store(true, Ordering::Release);
         #[cfg(test)]
         {
-            *lock(&self.begun_at) = Some(Instant::now());
+            *lock(&self.0.begun_at) = Some(Instant::now());
         }
         true
     }
 
     /// Mint a [`HeldItem`] guard for one `Paced::Held` operation entering this pace.
     pub(crate) fn hold_item(&self) -> HeldItem {
-        self.held_queued.fetch_add(1, Ordering::AcqRel);
-        HeldItem(Arc::clone(&self.held_queued))
+        self.0.held_queued.fetch_add(1, Ordering::AcqRel);
+        HeldItem(Arc::clone(&self.0.held_queued))
     }
 
     fn send_locked(
@@ -187,7 +209,7 @@ impl Release {
             Err(mpsc::error::TrySendError::Full(paced)) => Sent::Full(paced),
             Err(mpsc::error::TrySendError::Closed(paced)) => {
                 *front = None;
-                self.running.store(false, Ordering::Release);
+                self.0.running.store(false, Ordering::Release);
                 Sent::NoPace(paced)
             }
         }
@@ -196,10 +218,10 @@ impl Release {
     /// `paced` into the front while a pace runs: handed back when none runs (or it ended), or
     /// when the front is full.
     pub(crate) fn send(&self, paced: Paced) -> Sent {
-        if !self.running.load(Ordering::Acquire) {
+        if !self.0.running.load(Ordering::Acquire) {
             return Sent::NoPace(paced);
         }
-        let mut front = lock(&self.front);
+        let mut front = lock(&self.0.front);
         self.send_locked(&mut front, paced, false)
     }
 
@@ -209,11 +231,11 @@ impl Release {
     /// lock so it drains through the release budget and keeps subsequent arrivals
     /// parked until the backlog clears.
     pub(crate) fn send_direct(&self, op: CommitOp, parked: bool) -> Sent {
-        if !self.running.load(Ordering::Acquire) {
+        if !self.0.running.load(Ordering::Acquire) {
             return Sent::NoPace(Paced::Direct(op, None));
         }
-        let mut front = lock(&self.front);
-        let behind_pile = self.held_queued.load(Ordering::Acquire) > 0;
+        let mut front = lock(&self.0.front);
+        let behind_pile = self.0.held_queued.load(Ordering::Acquire) > 0;
         let paced = if behind_pile || parked {
             Paced::Direct(op, Some((Instant::now(), self.hold_item())))
         } else {
@@ -225,49 +247,49 @@ impl Release {
     /// Tests: a held append from the source `source` arrived for this engine's pace.
     #[cfg(test)]
     pub(crate) fn note_arrival(&self, source: &str) {
-        lock(&self.arrived).push((source.to_string(), Instant::now()));
+        lock(&self.0.arrived).push((source.to_string(), Instant::now()));
     }
 
     /// Tests: when this engine's pace began, and each held append's source and arrival.
     #[cfg(test)]
     pub(crate) fn arrivals(&self) -> (Option<Instant>, Vec<(String, Instant)>) {
-        (*lock(&self.begun_at), lock(&self.arrived).clone())
+        (*lock(&self.0.begun_at), lock(&self.0.arrived).clone())
     }
 
     /// Tests: the pace released a held append that arrived `arrival`.
     #[cfg(test)]
     pub(crate) fn note_released(&self, arrival: Instant) {
-        lock(&self.released).push((arrival, Instant::now()));
+        lock(&self.0.released).push((arrival, Instant::now()));
     }
 
     /// Tests: each held append this engine's pace released, in order: its arrival and its release.
     #[cfg(test)]
     pub(crate) fn releases(&self) -> Vec<(Instant, Instant)> {
-        lock(&self.released).clone()
+        lock(&self.0.released).clone()
     }
 
     /// Tests: the pace logged `counts`.
     #[cfg(test)]
     pub(crate) fn report(&self, counts: [u64; 6]) {
-        *lock(&self.reported) = Some(counts);
+        *lock(&self.0.reported) = Some(counts);
     }
 
     /// Tests: the counts this engine's pace logged, once it ended.
     #[cfg(test)]
     pub(crate) fn reported(&self) -> Option<[u64; 6]> {
-        *lock(&self.reported)
+        *lock(&self.0.reported)
     }
 
     /// Ends the pace if nothing is left in its queue, under the front's lock, so nothing is sent
     /// to it after the check: `drain` moves what is still queued into the engine and answers
     /// whether all of it went. True when the pace ended.
     pub(crate) fn end(&self, drain: impl FnOnce() -> bool) -> bool {
-        let mut front = lock(&self.front);
+        let mut front = lock(&self.0.front);
         if !drain() {
             return false;
         }
         *front = None;
-        self.running.store(false, Ordering::Release);
+        self.0.running.store(false, Ordering::Release);
         true
     }
 }

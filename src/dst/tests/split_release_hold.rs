@@ -18,6 +18,7 @@
 
 use super::billing_closure_debts::{JSON, raw_put, stored};
 use super::fixture_requests::hreq;
+use axum::response::IntoResponse;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -468,5 +469,279 @@ async fn piled_direct_writes_wait_for_headroom_after_held_pile_drains() {
         [2, 0, 2],
         "piled direct writes are paced without inflating held-append tallies: {counts:?}"
     );
+    super::fixture_http::engine_shutdown(&cell.state).await;
+}
+
+fn direct_append_req(
+    desc: &crate::registry::StreamDesc,
+    n: usize,
+) -> (
+    crate::shard::AppendReq,
+    tokio::sync::oneshot::Receiver<Result<crate::shard::AppendAck, crate::shard::AppendErr>>,
+) {
+    let seg = desc.resolve_segment("");
+    let hash = seg.identity;
+    let route = seg.shard_route;
+    let key_hash = [0u8; 16];
+    let (resp, rx) = tokio::sync::oneshot::channel();
+    let payload = bytes::Bytes::from(format!(r#"{{"n":{n}}}"#));
+    let bytes = payload.len();
+    let req = crate::shard::AppendReq {
+        hash,
+        route,
+        enqueued_at: std::time::Instant::now(),
+        entries: vec![payload],
+        routing_key: String::new(),
+        key_hash,
+        producer_lineage: Vec::new(),
+        key_version: 0,
+        subkey: [0xAB; 32],
+        ts_hint_ms: None,
+        seq: None,
+        bytes,
+        finish: crate::shard::AppendFinish::Open,
+        billing: None,
+        seal_gen: None,
+        producer: None,
+        deferred_error: None,
+        sealed_reject_new: None,
+        touch: None,
+        usage: std::sync::Arc::new(crate::usage::Counters::default()),
+        resp,
+    };
+    (req, rx)
+}
+
+async fn send_parked_direct_one(
+    state: State,
+    parent: Arc<crate::shard::ShardEngine>,
+    desc: crate::registry::StreamDesc,
+    n: usize,
+) -> (u64, Instant) {
+    let ticket = state
+        .admission
+        .enter_as(true, crate::admission::in_flight_kinds::Kind::Other);
+    let done = Arc::new(tokio::sync::Mutex::new(None));
+    let done_ref = done.clone();
+    drop(
+        ticket
+            .serve(false, async move {
+                crate::admission::park::waits_on_owner();
+                let (req, rx) = direct_append_req(&desc, n);
+                assert!(parent.try_enqueue(req).is_ok(), "enqueue succeeds");
+                let ack = rx.await.expect("committer answers").expect("append ok");
+                *done_ref.lock().await = Some((ack.next_offset, Instant::now()));
+                axum::http::StatusCode::NO_CONTENT.into_response()
+            })
+            .await,
+    );
+    done.lock().await.expect("recorded completion")
+}
+
+async fn hold_judged_tickets(state: State, count: usize, release: Arc<tokio::sync::Notify>) {
+    futures_util::future::join_all((0..count).map(|_| {
+        let state = state.clone();
+        let release = release.clone();
+        async move {
+            let ticket = state
+                .admission
+                .enter_as(true, crate::admission::in_flight_kinds::Kind::Other);
+            drop(
+                ticket
+                    .serve(false, async move {
+                        release.notified().await;
+                        axum::http::StatusCode::OK.into_response()
+                    })
+                    .await,
+            );
+        }
+    }))
+    .await;
+}
+
+/// **A parked direct append arriving before `pace::held` auto-starts the child's
+/// `Pacer` and waits for headroom rather than dumping via `Sent::NoPace`.**
+/// Reproduces the `OpenGate` wake-before-`pace::held` race where a child opens
+/// while the parent's reroute has not yet started its `Pacer`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn parked_direct_append_before_held_starts_pacer_and_stays_under_cap() {
+    const DIRECT: usize = 12;
+    let cell = super::fixture_split::cell().await;
+    cell.state.admission.set_max_inflight(CAP);
+    let line = CAP - CAP / 4;
+    let desc = stored(
+        &cell.state,
+        &cell.state.deployment.raw_adapter_sref(&cell.low),
+    )
+    .await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let blockers = hold_judged_tickets(
+        cell.state.clone(),
+        usize::try_from(line).unwrap(),
+        release.clone(),
+    );
+    let drive = async {
+        let began = Instant::now();
+        while cell.state.admission.judged() < line {
+            assert!(began.elapsed() < Duration::from_secs(2), "blockers counted");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let sends = futures_util::future::join_all((0..DIRECT).map(|k| {
+            send_parked_direct_one(
+                cell.state.clone(),
+                cell.parent.clone(),
+                desc.clone(),
+                4_000 + k,
+            )
+        }));
+        let hold = async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let fell = Instant::now();
+            release.notify_waiters();
+            fell
+        };
+        futures_util::future::join(sends, hold).await
+    };
+    let ((), (results, fell)) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures_util::future::join(blockers, drive),
+    )
+    .await
+    .expect("parked direct appends finish within 10 s");
+
+    let early = results.iter().filter(|&&(_, t)| t < fell).count();
+    let last = results.iter().map(|&(_, t)| t).max().unwrap();
+    assert_eq!(
+        early, 0,
+        "parked direct appends bypassed pacing before headroom returned: {early} of {DIRECT} early"
+    );
+    assert!(
+        last.saturating_duration_since(fell) < Duration::from_millis(500),
+        "parked direct appends woke when headroom returned, not at 2 s bound: {:?}",
+        last.saturating_duration_since(fell)
+    );
+    assert!(
+        cell.parent.gc_state().gate.release.arrivals().0.is_some(),
+        "auto-started Pacer recorded pace begin"
+    );
+    // Give the pacer a moment to finish post-ack holds and reach idle; it must
+    // remain running until `now + HELD_AT_MOST` rather than ending immediately.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        cell.parent.gc_state().gate.release.reported(),
+        None,
+        "auto-started Pacer stays running until now + HELD_AT_MOST"
+    );
+    super::fixture_http::engine_shutdown(&cell.state).await;
+}
+
+async fn closed_loop_client(
+    addr: Addr,
+    state: State,
+    path: String,
+    n: usize,
+    obs: (
+        Arc<std::sync::atomic::AtomicI64>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ),
+) {
+    use std::sync::atomic::Ordering;
+    let body = format!(r#"[{{"n":{n}}}]"#);
+    let (status, _, _) = hreq(addr, "POST", &path, &[JSON], body.as_bytes()).await;
+    assert_eq!(status, 204, "parked append {n} acked");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let ticket = state
+        .admission
+        .enter_as(true, crate::admission::in_flight_kinds::Kind::Other);
+    let (peak, errs) = obs;
+    drop(
+        ticket
+            .serve(false, async move {
+                let j = state.admission.judged();
+                peak.fetch_max(j, Ordering::SeqCst);
+                if state.admission.admit_write_inflight().is_err() {
+                    errs.fetch_add(1, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                axum::http::StatusCode::OK.into_response()
+            })
+            .await,
+    );
+}
+
+async fn wait_for_waiting_places(state: &State, want: i64) {
+    let began = Instant::now();
+    while state.admission.waiting_places() < want {
+        assert!(began.elapsed() < Duration::from_secs(2), "{want} park");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// **Closed-loop `POST -> 1-RTT GET` waves after a split never push `judged()`
+/// past `CAP` or trip `admit_write_inflight()`.** With `CAP = 64` (`line = 48`),
+/// `32` open-loop judged slots held, and `36` parked appends on `00` whose
+/// completions each launch a `15 ms`-delayed `120 ms` read, unfixed 0-ms permit
+/// recycling fires waves 1-3 before wave 1's reads land (`32 + 36 = 68 > 64`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn closed_loop_post_then_delayed_read_never_trips_inflight_cap() {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    const BASE_JUDGED: i64 = 32;
+    const PARKED: usize = 36;
+    let cell = super::fixture_split::cell().await;
+    cell.state.admission.set_max_inflight(CAP);
+    cell.state.admission.add_inflight_for_test(BASE_JUDGED);
+
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go) = tokio::sync::oneshot::channel();
+    cell.parent
+        .gc_state()
+        .gate
+        .pause_at_park(crate::topology::gate::PausePoint { reached, go });
+    let clock = cell.state.runtime.clock.clone();
+    let split = crate::topology::split::split(
+        &cell.state.shards,
+        &cell.parent,
+        "op-rtt",
+        "inst-a",
+        &*clock,
+    );
+    let streams = [cell.low.clone(), cell.high.clone()];
+    let peak_judged = Arc::new(AtomicI64::new(0));
+    let inflight_errs = Arc::new(AtomicUsize::new(0));
+    let control = async {
+        reached_rx.await.expect("split parks");
+        let clients = futures_util::future::join_all((0..PARKED).map(|k| {
+            let path = format!("/v1/stream/{}", streams[k % streams.len()]);
+            closed_loop_client(
+                cell.addr,
+                cell.state.clone(),
+                path,
+                5_000 + k,
+                (peak_judged.clone(), inflight_errs.clone()),
+            )
+        }));
+        let release = async {
+            wait_for_waiting_places(&cell.state, i64::try_from(PARKED).unwrap()).await;
+            assert!(go_tx.send(()).is_ok());
+        };
+        futures_util::future::join(clients, release).await;
+    };
+    let (published, ()) = tokio::time::timeout(
+        Duration::from_secs(20),
+        futures_util::future::join(split, control),
+    )
+    .await
+    .expect("closed-loop wave finishes within 20 s");
+    published
+        .map_err(|r| r.to_string())
+        .expect("split publishes");
+    cell.state.admission.add_inflight_for_test(-BASE_JUDGED);
+    let peak = peak_judged.load(Ordering::SeqCst);
+    let errs = inflight_errs.load(Ordering::SeqCst);
+    assert_eq!(
+        errs, 0,
+        "closed-loop POST -> 1-RTT GET tripped admit_write_inflight {errs} times (peak_judged={peak} / cap={CAP})"
+    );
+    assert!(peak <= CAP, "peak judged {peak} exceeded cap {CAP}");
     super::fixture_http::engine_shutdown(&cell.state).await;
 }

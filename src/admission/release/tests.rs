@@ -150,3 +150,77 @@ async fn the_release_places_serve_their_waiters_in_order() {
         .expect("both waiters served within 10 s");
     assert_eq!(*order.lock().unwrap(), ["first", "second"]);
 }
+
+/// `release_budget` caps each wave at `cap - places / 2` minus `judged + in_flight`,
+/// returns `0` at or above the headroom line, and returns `usize::MAX` when uncapped.
+#[test]
+fn release_budget_caps_wave_at_ceiling_and_subtracts_in_flight() {
+    assert_eq!(controller(0).release_budget(), usize::MAX);
+    assert_eq!(controller(-1).release_budget(), usize::MAX);
+
+    let c = controller(512);
+    // cap=512, places=128, line=384, ceiling=448.
+    assert_eq!(c.release_budget(), 448);
+
+    let mut held = counted(&c, 368);
+    assert_eq!(c.release_budget(), 80, "448 - 368 = 80 instead of full 128");
+
+    let ten = c
+        .release_places()
+        .try_acquire_many_owned(10)
+        .expect("10 permits");
+    assert_eq!(c.release_budget(), 70, "448 - (368 + 10) = 70");
+
+    let eighty = c
+        .release_places()
+        .try_acquire_many_owned(80)
+        .expect("80 permits");
+    assert_eq!(c.release_budget(), 0, "368 + 90 >= 448 saturates at 0");
+    drop(eighty);
+    drop(ten);
+
+    held.extend(counted(&c, 15)); // 383
+    assert_eq!(c.release_budget(), 65, "383 < 384 still has 448 - 383 = 65");
+
+    held.extend(counted(&c, 1)); // 384 == line
+    assert_eq!(c.release_budget(), 0, "at headroom line 384 budget is 0");
+}
+
+/// `budget_by` wakes immediately when a checked-out release place returns and calls
+/// `release_returned()`, even while `has_headroom()` was already true.
+#[tokio::test(start_paused = true)]
+async fn budget_by_wakes_on_release_returned_and_times_out_otherwise() {
+    let c = controller(64); // places=16, line=48, ceiling=56
+    let _held = counted(&c, 44);
+    // 44 + 12 = 56 == ceiling -> budget == 0 while has_headroom() == true.
+    let permits = c
+        .release_places()
+        .try_acquire_many_owned(12)
+        .expect("12 permits");
+    assert!(c.has_headroom());
+    assert_eq!(c.release_budget(), 0);
+
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(10);
+    let returned = async {
+        tokio::task::yield_now().await;
+        drop(permits);
+        c.release_returned();
+    };
+    let (woke, ()) = futures_util::future::join(c.budget_by(deadline), returned).await;
+    assert!(woke, "release_returned woke budget_by");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "woken immediately, not at deadline: {:?}",
+        started.elapsed()
+    );
+
+    // Without any release, budget_by ends at its deadline with false.
+    let _permits2 = c
+        .release_places()
+        .try_acquire_many_owned(12)
+        .expect("12 permits");
+    let t0 = tokio::time::Instant::now();
+    assert!(!c.budget_by(t0 + Duration::from_secs(2)).await);
+    assert_eq!(t0.elapsed(), Duration::from_secs(2));
+}

@@ -159,3 +159,28 @@ fn send_direct_paces_behind_pile_and_parked_waiters_and_clears_when_drained() {
     ));
     assert!(!rx.try_recv().unwrap().is_paced());
 }
+
+#[tokio::test(start_paused = true)]
+async fn adopt_window_keeps_earliest_parked_and_latest_until() {
+    let release = Release::default();
+    let cloned = release.clone();
+    assert_eq!(release.window(), None);
+
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(500);
+    let t2 = t0 + Duration::from_millis(900);
+    let u0 = t0 + Duration::from_secs(2);
+    let u1 = t0 + Duration::from_secs(3);
+    let u2 = t0 + Duration::from_secs(4);
+
+    release.adopt_window(t1, u1);
+    assert_eq!(cloned.window(), Some((t1, u1)));
+
+    // Earlier parked and later until widen both ends.
+    cloned.adopt_window(t0, u2);
+    assert_eq!(release.window(), Some((t0, u2)));
+
+    // Later parked and earlier until do not narrow either end.
+    release.adopt_window(t2, u0);
+    assert_eq!(cloned.window(), Some((t0, u2)));
+}

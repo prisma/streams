@@ -7983,6 +7983,17 @@
     "scenarios": []
   },
   {
+    "name": "closed_loop_post_then_delayed_read_never_trips_inflight_cap",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "9f771a7da8173bc641e6f9c12ab382baa5781833decd98d677af0dad15a9e8d3",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_release_hold.rs",
+    "scenarios": []
+  },
+  {
     "name": "closing_an_engine_answers_queued_appends_and_ends_every_task",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -10942,6 +10953,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/merge_pause.rs",
+    "scenarios": []
+  },
+  {
+    "name": "parked_direct_append_before_held_starts_pacer_and_stays_under_cap",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "4a000a4b3c77c25490787d239cd30459fd478847bcdc82df954c313d2eb043d3",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_release_hold.rs",
     "scenarios": []
   },
   {

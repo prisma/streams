@@ -64,7 +64,27 @@ impl AdmissionController {
         cap <= 0 || self.judged() < cap - release_places(cap)
     }
 
+    /// How many release places a pace may take right now without pushing
+    /// `judged() + in_flight` past `cap - places / 2` (leaving a `places / 2`
+    /// cushion below `cap` for concurrent open-loop arrivals). Returns `0` when
+    /// `has_headroom()` is false, and `usize::MAX` when no cap is set.
+    pub(crate) fn release_budget(&self) -> usize {
+        let cap = self.max_inflight();
+        if cap <= 0 {
+            return usize::MAX;
+        }
+        if !self.has_headroom() {
+            return 0;
+        }
+        let places = release_places(cap);
+        let avail = i64::try_from(self.release_places().available_permits()).unwrap_or(0);
+        let in_flight = places - avail;
+        let ceiling = cap - places / 2;
+        usize::try_from(ceiling - (self.judged() + in_flight)).unwrap_or(0)
+    }
+
     /// Waits until there is headroom, or `until`: whether there is.
+    #[cfg(test)]
     pub(crate) async fn headroom_by(&self, until: tokio::time::Instant) -> bool {
         let state = &self.inner.release;
         state.waiters.fetch_add(1, Ordering::SeqCst);
@@ -80,6 +100,28 @@ impl AdmissionController {
                 return self.has_headroom();
             }
         }
+    }
+
+    /// Waits until `release_budget() > 0`, or `until`: whether there is budget.
+    pub(crate) async fn budget_by(&self, until: tokio::time::Instant) -> bool {
+        let state = &self.inner.release;
+        state.waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&state.waiters);
+        loop {
+            let mut notified = Box::pin(state.headroom.notified());
+            notified.as_mut().enable();
+            if self.release_budget() > 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(until, notified).await.is_err() {
+                return self.release_budget() > 0;
+            }
+        }
+    }
+
+    /// A release place returned to the semaphore: wake paces waiting on `budget_by`.
+    pub(crate) fn release_returned(&self) {
+        self.lowered();
     }
 
     /// The judged count went down: wake the paces waiting for headroom, if any.
