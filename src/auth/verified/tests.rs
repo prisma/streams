@@ -110,12 +110,12 @@ fn a_stale_key_set_keeps_each_refusal_in_its_place() {
 }
 
 /// Claims to keep (their content is not looked at here).
-fn kept() -> Arc<RawClaims> {
+fn kept() -> Arc<super::ParsedCustomerClaims> {
     let token = token();
     let (claims, _) = service()
         .verify_signature_under::<RawClaims>(&token, NOW, KeyAudience::Customer)
         .unwrap();
-    Arc::new(claims)
+    Arc::new(super::ParsedCustomerClaims::from_raw(claims))
 }
 
 /// A token of up to 2 KiB is kept and found again under its key set, and
@@ -141,13 +141,13 @@ fn tokens_up_to_the_kept_length_are_kept_side_by_side_under_their_key_set() {
     );
     cache.put(&keys, &longer, &kept());
     assert_eq!(
-        cache.held.lock().unwrap().claims.len(),
+        cache.held.read().unwrap().claims.len(),
         2,
         "the longer token is not kept"
     );
     cache
         .held
-        .lock()
+        .write()
         .unwrap()
         .claims
         .insert(Box::from(longer.as_str()), kept());

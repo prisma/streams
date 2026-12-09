@@ -213,7 +213,11 @@ impl ReadService {
             .is_some_and(|m| m.segments.len() > 1 || m.pending.is_some());
         if !matches!(command.mode, ReadMode::Head) || segmented || desc.forked_from.is_some() {
             let key = command.key.as_ref().ok_or(ReadFailure::MissingKey)?;
-            if key.fingerprint(&desc.epoch()) != desc.key_fingerprint {
+            if !crate::application::read_keys::fingerprint_matches(
+                key,
+                &desc.epoch(),
+                &desc.key_fingerprint,
+            ) {
                 return Err(ReadFailure::WrongKey);
             }
         }

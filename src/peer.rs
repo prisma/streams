@@ -7,6 +7,7 @@
 //! token; SR3-1 makes the two EXCLUSIVE at runtime.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -116,7 +117,7 @@ impl PeerClient {
             .get_or_init(|| {
                 reqwest::Client::builder()
                     .http1_only()
-                    .pool_idle_timeout(Duration::from_secs(4))
+                    .pool_idle_timeout(Duration::from_secs(30))
                     .tcp_nodelay(true)
                     .connect_timeout(FORWARD_CONNECT)
                     .build()
@@ -267,6 +268,26 @@ pub(crate) fn client() -> &'static reqwest::Client {
             .build()
             .expect("peer client")
     })
+}
+
+tokio::task_local! {
+    /// True while `http::forward::serve` is running a first-hop request that
+    /// can be forwarded to its stream's owner on `409 not_stream_owner`.
+    static FORWARD_ELIGIBLE: bool;
+}
+
+/// Scope `fut` as eligible for single-hop peer forwarding.
+pub(crate) async fn scope_forward_eligible<F, R>(fut: F) -> R
+where
+    F: Future<Output = R>,
+{
+    FORWARD_ELIGIBLE.scope(true, fut).await
+}
+
+/// Whether the current request is eligible for single-hop forwarding to its
+/// stream's owner.
+pub(crate) fn is_forward_eligible() -> bool {
+    FORWARD_ELIGIBLE.try_with(|v| *v).unwrap_or(false)
 }
 
 #[cfg(test)]

@@ -536,13 +536,13 @@ pub(crate) fn classify_route(path: &str) -> Result<ProductRoute, Response> {
 /// SHORT-LIVED `cap=` query parameter. The retired unexpiring `sig=`
 /// design is gone — clean switch.
 fn watch_capability_carrier(path: &str, method: &Method, query: &str, headers: &HeaderMap) -> bool {
-    matches!(classify_route(path), Ok(ProductRoute::WatchWait { .. }))
-        && method == Method::GET
+    method == Method::GET
         && (query.split('&').any(|kv| kv.starts_with("cap="))
             || headers
                 .get(axum::http::header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.starts_with("Prisma-Watch ")))
+        && matches!(classify_route(path), Ok(ProductRoute::WatchWait { .. }))
 }
 
 /// MULTITENANCY Stage 5 shadow trial: run a NON-capability product
@@ -1017,14 +1017,13 @@ pub(crate) async fn product_entry(
         return r;
     }
     let (_, verb) = strip_verb(&path);
-    let verb = verb.map(str::to_string);
     let route = match classify_route(&path) {
         Ok(r) => r,
         Err(r) => return r,
     };
     match route {
         ProductRoute::Records { name } => {
-            return match (method.clone(), verb.as_deref()) {
+            return match (method.clone(), verb) {
                 (Method::POST, None) => {
                     product_append(
                         state.clone(),
@@ -1129,7 +1128,7 @@ pub(crate) async fn product_entry(
                     );
                 }
             };
-            return match (method.clone(), verb.as_deref()) {
+            return match (method.clone(), verb) {
                 (Method::PUT, None) => {
                     product_consumer_put(state, &tenant, name, cname, headers, body, access).await
                 }
@@ -1244,7 +1243,7 @@ pub(crate) async fn product_entry(
         Ok(n) => n,
         Err(r) => return r,
     };
-    match (method.clone(), verb.as_deref()) {
+    match (method.clone(), verb) {
         (Method::PUT, None) => {
             product_create(state, &tenant, name, headers, body, principal.as_ref()).await
         }
@@ -1824,7 +1823,8 @@ async fn product_append_inner(
             );
         }
     };
-    let desc = match state.registry.get(&tenant.stream_ref(&name)).await {
+    let sref = tenant.stream_ref(&name);
+    let desc = match state.registry.get(&sref).await {
         Ok(Some(d)) if crate::http::desc_alive(&d) => {
             if crate::http::initializing(&d) {
                 return perr(
@@ -1856,15 +1856,12 @@ async fn product_append_inner(
     // debt. A producer request over capacity is the core's to refuse after
     // its duplicate check, and it is never charged: it can only end as that
     // duplicate or that refusal.
-    let AppendBody {
-        wire: wire_body,
-        count,
-        over_capacity,
-    } = match parse_append_body(&state.runtime.usage, &desc, &body, batch) {
+    let parsed = match parse_append_body(&state.runtime.usage, &desc, &body, batch) {
         Ok(parsed) => parsed,
         Err(refused) => return *refused,
     };
-    if let Some(refusal) = &over_capacity
+    let count = parsed.count;
+    if let Some(refusal) = &parsed.over_capacity
         && !names_a_producer(&headers)
     {
         return capacity_refused(refusal);
@@ -1874,7 +1871,7 @@ async fn product_append_inner(
     // Internal writers (DLQ delivery, the seal's final record) carry
     // no principal and are bounded by their own mechanisms.
     if let Some(p) = principal
-        && over_capacity.is_none()
+        && parsed.over_capacity.is_none()
         && let Err(refusal) = state.quotas.admit_append(
             &p.project_id,
             &p.quotas,
@@ -1892,30 +1889,20 @@ async fn product_append_inner(
         return r;
     }
 
-    let key = match crate::crypto::StreamKey::from_b64(&key_b64) {
-        Ok(key) => key,
-        Err(_) => {
-            return render_product_append_error(crate::application::append::AppendFailure::new(
-                crate::application::append::FailureClass::Denied,
-                crate::application::append::AppendCode::WrongKey,
-                "key mismatch",
-            ));
-        }
-    };
-    let result = submit_product_append(
-        state.clone(),
-        &tenant.stream_ref(&name),
-        &desc,
-        &key_b64,
+    append_body::execute_and_render_product_append(append_body::ProductAppendSubmit {
+        state,
+        sref: &sref,
+        desc,
+        key_b64: &key_b64,
         routing_key,
-        &headers,
-        &body,
-        wire_body,
+        headers: &headers,
+        body: &body,
+        parsed,
         batch,
+        seal_after,
         seal_auth,
-    )
-    .await;
-    render_product_append(&state, &key, routing_key, count, result)
+    })
+    .await
 }
 
 /// Both product append routes compile to the ONE committer command the
@@ -2036,7 +2023,11 @@ fn render_product_append(
         offset: next,
     }
     .encode(&out.descriptor.project_id, key);
-    let body = json!({"cursor":cursor,"count":if out.duplicate {0}else{count},"duplicate":out.duplicate,"sealed":out.closed}).to_string();
+    let count = if out.duplicate { 0 } else { count };
+    let body = format!(
+        "{{\"cursor\":\"{cursor}\",\"count\":{count},\"duplicate\":{},\"sealed\":{}}}",
+        out.duplicate, out.closed
+    );
     (
         StatusCode::OK,
         [
@@ -2078,38 +2069,7 @@ fn strict_query(
     query: &str,
     allowed: &[&str],
 ) -> Result<std::collections::HashMap<String, String>, Response> {
-    let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let key = pair.split('=').next().unwrap_or("");
-        if key.is_empty() {
-            continue;
-        }
-        *seen.entry(key.to_string()).or_insert(0) += 1;
-    }
-    for (key, count) in &seen {
-        if !allowed.contains(&key.as_str()) {
-            return Err(perr(
-                StatusCode::BAD_REQUEST,
-                "unknown_parameter",
-                &format!(
-                    "unknown query parameter \"{key}\"; this route accepts: {}",
-                    allowed.join(", ")
-                ),
-                None,
-                false,
-            ));
-        }
-        if *count > 1 {
-            return Err(perr(
-                StatusCode::BAD_REQUEST,
-                "duplicate_parameter",
-                &format!("query parameter \"{key}\" given {count} times"),
-                None,
-                false,
-            ));
-        }
-    }
-    Ok(parse_query(query))
+    append_body::strict_query_inner(query, allowed).map_err(|r| *r)
 }
 
 /// Parse one numeric query value strictly: a value we cannot read is a
@@ -3494,9 +3454,7 @@ use answers::{json_ok_no_store, watch_event, watch_observation_response};
 mod read_failure;
 pub(crate) use read_failure::render_product_read_failure;
 mod append_body;
-use append_body::{
-    AppendBody, capacity_refused, names_a_producer, parse_append_body, refuse_if_sealed,
-};
+use append_body::{capacity_refused, names_a_producer, parse_append_body, refuse_if_sealed};
 mod append_error;
 use append_error::render_product_append_error;
 mod consumer_pull;

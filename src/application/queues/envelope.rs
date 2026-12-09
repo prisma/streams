@@ -251,7 +251,12 @@ pub(super) fn sealable(
 /// stream key (§5.1), so the server stores no dedup key in the clear.
 fn dedup_tag(key: &QueueKey, dedup_key: &str) -> [u8; 16] {
     use hmac::{Hmac, Mac};
-    let base = crate::crypto::derive_subkey(&key.key, &key.epoch, "\u{0}queue-dedup-v1\u{0}", 0);
+    let base = crate::application::read_keys::cached_subkey(
+        &key.key,
+        &key.epoch,
+        "\u{0}queue-dedup-v1\u{0}",
+        0,
+    );
     let Ok(mut mac) = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&base) else {
         unreachable!("HMAC-SHA256 accepts a key of any length")
     };
@@ -339,9 +344,10 @@ pub(super) fn open(
     offset: u64,
     raw: bytes::Bytes,
 ) -> Result<Envelope, String> {
-    use crate::crypto_page::{CheckedPage, PageCipher, PageDecoder};
+    use crate::crypto_page::{CheckedPage, PageDecoder};
     let page = CheckedPage::admit(raw, offset).map_err(|e| format!("queue page: {e:?}"))?;
-    let cipher = PageCipher::new(&key.subkey, &t.hash);
+    let cipher =
+        crate::application::read_keys::cached_page_cipher(&key.key, &key.epoch, &t.hash, "", 0);
     let opened = cipher
         .open_within(&page, &mut PageDecoder::default(), usize::MAX)
         .map_err(|e| format!("queue page: {e:?}"))?

@@ -476,7 +476,8 @@ impl AuthService {
         token: &str,
         now: i64,
     ) -> Result<RequestPrincipal, AuthError> {
-        let c = self.verified_customer_claims(token, now)?;
+        let parsed = self.verified_customer_claims(token, now)?;
+        let c = &parsed.raw;
         if c.iss != self.issuer {
             return Err(AuthError::WrongIssuer);
         }
@@ -485,54 +486,39 @@ impl AuthService {
         }
         self.check_times(c.iat, c.nbf, c.exp, now)?;
 
-        let project_id =
-            ProjectId::new(&c.project_id).map_err(|_| AuthError::ClaimInvalid("container_id"))?;
-        // §10.4: the reserved system project is internal-only; a
-        // customer token claiming it is hostile or a grave issuer bug.
+        let project_id = parsed
+            .project_id
+            .clone()
+            .ok_or(AuthError::ClaimInvalid("container_id"))?;
         if project_id.is_system() {
             return Err(AuthError::ClaimInvalid("container_id is reserved"));
         }
-        validate_cell_id(&c.cell_id).map_err(|_| AuthError::ClaimInvalid("cell_id"))?;
+        if !parsed.cell_id_valid {
+            return Err(AuthError::ClaimInvalid("cell_id"));
+        }
         if c.credential_id.is_empty() || c.jti.is_empty() || c.sub.is_empty() {
             return Err(AuthError::ClaimInvalid("empty identity claim"));
         }
 
-        // Token-carried grant (contract r1): absent = All, empty
-        // array = issuer bug, entries must normalize.
-        let token_grant = match &c.stream_prefixes {
-            None => StreamGrant::All,
-            Some(v) if v.is_empty() => return Err(AuthError::EmptyPrefixArray),
-            Some(v) => {
-                // Review item 6: the SET normalizer — per-prefix
-                // grammar PLUS the 64-prefix cap and redundancy
-                // pruning, same rules as the grant feed.
-                let refs: Vec<&str> = v.iter().map(|s| s.as_str()).collect();
-                let set = crate::tenant::normalize_prefix_set(&refs)
-                    .map_err(|_| AuthError::ClaimInvalid("stream_prefixes"))?;
-                StreamGrant::Prefixes(set.into())
+        let token_grant = match &parsed.token_grant {
+            Ok(g) => g,
+            Err(verified::TokenGrantBad::EmptyPrefixArray) => {
+                return Err(AuthError::EmptyPrefixArray);
+            }
+            Err(verified::TokenGrantBad::InvalidPrefix) => {
+                return Err(AuthError::ClaimInvalid("stream_prefixes"));
             }
         };
-        let (token_scopes, _unknown) = ScopeSet::parse(&c.scope);
+        let token_scopes = parsed.token_scopes;
 
         // §7.1 fail-closed policy checks, all from local snapshots.
         let policies = self.fresh_policies(now)?;
-        // §8.1: placement is not an authorization problem. This cell's
-        // policy snapshot lists EXACTLY the projects placed here, so a
-        // project absent from it is not served by this cell (or the
-        // feed lags a fresh transfer) — either way it is WrongCell, not
-        // a 401 that would make the client refresh a perfectly valid
-        // credential. Then, for a project we DO serve, confirm the
-        // token's own cell claim agrees.
         let policy = self
             .served_policy(&policies, &project_id)
             .ok_or(AuthError::WrongCell)?;
         if c.cell_id != *self.cell_id {
             return Err(AuthError::WrongCell);
         }
-        // Ownership BEFORE status: a token minted under a previous owner
-        // must not learn the CURRENT owner's project state (a stale
-        // post-transfer token seeing "suspended" is an information
-        // leak about someone else's project).
         if c.ownership_version != policy.ownership_version {
             return Err(AuthError::OwnershipVersionMismatch);
         }
@@ -556,23 +542,18 @@ impl AuthService {
         {
             return Err(AuthError::CredentialExpired);
         }
-        // §4.3: EXACT grant-version equality — never `<=`, which would
-        // let an old token keep a permission a newer grant removed.
         if c.grant_version != cred.grant_version {
             return Err(AuthError::GrantVersionMismatch);
         }
 
-        // Effective authority = token ∩ credential at the SAME grant
-        // version. The issuer already intersected; this keeps a buggy
-        // issuer (or a poisoned cache) from widening either side.
         let scopes = token_scopes.intersect(cred.scopes);
-        let grant = intersect_grants(&token_grant, &cred.grant);
+        let grant = intersect_grants(token_grant, &cred.grant);
 
         Ok(RequestPrincipal {
             quotas: policy.quotas.clone(),
             kind: policy.kind,
             project_id,
-            credential_id: Arc::from(c.credential_id.as_str()),
+            credential_id: Arc::clone(&parsed.credential_id),
             ownership_version: c.ownership_version,
             grant_version: c.grant_version,
             scopes,

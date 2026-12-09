@@ -9,6 +9,8 @@
 //! content size, no checksum and no dictionary, of a body the writer would
 //! have compressed (at least PAGE_COMPRESS_MIN_BYTES, and shrunk).
 
+use std::cell::RefCell;
+
 use aes_gcm_siv::Nonce;
 use aes_gcm_siv::aead::{Aead, Payload};
 use zstd::zstd_safe;
@@ -23,11 +25,19 @@ use super::{
 /// (bits 0 and 1), the content checksum (bit 2) and the reserved bit 3.
 const UNWRITTEN_DESCRIPTOR_BITS: u8 = 0b0000_1111;
 
-/// What opening pages reuses: the zstd context of the compressed pages one
-/// read opens, made at the first of them.
+thread_local! {
+    /// Per-thread zstd decompressor reused across page opens and queue claims
+    /// so each read does not allocate and free a ~128 KiB `ZSTD_DCtx`. Each
+    /// `decompress_to_buffer` call decodes one self-contained frame with no
+    /// dictionary into the caller's exact-sized buffer.
+    static ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
+/// What opening pages reuses: backed by the per-thread zstd decompressor.
 #[derive(Default)]
 pub(crate) struct PageDecoder {
-    zstd: Option<zstd::bulk::Decompressor<'static>>,
+    _private: (),
 }
 
 impl PageDecoder {
@@ -41,20 +51,22 @@ impl PageDecoder {
         if size < PAGE_COMPRESS_MIN_BYTES || message.len() >= size {
             return Err(OpenError::StoredRaw);
         }
-        let zstd = match &mut self.zstd {
-            Some(zstd) => zstd,
-            None => self
-                .zstd
-                .insert(zstd::bulk::Decompressor::new().map_err(|_| OpenError::Decompression)?),
-        };
-        let mut body = Vec::with_capacity(size);
-        let written = zstd
-            .decompress_to_buffer(message, &mut body)
-            .map_err(|_| OpenError::Decompression)?;
-        if written != size {
-            return Err(OpenError::Decompression);
-        }
-        Ok(body)
+        ZSTD_DECOMPRESSOR.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let zstd = match guard.as_mut() {
+                Some(zstd) => zstd,
+                None => guard
+                    .insert(zstd::bulk::Decompressor::new().map_err(|_| OpenError::Decompression)?),
+            };
+            let mut body = Vec::with_capacity(size);
+            let written = zstd
+                .decompress_to_buffer(message, &mut body)
+                .map_err(|_| OpenError::Decompression)?;
+            if written != size {
+                return Err(OpenError::Decompression);
+            }
+            Ok(body)
+        })
     }
 }
 

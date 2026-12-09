@@ -2663,13 +2663,6 @@
     {
       "category": "macro-dsl",
       "count": 1,
-      "owner": "crate::render_product_append",
-      "path": "src/product.rs",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
       "owner": "crate::watch_def_json",
       "path": "src/product.rs",
       "syntax": "serde_json::json"

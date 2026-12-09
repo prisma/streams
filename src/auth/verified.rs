@@ -22,24 +22,71 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use jsonwebtoken::{Validation, decode, decode_header};
 
 use super::{
     ALLOWED_ALGS, AuthError, AuthService, JWKS_STALENESS_MAX_SECS, JwksSnapshot, KeyAudience,
-    MAX_TOKEN_BYTES, RawClaims,
+    MAX_TOKEN_BYTES, RawClaims, ScopeSet, StreamGrant, validate_cell_id,
 };
+use crate::tenant::ProjectId;
 
 /// Tokens kept at most.
 const MAX_TOKENS: usize = 4_096;
 /// A longer token is verified every time and never kept.
 const MAX_KEPT_TOKEN_BYTES: usize = 2_048;
 
+/// Token claims pre-parsed once at signature verification: purely a function of
+/// `raw` (zero policy/grant/clock state), so hot requests reuse validated
+/// `ProjectId`, `StreamGrant`, `ScopeSet`, and `Arc<str>` credential id without
+/// re-parsing or reallocating on every request.
+pub(super) struct ParsedCustomerClaims {
+    pub(super) raw: RawClaims,
+    pub(super) project_id: Option<ProjectId>,
+    pub(super) cell_id_valid: bool,
+    pub(super) credential_id: Arc<str>,
+    pub(super) token_grant: Result<StreamGrant, TokenGrantBad>,
+    pub(super) token_scopes: ScopeSet,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TokenGrantBad {
+    EmptyPrefixArray,
+    InvalidPrefix,
+}
+
+impl ParsedCustomerClaims {
+    pub(super) fn from_raw(raw: RawClaims) -> Self {
+        let project_id = ProjectId::new(&raw.project_id).ok();
+        let cell_id_valid = validate_cell_id(&raw.cell_id).is_ok();
+        let credential_id: Arc<str> = Arc::from(raw.credential_id.as_str());
+        let token_grant = match &raw.stream_prefixes {
+            None => Ok(StreamGrant::All),
+            Some(v) if v.is_empty() => Err(TokenGrantBad::EmptyPrefixArray),
+            Some(v) => {
+                let refs: Vec<&str> = v.iter().map(String::as_str).collect();
+                crate::tenant::normalize_prefix_set(&refs)
+                    .map(|set| StreamGrant::Prefixes(set.into()))
+                    .map_err(|_| TokenGrantBad::InvalidPrefix)
+            }
+        };
+        let (token_scopes, _unknown) = ScopeSet::parse(&raw.scope);
+        Self {
+            raw,
+            project_id,
+            cell_id_valid,
+            credential_id,
+            token_grant,
+            token_scopes,
+        }
+    }
+}
+
 /// The verified customer tokens, under the key set they verified with.
 #[derive(Default)]
 pub(super) struct VerifiedTokens {
-    held: Mutex<Held>,
+    held: RwLock<Held>,
     /// Signature checks made for customer tokens (cache misses).
     checks: AtomicU64,
 }
@@ -49,27 +96,27 @@ struct Held {
     /// The key set every kept verdict was reached under.
     keys: Option<Arc<JwksSnapshot>>,
     // mt-lint: allow(name-keyed-map): keyed by a whole bearer token, not stream identity
-    claims: HashMap<Box<str>, Arc<RawClaims>>,
+    claims: HashMap<Box<str>, Arc<ParsedCustomerClaims>>,
 }
 
 impl VerifiedTokens {
     /// The claims `token` carried when its signature verified under `keys`.
-    fn get(&self, keys: &Arc<JwksSnapshot>, token: &str) -> Option<Arc<RawClaims>> {
+    fn get(&self, keys: &Arc<JwksSnapshot>, token: &str) -> Option<Arc<ParsedCustomerClaims>> {
         if token.len() > MAX_KEPT_TOKEN_BYTES {
             return None;
         }
-        let held = self.held.lock().ok()?;
+        let held = self.held.read().ok()?;
         let same = held.keys.as_ref().is_some_and(|k| Arc::ptr_eq(k, keys));
         same.then(|| held.claims.get(token).cloned()).flatten()
     }
 
     /// Keep `claims`, verified for `token` under `keys`: a key set other
     /// than the kept one, or a full set, empties it first.
-    fn put(&self, keys: &Arc<JwksSnapshot>, token: &str, claims: &Arc<RawClaims>) {
+    fn put(&self, keys: &Arc<JwksSnapshot>, token: &str, claims: &Arc<ParsedCustomerClaims>) {
         if token.len() > MAX_KEPT_TOKEN_BYTES {
             return;
         }
-        let Ok(mut held) = self.held.lock() else {
+        let Ok(mut held) = self.held.write() else {
             return;
         };
         let same = held.keys.as_ref().is_some_and(|k| Arc::ptr_eq(k, keys));
@@ -96,7 +143,7 @@ impl AuthService {
         &self,
         token: &str,
         now: i64,
-    ) -> Result<Arc<RawClaims>, AuthError> {
+    ) -> Result<Arc<ParsedCustomerClaims>, AuthError> {
         let keys = self.jwks.load_full();
         if let Some(claims) = self.verified.get(&keys, token) {
             let window = JWKS_STALENESS_MAX_SECS;
@@ -106,9 +153,9 @@ impl AuthService {
         self.verified.checks.fetch_add(1, Ordering::Relaxed);
         let (claims, keys) =
             self.verify_signature_under::<RawClaims>(token, now, KeyAudience::Customer)?;
-        let claims = Arc::new(claims);
-        self.verified.put(&keys, token, &claims);
-        Ok(claims)
+        let parsed = Arc::new(ParsedCustomerClaims::from_raw(claims));
+        self.verified.put(&keys, token, &parsed);
+        Ok(parsed)
     }
 
     /// Signature + structural verification shared by all audiences

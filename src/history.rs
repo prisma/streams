@@ -78,9 +78,17 @@ struct KeyMap {
     tick: u64,
 }
 
+/// Skip re-indexing `by_age` when the same `(key, epoch)` was already put within
+/// this window (far below `KEY_TTL = 900 s`), turning warm-stream puts into one
+/// hash lookup instead of a `BTreeMap` remove + insert on every request.
+const KEY_REFRESH_SKIP: Duration = Duration::from_secs(60);
+
 impl KeyMap {
     fn put(&mut self, hash: [u8; 16], key: StreamKey, epoch: [u8; 16]) {
         if let Some(held) = self.entries.get(&hash) {
+            if held.epoch == epoch && held.key.0 == key.0 && held.at.elapsed() < KEY_REFRESH_SKIP {
+                return;
+            }
             self.by_age.remove(&held.tick);
         } else if self.entries.len() >= KEY_CACHE_MAX
             && let Some((_, oldest)) = self.by_age.pop_first()

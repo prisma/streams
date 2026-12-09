@@ -132,6 +132,15 @@ pub(crate) fn engine_config(args: &crate::config::CliArgs) -> ShardConfig {
     // equivalent mutant.
     config.wal_gather_skip_reqs = crate::config::EngineConfig::WAL_GATHER_SKIP_REQS;
     config.wal_gather_skip_bytes = crate::config::EngineConfig::WAL_GATHER_SKIP_BYTES;
+    // Under the WAL group-commit pump with a >= 20 ms flush gap, every append
+    // already waits for the next WAL flush cycle. Coalescing incoming ops for
+    // 12 ms before calling `db.write_with_options` turns 1-op SlateDB batches
+    // (~43 us/op) into multi-op batches (~2-3 us/op) without changing durability
+    // ordering or exceeding the 100 ms flush gap.
+    if config.wal_group_commit && config.wal_flush_gap >= Duration::from_millis(20) {
+        config.pace_min_reqs = 1;
+        config.gather_window = Duration::from_millis(12);
+    }
     config
 }
 

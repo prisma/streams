@@ -339,10 +339,11 @@ pub(crate) fn json_entries(body: &[u8], allow_empty_array: bool) -> Result<Vec<B
     if elements.is_empty() && !allow_empty_array {
         return Err("empty JSON array".to_string());
     }
-    elements
-        .iter()
-        .map(|element| json_record(element.get().as_bytes()))
-        .collect()
+    let mut out = Vec::with_capacity(elements.len());
+    for element in elements {
+        out.push(json_record(element.get().as_bytes())?);
+    }
+    Ok(out)
 }
 /// One JSON value's stored text: validated without building a DOM, then
 /// with the whitespace outside its strings removed. A valid string holds no
@@ -350,6 +351,37 @@ pub(crate) fn json_entries(body: &[u8], allow_empty_array: bool) -> Result<Vec<B
 /// frames each record on one `data:` line and relies on that.
 pub(crate) fn json_record(text: &[u8]) -> Result<Bytes, String> {
     serde_json::from_slice::<ValidJson>(text).map_err(|_| "invalid JSON body".to_string())?;
+    Ok(Bytes::from(strip_json_whitespace(text)))
+}
+
+/// Like [`json_record`], returning `body` untouched (zero copy) when it is
+/// already compact valid JSON with no whitespace outside string literals.
+pub(crate) fn json_record_bytes(body: Bytes) -> Result<Bytes, String> {
+    serde_json::from_slice::<ValidJson>(&body).map_err(|_| "invalid JSON body".to_string())?;
+    if !has_outside_whitespace(&body) {
+        return Ok(body);
+    }
+    Ok(Bytes::from(strip_json_whitespace(&body)))
+}
+
+fn has_outside_whitespace(text: &[u8]) -> bool {
+    let (mut in_string, mut escaped) = (false, false);
+    for &byte in text {
+        if escaped {
+            escaped = false;
+        } else if in_string {
+            escaped = byte == b'\\';
+            in_string = byte != b'"';
+        } else if is_json_whitespace(byte) {
+            return true;
+        } else {
+            in_string = byte == b'"';
+        }
+    }
+    false
+}
+
+fn strip_json_whitespace(text: &[u8]) -> Vec<u8> {
     let mut stored = Vec::with_capacity(text.len());
     let (mut in_string, mut escaped) = (false, false);
     for &byte in text {
@@ -365,7 +397,7 @@ pub(crate) fn json_record(text: &[u8]) -> Result<Bytes, String> {
         }
         stored.push(byte);
     }
-    Ok(Bytes::from(stored))
+    stored
 }
 fn is_json_whitespace(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r')

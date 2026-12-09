@@ -28,10 +28,7 @@ async fn names_a_queue(
     state: &AppState,
     sref: &crate::tenant::TenantStreamRef,
 ) -> Result<bool, object_store::Error> {
-    Ok(state.registry.get(sref).await?.is_some_and(|d| {
-        crate::application::creation::desc_alive(&d)
-            && crate::native_queue::is_queue_kind(&d.content_type)
-    }))
+    state.registry.is_live_queue(sref).await
 }
 
 /// The product entry's name refusals, after authentication and admission

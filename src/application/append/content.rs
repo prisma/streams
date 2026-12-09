@@ -1,6 +1,26 @@
 use super::{AppendCode, AppendCommand, AppendFailure, FailureClass, fail};
 use crate::registry::StreamDesc;
 use bytes::Bytes;
+use std::future::Future;
+
+tokio::task_local! {
+    /// Records already validated and minified by the product append body
+    /// contract (`product::append_body::parse_append_body`) for the current
+    /// append task, so `parse_content` does not re-parse JSON a second and
+    /// third time while still enforcing `record_ceiling` and capacity.
+    static PREPARSED_ENTRIES: Vec<Bytes>;
+}
+
+/// Run `fut` with pre-validated, minified records scoped to the current task.
+pub(crate) async fn with_preparsed<F, R>(entries: Option<Vec<Bytes>>, fut: F) -> R
+where
+    F: Future<Output = R>,
+{
+    match entries {
+        Some(entries) => PREPARSED_ENTRIES.scope(entries, fut).await,
+        None => fut.await,
+    }
+}
 
 pub(super) struct ContentPlan {
     pub(super) entries: Vec<Bytes>,
@@ -63,7 +83,7 @@ pub(super) fn parse_content(
     let mut entries: Vec<Bytes> = Vec::new();
     if !close_only && deferred.is_none() {
         let refusal;
-        (entries, refusal) = stored_records(desc, body, record_ceiling);
+        (entries, refusal) = resolved_records(desc, body, record_ceiling);
         if let Some(refusal) = refusal {
             if !has_producer {
                 return Err(refusal);
@@ -86,6 +106,32 @@ pub(super) fn parse_content(
         return Err(AppendFailure::from_capacity(refusal));
     }
     Ok(ContentPlan { entries, deferred })
+}
+
+fn check_record_ceiling(
+    records: Vec<Bytes>,
+    record_ceiling: usize,
+) -> (Vec<Bytes>, Option<AppendFailure>) {
+    let over = crate::application::creation::over_record_ceiling(record_ceiling, &records);
+    let refusal = over.map(|over| {
+        let message = format!(
+            "record of {over} bytes exceeds the per-record ceiling \
+             (MAX_RECORD_PAYLOAD_BYTES)"
+        );
+        AppendFailure::new(FailureClass::Invalid, AppendCode::RecordTooLarge, message)
+    });
+    (records, refusal)
+}
+
+fn resolved_records(
+    desc: &StreamDesc,
+    body: &Bytes,
+    record_ceiling: usize,
+) -> (Vec<Bytes>, Option<AppendFailure>) {
+    if let Ok(records) = PREPARSED_ENTRIES.try_with(Clone::clone) {
+        return check_record_ceiling(records, record_ceiling);
+    }
+    stored_records(desc, body, record_ceiling)
 }
 
 /// The records a content append of `body` stores in `desc`, and the append's
@@ -112,17 +158,7 @@ pub(crate) fn stored_records(
     };
     match records {
         Err(refusal) => (Vec::new(), Some(refusal)),
-        Ok(records) => {
-            let over = crate::application::creation::over_record_ceiling(record_ceiling, &records);
-            let refusal = over.map(|over| {
-                let message = format!(
-                    "record of {over} bytes exceeds the per-record ceiling \
-                     (MAX_RECORD_PAYLOAD_BYTES)"
-                );
-                invalid(AppendCode::RecordTooLarge, message)
-            });
-            (records, refusal)
-        }
+        Ok(records) => check_record_ceiling(records, record_ceiling),
     }
 }
 
@@ -154,5 +190,32 @@ mod tests {
             assert!(refusal.is_none(), "{literal}");
             assert_eq!(records, [record.as_bytes()]);
         }
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn preparsed_entries_bypass_reparse_and_still_enforce_record_ceiling() {
+        let desc = crate::sse::feed::tests::test_desc("preparsed");
+        let invalid_body = Bytes::from_static(b"not-valid-json");
+        let pre = vec![Bytes::from_static(br#"{"a":1}"#)];
+        let (records, refusal) = super::with_preparsed(Some(pre.clone()), async {
+            super::resolved_records(&desc, &invalid_body, 7)
+        })
+        .await;
+        assert!(refusal.is_none());
+        assert_eq!(records, pre);
+
+        let (records, refusal) = super::with_preparsed(Some(pre.clone()), async {
+            super::resolved_records(&desc, &invalid_body, 6)
+        })
+        .await;
+        assert_eq!(refusal.map(|r| r.code), Some(AppendCode::RecordTooLarge));
+        assert_eq!(records, pre);
+
+        let (records, refusal) = super::with_preparsed(None, async {
+            super::resolved_records(&desc, &Bytes::from_static(br#"[{"b":2}]"#), 64)
+        })
+        .await;
+        assert!(refusal.is_none());
+        assert_eq!(records, vec![Bytes::from_static(br#"{"b":2}"#)]);
     }
 }

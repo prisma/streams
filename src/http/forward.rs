@@ -205,11 +205,13 @@ const KEPT_BYTES: usize = 64 << 10;
 const ANSWER_MARGIN: Duration = Duration::from_secs(5);
 
 /// The request body, until the handler or a forward takes it, and the
-/// frames the handler read.
+/// frames the handler read. Single-frame bodies stay inline without a `Vec`
+/// heap allocation.
 #[derive(Default)]
 struct Slot {
     body: Option<Body>,
-    kept: Vec<Bytes>,
+    kept_first: Option<Bytes>,
+    kept_more: Vec<Bytes>,
     kept_bytes: usize,
     /// The handler read more than [`KEPT_BYTES`], or a frame that is not
     /// data, so the frames it read cannot be sent again.
@@ -218,18 +220,42 @@ struct Slot {
     ended: bool,
 }
 
+/// Body payload handed to `reqwest` on a forward: fixed-length `Bytes` whenever
+/// the body is empty or already buffered within `KEPT_BYTES` (so `hyper` sends
+/// `Content-Length` in one write instead of `Transfer-Encoding: chunked`), or a
+/// streaming `Body` for unread bodies.
+enum ReplayBody {
+    Empty,
+    Single(Bytes),
+    Stream(Body),
+}
+
+fn coalesce_frames(first: Option<Bytes>, more: Vec<Bytes>, total: usize) -> ReplayBody {
+    let Some(first) = first else {
+        return ReplayBody::Empty;
+    };
+    if more.is_empty() {
+        return ReplayBody::Single(first);
+    }
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(&first);
+    for frame in more {
+        buf.extend_from_slice(&frame);
+    }
+    ReplayBody::Single(Bytes::from(buf))
+}
+
 impl Slot {
     /// What a forward can send: the unread body, or the frames of a body
     /// read whole within the bound.
-    fn replay(&mut self) -> Option<Body> {
+    fn replay(&mut self) -> Option<ReplayBody> {
         if let Some(body) = self.body.take() {
-            return Some(body);
+            return Some(ReplayBody::Stream(body));
         }
         if self.ended && !self.overflowed {
-            let frames = std::mem::take(&mut self.kept);
-            return Some(Body::from_stream(futures_util::stream::iter(
-                frames.into_iter().map(Ok::<_, std::convert::Infallible>),
-            )));
+            let first = self.kept_first.take();
+            let more = std::mem::take(&mut self.kept_more);
+            return Some(coalesce_frames(first, more, self.kept_bytes));
         }
         None
     }
@@ -238,11 +264,16 @@ impl Slot {
         match frame.data_ref() {
             Some(data) if !self.overflowed && self.kept_bytes + data.len() <= KEPT_BYTES => {
                 self.kept_bytes += data.len();
-                self.kept.push(data.clone());
+                if self.kept_first.is_none() {
+                    self.kept_first = Some(data.clone());
+                } else {
+                    self.kept_more.push(data.clone());
+                }
             }
             _ => {
                 self.overflowed = true;
-                self.kept = Vec::new();
+                self.kept_first = None;
+                self.kept_more = Vec::new();
             }
         }
     }
@@ -253,7 +284,7 @@ struct Held {
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Body,
+    body: ReplayBody,
 }
 
 /// The middleware: run the request here, and forward it once to the owner
@@ -282,6 +313,10 @@ fn peer_page(uri: &Uri) -> bool {
     path.starts_with("/v1/internal/segment-read/") || path.starts_with("/v1/internal/segment-scan/")
 }
 
+fn uses_deferred(method: &Method) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD)
+}
+
 /// Serve `request` here, or forward it to its owner (see [`to_owner`]).
 async fn serve(state: &AppState, request: Request, next: Next) -> Response {
     let version = state.shards.prefixes().shards.version;
@@ -295,19 +330,30 @@ async fn serve(state: &AppState, request: Request, next: Next) -> Response {
         parts.uri.clone(),
         parts.headers.clone(),
     );
-    let deferred = Deferred::new(body);
-    let slot = Arc::clone(&deferred.slot);
-    let answer = next
-        .run(Request::from_parts(parts, Body::new(deferred)))
-        .await;
+    let (slot, inner) = if !uses_deferred(&method) {
+        (None, Request::from_parts(parts, body))
+    } else {
+        let deferred = Deferred::new(body);
+        let slot = Arc::clone(&deferred.slot);
+        (Some(slot), Request::from_parts(parts, Body::new(deferred)))
+    };
+    let answer = if !last {
+        crate::peer::scope_forward_eligible(next.run(inner)).await
+    } else {
+        next.run(inner).await
+    };
     if answer.status() != StatusCode::CONFLICT {
         return answer;
     }
     let Some((owner, base)) = super::replay_peer_url(state, &answer) else {
         return answer;
     };
-    let Some(body) = lock(&slot).replay() else {
-        return answer;
+    let body = match slot {
+        None => ReplayBody::Empty,
+        Some(slot) => match lock(&slot).replay() {
+            Some(body) => body,
+            None => return answer,
+        },
     };
     // A request released from a planned move's hold waits for a place (Addendum 18).
     let Some(_waiting) = state.admission.forward_place().await else {
@@ -431,10 +477,16 @@ async fn forward(
     let version = state.shards.prefixes().shards.version;
     let request = request
         .header(FORWARDED, forwarded_value(version, last))
-        .header(OVERRIDES_VERSION, state.fleet.standing().tags().tag())
-        .body(reqwest::Body::wrap_stream(held.body.into_data_stream()));
+        .header(OVERRIDES_VERSION, state.fleet.standing().tags().tag());
+    let request = match held.body {
+        ReplayBody::Empty => request,
+        ReplayBody::Single(bytes) => request.body(bytes),
+        ReplayBody::Stream(body) => {
+            request.body(reqwest::Body::wrap_stream(body.into_data_stream()))
+        }
+    };
     match tokio::time::timeout(bound, request.send()).await {
-        Ok(Ok(answer)) => relayed(answer, owner),
+        Ok(Ok(answer)) => relayed(answer, owner).await,
         Ok(Err(error)) if error.is_connect() => {
             tracing::warn!(%owner, "forward to the stream's owner could not connect: {error}");
             refused
@@ -505,8 +557,11 @@ fn requested_wait(uri: &Uri) -> Duration {
         .map_or(super::MAX_LONG_POLL, |wait| wait.min(super::MAX_LONG_POLL))
 }
 
-/// The owner's answer as this instance's response, its body streamed.
-fn relayed(answer: reqwest::Response, owner: &str) -> Response {
+/// The owner's answer as this instance's response. Small fixed-length
+/// non-streaming answers (appends, small reads, errors) are read eagerly so
+/// the peer HTTP/1.1 connection returns to the pool immediately and the reply
+/// goes out in one write; larger or streaming answers (SSE, long reads) stream.
+async fn relayed(answer: reqwest::Response, owner: &str) -> Response {
     let status = answer.status();
     let mut headers = HeaderMap::with_capacity(answer.headers().len() + 1);
     for (name, value) in answer.headers() {
@@ -517,7 +572,18 @@ fn relayed(answer: reqwest::Response, owner: &str) -> Response {
     if let Ok(owner) = HeaderValue::from_str(owner) {
         headers.insert(FORWARDED_TO, owner);
     }
-    let mut response = Response::new(Body::from_stream(answer.bytes_stream()));
+    let body = if answer
+        .content_length()
+        .is_some_and(|n| n <= KEPT_BYTES as u64)
+    {
+        match answer.bytes().await {
+            Ok(bytes) => Body::from(bytes),
+            Err(_) => return failed(),
+        }
+    } else {
+        Body::from_stream(answer.bytes_stream())
+    };
+    let mut response = Response::new(body);
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
@@ -663,5 +729,88 @@ mod tests {
             named(&carried),
             carried.map(|name| (name.to_string(), false)).to_vec()
         );
+    }
+
+    #[test]
+    fn slot_replays_empty_single_and_multi_frame_and_skips_deferred_on_bodyless() {
+        assert!(!super::uses_deferred(&axum::http::Method::GET));
+        assert!(!super::uses_deferred(&axum::http::Method::HEAD));
+        assert!(super::uses_deferred(&axum::http::Method::POST));
+
+        let mut empty = super::Slot {
+            ended: true,
+            ..super::Slot::default()
+        };
+        assert!(matches!(empty.replay(), Some(super::ReplayBody::Empty)));
+
+        let mut single = super::Slot {
+            ended: true,
+            ..super::Slot::default()
+        };
+        let one = bytes::Bytes::from(vec![b'a', b'b', b'c']);
+        let one_ptr = one.as_ptr();
+        single.keep(&hyper::body::Frame::data(one));
+        assert!(single.kept_more.is_empty());
+        match single.replay() {
+            Some(super::ReplayBody::Single(b)) => {
+                assert_eq!(b.as_ref(), b"abc");
+                assert_eq!(b.as_ptr(), one_ptr, "single-frame replay must not copy");
+            }
+            _ => panic!("expected Single replay"),
+        }
+
+        let mut multi = super::Slot {
+            ended: true,
+            ..super::Slot::default()
+        };
+        multi.keep(&hyper::body::Frame::data(bytes::Bytes::from_static(b"ab")));
+        multi.keep(&hyper::body::Frame::data(bytes::Bytes::from_static(b"cd")));
+        assert!(matches!(
+            multi.replay(),
+            Some(super::ReplayBody::Single(ref b)) if b.as_ref() == b"abcd"
+        ));
+    }
+
+    async fn serve_once(raw: Vec<u8>) -> reqwest::Response {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            drop(sock.read(&mut req).await);
+            drop(sock.write_all(&raw).await);
+            drop(sock.shutdown().await);
+        };
+        let client = reqwest::Client::new().get(format!("http://{addr}/")).send();
+        let (resp, ()) = futures_util::future::join(client, server).await;
+        resp.unwrap()
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn relayed_buffers_small_fixed_bodies_and_streams_large_or_chunked() {
+        use axum::body::HttpBody;
+
+        let at_cap = super::KEPT_BYTES;
+        let mut raw_eq =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {at_cap}\r\n\r\n").into_bytes();
+        raw_eq.resize(raw_eq.len() + at_cap, b'x');
+        let resp = super::relayed(serve_once(raw_eq).await, "o1").await;
+        assert_eq!(resp.into_body().size_hint().exact(), Some(at_cap as u64));
+
+        let over = at_cap + 1;
+        let mut raw_gt = format!("HTTP/1.1 200 OK\r\nContent-Length: {over}\r\n\r\n").into_bytes();
+        raw_gt.resize(raw_gt.len() + over, b'y');
+        let resp = super::relayed(serve_once(raw_gt).await, "o1").await;
+        assert_eq!(resp.into_body().size_hint().exact(), None);
+
+        let raw_chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n".to_vec();
+        let resp = super::relayed(serve_once(raw_chunked).await, "o1").await;
+        assert_eq!(resp.into_body().size_hint().exact(), None);
+
+        let raw_trunc = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhi".to_vec();
+        let resp = super::relayed(serve_once(raw_trunc).await, "o1").await;
+        assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }
 }

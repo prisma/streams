@@ -495,6 +495,53 @@ impl Registry {
         self.cache.len()
     }
 
+    /// Whether the in-process descriptor cache already holds an alive,
+    /// non-queue, unsplit stream descriptor for `sref` (zero store I/O).
+    /// Used by a forward-eligible non-owner to avoid repeating 5 s S3 304
+    /// revalidations before forwarding to the owning instance, which always
+    /// validates against its own fresh descriptor.
+    pub(crate) fn cached_unsplit_stream(&self, sref: &crate::tenant::TenantStreamRef) -> bool {
+        let slots = self.cache.slots();
+        let Some(desc) = slots
+            .by_ref
+            .get(sref)
+            .and_then(|s| s.entry.as_ref())
+            .and_then(|e| e.desc.as_ref())
+        else {
+            return false;
+        };
+        crate::application::creation::desc_alive(desc)
+            && !crate::native_queue::is_queue_kind(&desc.content_type)
+            && desc.segments.is_none()
+    }
+
+    fn fresh_live_queue(&self, sref: &crate::tenant::TenantStreamRef) -> Option<bool> {
+        let slots = self.cache.slots();
+        let entry = slots.by_ref.get(sref)?.entry.as_ref()?;
+        if !within(entry.at, Instant::now(), slots.ttl) {
+            return None;
+        }
+        Some(entry.desc.as_ref().is_some_and(|d| {
+            crate::application::creation::desc_alive(d)
+                && crate::native_queue::is_queue_kind(&d.content_type)
+        }))
+    }
+
+    /// Whether `sref` names a live queue stream: checks a fresh hot-cache entry
+    /// in place without cloning `StreamDesc`, falling back to `get` on miss/expiry.
+    pub(crate) async fn is_live_queue(
+        &self,
+        sref: &crate::tenant::TenantStreamRef,
+    ) -> Result<bool, object_store::Error> {
+        if let Some(hit) = self.fresh_live_queue(sref) {
+            return Ok(hit);
+        }
+        Ok(self.get(sref).await?.is_some_and(|d| {
+            crate::application::creation::desc_alive(&d)
+                && crate::native_queue::is_queue_kind(&d.content_type)
+        }))
+    }
+
     /// The retained tier's charged bytes, against its budget.
     pub(crate) fn retained_bytes(&self) -> usize {
         self.cache.slots().retained.bytes()

@@ -101,18 +101,22 @@ fn owns_any_segment(state: &AppState, desc: &crate::registry::StreamDesc) -> boo
     })
 }
 
+const NOT_STREAM_OWNER_BODY: &[u8] = br#"{"error":{"code":"not_stream_owner","message":"another instance owns the stream's shard; retry through the router","retryable":true}}"#;
+
 /// The canonical `#264` product non-owner refusal: `409 not_stream_owner`,
 /// `"retryable": true`, `Streams-Replay-To: <owner>`, `Retry-After: 1`.
 fn not_stream_owner(owner: &str) -> Response {
-    let mut response = perr(
-        StatusCode::CONFLICT,
-        "not_stream_owner",
-        "another instance owns the stream's shard; retry through the router",
-        None,
-        true,
+    use axum::http::{HeaderValue, header};
+    let mut response = Response::new(axum::body::Body::from(NOT_STREAM_OWNER_BODY));
+    *response.status_mut() = StatusCode::CONFLICT;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
     );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Ok(value) = owner.parse() {
-        response.headers_mut().insert("streams-replay-to", value);
+        headers.insert("streams-replay-to", value);
     }
     super::answers::retry_unavailable("not_stream_owner", response)
 }
@@ -132,6 +136,12 @@ async fn foreign_stream_op(
     // mt-lint: allow(stream-ref-construction): ingress — the stream's name qualified with the verified principal's project, as the product entry resolves its path
     let sref = p.project_id.stream_ref(name);
     let owner = foreign_shard(state, &sref)?;
+    if crate::peer::is_forward_eligible()
+        && state.peer.has_peer(&owner)
+        && state.registry.cached_unsplit_stream(&sref)
+    {
+        return Some(not_stream_owner(&owner));
+    }
     let desc = state.registry.get(&sref).await.ok().flatten()?;
     if !crate::application::creation::desc_alive(&desc)
         || crate::native_queue::is_queue_kind(&desc.content_type)
@@ -346,6 +356,18 @@ mod tests {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok()),
             Some("1")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
         );
         let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
             .await

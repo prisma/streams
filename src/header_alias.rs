@@ -128,6 +128,21 @@ pub(crate) fn stamp(headers: &mut HeaderMap, origin_marker: &str) {
     expose_mirrors(headers);
 }
 
+/// Exact `access-control-expose-headers` literal set by `product::with_product_cors`.
+const PRODUCT_CORS_EXPOSE: &str = "content-type, retry-after, prisma-next-cursor, prisma-up-to-date, \
+             prisma-sealed, prisma-next-scan-cursor, prisma-scan-complete, \
+             prisma-routing-key, prisma-durable-cursor, prisma-pending-from, \
+             prisma-consumer-version";
+
+/// Pre-mirrored form of [`PRODUCT_CORS_EXPOSE`], identical to the dynamic loop.
+const PRODUCT_CORS_EXPOSE_MIRRORED: &str = "content-type, retry-after, prisma-next-cursor, prisma-up-to-date, \
+             prisma-sealed, prisma-next-scan-cursor, prisma-scan-complete, \
+             prisma-routing-key, prisma-durable-cursor, prisma-pending-from, \
+             prisma-consumer-version, streams-next-cursor, streams-up-to-date, \
+             streams-sealed, streams-next-scan-cursor, streams-scan-complete, \
+             streams-routing-key, streams-durable-cursor, streams-pending-from, \
+             streams-consumer-version";
+
 /// The `Streams-` name of a lower-case `prisma-<rest>` header name:
 /// `streams-<rest>`, or `<rest>` itself when it already starts with
 /// `streams-` (`prisma-streams-origin` is `streams-origin`).
@@ -140,21 +155,68 @@ fn streams_name(header: &str) -> Option<String> {
     })
 }
 
+/// Zero-allocation `HeaderName` lookup for known `prisma-*` response headers.
+fn static_streams_header(header: &str) -> Option<HeaderName> {
+    let name = match header {
+        "prisma-streams-origin" => "streams-origin",
+        "prisma-next-cursor" => "streams-next-cursor",
+        "prisma-up-to-date" => "streams-up-to-date",
+        "prisma-sealed" => "streams-sealed",
+        "prisma-next-scan-cursor" => "streams-next-scan-cursor",
+        "prisma-scan-complete" => "streams-scan-complete",
+        "prisma-routing-key" => "streams-routing-key",
+        "prisma-durable-cursor" => "streams-durable-cursor",
+        "prisma-pending-from" => "streams-pending-from",
+        "prisma-consumer-version" => "streams-consumer-version",
+        "prisma-watch-cursor" => "streams-watch-cursor",
+        "prisma-stream-closed" => "streams-stream-closed",
+        "prisma-error-code" => "streams-error-code",
+        _ => return None,
+    };
+    Some(HeaderName::from_static(name))
+}
+
+fn streams_header_name(header: &str) -> Option<HeaderName> {
+    if let Some(known) = static_streams_header(header) {
+        return Some(known);
+    }
+    HeaderName::try_from(streams_name(header)?).ok()
+}
+
 /// Each `prisma-<rest>` header is also sent under its `streams_name`, with
 /// the same values in the same order (replacing any values there).
 fn mirror(headers: &mut HeaderMap) {
-    let mirrored: Vec<(HeaderName, Vec<HeaderValue>)> = headers
-        .keys()
-        .filter_map(|name| {
-            let twin = HeaderName::try_from(streams_name(name.as_str())?).ok()?;
-            Some((twin, headers.get_all(name).iter().cloned().collect()))
-        })
-        .collect();
-    for (twin, values) in mirrored {
-        headers.remove(&twin);
-        for value in values {
-            headers.append(twin.clone(), value);
+    let mut stack: [Option<(HeaderName, HeaderValue)>; 8] = [const { None }; 8];
+    let mut stack_len = 0usize;
+    let mut overflow: Vec<(HeaderName, HeaderValue)> = Vec::new();
+    for name in headers.keys() {
+        let Some(twin) = streams_header_name(name.as_str()) else {
+            continue;
+        };
+        for value in headers.get_all(name) {
+            if stack_len < stack.len() && overflow.is_empty() {
+                stack[stack_len] = Some((twin.clone(), value.clone()));
+                stack_len += 1;
+            } else {
+                overflow.push((twin.clone(), value.clone()));
+            }
         }
+    }
+    for slot in &mut stack[..stack_len] {
+        if let Some((twin, _)) = slot.as_ref() {
+            headers.remove(twin);
+        }
+    }
+    for (twin, _) in &overflow {
+        headers.remove(twin);
+    }
+    for slot in &mut stack[..stack_len] {
+        if let Some((twin, value)) = slot.take() {
+            headers.append(twin, value);
+        }
+    }
+    for (twin, value) in overflow {
+        headers.append(twin, value);
     }
 }
 
@@ -166,6 +228,16 @@ fn expose_mirrors(headers: &mut HeaderMap) {
     else {
         return;
     };
+    if exposed == "*" {
+        return;
+    }
+    if exposed == PRODUCT_CORS_EXPOSE {
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static(PRODUCT_CORS_EXPOSE_MIRRORED),
+        );
+        return;
+    }
     let listed: Vec<String> = exposed
         .split(',')
         .map(|name| name.trim().to_ascii_lowercase())

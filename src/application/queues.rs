@@ -327,14 +327,14 @@ impl QueueService {
     pub(crate) fn key(t: &QueueTarget, raw: Option<&str>) -> Result<QueueKey, QueueFailure> {
         let key = decode_key(raw)?;
         let epoch = t.desc.epoch();
-        if key.fingerprint(&epoch) != t.desc.key_fingerprint {
+        if !super::read_keys::fingerprint_matches(&key, &epoch, &t.desc.key_fingerprint) {
             return Err(fail(
                 FailureClass::Denied,
                 "wrong_key",
                 "encryption key mismatch",
             ));
         }
-        let subkey = crate::crypto::derive_subkey(&key, &epoch, "", 0);
+        let subkey = super::read_keys::cached_subkey(&key, &epoch, "", 0);
         Ok(QueueKey { key, epoch, subkey })
     }
 

@@ -212,3 +212,28 @@ async fn process_bootstrap_cannot_be_an_empty_success() {
             .contains("starts process infrastructure once")
     );
 }
+
+#[test]
+fn group_commit_gather_window_enables_only_at_20ms_gap_or_above() {
+    let mut cli = crate::config::CliArgs::deterministic();
+    cli.wal_group_commit = 1;
+    cli.wal_flush_gap_ms = 20;
+    let enabled = super::engine_config(&cli);
+    assert_eq!(enabled.pace_min_reqs, 1);
+    assert_eq!(enabled.gather_window, Duration::from_millis(12));
+
+    cli.wal_flush_gap_ms = 19;
+    let below = super::engine_config(&cli);
+    assert_eq!(
+        below.gather_window,
+        crate::shard::ShardConfig::default().gather_window
+    );
+
+    cli.wal_group_commit = 0;
+    cli.wal_flush_gap_ms = 100;
+    let disabled = super::engine_config(&cli);
+    assert_eq!(
+        disabled.gather_window,
+        crate::shard::ShardConfig::default().gather_window
+    );
+}

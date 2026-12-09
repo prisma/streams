@@ -902,3 +902,78 @@ async fn a_forwarded_writes_place_in_the_write_gate_returns_however_the_forward_
     );
     engine_shutdown(&p.b).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_forward_eligible_non_owner_skips_revalidating_an_expired_cached_stream() {
+    use super::fixture_cell::{CREATE, Token, project};
+    let store = mem();
+    let (a, addr_a) = enforce_rig(store.clone(), "inst-a", RigRuntime::first()).await;
+    let (b, addr_b) = enforce_rig(store, "inst-b", RigRuntime::incarnation(1)).await;
+    ring(&a, "inst-b");
+    ring(&b, "inst-b");
+    a.peer.set_peer("inst-b", &format!("http://{addr_b}"));
+
+    let bearer = Token::of(0).bearer();
+    let auth = [
+        ("authorization", bearer.as_str()),
+        ("prisma-encryption-key", PRISMA_KEY),
+    ];
+    let p_skip = "/v1/streams/fwdskip/records";
+    let (s, _, body) = preq(addr_b, "PUT", "/v1/streams/fwdskip", &auth, CREATE).await;
+    assert_eq!(s, 201, "{}", String::from_utf8_lossy(&body));
+
+    // Warm A's descriptor cache with one forwarded append.
+    let (s, _, body) = preq(addr_a, "POST", p_skip, &auth, br#"{"k":1}"#).await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+
+    let proj = crate::tenant::ProjectId::new(&project(0)).unwrap();
+    let sref = proj.stream_ref("fwdskip");
+    a.registry.expire_cache_for_tests(&sref);
+    a.registry.fail_next_get("fwdskip");
+
+    // Forward-eligible + known peer + cached unsplit stream: skips `registry.get`.
+    let (s, h, body) = preq(addr_a, "POST", p_skip, &auth, br#"{"k":2}"#).await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        h.get("streams-forwarded-to").map(String::as_str),
+        Some("inst-b")
+    );
+
+    // An uncached stream must not use the fast path (its armed `fail_next_get` is consumed).
+    a.registry.fail_next_get("fwdmiss");
+    let _ = preq(
+        addr_a,
+        "POST",
+        "/v1/streams/fwdmiss/records",
+        &auth,
+        br#"{"k":3}"#,
+    )
+    .await;
+    assert!(a.registry.get(&proj.stream_ref("fwdmiss")).await.is_ok());
+
+    // Already-forwarded request is NOT forward-eligible: must hit `registry.get`,
+    // consuming the `fail_next_get` that the fast-path call above left armed.
+    let fwd = [
+        ("authorization", bearer.as_str()),
+        ("prisma-encryption-key", PRISMA_KEY),
+        ("streams-forwarded", "1"),
+    ];
+    let _ = preq(addr_a, "POST", p_skip, &fwd, br#"{"k":4}"#).await;
+    assert!(
+        a.registry.get(&sref).await.is_ok(),
+        "ineligible request must have consulted registry.get"
+    );
+
+    // Without a known peer, the fast path must not bypass `registry.get`.
+    a.peer.set_peers(HashMap::new());
+    a.registry.expire_cache_for_tests(&sref);
+    a.registry.fail_next_get("fwdskip");
+    let _ = preq(addr_a, "POST", p_skip, &auth, br#"{"k":5}"#).await;
+    assert!(
+        a.registry.get(&sref).await.is_ok(),
+        "missing peer must have consulted registry.get"
+    );
+
+    engine_shutdown(&a).await;
+    engine_shutdown(&b).await;
+}

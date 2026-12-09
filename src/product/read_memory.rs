@@ -46,9 +46,8 @@ use axum::http::{HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 
 use super::{
-    AppState, ProductOperation, ProductRoute, READ_MAX_BYTES_CAP, SCAN_DEFAULT_BYTES,
-    classify_route, parse_query, perr, project_admission, project_memory_gate,
-    quota_refusal_response, strip_verb,
+    AppState, ProductRoute, READ_MAX_BYTES_CAP, SCAN_DEFAULT_BYTES, classify_route, perr,
+    project_admission, project_memory_gate, quota_refusal_response, strip_verb,
 };
 use crate::admission::WriteRefusal;
 use crate::admission::body::BodyRefusal;
@@ -117,11 +116,13 @@ pub(crate) fn paged_query(state: &AppState, method: &Method, path: &str, uri: &U
 fn query_on_cell(share_k: u64, method: &Method, path: &str, query: &str) -> String {
     let default_paged = share_k > 1
         && method == Method::GET
+        && !query
+            .split('&')
+            .any(|p| p == "maxBytes" || p.starts_with("maxBytes="))
         && matches!(
             (classify_route(path), strip_verb(path).1),
             (Ok(ProductRoute::Records { .. }), None | Some("long-poll"))
-        )
-        && !parse_query(query).contains_key("maxBytes");
+        );
     match (default_paged, query.is_empty()) {
         (false, _) => query.to_string(),
         (true, true) => format!("maxBytes={SHARED_CELL_PAGE_BYTES}"),
@@ -243,25 +244,21 @@ pub(super) fn weight_of(principal: Option<&RequestPrincipal>) -> u64 {
 /// Whether the request is a records append, single or batch: over the shed
 /// line it is refused before its body is read.
 fn appends(method: &Method, path: &str) -> bool {
-    let Ok(route) = classify_route(path) else {
+    if method != Method::POST || !matches!(strip_verb(path).1, None | Some("batch")) {
         return false;
-    };
-    matches!(
-        ProductOperation::resolve(&route, strip_verb(path).1, method),
-        Some(ProductOperation::Append | ProductOperation::AppendBatch)
-    )
+    }
+    matches!(classify_route(path), Ok(ProductRoute::Records { .. }))
 }
 
 /// Whether the request names an operation that writes the registry: a
 /// create (a recreate and a fork are creates), a delete or a seal.
 fn writes_registry(method: &Method, path: &str) -> bool {
-    let Ok(route) = classify_route(path) else {
-        return false;
-    };
-    matches!(
-        ProductOperation::resolve(&route, strip_verb(path).1, method),
-        Some(ProductOperation::Create | ProductOperation::Delete | ProductOperation::Seal)
-    )
+    let verb = strip_verb(path).1;
+    let eligible = matches!(
+        (method, verb),
+        (&Method::PUT | &Method::DELETE, None) | (&Method::POST, Some("seal"))
+    );
+    eligible && matches!(classify_route(path), Ok(ProductRoute::Collection { .. }))
 }
 
 /// 429 `container_rate_limit`, tagged with the project, while its store
@@ -423,11 +420,12 @@ fn body_refusal(refusal: BodyRefusal, principal: Option<&RequestPrincipal>) -> R
 /// The coverage a consumer pull on the route `path` reserves once its body
 /// is buffered: `None` for every other request.
 fn pull_coverage(method: &Method, path: &str) -> Option<u64> {
+    if method != Method::POST || strip_verb(path).1 != Some("pull") {
+        return None;
+    }
     let route = classify_route(path).ok()?;
-    match (method == Method::POST, route, strip_verb(path).1) {
-        (true, ProductRoute::Consumer { .. }, Some("pull")) => {
-            u64::try_from(PULL_COVERAGE_BYTES).ok()
-        }
+    match route {
+        ProductRoute::Consumer { .. } => u64::try_from(PULL_COVERAGE_BYTES).ok(),
         _ => None,
     }
 }
@@ -445,8 +443,10 @@ fn page_bytes(method: &Method, path: &str, query: &str) -> Option<u64> {
         (ProductRoute::Collection { .. }, Some("scan")) => SCAN_DEFAULT_BYTES,
         _ => return None,
     };
-    let asked = parse_query(query)
-        .get("maxBytes")
+    let asked = query
+        .split('&')
+        .filter_map(|p| p.strip_prefix("maxBytes="))
+        .next_back()
         .and_then(|v| v.parse::<usize>().ok())
         .map_or(default, |v| v.clamp(4096, READ_MAX_BYTES_CAP));
     u64::try_from(asked).ok()

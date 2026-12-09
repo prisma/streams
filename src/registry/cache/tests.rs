@@ -931,3 +931,60 @@ async fn an_unpublished_fetch_answers_and_fills_nothing() {
     assert!(reg.held_descriptor(&ts("never")).is_none());
     assert_eq!(reg.cache_len(), 1, "the fetch claimed a slot");
 }
+
+#[tokio::test(crate = "crate::test_rt")]
+async fn cached_unsplit_stream_and_live_queue_fast_paths() {
+    let (reg, _) = rig();
+    let s_live = ts("s-live");
+    assert!(!reg.cached_unsplit_stream(&s_live));
+    reg.create(desc("s-live", EPOCH, false)).await.unwrap();
+    assert!(reg.cached_unsplit_stream(&s_live));
+    reg.expire_for_tests(&s_live);
+    assert!(reg.cached_unsplit_stream(&s_live));
+
+    let s_del = ts("s-del");
+    reg.create(desc("s-del", EPOCH, true)).await.unwrap();
+    assert!(!reg.cached_unsplit_stream(&s_del));
+
+    let s_split = ts("s-split");
+    let mut split_desc = desc("s-split", EPOCH, false);
+    split_desc.segments = Some(crate::segmap::SegmentMap::initial("", 1));
+    reg.create(split_desc).await.unwrap();
+    assert!(!reg.cached_unsplit_stream(&s_split));
+
+    let q_live = ts("q-live");
+    let mut q_desc = desc("q-live", EPOCH, false);
+    q_desc.content_type = crate::native_queue::QUEUE_CONTENT_TYPE.to_string();
+    reg.create(q_desc).await.unwrap();
+    assert!(!reg.cached_unsplit_stream(&q_live));
+
+    let q_del = ts("q-del");
+    let mut q_del_desc = desc("q-del", EPOCH, true);
+    q_del_desc.content_type = crate::native_queue::QUEUE_CONTENT_TYPE.to_string();
+    reg.create(q_del_desc).await.unwrap();
+
+    // Fresh cache hits bypass `get` completely (armed `fail_next_get` stays untouched).
+    assert_eq!(reg.fresh_live_queue(&q_live), Some(true));
+    assert_eq!(reg.fresh_live_queue(&q_del), Some(false));
+    assert_eq!(reg.fresh_live_queue(&s_live), None);
+    reg.create(desc("s-fresh", EPOCH, false)).await.unwrap();
+    assert_eq!(reg.fresh_live_queue(&ts("s-fresh")), Some(false));
+    reg.test_poison_cache_absent(&ts("absent-q"));
+    assert_eq!(reg.fresh_live_queue(&ts("absent-q")), Some(false));
+
+    reg.fail_next_get
+        .lock()
+        .unwrap()
+        .insert("q-live".to_string());
+    assert!(reg.is_live_queue(&q_live).await.unwrap());
+    assert!(reg.fail_next_get.lock().unwrap().remove("q-live"));
+
+    // Expired or uncached falls back to `get` and evaluates alive + queue kind.
+    reg.expire_for_tests(&q_live);
+    assert_eq!(reg.fresh_live_queue(&q_live), None);
+    assert!(reg.is_live_queue(&q_live).await.unwrap());
+    reg.expire_for_tests(&q_del);
+    assert!(!reg.is_live_queue(&q_del).await.unwrap());
+    assert!(!reg.is_live_queue(&ts("s-fresh")).await.unwrap());
+    assert!(!reg.is_live_queue(&ts("missing-q")).await.unwrap());
+}

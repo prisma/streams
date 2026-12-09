@@ -531,3 +531,61 @@ fn varints_are_minimal_leb128_and_refuse_every_other_spelling() {
     assert_eq!(read(&[0x80]), None, "unterminated");
     assert_eq!(read(&[]), None);
 }
+
+#[test]
+fn seal_message_encrypts_in_place_without_second_payload_buffer() {
+    let cipher = cipher();
+    let payloads = [noise(7, 32_768)];
+    let records = stamped(TS, &payloads);
+    // Warm thread-local compressor/allocator state before measuring peak heap.
+    let _ = cipher.seal(&lane(), 0, &records).unwrap();
+    let (sealed, peak) =
+        crate::test_alloc::peak_bytes(|| cipher.seal(&lane(), 0, &records).unwrap());
+    // Single-buffer in-place encryption holds body (~32 KiB) + page (~32 KiB)
+    // = ~66 KiB peak, NOT body + cipher.encrypt Vec + grown page (~100+ KiB).
+    assert!(
+        peak < 80_000,
+        "seal allocated a redundant ciphertext buffer: peak={peak} bytes for sealed len={}",
+        sealed.bytes.len()
+    );
+    let page = CheckedPage::admit(Bytes::from(sealed.bytes), 0).unwrap();
+    let opened = cipher.open(&page).unwrap();
+    let got: Vec<&[u8]> = opened.records().map(|r| r.payload).collect();
+    assert_eq!(got, vec![payloads.first().unwrap().as_slice()]);
+}
+
+#[test]
+fn reused_zstd_compressor_matches_one_shot_and_isolates_tenants() {
+    let cipher = cipher();
+    let nonce = [0x42; super::NONCE_LEN];
+    let payloads: Vec<Vec<u8>> = vec![
+        vec![b'a'; 255],
+        vec![b'b'; 256],
+        b"{\"tenant\":\"alpha\",\"msg\":\"repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated repeated\"}".to_vec(),
+        noise(99, 4_096),
+        b"{\"tenant\":\"beta\",\"secret\":\"never-shared-across-calls\",\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}".to_vec(),
+        vec![b'z'; 16_384],
+    ];
+    for (idx, payload) in payloads.iter().enumerate() {
+        let slice = [payload.as_slice()];
+        let records = stamped(TS, &slice);
+        let sealed = cipher
+            .seal_with_nonce(&lane(), idx as u64, &records, nonce)
+            .unwrap();
+        let page = CheckedPage::admit(Bytes::from(sealed.bytes), idx as u64).unwrap();
+        let body = super::body::build_body(&records).unwrap();
+        if body.len() >= super::PAGE_COMPRESS_MIN_BYTES {
+            let expected_z = zstd::bulk::compress(&body, 1).unwrap();
+            if expected_z.len() < body.len() {
+                assert!(page.is_compressed(), "case {idx} should compress");
+            } else {
+                assert!(!page.is_compressed(), "case {idx} should stay raw");
+            }
+        } else {
+            assert!(!page.is_compressed(), "case {idx} under min bytes");
+        }
+        let opened = cipher.open(&page).unwrap();
+        let got: Vec<&[u8]> = opened.records().map(|r| r.payload).collect();
+        assert_eq!(got, vec![payload.as_slice()], "case {idx} roundtrip");
+    }
+}

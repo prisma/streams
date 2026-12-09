@@ -4843,6 +4843,14 @@
     {
       "category": "macro-dsl",
       "count": 1,
+      "owner": "crate::macro(tokio::task_local)",
+      "path": "src/peer.rs",
+      "reason": "Marks a first-hop request future eligible for single-hop peer forwarding inside http::forward::serve so product::ownership::foreign_stream_op can skip redundant 5 s S3 304 descriptor revalidations on non-owners for already-cached unsplit streams while preserving exact local validation when forwarding is disabled or opted out; one bool per request future, dropped with it; no process-wide state.",
+      "syntax": "tokio::task_local"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
       "owner": "crate::tests::macro(proptest::proptest)",
       "path": "src/offsets.rs",
       "reason": "Offset codec properties; the pinned macro generates the valid-position round trip and order, and arbitrary accepted-or-refused inputs, against the one production codec; all generated cases execute in the quality_ codec leg.",
@@ -4886,6 +4894,38 @@
       "owner": "crate::macro(thread_local)",
       "path": "src/bootstrap/allocator.rs",
       "reason": "Per-thread last collect round: mimalloc's free pages belong to the thread-local heap of the thread that used them, so each thread records the round it last collected for; it holds one u64.",
+      "syntax": "thread_local"
+    },
+    {
+      "category": "global-macro",
+      "count": 1,
+      "owner": "crate::macro(thread_local)",
+      "path": "src/crypto_page/seal.rs",
+      "reason": "Per-thread reusable zstd level-1 compressor context: avoids allocating and madvise-freeing a ~1.4 MiB ZSTD_CCtx on every sealed page; every call compresses one self-contained dictionary-free frame so no caller's plaintext crosses calls.",
+      "syntax": "thread_local"
+    },
+    {
+      "category": "global-macro",
+      "count": 1,
+      "owner": "crate::macro(thread_local)",
+      "path": "src/crypto_page/open.rs",
+      "reason": "Per-thread reusable zstd decompressor context: avoids allocating and freeing a ~128 KiB ZSTD_DCtx on every page open and queue claim; every call decodes one self-contained dictionary-free frame into the caller's exact-sized buffer.",
+      "syntax": "thread_local"
+    },
+    {
+      "category": "global-macro",
+      "count": 1,
+      "owner": "crate::macro(thread_local)",
+      "path": "src/application/read_keys.rs",
+      "reason": "Bounded per-thread cache (<= 512 entries, cleared on overflow) of expanded PageCipher schedules keyed by exact derivation inputs (stream key, epoch, segment, key_version, routing_key); pure deterministic function of its key, eliminating repeated HKDF-SHA256 and AES key expansion across reads.",
+      "syntax": "thread_local"
+    },
+    {
+      "category": "global-macro",
+      "count": 1,
+      "owner": "crate::macro(thread_local)",
+      "path": "src/shard/transaction/overlay.rs",
+      "reason": "Bounded per-thread cache (<= 512 entries, cleared on overflow) of expanded PageCipher schedules keyed by (subkey, segment); pure deterministic function of its key, eliminating repeated HKDF-SHA256 and AES key expansion across commit groups while still drawing a fresh OsRng nonce per page.",
       "syntax": "thread_local"
     },
     {
@@ -6271,6 +6311,14 @@
       "path": "src/shard/seal/gc/lineage.rs",
       "reason": "The open-time lineage check reads its three tags ('R', 'I', 'E') from one snapshot at once, so their read-ahead overlaps (GATE-DECISION-s22-join-2026-11-20 Addendum 137); the first error ends the check, and the compiler checks the expansion.",
       "syntax": "futures_util::try_join"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::macro(tokio::task_local)",
+      "path": "src/application/append/content.rs",
+      "reason": "Task-local pre-validated, minified record list scoped across one product append execution so parse_content avoids re-parsing JSON twice while preserving identical record-ceiling and capacity checks; compiler checks the expansion and product append tests pin byte identity.",
+      "syntax": "tokio::task_local"
     }
   ]
 }

@@ -992,3 +992,5 @@ async fn a_creation_document_is_parsed_up_to_exactly_64_kib() {
         )
     );
 }
+
+mod append_body_tests;

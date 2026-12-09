@@ -1515,16 +1515,15 @@ async fn project_usage_axum_inner(
     )
 }
 
-/// Prisma product surface (spec Stage 8): everything under /v1/streams/.
-/// The outer fn exists so EVERY response — early refusals included —
-/// passes the §10.4 denial observer exactly once on its way out.
+/// Prisma product surface (`/v1/streams/`): every response passes the §10.4 denial observer once.
 async fn product_entry_axum(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
-    method: Method,
-    headers: HeaderMap,
     req: axum::extract::Request,
 ) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let (headers, method) = (std::mem::take(&mut parts.headers), parts.method.clone());
+    let req = axum::extract::Request::from_parts(parts, body);
     let resp =
         product_entry_axum_inner(state.clone(), name.clone(), method.clone(), headers, req).await;
     crate::audit::observe_denial(&state, &name, &method, &resp);
@@ -1790,7 +1789,7 @@ pub(crate) fn check_key(raw: Option<&str>, desc: &StreamDesc) -> KeyCheck {
         return KeyCheck::Wrong;
     };
     let epoch = desc.epoch();
-    if key.fingerprint(&epoch) != desc.key_fingerprint {
+    if !crate::application::read_keys::fingerprint_matches(&key, &epoch, &desc.key_fingerprint) {
         return KeyCheck::Wrong;
     }
     KeyCheck::Ok(key, epoch)
@@ -2712,7 +2711,7 @@ async fn internal_segment_read(
 
 mod close_identity;
 mod debug;
-mod forward;
+pub(crate) mod forward;
 mod internal_routes;
 mod maintenance_view;
 #[path = "http/read.rs"]

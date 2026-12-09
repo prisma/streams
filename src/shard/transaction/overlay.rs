@@ -163,12 +163,45 @@ impl BillingOverlay {
     }
 }
 
+const TLS_WRITE_CIPHER_CAP: usize = 512;
+type WriteCipherKey = ([u8; crate::crypto::KEY_LEN], [u8; 16]);
+type WriteCipherMap =
+    std::collections::HashMap<WriteCipherKey, Arc<crate::crypto_page::PageCipher>>;
+
+thread_local! {
+    /// Bounded per-thread cache of expanded `PageCipher` schedules keyed by
+    /// `(subkey, segment)`. Pure deterministic function of its key, cleared on
+    /// overflow, so consecutive commit groups skip HKDF-SHA256 + AES-256-GCM-SIV
+    /// key expansion while still drawing a fresh OsRng nonce per page.
+    static WRITE_CIPHER_CACHE: std::cell::RefCell<WriteCipherMap> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn tls_write_cipher(
+    subkey: &[u8; crate::crypto::KEY_LEN],
+    segment: &[u8; 16],
+) -> Arc<crate::crypto_page::PageCipher> {
+    let key = (*subkey, *segment);
+    WRITE_CIPHER_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(hit) = map.get(&key) {
+            return Arc::clone(hit);
+        }
+        let cipher = Arc::new(crate::crypto_page::PageCipher::new(subkey, segment));
+        if map.len() >= TLS_WRITE_CIPHER_CAP {
+            map.clear();
+        }
+        map.insert(key, Arc::clone(&cipher));
+        cipher
+    })
+}
+
 impl FrameEffects {
     /// The page cipher for `subkey` in this stream's `segment`. Every
     /// request of the group under the same subkey (stream key, epoch, routing
     /// key and key version) shares one derivation of the segment page key
     /// and its key schedule; another subkey derives its own. Each page still
-    /// draws its own nonce. The key material lives only as long as the group.
+    /// draws its own nonce.
     pub(super) fn cipher(
         &mut self,
         subkey: &[u8; crate::crypto::KEY_LEN],
@@ -179,7 +212,7 @@ impl FrameEffects {
         {
             return cipher.clone();
         }
-        let cipher = Arc::new(crate::crypto_page::PageCipher::new(subkey, segment));
+        let cipher = tls_write_cipher(subkey, segment);
         self.cipher = Some((*subkey, cipher.clone()));
         cipher
     }
@@ -257,5 +290,30 @@ mod tests {
             reopen(&back, &first, &segment, 3, b"again").as_deref(),
             Some(&b"again"[..])
         );
+    }
+
+    #[test]
+    fn tls_write_cipher_reuses_and_rolls_over_at_cap() {
+        use super::{TLS_WRITE_CIPHER_CAP, WRITE_CIPHER_CACHE, tls_write_cipher};
+
+        WRITE_CIPHER_CACHE.with(|cell| cell.borrow_mut().clear());
+        let seg = [42u8; 16];
+        let first = [1u8; crate::crypto::KEY_LEN];
+        let c1 = tls_write_cipher(&first, &seg);
+        let c2 = tls_write_cipher(&first, &seg);
+        assert!(Arc::ptr_eq(&c1, &c2));
+        for i in 1..TLS_WRITE_CIPHER_CAP {
+            let mut k = [0u8; crate::crypto::KEY_LEN];
+            k[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let _ = tls_write_cipher(&k, &seg);
+        }
+        assert_eq!(
+            WRITE_CIPHER_CACHE.with(|cell| cell.borrow().len()),
+            TLS_WRITE_CIPHER_CAP
+        );
+        let mut overflow = [0u8; crate::crypto::KEY_LEN];
+        overflow[..8].copy_from_slice(&(TLS_WRITE_CIPHER_CAP as u64).to_le_bytes());
+        let _ = tls_write_cipher(&overflow, &seg);
+        assert_eq!(WRITE_CIPHER_CACHE.with(|cell| cell.borrow().len()), 1);
     }
 }

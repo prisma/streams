@@ -244,3 +244,53 @@ fn a_prisma_streams_header_takes_the_streams_prefix_once() {
     );
     assert_eq!(headers.len(), 3);
 }
+
+#[test]
+fn product_cors_expose_and_known_mirrors_match_dynamic_with_zero_alloc() {
+    let mut headers = HeaderMap::with_capacity(16);
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(super::PRODUCT_CORS_EXPOSE),
+    );
+    let (_, expose_peak) = crate::test_alloc::peak_bytes(|| expose_mirrors(&mut headers));
+    assert_eq!(
+        expose_peak, 0,
+        "static product CORS expose must not allocate"
+    );
+    let expected: Vec<String> = {
+        let listed: Vec<String> = super::PRODUCT_CORS_EXPOSE
+            .split(',')
+            .map(|n| n.trim().to_ascii_lowercase())
+            .collect();
+        let mut ext = super::PRODUCT_CORS_EXPOSE.to_string();
+        for n in &listed {
+            if let Some(twin) = streams_name(n)
+                && !listed.contains(&twin)
+            {
+                ext.push_str(", ");
+                ext.push_str(&twin);
+            }
+        }
+        vec![ext]
+    };
+    assert_eq!(values(&headers, "access-control-expose-headers"), expected);
+
+    let mut star = HeaderMap::with_capacity(4);
+    star.insert(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("*"),
+    );
+    let (_, star_peak) = crate::test_alloc::peak_bytes(|| expose_mirrors(&mut star));
+    assert_eq!(star_peak, 0, "wildcard CORS expose must not allocate");
+    assert_eq!(values(&star, "access-control-expose-headers"), ["*"]);
+
+    let mut h = HeaderMap::with_capacity(32);
+    h.insert("prisma-streams-origin", HeaderValue::from_static("s1"));
+    h.insert("prisma-next-cursor", HeaderValue::from_static("c1"));
+    h.insert("prisma-up-to-date", HeaderValue::from_static("true"));
+    let (_, mirror_peak) = crate::test_alloc::peak_bytes(|| mirror(&mut h));
+    assert_eq!(mirror_peak, 0, "known prisma-* mirrors must not allocate");
+    assert_eq!(values(&h, "streams-origin"), ["s1"]);
+    assert_eq!(values(&h, "streams-next-cursor"), ["c1"]);
+    assert_eq!(values(&h, "streams-up-to-date"), ["true"]);
+}

@@ -6,10 +6,10 @@ mod content;
 mod contract;
 mod route;
 mod submit;
-use crate::crypto::derive_subkey;
+use crate::application::read_keys::{cached_subkey, fingerprint_matches};
 use crate::registry::Registry;
 use crate::shard::{AppendReq, now_ms};
-pub(crate) use content::stored_records;
+pub(crate) use content::{stored_records, with_preparsed};
 pub(crate) use contract::fail;
 pub(crate) use contract::{
     AppendCode, AppendCommand, AppendFailure, AppendKey, AppendOutcome, AppendResult,
@@ -71,7 +71,7 @@ impl AppendService {
     /// Everything preparation decides from a descriptor it could read:
     /// liveness, the key, instance admission. What an unreadable registry
     /// means belongs to the caller's point in the protocol.
-    async fn authorize(
+    pub(crate) async fn authorize(
         &self,
         fetched: Option<crate::registry::StreamDesc>,
         key: AppendKey,
@@ -113,7 +113,7 @@ impl AppendService {
         };
         let key = match key {
             AppendKey::Provided(key)
-                if key.fingerprint(&descriptor.epoch()) == descriptor.key_fingerprint =>
+                if fingerprint_matches(&key, &descriptor.epoch(), &descriptor.key_fingerprint) =>
             {
                 key
             }
@@ -376,7 +376,7 @@ async fn execute_once(
             .note_append(&desc, &seg, bytes as u64, entries.len() as u64);
     }
     let kv = command.key_version;
-    let subkey = derive_subkey(&key, &epoch, &routing_key, kv);
+    let subkey = cached_subkey(&key, &epoch, &routing_key, kv);
     state.keys.put(seg.identity, key, epoch);
 
     let touch = state.watches.append_touch(&desc, &entries);
