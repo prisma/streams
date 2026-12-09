@@ -467,6 +467,22 @@ second; children other than two; any open over 1,000 `unsealed_members`.
 - Four WAL and memtable backpressure warnings, and two
   `in-memory cache capacity(0) < shards(20)`.
 
+### 6.3 The 100,000 local closure matrix (2026-12-08 to 2026-12-09)
+
+All three local `#149` arms ran sequentially on an idle Linux host (32-core, 124 GiB RAM) using `ramp_native.py` with per-instance cgroup v2 1 GiB / 1 vCPU caps (`MemoryMax=1G`, `MemorySwapMax=0`, `CPUQuota=100%`), stepped counts `10 100 1000 10000 20000 40000 70000 100000`, `--scale-in-secs 0`, `--low-until 1000 --low-max-shards 2`, `--settle-secs 120`, `--drain-secs auto`, and the compressed constants of §6.1. Result directories are retained under `~/.streams-k2/ramp-native/results/`. Nothing has been posted to GitHub `#149` (awaiting owner sign-off per §1).
+
+| Arm | Run ID | Commit | Steps | Total sheds (settle + window) | 100k held / first-attempt held | 100k window p99 / settle max p99 | Peak instances / shards | Peak RSS (MiB) | Drain (`N → 1`, budget) | Readback (200 streams) | Verdict |
+|---|---|---|---:|---:|---|---:|---:|---:|---|---|---|
+| `--tenancy one` | `final-one-7514f840` | `7514f840` | 8/8 | 0 (0/0/0) | `1.0002` / `0.9996` | `329.5 ms` / `999.4 ms` | `8` / `8` | `399.5` | `2,370 s` / `4,062 s` (`8 → 1` shards) | `3,126 == 3,126` (`differ: 0`) | `RAMP_HELD` + `DRAIN_HELD` |
+| `--tenancy each` | `final-each-64fe2d91` | `64fe2d91` | 8/8 | 0 (0/0/0) | `1.0001` / `0.9995` | `351.7 ms` / `1,289.2 ms` | `9` / `10` | `450.9` | `2,640 s` / `4,600 s` (`10 → 2` shards) | `3,603 == 3,603` (`differ: 0`) | `RAMP_HELD` + `DRAIN_HELD` |
+| `--tenancy one --queues 1000 --queue-gate` | `final-queues-64fe2d91` | `64fe2d91` | 8/8 (+ 8/8 queue gate) | 0 (0/0/0) | `1.0002` / `0.9999` (queue `1.0003`, `450.6 ms`, `errors: {}`) | `343.6 ms` / `625.2 ms` | `8` / `8` | `385.8` | `2,445 s` / `4,062 s` (`8 → 1` shards) | `3,598 == 3,598` (`differ: 0`) | `RAMP_HELD` + `DRAIN_HELD` |
+
+Key notes across all three arms:
+
+- **Low steps (`10`, `100`, `1,000`):** every arm stayed on `1` instance and `1` shard (`few: true`), `0` sheds.
+- **First-attempt refusals at `100k`:** solely designed retryable `409 not_stream_owner` routing transitions during splits/moves (`368` in `final-one`, `497` in `final-each`, `219` in `final-queues`); `0` `503 shard_splitting`, `0` `429`, `0` `500`, `0` OOMs.
+- **Root fixes enabling 3-for-3 `0`-shed closure:** `#284` queue peer forwarding (`36976024`), `#285` deferred quota admission on forwarding peers (`8073d898`), `#243 A2` multi-shard `rss_hot` gate (`aa8b4fdf`), `#261 B4-a` parked direct writes (`06ef358d`), `prisma/slatedb` patch 15 seeded-clone clock/ULID fix (`d080e9b0`), 95% shed-line block cache release (`a835060a`), omission-only `HighWater` tombstones + `ProjectId` interning (`1db7b206`), piled direct-write release pacing (`a32291c7`), and wave-budgeted post-ack permit holding + `OpenGate` auto-started `Pacer` (`0c105971`).
+
 ## 7. What to report
 
 Add to `docs/SCALE-VALIDATION.md` §7's report:

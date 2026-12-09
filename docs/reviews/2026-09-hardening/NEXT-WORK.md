@@ -3499,3 +3499,13 @@ wait:
 
   Revisit (c) only if the rerun on the combined top shows joins on the critical path once fixes 1
   and 2 have shortened the cycle.
+
+### 2026-12-09 local 100k closure update
+
+Under the stepped local counts (`10 100 1000 10000 20000 40000 70000 100000`, `docs/SCALE-VALIDATION-149.md` §6.1 and §6.3), all three `#149` local arms passed 8/8 `RAMP_HELD every step` + `DRAIN_HELD` with **0 sheds** across every settle chunk and measured window, **0 OOMs**, and exact 200-stream pre/post-drain readback:
+
+- `final-one-7514f840` (`--tenancy one`, `7514f840`): 100k `held=1.0002`, window `p99=329.5 ms`, settle `max_p99=999.4 ms`, `8` instances / `8` shards, peak RSS `399.5 MiB`, drain `2,370 s`, readback `3,126 == 3,126`.
+- `final-each-64fe2d91` (`--tenancy each`, `64fe2d91`): 100k `held=1.0001`, window `p99=351.7 ms`, settle `max_p99=1,289.2 ms`, `9` instances / `10` shards, peak RSS `450.9 MiB`, drain `2,640 s`, readback `3,603 == 3,603`.
+- `final-queues-64fe2d91` (`--tenancy one --queues 1000 --queue-gate`, `64fe2d91`): 100k `held=1.0002`, window `p99=343.6 ms`, settle `max_p99=625.2 ms`, queue gate 8/8 PASS (`100k` `p99=450.6 ms`, `errors={}`), `8` instances / `8` shards, peak RSS `385.8 MiB`, drain `2,445 s`, readback `3,598 == 3,598`.
+
+Nothing has been posted to GitHub `#149` yet (awaiting owner sign-off before opening the Habanero external-scaling Compute run). The two saturated-parent / scaler-clamp notes above remain open follow-ups for instantaneous 10× compressed shocks and 1M–10M Compute validation.
