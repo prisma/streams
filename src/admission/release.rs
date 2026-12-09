@@ -110,11 +110,11 @@ impl AdmissionController {
         loop {
             let mut notified = Box::pin(state.headroom.notified());
             notified.as_mut().enable();
-            if self.release_budget() > 0 {
+            if self.release_budget() != 0 {
                 return true;
             }
             if tokio::time::timeout_at(until, notified).await.is_err() {
-                return self.release_budget() > 0;
+                return self.release_budget() != 0;
             }
         }
     }
