@@ -1789,7 +1789,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "dd3956029a3a8f52a508d0bc392528a97c80e1867a33896027499deba07ef91a",
+    "function_sha256": "ad902e14c3d600d1f8dfab83a65d8e02a606b82fb6bb8edda9a4c0e999e422cf",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/forward_to_owner.rs",
@@ -6848,6 +6848,28 @@
     "scenarios": [
       "SEL-004"
     ]
+  },
+  {
+    "name": "a_wrong_encryption_key_is_refused_by_append_authorization",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "099fe6d9ea0138bcaa2187d2ac82b803fd1bd28297883ea3de9df60246255776",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/append_application.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_wrong_encryption_key_is_refused_by_read_authorization",
+    "attributes": [
+      "#[test]"
+    ],
+    "function_sha256": "7f03444c3bb28b8f728bac25ba6f08f844b75f580f9ed2e65d3311802e107503",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/reads_engine_closed.rs",
+    "scenarios": []
   },
   {
     "name": "abandoned_list_stream_is_marked_cancelled",

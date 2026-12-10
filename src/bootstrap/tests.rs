@@ -219,11 +219,15 @@ fn group_commit_gather_window_enables_only_at_20ms_gap_or_above() {
     cli.wal_group_commit = 1;
     cli.wal_flush_gap_ms = 20;
     let enabled = super::engine_config(&cli);
-    assert_eq!(enabled.pace_min_reqs, 1);
+    assert_eq!(enabled.pace_min_reqs, 2);
     assert_eq!(enabled.gather_window, Duration::from_millis(12));
 
     cli.wal_flush_gap_ms = 19;
     let below = super::engine_config(&cli);
+    assert_eq!(
+        below.pace_min_reqs,
+        crate::shard::ShardConfig::default().pace_min_reqs
+    );
     assert_eq!(
         below.gather_window,
         crate::shard::ShardConfig::default().gather_window

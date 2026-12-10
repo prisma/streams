@@ -757,3 +757,33 @@ async fn a_raw_append_over_the_shed_line_is_refused_by_the_append_paths_gate() {
     );
     engine_shutdown(&state).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_wrong_encryption_key_is_refused_by_append_authorization() {
+    use super::fixture_requests::{PRISMA_KEY, preq};
+    let (state, addr) = http_rig(mem()).await;
+    let right = [("prisma-encryption-key", PRISMA_KEY)];
+    let wrong_b64 = crate::crypto::StreamKey([0x5a; 32]).to_b64();
+    let wrong = [("prisma-encryption-key", wrong_b64.as_str())];
+    let (status, _, _) = preq(
+        addr,
+        "PUT",
+        "/v1/streams/authkey",
+        &right,
+        br#"{"format":{"kind":"json"}}"#,
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (status, _, body) = preq(
+        addr,
+        "POST",
+        "/v1/streams/authkey/records",
+        &wrong,
+        br#"{"n":1}"#,
+    )
+    .await;
+    assert_eq!(status, 403, "{}", String::from_utf8_lossy(&body));
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"]["code"], "stale_or_wrong_credentials");
+    engine_shutdown(&state).await;
+}

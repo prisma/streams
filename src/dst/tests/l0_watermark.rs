@@ -169,6 +169,10 @@ async fn climb(r: &Rig, until: usize) -> usize {
             st, 200,
             "an append at {count} L0s, below the high mark {high}: {v}"
         );
+        assert!(
+            v["cursor"].is_string(),
+            "append returned no cursor at {count} L0s: {v}"
+        );
         admitted += 1;
         assert!(
             flush(&r.engine).await,

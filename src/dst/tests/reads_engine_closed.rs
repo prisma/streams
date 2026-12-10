@@ -375,3 +375,31 @@ fn a_handle_loads_closed_store_is_the_engines_close() {
         ]
     );
 }
+
+#[test]
+fn a_wrong_encryption_key_is_refused_by_read_authorization() {
+    use crate::application::read::{ReadCommand, ReadFailure, ReadMode, ReadService, ReadStart};
+    let right = crate::crypto::StreamKey([0x11; 32]);
+    let wrong = crate::crypto::StreamKey([0x5b; 32]);
+    let base = crate::sse::feed::tests::test_desc("readauth");
+    let mut persisted = base.to_persisted();
+    persisted.key_fingerprint = right.fingerprint(&base.epoch());
+    let descriptor = crate::registry::StreamDesc::try_from(persisted).unwrap();
+    let cmd = |key| ReadCommand {
+        descriptor: descriptor.clone(),
+        key,
+        start: ReadStart::Beginning,
+        selector: None,
+        mode: ReadMode::Replay,
+        visibility: crate::shard::Deliver::Durable,
+        max_bytes: 1 << 16,
+        tail_max_bytes: 1 << 16,
+        allow_remote: false,
+        refresh: false,
+    };
+    assert!(matches!(
+        ReadService::authorize_read(&cmd(Some(wrong))),
+        Err(ReadFailure::WrongKey)
+    ));
+    assert!(ReadService::authorize_read(&cmd(Some(right))).is_ok());
+}

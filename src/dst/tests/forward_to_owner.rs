@@ -938,6 +938,8 @@ async fn a_forward_eligible_non_owner_skips_revalidating_an_expired_cached_strea
         h.get("streams-forwarded-to").map(String::as_str),
         Some("inst-b")
     );
+    // Confirm the fast path left `fail_next_get` untouched (kills `if !last` -> `if last`).
+    assert!(a.registry.get(&sref).await.is_err());
 
     // If the peer rejects a fast-path forward with 409 (e.g. post-split ownership
     // change), A must invalidate its stale cached descriptor so retries do not livelock.
