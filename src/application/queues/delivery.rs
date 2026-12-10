@@ -316,9 +316,9 @@ impl QueueService {
         } else {
             let wakes = items
                 .iter()
-                .any(|item| matches!(item.kind, SettleKind::Retry { .. } | SettleKind::Release));
+                .any(|item| !matches!(item.kind, SettleKind::Extend { .. }));
             let settled = self.op(t, NqOp::Settle { items }).await?;
-            // A retry or release makes work claimable again.
+            // Any lease-ending settle frees an in-flight slot or requeues work.
             if wakes {
                 crate::native_queue::wake(&t.hash);
             }

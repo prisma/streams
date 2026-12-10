@@ -934,3 +934,40 @@ async fn queue_sends_enforce_append_quotas_queued_bytes_pressure_binding_and_mai
     );
     engine_shutdown(&cell.state).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn acking_at_max_in_flight_wakes_a_parked_long_poll_claim() {
+    let cell = open_cell(CellSpec::queues(1)).await;
+    let cfg = r#"{"group":{"maxInFlight":1}}"#;
+    assert_eq!(ask(&cell, 0, "PUT", "/v1/queues/jobs", cfg).await.0, 201);
+    assert_eq!(send(&cell, 0, 1).await, SENT);
+    assert_eq!(send(&cell, 0, 2).await, SENT);
+    let token = lease_one(&cell).await;
+    let claim_body = br#"{"max":1,"waitMs":4000}"#;
+    let t0 = std::time::Instant::now();
+    let (claimed, settled) = futures_util::future::join(
+        cell.call(
+            0,
+            "POST",
+            "/v1/queues/jobs/groups/default:claim",
+            claim_body,
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            settle_one(&cell, &token, "ack").await
+        },
+    )
+    .await;
+    let elapsed = t0.elapsed();
+    assert_eq!((settled.0.0, settled.1.as_deref()), (200, Some("ok")));
+    let v: serde_json::Value = serde_json::from_slice(&claimed.2).unwrap();
+    assert_eq!(
+        (claimed.0, v["messages"][0]["body"]["n"].as_u64()),
+        (200, Some(2))
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "ack must wake parked claim promptly, took {elapsed:?}"
+    );
+    engine_shutdown(&cell.state).await;
+}

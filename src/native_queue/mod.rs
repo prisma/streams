@@ -565,16 +565,25 @@ pub(crate) fn backoff_ms(b: &Backoff, attempts: u32, rand: u64) -> i64 {
 }
 
 /// Parked claims of a queue in this process (§6.1): a send, redrive or
-/// settle that makes work claimable wakes them, so a long-poll claim waits
-/// on its queue instead of polling the committer.
-static WAITERS: std::sync::Mutex<
+/// lease-ending settle wakes them, so a long-poll claim waits on its queue
+/// instead of polling the committer. Uses `RwLock` so `wake` takes a shared
+/// read lock with zero exclusive contention on hot send/settle paths.
+static WAITERS: std::sync::RwLock<
     std::collections::BTreeMap<[u8; 16], std::sync::Weak<tokio::sync::Notify>>,
-> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+> = std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// The queue's waiter, shared by every claim parked on it.
 pub(crate) fn waiter(hash: &[u8; 16]) -> std::sync::Arc<tokio::sync::Notify> {
+    if let Some(live) = WAITERS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(hash)
+        .and_then(std::sync::Weak::upgrade)
+    {
+        return live;
+    }
     let mut map = WAITERS
-        .lock()
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(live) = map.get(hash).and_then(std::sync::Weak::upgrade) {
         return live;
@@ -588,7 +597,7 @@ pub(crate) fn waiter(hash: &[u8; 16]) -> std::sync::Arc<tokio::sync::Notify> {
 /// Wake every claim parked on the queue.
 pub(crate) fn wake(hash: &[u8; 16]) {
     let map = WAITERS
-        .lock()
+        .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(live) = map.get(hash).and_then(std::sync::Weak::upgrade) {
         live.notify_waiters();

@@ -6967,6 +6967,17 @@
     ]
   },
   {
+    "name": "acking_at_max_in_flight_wakes_a_parked_long_poll_claim",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "41d910e41e13adaf80a2c3b283119bae0955fc64fdbf7e9f52c5642e1eedb853",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_overload.rs",
+    "scenarios": []
+  },
+  {
     "name": "active_credential_omitted_then_same_version_active_is_refused",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
