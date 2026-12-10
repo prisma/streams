@@ -163,11 +163,7 @@ impl PendingPages {
     pub(crate) fn from(&self, from: u64) -> impl Iterator<Item = &PendingPage> {
         let (front, back) = self.pages.as_slices();
         let f = front.partition_point(|(_, last, _)| *last < from);
-        let b = if f < front.len() {
-            0
-        } else {
-            back.partition_point(|(_, last, _)| *last < from)
-        };
+        let b = back.partition_point(|(_, last, _)| *last < from);
         front[f..].iter().chain(back[b..].iter())
     }
 
@@ -175,6 +171,12 @@ impl PendingPages {
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.pages.is_empty()
+    }
+
+    /// Tests: the two underlying VecDeque slices so tests can verify wrapping.
+    #[cfg(test)]
+    pub(crate) fn slices_for_tests(&self) -> (&[PendingPage], &[PendingPage]) {
+        self.pages.as_slices()
     }
 
     /// A group staged a page of this stream; it counts until `unstage`.

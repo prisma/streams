@@ -43,14 +43,17 @@ fn pending_from_binary_searches_wrapped_deque() {
     for i in 0..8u64 {
         pending.push((i * 2, i * 2 + 1, Bytes::from_static(b"p")));
     }
-    // Pop front then push more to wrap the ring buffer across both slices.
-    pending.seal_below(6);
-    for i in 8..14u64 {
+    // Pop front then push within existing capacity (no realloc) so the deque
+    // wraps across both front and back slices.
+    pending.seal_below(8);
+    for i in 8..11u64 {
         pending.push((i * 2, i * 2 + 1, Bytes::from_static(b"p")));
     }
-    for from in 0..32u64 {
+    let (front, back) = pending.slices_for_tests();
+    assert!(!front.is_empty() && !back.is_empty(), "deque must wrap");
+    for from in 0..26u64 {
         let got: Vec<(u64, u64)> = pending.from(from).map(|(a, b, _)| (*a, *b)).collect();
-        let want: Vec<(u64, u64)> = (3..14u64)
+        let want: Vec<(u64, u64)> = (4..11u64)
             .map(|i| (i * 2, i * 2 + 1))
             .filter(|(_, last)| *last >= from)
             .collect();

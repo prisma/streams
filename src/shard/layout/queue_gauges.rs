@@ -773,6 +773,18 @@ mod tests {
         assert_eq!(read.shard()[ACTIVE], 0, "a 12-byte value is left out");
     }
 
+    fn decode_container_row(
+        rows: &[(Vec<u8>, Vec<u8>)],
+        cat: usize,
+        c: [u8; 16],
+    ) -> Option<(u64, u64)> {
+        let key = container_key(cat, &c);
+        let (_, v) = rows.iter().find(|(k, _)| *k == key)?;
+        let bytes = u64::from_le_bytes(v[0..8].try_into().ok()?);
+        let queues = u64::from_le_bytes(v[8..16].try_into().ok()?);
+        Some((bytes, queues))
+    }
+
     #[test]
     fn stage_coalesces_multiple_ops_into_one_set_of_rows_and_settles() {
         let g = QueueGauges::default();
@@ -783,26 +795,37 @@ mod tests {
         assert!(!g.stage("s", a, ([0; 5], [0; 5])));
         assert_eq!(g.staged_generation(), None);
         assert!(g.stage("s", a, ([0; 5], [224, 0, 150, 0, 40])));
+        assert!(g.stage("s", a, ([0; 5], [0, 0, 100, 0, 0])));
         assert!(g.stage("s", b, ([0; 5], [0, 0, 80, 0, 0])));
-        // Staged sums immediately enforce per-container/per-queue limits on DELAYED (slice 200).
-        assert!(g.limited(a, DELAYED, 150) && !g.limited(a, DELAYED, 149));
+        // Two queues in `a` hold 250 DELAYED (125/queue): 125 is limited, 124 is not.
+        assert!(g.limited(a, DELAYED, 125) && !g.limited(a, DELAYED, 124));
         assert!(!g.limited(b, DELAYED, 80));
-        assert!(g.stage("s", a, ([224, 0, 150, 0, 40], [0, 0, 0, 0, 0])));
+        // One queue of `a` leaves DELAYED (queues 2 -> 1); `b` adds ACTIVE (|=` merges masks).
+        assert!(g.stage("s", a, ([0, 0, 100, 0, 0], [0; 5])));
+        assert!(g.limited(a, DELAYED, 150) && !g.limited(a, DELAYED, 149));
+        assert!(g.stage("s", a, ([224, 0, 150, 0, 40], [0; 5])));
         assert!(g.stage("s", b, ([0, 0, 80, 0, 0], [224, 0, 80, 0, 0])));
         assert_eq!(g.staged_generation(), Some(1));
         let rows = g.take_staged_rows_and_settle();
         assert_eq!(g.staged_generation(), None);
-        assert!(!g.limited(b, DELAYED, 80));
+        // Emitted container rows carry exact (bytes, queues) across categories >= 1.
+        assert_eq!(decode_container_row(&rows, ACTIVE, b), Some((224, 1)));
+        assert_eq!(decode_container_row(&rows, DELAYED, b), Some((80, 1)));
+        assert_eq!(decode_container_row(&rows, ACTIVE, a), Some((0, 0)));
+        assert_eq!(decode_container_row(&rows, DELAYED, a), Some((0, 0)));
+        assert_eq!(decode_container_row(&rows, CLEANUP, a), Some((0, 0)));
         // Reload from emitted rows alone and verify identical final shard + container sums.
         let reloaded = QueueGauges::default();
         reloaded.set_bound_for_tests(1_000);
         reloaded.load(&rows);
         assert_eq!(reloaded.shard(), [224, 0, 80, 0, 0]);
         assert_eq!(g.shard(), [224, 0, 80, 0, 0]);
-        // Adding 150 to `a` again proves `a`'s cleared container row did not keep stale queues/bytes.
-        assert!(g.stage("s", a, ([0; 5], [0, 0, 150, 0, 0])));
-        assert!(g.limited(a, DELAYED, 150) && !g.limited(b, DELAYED, 80));
-        let rows2 = g.take_staged_rows_and_settle();
+        // Adding 150 to `a` on reloaded proves container rows survived round-trip with exact queues.
+        assert!(reloaded.stage("s", a, ([0; 5], [0, 0, 150, 0, 0])));
+        assert!(reloaded.limited(a, DELAYED, 150) && !reloaded.limited(a, DELAYED, 149));
+        assert!(!reloaded.limited(b, DELAYED, 80));
+        let rows2 = reloaded.take_staged_rows_and_settle();
+        assert_eq!(decode_container_row(&rows2, DELAYED, a), Some((150, 1)));
         assert_eq!(
             rows2.iter().filter(|(k, _)| *k == generation_key()).count(),
             1
