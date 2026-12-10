@@ -74,7 +74,7 @@ decision record of 2026-11-03, item C; no other setting names the kind):
   64 MiB total, which the release posture requires) and its memory line
   (the shard's 256 MiB unabsorbed line), the shape
   `bench/k2cost/points/ML.env`'s dedicated arms measured. Its ceilings are
-  the bounds themselves (1,411 req/s, 2,060,000 B/s appended, 512 in
+  the bounds themselves (1,411 req/s, 2,060,000 B/s appended, 4,096 in
   flight, ...); the server installs no ceiling at k = 1 and ignores
   weights, so the quotas `admit` publishes are the project's. `init`
   takes `--max-projects 1` only (its default there), `admit` places one

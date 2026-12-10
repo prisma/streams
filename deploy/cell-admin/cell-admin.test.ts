@@ -47,7 +47,7 @@ const CEILINGS = {
   append_bytes_per_sec: 257500,
   append_records_per_sec: 0,
   read_bytes_per_sec: 3750000,
-  max_inflight_requests: 64,
+  max_inflight_requests: 512,
   max_live_subscriptions: 150,
   max_streams: 8192,
   queued_append_bytes: 67108864,
@@ -67,7 +67,7 @@ const BOUNDS = {
   append_bytes_per_sec: 2060000,
   append_records_per_sec: 0,
   read_bytes_per_sec: 30000000,
-  max_inflight_requests: 512,
+  max_inflight_requests: 4096,
   max_live_subscriptions: 1200,
   max_streams: 65536,
   queued_append_bytes: 536870912,
@@ -79,7 +79,7 @@ const BOUNDS = {
 /// `--class m` on the shared cell: request weight 2, byte weight 6.
 const M_SHARED = {
   ...CEILINGS, requests_per_sec: 352, append_bytes_per_sec: 1545000, read_bytes_per_sec: 22500000,
-  max_inflight_requests: 128, max_live_subscriptions: 300, max_streams: 16384, max_stored_bytes: 0,
+  max_inflight_requests: 1024, max_live_subscriptions: 300, max_streams: 16384, max_stored_bytes: 0,
   request_weight: 2, byte_weight: 6,
 };
 const L_ON_SHARED =
@@ -126,7 +126,7 @@ for (const kind of STORES) {
           requests_per_sec: 176,
           append_bytes_per_sec: 257500,
           read_bytes_per_sec: 3750000,
-          max_inflight_requests: 64,
+          max_inflight_requests: 512,
           max_live_subscriptions: 150,
           max_streams: 8192,
           queued_append_bytes: 67108864,
@@ -386,8 +386,8 @@ for (const kind of STORES) {
       });
 
       const refusals: [string, string[], string][] = [
-        ["a quota above its ceiling", ["--quota", "max_inflight_requests=65"],
-          "--quota max_inflight_requests=65 exceeds the cell's ceiling 64 (bound / k, k = 8)"],
+        ["a quota above its ceiling", ["--quota", "max_inflight_requests=513"],
+          "--quota max_inflight_requests=513 exceeds the cell's ceiling 512 (bound / k, k = 8)"],
         ["a 0 quota", ["--quota", "requests_per_sec=0"],
           "--quota requests_per_sec=0: 0 means no limit; omit the field to take the ceiling"],
         ["a 0 stored-bytes quota", ["--quota", "max_stored_bytes=0"],
@@ -425,7 +425,7 @@ for (const kind of STORES) {
         expect([m.code, m.err]).toEqual([0, ""]);
         const weighted = {
           ...CEILINGS, requests_per_sec: 352, append_bytes_per_sec: 1287500, read_bytes_per_sec: 18750000,
-          max_inflight_requests: 128, max_live_subscriptions: 300, max_streams: 16384,
+          max_inflight_requests: 1024, max_live_subscriptions: 300, max_streams: 16384,
           request_weight: 2, byte_weight: 5,
         };
         const quotasOf = () =>
@@ -469,8 +469,8 @@ for (const kind of STORES) {
         ["a weight of 0", ["--weight", "request=0"], "--weight request=0: a weight is 1 to k - 1 = 7"],
         ["an unknown weight", ["--weight", "reads=2"], "--weight reads=2 is not request=N or bytes=N"],
         ["a weight given twice", ["--weight", "bytes=2", "--weight", "bytes=3"], "--weight bytes given twice"],
-        ["a quota above the weighted ceiling", ["--weight", "request=2", "--quota", "max_inflight_requests=129"],
-          "--quota max_inflight_requests=129 exceeds the cell's ceiling 128 (bound / k x request_weight 2, k = 8)"],
+        ["a quota above the weighted ceiling", ["--weight", "request=2", "--quota", "max_inflight_requests=1025"],
+          "--quota max_inflight_requests=1025 exceeds the cell's ceiling 1024 (bound / k x request_weight 2, k = 8)"],
       ];
       test.each(weightRefusals)("refuses %s and publishes nothing", async (_what, flags, message) => {
         const c = await initCell();
