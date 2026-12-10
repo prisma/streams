@@ -4,6 +4,7 @@ use crate::shard::layout::StaticBilling;
 use crate::spill::pending::{concat_pages, pending_key};
 impl CommitTransaction<'_> {
     pub(super) async fn finish(mut self) {
+        self.flush_all_open_lanes();
         self.sync_usage();
         self.stage_stream_rows();
         self.stage_pending_rows();

@@ -13,6 +13,7 @@ impl CommitTransaction<'_> {
         resp: BillingReply,
     ) {
         let hash = local.handle.hash;
+        self.flush_open_lane(local, hash);
         self.billing_close(local, hash, close_ms);
         resp.applied(&mut self.effects, &local.fields);
     }
@@ -26,6 +27,7 @@ impl CommitTransaction<'_> {
         resp: BillingReply,
     ) {
         let hash = local.handle.hash;
+        self.flush_open_lane(local, hash);
         self.billing_retained(local, hash, retained);
         resp.applied(&mut self.effects, &local.fields);
     }

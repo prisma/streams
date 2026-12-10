@@ -7,6 +7,7 @@ impl CommitTransaction<'_> {
         scope: UsageAckScope,
         month_final_keys: Vec<Vec<u8>>,
     ) {
+        self.flush_open_lane(local, hash);
         // The usage dirty set is in memory (layout 6, f3): the ack clears it
         // as it is staged. A billed op of this group staged after it marks
         // its stream again at publish; one staged before it raised `cur`.

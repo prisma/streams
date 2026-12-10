@@ -37,6 +37,7 @@ pub(super) struct SealedAt {
 
 impl CommitTransaction<'_> {
     pub(super) async fn stage_seal(&mut self, commit: SealCommit) {
+        self.flush_all_open_lanes();
         let seal = match commit {
             SealCommit::Seal(seal) => seal,
             SealCommit::Purge(step) => return self.stage_purge(step).await,

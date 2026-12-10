@@ -4192,6 +4192,26 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-08.
 - **Check against commit:** written with the change.
 
+### #286 (this record's commit) — Same-lane appends within a commit group coalesce into shared encrypted pages
+
+- **Program item:** 4-server cell throughput & cost campaign (Decision 2, owner-approved 2026-12-10; precedent `NEXT-WORK.md` §14.8).
+- **Surface:** both (raw `/v1/stream` and product `/v1/streams`; stored/billed frame bytes and pending-page layout).
+- **Endpoint:** `src/shard/transaction/overlay.rs` (`OpenLane`, `FrameEffects::open_lane`), `src/shard/transaction/append.rs` (`accept_append`, `flush_open_lane`, `flush_all_open_lanes`, `validate_sealable`), `src/shard/transaction/finalize.rs` (`finish`), `src/shard/transaction/seal.rs` (`stage_seal`), `src/shard/transaction/maintenance.rs` (`usage_ack`), `src/shard/transaction/billing.rs` (`billing_close_answered`, `billing_retained_answered`).
+- **Condition:** two or more non-empty `CommitOp::Append` requests for the same stream (`hash`) land in the same committer group with identical page-sealing lane (`key_version`, `routing_key`, `subkey`), usage counter handle (`Arc::ptr_eq`), and billing reference (`BillingRef`), with no intervening `Seal`, `UsageAck`, `BillingClose`, or `BillingRetained` op on that stream.
+- **Before:** each `CommitOp::Append` called `PageCipher::seal_request` independently, producing at least one encrypted page (nonce, 16-byte AEAD tag, header, independent zstd frame) per request even when consecutive requests in the same group targeted the same stream and lane.
+- **After:** consecutive same-lane appends in one commit group buffer their `(ts_ms, payload)` records in `StreamOverlay::frames.open_lane` after pre-validating all request-level seal bounds (`validate_sealable`: `RoutingKeyTooLong`, `RecordTooLarge`, `OffsetOverflow`) so an invalid request still refuses cleanly without mutating stream state. The open lane flushes through `PageCipher::seal_request` (which cuts at `PAGE_TARGET_PLAINTEXT` / `PAGE_MAX_RECORDS`) on any lane boundary change, before any `Seal` / `UsageAck` / `BillingClose` / `BillingRetained` op, and at transaction `finish()`. Per-record offsets, timestamps, readback bytes, producer/seq checks, ingest payload bytes, record counts, and `usage_version` increments are identical; stored and billed `owned_frame_bytes_current` / `frame_bytes` / `unabsorbed_bytes` equal the coalesced pages' exact stored bytes, which are strictly lower whenever multiple same-lane requests coalesce.
+- **Retry semantics:** unchanged. All responses, error codes, and durability watermarks are unchanged.
+- **Who is affected:** tenants with concurrent or high-rate appends to the same stream and routing key: lower billed stored bytes, lower per-append write CPU (fewer zstd + AES-256-GCM-SIV invocations), and lower read CPU (fewer pages opened per read window). Single-request commit groups produce byte-identical pages.
+- **Pinning tests:**
+  - `shard::transaction::append::tests::same_lane_appends_in_one_group_coalesce_into_one_page_with_exact_ledgers` (red before: `4` pages instead of `1`).
+  - `shard::transaction::append::tests::lane_boundaries_intervening_ops_and_invalid_requests_preserve_isolation` (red before: `[0, 1, 2, 3, 4, 5]` instead of `[1, 2, 3, 4, 5]`).
+  - `shard::transaction::append::tests::validate_sealable_pins_record_size_and_offset_boundaries`.
+  - `shard::transaction::append::tests::open_lane_match_pins_all_lane_and_billing_fields`.
+  - `shard::transaction::append::tests::usage_ack_and_billing_retained_flush_open_lane_first`.
+- **Risk reason:** low. Preserves per-page cryptographic isolation (never merges across stream, routing key, key version, subkey, usage counter, or billing ref), preserves per-record timestamps and offsets, pre-validates every request before staging, and only reduces stored/billed bytes for coalesced groups.
+- **Status:** RATIFIED by the owner on 2026-12-10 ("Decision 2 -> approved, please do it now and verify its effectiveness").
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

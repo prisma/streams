@@ -43,11 +43,49 @@ impl Drop for StagedPage {
         }
     }
 }
+/// Unsealed same-lane append records accumulated within a single commit group
+/// so consecutive requests targeting the same `(stream, key_version,
+/// routing_key, subkey, usage, billing)` lane seal into shared pages.
+pub(super) struct OpenLane {
+    pub first: u64,
+    pub key_version: u32,
+    pub routing_key: String,
+    pub subkey: [u8; crate::crypto::KEY_LEN],
+    pub usage: Arc<crate::usage::Counters>,
+    pub billing: Option<Arc<crate::billing::BillingRef>>,
+    pub records: Vec<(i64, Bytes)>,
+    pub pt_sum: u64,
+    pub req_count: u64,
+}
+
+impl OpenLane {
+    pub(super) fn matches(&self, req: &AppendReq) -> bool {
+        self.key_version == req.key_version
+            && self.routing_key == req.routing_key
+            && same_key(&self.subkey, &req.subkey)
+            && Arc::ptr_eq(&self.usage, &req.usage)
+            && same_billing(&self.billing, &req.billing)
+    }
+}
+
+fn same_billing(
+    a: &Option<Arc<crate::billing::BillingRef>>,
+    b: &Option<Arc<crate::billing::BillingRef>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.segment_id == y.segment_id && x.identity == y.identity,
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FrameEffects {
     pub payload_bytes: u64,
     pub added_bytes: u64,
     pub retired_bytes: u64,
+    /// Open same-lane append buffer awaiting flush into sealed pages.
+    pub open_lane: Option<OpenLane>,
     /// The group's sealed pages of this stream, for the ring once durable.
     pub ring: RingBatch,
     /// The group's pages of this stream as unsealed pages (layout 6): one
