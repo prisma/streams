@@ -223,8 +223,8 @@ test("Layer B's noisy period fits the cell's live pool: every SSE connection hel
   // waits left active against the write gate). A wait that finds the pool
   // full stays an active request (src/admission.rs `park`).
   const { bounds, ceilings } = cellSizing(readProfiles(DEFAULT_PROFILES));
-  expect([bounds.max_live_subscriptions, ceilings.max_live_subscriptions, ceilings.max_inflight_requests]).toEqual([1200, 150, 64]);
-  const want: Record<string, { sse: number; waits: number }> = { "layer-b": { sse: 830, waits: 184 }, "layer-b-tiny": { sse: 40, waits: 22 } };
+  expect([bounds.max_live_subscriptions, ceilings.max_live_subscriptions, ceilings.max_inflight_requests]).toEqual([1200, 150, 512]);
+  const want: Record<string, { sse: number; waits: number }> = { "layer-b": { sse: 830, waits: 270 }, "layer-b-tiny": { sse: 40, waits: 22 } };
   for (const f of ["layer-b", "layer-b-tiny"]) {
     const { manifest: m } = readManifest(join(import.meta.dir, "tenants", `${f}.json`));
     const live = livePool(m, ceilings);
