@@ -79,7 +79,7 @@ async fn claim(e: &ShardEngine, max: usize) -> Vec<(u64, u32)> {
     let claim = NqOp::Claim {
         max,
         max_bytes: 1 << 24,
-        lease_ms: 600_000,
+        lease_ms: Some(600_000),
         prepared,
     };
     let NqOut::Claimed { deliveries, .. } = op(e, QUEUE, claim).await else {

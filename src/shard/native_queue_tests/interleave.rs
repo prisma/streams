@@ -137,7 +137,7 @@ async fn first_claim(e: &ShardEngine, run: &Run) -> u32 {
 /// leases, each with its generation.
 async fn second_claim(e: &ShardEngine, run: &Run) -> Vec<(u64, u32)> {
     let c = run.c;
-    set_clock(&run.db, c + 6_000).await;
+    set_clock(e, &run.db, c + 6_000).await;
     let leased = claim(e, 3).await;
     assert_eq!(
         leased
@@ -209,7 +209,7 @@ async fn second_claim(e: &ShardEngine, run: &Run) -> Vec<(u64, u32)> {
 /// tail remain.
 async fn expiry(e: &ShardEngine, run: &Run) {
     let retention = state(&run.db).await.cfg.retention_ms;
-    set_clock(&run.db, run.c + 10_000 + retention).await;
+    set_clock(e, &run.db, run.c + 10_000 + retention).await;
     let swept = op(
         e,
         NqOp::Sweep {

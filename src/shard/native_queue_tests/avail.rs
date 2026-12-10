@@ -157,7 +157,7 @@ async fn a_small_scheduled_message_rides_in_its_scheduled_entry() {
         !r.skip.contains(0) && r.sbits.contains(0),
         "unresolved still"
     );
-    set_clock(&db, at).await;
+    set_clock(&e, &db, at).await;
     let d = claim(&e, 1).await;
     assert_eq!(d.len(), 1, "taken from the scheduled entry when due");
     assert_eq!(
@@ -228,7 +228,7 @@ async fn a_claim_of_a_large_scheduled_message_leaves_its_page_to_the_page_key() 
     .unwrap();
     let page = e.unsealed_page_for_tests(&HASH, 0).unwrap();
     assert!(page.len() > INLINE_PAGE_MAX);
-    set_clock(&db, at).await;
+    set_clock(&e, &db, at).await;
     let d = claim(&e, 1).await;
     assert!(d[0].page.is_none());
     assert!(!delivery(&db, 0).await.inline);
@@ -239,7 +239,7 @@ async fn a_claim_sets_the_lanes_expiry_from_its_next_untaken_message() {
     let (e, db, c) = clocked("nq-avail-lane-expiry", QueueConfig::default()).await;
     let retention = QueueConfig::default().retention_ms;
     op(&e, send_op(vec![msg("a")])).await.unwrap();
-    set_clock(&db, c + 1_000).await;
+    set_clock(&e, &db, c + 1_000).await;
     op(&e, send_op(vec![msg("b")])).await.unwrap();
     assert_eq!(state(&db).await.lane_expire_at, c + retention);
     let d = claim(&e, 1).await;
@@ -260,7 +260,7 @@ async fn a_claim_at_a_due_scheduled_messages_retention_end_takes_it_into_the_gap
     op(&e, send_op(vec![scheduled("late", at)])).await.unwrap();
     let page = super::stored(&e, 0);
     assert_eq!(state(&db).await.inline_bytes, page, "the page rides inline");
-    set_clock(&db, at + retention).await;
+    set_clock(&e, &db, at + retention).await;
     assert!(
         claim(&e, 1).await.is_empty(),
         "an expired message is not leased"
@@ -311,7 +311,7 @@ async fn a_delivery_ending_at_the_frontier_is_passed_by_the_next_claim() {
         offsets: (0..18).collect(),
     };
     assert_eq!(op(&e, cancel).await.unwrap().count(), 18);
-    set_clock(&db, c + 1).await;
+    set_clock(&e, &db, c + 1).await;
     let d = claim(&e, 1).await;
     assert_eq!(d.iter().map(|v| v.offset).collect::<Vec<_>>(), [18]);
     assert_eq!(
@@ -339,7 +339,7 @@ fn claim_prepared(max: usize, prepared: Vec<(u64, bytes::Bytes)>) -> crate::nati
     crate::native_queue::NqOp::Claim {
         max,
         max_bytes: 1 << 20,
-        lease_ms: 30_000,
+        lease_ms: Some(30_000),
         prepared,
     }
 }

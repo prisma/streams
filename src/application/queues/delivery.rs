@@ -120,16 +120,18 @@ impl QueueService {
         key: &QueueKey,
         input: ClaimInput,
     ) -> Result<Claimed, QueueFailure> {
-        let op = self.claim_op(t, &input).await?;
+        let op = self.claim_op(&input)?;
         let wait = input.wait_ms.unwrap_or(0).clamp(0, MAX_WAIT_MS);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait.unsigned_abs());
-        let waiter = crate::native_queue::waiter(&t.hash);
+        let waiter = (wait > 0).then(|| crate::native_queue::waiter(&t.hash));
         let mut resealed = 0;
         loop {
-            // Registered before the claim, so a send between the claim and
-            // the wait is not missed.
-            let mut woken = std::pin::pin!(waiter.notified());
-            woken.as_mut().enable();
+            // Registered before the claim when long-polling, so a send between
+            // the claim and the wait is not missed.
+            let mut woken = std::pin::pin!(waiter.as_deref().map(tokio::sync::Notify::notified));
+            if let Some(n) = woken.as_mut().as_pin_mut() {
+                n.enable();
+            }
             let (prepared, through, hold) = prepare_lane(t, op.max_bytes, deadline).await?;
             let answer = self.op(t, op.clone_claim(prepared)).await;
             // The prepared pages are the committer's now: their hold ends
@@ -148,12 +150,7 @@ impl QueueService {
             // head out of the committer's memory before it was prepared:
             // prepare again at once.
             let raced = deliveries.is_empty() && !paused && resealed < RESEAL_RETRIES;
-            let sealed = t
-                .engine
-                .queue_sealed_boundary(t.hash)
-                .await
-                .map_err(|e| fail(FailureClass::Unavailable, "claim_read_failed", e))?;
-            if raced && sealed > through {
+            if raced && self.resealed_past(t, through).await? {
                 resealed += 1;
                 continue;
             }
@@ -172,14 +169,25 @@ impl QueueService {
             // out of the write gate's active count, in the live pool and its
             // project's share; a wait that finds no place waits active.
             let _parked = crate::admission::park::park();
-            if tokio::time::timeout(nap, woken).await.is_ok() {
+            if let Some(n) = woken.as_pin_mut()
+                && tokio::time::timeout(nap, n).await.is_ok()
+            {
                 // Let the waking commit's other parked claims race fairly.
                 tokio::task::yield_now().await;
             }
         }
     }
 
-    async fn claim_op(&self, t: &QueueTarget, input: &ClaimInput) -> Result<ClaimOp, QueueFailure> {
+    async fn resealed_past(&self, t: &QueueTarget, through: u64) -> Result<bool, QueueFailure> {
+        let sealed = t
+            .engine
+            .queue_sealed_boundary(t.hash)
+            .await
+            .map_err(|e| fail(FailureClass::Unavailable, "claim_read_failed", e))?;
+        Ok(sealed > through)
+    }
+
+    fn claim_op(&self, input: &ClaimInput) -> Result<ClaimOp, QueueFailure> {
         let negative = [input.max, input.max_bytes, input.lease_ms, input.wait_ms]
             .iter()
             .any(|v| v.is_some_and(|v| v < 0));
@@ -190,10 +198,9 @@ impl QueueService {
                 "claim fields are non-negative",
             ));
         }
-        let lease_ms = match input.lease_ms {
-            Some(ms) => ms,
-            None => self.state(t).await?.cfg.group.lease_ms,
-        };
+        let lease_ms = input
+            .lease_ms
+            .map(|ms| ms.clamp(MIN_LEASE_MS, MAX_LEASE_MS));
         let max = input.max.unwrap_or(10).clamp(1, MAX_BATCH as i64);
         Ok(ClaimOp {
             max: usize::try_from(max).unwrap_or(1),
@@ -202,7 +209,7 @@ impl QueueService {
                 .unwrap_or(DEFAULT_MAX_BYTES)
                 .clamp(1, MAX_CLAIM_BYTES)
                 .unsigned_abs(),
-            lease_ms: lease_ms.clamp(MIN_LEASE_MS, MAX_LEASE_MS),
+            lease_ms,
         })
     }
 
@@ -307,9 +314,14 @@ impl QueueService {
         let results = if items.is_empty() {
             Vec::new()
         } else {
+            let wakes = items
+                .iter()
+                .any(|item| matches!(item.kind, SettleKind::Retry { .. } | SettleKind::Release));
             let settled = self.op(t, NqOp::Settle { items }).await?;
             // A retry or release makes work claimable again.
-            crate::native_queue::wake(&t.hash);
+            if wakes {
+                crate::native_queue::wake(&t.hash);
+            }
             match settled {
                 NqOut::Settled(results) => results,
                 other => return Err(unexpected(&other)),
@@ -390,7 +402,7 @@ fn sent(t: &QueueTarget, r: &SendResult) -> Sent {
 struct ClaimOp {
     max: usize,
     max_bytes: u64,
-    lease_ms: i64,
+    lease_ms: Option<i64>,
 }
 
 impl ClaimOp {

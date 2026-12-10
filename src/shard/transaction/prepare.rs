@@ -98,12 +98,28 @@ impl CommitTransaction<'_> {
         [u8; 16],
         anyhow::Result<Option<crate::billing::SegmentBillingMetaV1>>,
     )> {
-        let native = async {
-            if let Some(reads) = &cold.native {
-                Self::warm_native(engine, &hash, reads).await;
+        let resident = engine.resident_handle(&hash);
+        let handle = if let Some(handle) = resident {
+            if let Some(reads) = &cold.native
+                && let Some(seeded) = Self::warm_native(engine, &hash, Some(&handle), reads).await
+            {
+                handle.hot(|hot| hot.seed_native_if_absent(seeded));
             }
+            Ok(handle)
+        } else {
+            let native = async {
+                match &cold.native {
+                    Some(reads) => Self::warm_native(engine, &hash, None, reads).await,
+                    None => None,
+                }
+            };
+            let (handle, seeded) =
+                futures_util::future::join(engine.stream_handle(hash), native).await;
+            if let (Ok(handle), Some(seeded)) = (&handle, seeded) {
+                handle.hot(|hot| hot.seed_native_if_absent(seeded));
+            }
+            handle
         };
-        let (handle, ()) = futures_util::future::join(engine.stream_handle(hash), native).await;
         if cold.queue
             && let Ok(handle) = &handle
         {

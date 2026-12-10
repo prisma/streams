@@ -172,7 +172,7 @@ async fn claim_within(e: &ShardEngine) -> Option<Vec<DeliveryView>> {
     let claim = NqOp::Claim {
         max: CLAIM,
         max_bytes: 1 << 20,
-        lease_ms: 30_000,
+        lease_ms: Some(30_000),
         prepared: Vec::new(),
     };
     let answer = tokio::time::timeout(UNHELD_WITHIN, e.submit_native_queue(HASH, claim))
@@ -242,7 +242,7 @@ async fn a_claim_on_a_cold_backlog_waits_for_no_block_its_predecessors_read() {
         e,
     } = cold_rig("nq-cold-walk").await;
     create(&e, QueueConfig::default()).await;
-    set_clock(&db, super::now_ms() + DAY_MS).await;
+    set_clock(&e, &db, super::now_ms() + DAY_MS).await;
     for batch in 0..BACKLOG / 1_000 {
         let bodies = (0..1_000).map(|i| noise(BODY, u32::try_from(batch * 1_000 + i).unwrap()));
         let msgs = bodies.map(|b| msg(&b)).collect();
@@ -301,7 +301,7 @@ async fn a_cold_touch_reads_the_store_a_pinned_number_of_times() {
         e,
     } = cold_rig("nq-cold-touch").await;
     create(&e, QueueConfig::default()).await;
-    set_clock(&db, super::now_ms() + DAY_MS).await;
+    set_clock(&e, &db, super::now_ms() + DAY_MS).await;
     // An earlier touch, all of whose rows the shard log holds in a table.
     super::op(&e, send_op(vec![msg("earlier")])).await.unwrap();
     let earlier = super::claim(&e, 1).await;
@@ -329,7 +329,7 @@ async fn a_cold_touch_reads_the_store_a_pinned_number_of_times() {
     let claim = NqOp::Claim {
         max: 1,
         max_bytes: 1 << 20,
-        lease_ms: 30_000,
+        lease_ms: Some(30_000),
         prepared: Vec::new(),
     };
     let (claimed, out) = reads_of(&store, &e, claim).await;

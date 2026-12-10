@@ -109,6 +109,10 @@ struct Staged {
     shard: [u64; CATEGORIES],
     with_state: [u64; CATEGORIES],
     containers: BTreeMap<[u8; 16], ContainerTotals>,
+    /// Bitmask of categories changed in `shard` during this group.
+    dirty_shard: u8,
+    /// Per-container bitmask of categories changed during this group.
+    dirty_containers: BTreeMap<[u8; 16], u8>,
 }
 
 #[derive(Debug, Default)]
@@ -117,6 +121,22 @@ struct Sums {
     written: Totals,
     /// A group's moves not yet known to be written.
     staged: Option<Staged>,
+}
+
+/// Append encoded dirty category rows for one container.
+fn push_dirty_container(
+    out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    container: &[u8; 16],
+    p: &ContainerTotals,
+    mask: u8,
+) {
+    for cat in 0..CATEGORIES {
+        if mask & (1u8 << cat) != 0 {
+            let mut v = p.bytes[cat].to_le_bytes().to_vec();
+            v.extend_from_slice(&p.queues[cat].to_le_bytes());
+            out.push((container_key(cat, container), v));
+        }
+    }
 }
 
 /// The shard's queue gauges (part of the engine's layout state).
@@ -229,11 +249,108 @@ impl QueueGauges {
         }
     }
 
+    /// Stage a queue's category moves in memory without encoding rows yet;
+    /// returns `true` when at least one category changed. The commit group's
+    /// final dirty rows are emitted once via [`Self::take_staged_rows_and_settle`].
+    pub(crate) fn stage(
+        &self,
+        shard: &str,
+        container: [u8; 16],
+        moved: ([u64; CATEGORIES], [u64; CATEGORIES]),
+    ) -> bool {
+        let (before, after) = moved;
+        if before == after {
+            return false;
+        }
+        let alarm = cleanup_alarm(self.bound());
+        let mut guard = self.lock();
+        let Sums { written, staged } = guard.get_or_insert_with(Sums::default);
+        let s = staged.get_or_insert_with(|| Staged {
+            generation: written.generation.wrapping_add(1),
+            shard: written.shard,
+            with_state: written.with_state,
+            containers: BTreeMap::new(),
+            dirty_shard: 0,
+            dirty_containers: BTreeMap::new(),
+        });
+        let cleanup = s.shard[CLEANUP];
+        let p = s.containers.entry(container).or_insert_with(|| {
+            written
+                .containers
+                .get(&container)
+                .cloned()
+                .unwrap_or_default()
+        });
+        let mut changed = 0u8;
+        for cat in (0..CATEGORIES).filter(|&cat| before[cat] != after[cat]) {
+            let had = p.bytes[cat] != 0;
+            s.shard[cat] = s.shard[cat]
+                .saturating_sub(before[cat])
+                .saturating_add(after[cat]);
+            p.bytes[cat] = p.bytes[cat]
+                .saturating_sub(before[cat])
+                .saturating_add(after[cat]);
+            p.queues[cat] = (p.queues[cat] + u64::from(after[cat] != 0))
+                .saturating_sub(u64::from(before[cat] != 0));
+            s.with_state[cat] =
+                (s.with_state[cat] + u64::from(p.bytes[cat] != 0)).saturating_sub(u64::from(had));
+            changed |= 1u8 << cat;
+        }
+        s.dirty_shard |= changed;
+        *s.dirty_containers.entry(container).or_insert(0) |= changed;
+        if crosses(alarm, cleanup, s.shard[CLEANUP]) {
+            tracing::warn!(
+                shard,
+                bytes = s.shard[CLEANUP],
+                alarm,
+                "queue state: the cleanup slice is past 80%; it refuses nothing"
+            );
+        }
+        true
+    }
+
+    /// Emit the final `'N'` rows for every category changed in this commit
+    /// group and settle the staged moves into the written sums in one lock.
+    pub(crate) fn take_staged_rows_and_settle(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut guard = self.lock();
+        let Some(sums) = guard.as_mut() else {
+            return Vec::new();
+        };
+        let Some(staged) = sums.staged.take() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for cat in 0..CATEGORIES {
+            if staged.dirty_shard & (1u8 << cat) != 0 {
+                out.push((shard_key(cat), staged.shard[cat].to_le_bytes().to_vec()));
+            }
+        }
+        for (container, mask) in &staged.dirty_containers {
+            if let Some(p) = staged.containers.get(container) {
+                push_dirty_container(&mut out, container, p, *mask);
+            }
+        }
+        out.push((generation_key(), staged.generation.to_le_bytes().to_vec()));
+        let w = &mut sums.written;
+        w.generation = staged.generation;
+        w.shard = staged.shard;
+        w.with_state = staged.with_state;
+        for (container, p) in staged.containers {
+            if p == ContainerTotals::default() {
+                w.containers.remove(&container);
+            } else {
+                w.containers.insert(container, p);
+            }
+        }
+        out
+    }
+
     /// A queue of `container` went from `before` to `after` bytes per
     /// category (`moved`): the group's staged sums move, and the `'N'` rows
     /// that changed are returned to be put in its batch, with the
     /// generation. The cleanup slice refuses nothing (S3b-REVIEW D3): past
     /// 80% of it, `shard` logs an alarm.
+    #[cfg(test)]
     pub(crate) fn apply(
         &self,
         shard: &str,
@@ -249,6 +366,8 @@ impl QueueGauges {
             shard: written.shard,
             with_state: written.with_state,
             containers: BTreeMap::new(),
+            dirty_shard: 0,
+            dirty_containers: BTreeMap::new(),
         });
         let cleanup = s.shard[CLEANUP];
         let p = s.containers.entry(container).or_insert_with(|| {
@@ -652,5 +771,46 @@ mod tests {
         let read = QueueGauges::default();
         read.load(&[(shard_key(ACTIVE), twelve)]);
         assert_eq!(read.shard()[ACTIVE], 0, "a 12-byte value is left out");
+    }
+
+    #[test]
+    fn stage_coalesces_multiple_ops_into_one_set_of_rows_and_settles() {
+        let g = QueueGauges::default();
+        g.set_bound_for_tests(1_000);
+        g.load(&[]);
+        let a = [1u8; 16];
+        let b = [2u8; 16];
+        assert!(!g.stage("s", a, ([0; 5], [0; 5])));
+        assert_eq!(g.staged_generation(), None);
+        assert!(g.stage("s", a, ([0; 5], [224, 0, 150, 0, 40])));
+        assert!(g.stage("s", b, ([0; 5], [0, 0, 80, 0, 0])));
+        // Staged sums immediately enforce per-container/per-queue limits on DELAYED (slice 200).
+        assert!(g.limited(a, DELAYED, 150) && !g.limited(a, DELAYED, 149));
+        assert!(!g.limited(b, DELAYED, 80));
+        assert!(g.stage("s", a, ([224, 0, 150, 0, 40], [0, 0, 0, 0, 0])));
+        assert!(g.stage("s", b, ([0, 0, 80, 0, 0], [224, 0, 80, 0, 0])));
+        assert_eq!(g.staged_generation(), Some(1));
+        let rows = g.take_staged_rows_and_settle();
+        assert_eq!(g.staged_generation(), None);
+        assert!(!g.limited(b, DELAYED, 80));
+        // Reload from emitted rows alone and verify identical final shard + container sums.
+        let reloaded = QueueGauges::default();
+        reloaded.set_bound_for_tests(1_000);
+        reloaded.load(&rows);
+        assert_eq!(reloaded.shard(), [224, 0, 80, 0, 0]);
+        assert_eq!(g.shard(), [224, 0, 80, 0, 0]);
+        // Adding 150 to `a` again proves `a`'s cleared container row did not keep stale queues/bytes.
+        assert!(g.stage("s", a, ([0; 5], [0, 0, 150, 0, 0])));
+        assert!(g.limited(a, DELAYED, 150) && !g.limited(b, DELAYED, 80));
+        let rows2 = g.take_staged_rows_and_settle();
+        assert_eq!(
+            rows2.iter().filter(|(k, _)| *k == generation_key()).count(),
+            1
+        );
+        // Generation row is emitted once per commit group, and only dirty categories are written.
+        let gen_rows = rows.iter().filter(|(k, _)| *k == generation_key()).count();
+        assert_eq!(gen_rows, 1);
+        assert!(rows.iter().all(|(k, _)| *k != shard_key(FAILED)));
+        assert!(rows.iter().all(|(k, _)| *k != container_key(DEDUP, &b)));
     }
 }

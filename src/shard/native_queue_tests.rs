@@ -67,19 +67,20 @@ async fn clocked(name: &str, cfg: QueueConfig) -> (Arc<ShardEngine>, Arc<Db>, i6
     let (e, db) = engine(name).await;
     create(&e, cfg).await;
     let c = now_ms() + crate::native_queue::DAY_MS;
-    set_clock(&db, c).await;
+    set_clock(&e, &db, c).await;
     (e, db, c)
 }
 
 /// Rewrite the stored state row; the next operation loads it.
-async fn edit_state(db: &Db, edit: impl FnOnce(&mut StateRow)) {
+async fn edit_state(e: &ShardEngine, db: &Db, edit: impl FnOnce(&mut StateRow)) {
     let mut s = state(db).await;
     edit(&mut s);
     db.put(keys::state(&HASH), s.encode()).await.unwrap();
+    e.clear_hot_native();
 }
 
-async fn set_clock(db: &Db, at: i64) {
-    edit_state(db, |s| s.clock = at).await;
+async fn set_clock(e: &ShardEngine, db: &Db, at: i64) {
+    edit_state(e, db, |s| s.clock = at).await;
 }
 
 /// The queue's roster deadline, if it is on the roster.
@@ -154,7 +155,7 @@ async fn claim(e: &ShardEngine, max: usize) -> Vec<crate::native_queue::Delivery
         NqOp::Claim {
             max,
             max_bytes: 1 << 20,
-            lease_ms: 30_000,
+            lease_ms: Some(30_000),
             prepared: Vec::new(),
         },
     )
@@ -433,7 +434,7 @@ async fn an_expired_lease_is_moved_by_the_sweep_and_a_late_extend_is_refused() {
         NqOp::Claim {
             max: 1,
             max_bytes: 1 << 20,
-            lease_ms: 1_000,
+            lease_ms: Some(1_000),
             prepared: Vec::new(),
         },
     )
@@ -549,7 +550,7 @@ async fn the_roster_driven_sweeper_moves_an_expired_lease_without_any_request() 
         NqOp::Claim {
             max: 1,
             max_bytes: 1 << 20,
-            lease_ms: 1_000,
+            lease_ms: Some(1_000),
             prepared: Vec::new(),
         },
     )
@@ -884,7 +885,7 @@ async fn a_claim_respects_bytes_in_flight_and_pause() {
         NqOp::Claim {
             max: 10,
             max_bytes: 150,
-            lease_ms: 30_000,
+            lease_ms: Some(30_000),
             prepared: Vec::new(),
         },
     )
@@ -911,7 +912,7 @@ async fn a_claim_respects_bytes_in_flight_and_pause() {
         NqOp::Claim {
             max: 10,
             max_bytes: 1 << 20,
-            lease_ms: 30_000,
+            lease_ms: Some(30_000),
             prepared: Vec::new(),
         },
     )

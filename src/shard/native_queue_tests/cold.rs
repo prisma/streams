@@ -84,7 +84,7 @@ fn claim_one() -> NqOp {
     NqOp::Claim {
         max: 1,
         max_bytes: 1 << 20,
-        lease_ms: 30_000,
+        lease_ms: Some(30_000),
         prepared: Vec::new(),
     }
 }
@@ -96,6 +96,7 @@ async fn held_group(
     held: &Arc<HeldReads>,
     ops: Vec<NqOp>,
 ) -> (usize, Vec<NqResult>) {
+    e.clear_hot_native();
     let (ops, replies): (Vec<_>, Vec<_>) = ops
         .into_iter()
         .zip(0..QUEUES)
@@ -218,11 +219,11 @@ async fn a_group_reads_its_cold_settles_rows_together() {
         })
         .collect();
     let (together, answers) = held_group(&e, &held, acks).await;
-    // Each queue's delivery and range rows, read ahead and read again by
-    // the settle.
+    // Each queue's delivery and range rows, read ahead once and reused by
+    // the settle from the handle's resident hot rows.
     assert_eq!(
         (together, held.total()),
-        (TOGETHER, 4 * usize::from(QUEUES)),
+        (TOGETHER, 2 * usize::from(QUEUES)),
         "the settles' rows load together"
     );
     for answer in answers {
@@ -279,7 +280,7 @@ async fn a_group_sweeps_its_cold_queues_together() {
 
 /// Rewrite every queue's stored state row, in one batch; each queue's
 /// next group loads it.
-async fn edit_states(db: &slatedb::Db, edit: impl Fn(&mut StateRow)) {
+async fn edit_states(e: &ShardEngine, db: &slatedb::Db, edit: impl Fn(&mut StateRow)) {
     let mut batch = slatedb::WriteBatch::new();
     for n in 0..QUEUES {
         let key = keys::state(&hash(n));
@@ -288,6 +289,7 @@ async fn edit_states(db: &slatedb::Db, edit: impl Fn(&mut StateRow)) {
         batch.put(&key, s.encode());
     }
     db.write(batch).await.unwrap();
+    e.clear_hot_native();
 }
 
 /// A send of one message available at `at`.
@@ -357,7 +359,7 @@ async fn a_claim_reads_ahead_the_walk_of_an_index_due_at_its_clock_exactly() {
     let (e, db) = engine("nq-cold-exact").await;
     let clock = crate::shard::now_ms() + crate::native_queue::DAY_MS;
     queues(&e).await;
-    edit_states(&db, |s| s.clock = clock).await;
+    edit_states(&e, &db, |s| s.clock = clock).await;
     // Sent at the pinned clock for a millisecond later: the floor is there.
     on_each(&e, |_| send_at(clock + 1)).await;
     for n in 0..QUEUES {
@@ -365,7 +367,7 @@ async fn a_claim_reads_ahead_the_walk_of_an_index_due_at_its_clock_exactly() {
         let s = StateRow::decode(&raw).unwrap();
         assert_eq!((s.clock, s.floors.avail), (clock, clock + 1));
     }
-    edit_states(&db, |s| s.clock = clock + 1).await;
+    edit_states(&e, &db, |s| s.clock = clock + 1).await;
     let rows = count_native_index_rows("nq-cold-exact");
     let held = hold_native_index_reads("nq-cold-exact");
     let claims = (0..QUEUES).map(|_| claim_one()).collect();
@@ -399,7 +401,7 @@ async fn a_sweep_reads_ahead_the_retry_index_only_once_a_cycle_deadline_came() {
     })
     .await;
     // The availability and lease indexes are empty after the retry.
-    edit_states(&db, |s| {
+    edit_states(&e, &db, |s| {
         (s.floors.avail, s.floors.leases) = (i64::MAX, i64::MAX);
         assert!(s.floors.retry_cycle > crate::shard::now_ms() + 3_600_000);
     })
@@ -413,7 +415,7 @@ async fn a_sweep_reads_ahead_the_retry_index_only_once_a_cycle_deadline_came() {
     let (together, answers) = held_group(&e, &held, sweeps).await;
     assert_eq!((together, held.total()), (0, 0), "no cycle deadline came");
     assert!(answers.iter().all(|a| matches!(a, Ok(NqOut::Swept { .. }))));
-    edit_states(&db, |s| s.floors.retry_cycle = 0).await;
+    edit_states(&e, &db, |s| s.floors.retry_cycle = 0).await;
     let held = hold_native_index_reads("nq-cold-retry");
     let sweeps = (0..QUEUES)
         .map(|_| NqOp::Sweep {
@@ -437,7 +439,7 @@ async fn a_claims_read_ahead_stops_at_the_first_entry_past_its_clock() {
     let (e, db) = engine("nq-cold-stop").await;
     let clock = crate::shard::now_ms() + crate::native_queue::DAY_MS;
     queues(&e).await;
-    edit_states(&db, |s| s.clock = clock).await;
+    edit_states(&e, &db, |s| s.clock = clock).await;
     let at = |at: i64, body: &str| SendMessage {
         deliver_at: Some(at),
         ..msg(body)
@@ -452,7 +454,7 @@ async fn a_claims_read_ahead_stops_at_the_first_entry_past_its_clock() {
     .await;
     on_each(&e, |_| send_at(clock + 60_000)).await;
     on_each(&e, |_| send_at(clock + 60_001)).await;
-    edit_states(&db, |s| s.clock = clock + 1).await;
+    edit_states(&e, &db, |s| s.clock = clock + 1).await;
     let rows = count_native_index_rows("nq-cold-stop");
     let held = hold_native_state_reads("nq-cold-stop");
     let claims = (0..QUEUES).map(|_| claim_one()).collect();
@@ -487,7 +489,7 @@ async fn a_sweep_reads_ahead_the_lane_only_once_its_expiry_is_due() {
         "the lane's expiry is ahead"
     );
     assert!(answers.iter().all(|a| matches!(a, Ok(NqOut::Swept { .. }))));
-    edit_states(&db, |s| s.lane_expire_at = 1).await;
+    edit_states(&e, &db, |s| s.lane_expire_at = 1).await;
     let held = hold_native_row_reads("nq-cold-lane");
     let sweeps = (0..QUEUES)
         .map(|_| NqOp::Sweep {

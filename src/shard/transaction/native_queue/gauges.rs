@@ -53,8 +53,8 @@ impl CommitTransaction<'_> {
     }
 
     /// Move the gauges by what this operation changed in the queue's
-    /// bytes per category (none for a queue that no longer exists), and
-    /// put the rows that changed in the batch.
+    /// bytes per category (none for a queue that no longer exists); final
+    /// dirty rows are emitted once per commit group in `keep_hot_rows`.
     pub(super) fn nq_flush_gauges(&mut self, st: &mut NativeStage) {
         let after = if st.exists {
             queue_gauges::categories(&st.state)
@@ -64,16 +64,13 @@ impl CommitTransaction<'_> {
         if after == st.gauged {
             return;
         }
-        let rows = self.engine.layout.queue_gauges.apply(
+        let changed = self.engine.layout.queue_gauges.stage(
             &self.engine.prefix,
             st.state.container,
             (st.gauged, after),
         );
-        if rows.is_empty() {
+        if !changed {
             return;
-        }
-        for (key, value) in rows {
-            self.batch.put(&key, &value);
         }
         self.extra_writes = true;
         st.gauged = after;

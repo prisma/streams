@@ -303,7 +303,7 @@ pub(crate) enum NqOp {
     Claim {
         max: usize,
         max_bytes: u64,
-        lease_ms: i64,
+        lease_ms: Option<i64>,
         /// The lane's sealed pages the claim's handler read before it
         /// submitted (S3b-DESIGN §6.2): `(offset, page)`, from the frontier
         /// it read on. The committer serves those at or past its own staged

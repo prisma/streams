@@ -46,7 +46,7 @@ async fn claim_sealed(e: &ShardEngine, max: usize) -> Vec<(u64, u32)> {
     let claim = NqOp::Claim {
         max,
         max_bytes: 1 << 20,
-        lease_ms: 30_000,
+        lease_ms: Some(30_000),
         prepared,
     };
     let NqOut::Claimed { deliveries, .. } = op(e, claim).await.unwrap() else {

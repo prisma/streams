@@ -559,3 +559,210 @@ async fn released_at(held: &super::test_support::HeldReads, n: usize) -> usize {
     held.release();
     most
 }
+
+async fn native_group(
+    engine: &ShardEngine,
+    hash: [u8; 16],
+    op: crate::native_queue::NqOp,
+) -> crate::native_queue::NqResult {
+    let (resp, reply) = oneshot::channel();
+    engine
+        .commit_group(vec![CommitOp::NativeQueue { hash, op, resp }])
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), reply)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn native_queue_hot_rows_skip_store_reads_and_drop_on_reject() {
+    use crate::native_queue::{
+        NqOp, NqOut, QueueConfig, SendMessage, SettleItem, SettleKind, Token,
+    };
+    let rig = Rig::start("resident-native-hot").await;
+    let hash = [0x6a; 16];
+    let send = |body: &[u8]| NqOp::Send {
+        messages: vec![SendMessage {
+            envelope: bytes::Bytes::copy_from_slice(body),
+            deliver_at: None,
+            dedup_tag: None,
+        }],
+        subkey: [0x11; 32],
+        key_version: 0,
+    };
+    let claim = || NqOp::Claim {
+        max: 1,
+        max_bytes: 1 << 20,
+        lease_ms: Some(30_000),
+        prepared: Vec::new(),
+    };
+    // Prime the queue and resident handle.
+    let created = native_group(
+        &rig.engine,
+        hash,
+        NqOp::Create {
+            cfg: QueueConfig::default(),
+            container: [0xaa; 16],
+        },
+    )
+    .await;
+    assert!(matches!(created, Ok(NqOut::Config { created: true, .. })));
+
+    let state_reads = super::test_support::hold_native_state_reads("resident-native-hot");
+    let row_reads = super::test_support::hold_native_row_reads("resident-native-hot");
+    state_reads.release();
+    row_reads.release();
+
+    // Full send -> claim -> ack across 3 separate commit groups on the hot handle:
+    // zero store reads and gauges settled in memory after each commit.
+    assert!(matches!(
+        native_group(&rig.engine, hash, send(b"m1")).await,
+        Ok(NqOut::Sent(ref v)) if v.len() == 1
+    ));
+    assert_eq!(
+        rig.engine.layout.queue_gauges.staged_generation(),
+        None,
+        "committed group must settle staged queue gauges in memory"
+    );
+    let NqOut::Claimed { deliveries, .. } = native_group(&rig.engine, hash, claim()).await.unwrap()
+    else {
+        panic!("expected claimed");
+    };
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(rig.engine.layout.queue_gauges.staged_generation(), None);
+    let tok = Token {
+        offset: deliveries[0].offset,
+        lease_gen: deliveries[0].lease_gen,
+    };
+    let ack = NqOp::Settle {
+        items: vec![SettleItem {
+            token: tok,
+            kind: SettleKind::Ack,
+            code: None,
+        }],
+    };
+    assert!(matches!(
+        native_group(&rig.engine, hash, ack).await,
+        Ok(NqOut::Settled(ref v)) if v.len() == 1
+    ));
+    assert_eq!(rig.engine.layout.queue_gauges.staged_generation(), None);
+    assert_eq!(
+        (state_reads.total(), row_reads.total()),
+        (0, 0),
+        "hot resident native queue must execute send+claim+ack with 0 store reads"
+    );
+
+    // A rejected group (failpoint) must not publish provisional state to HotRows.
+    rig.engine.fail_next_group_for(SEGMENT);
+    let (trip, trip_reply) = append_op(b"trip");
+    let (nq_resp, nq_reply) = oneshot::channel();
+    rig.engine
+        .commit_group(vec![
+            CommitOp::NativeQueue {
+                hash,
+                op: send(b"dropped"),
+                resp: nq_resp,
+            },
+            trip,
+        ])
+        .await;
+    assert!(trip_reply.await.unwrap().is_err());
+    assert!(nq_reply.await.unwrap().is_err());
+    let NqOut::Stats(stats) = native_group(&rig.engine, hash, NqOp::Get).await.unwrap() else {
+        panic!("expected stats");
+    };
+    assert_eq!(stats.counters.sent, 1);
+    assert_eq!(stats.counters.acked, 1);
+    assert_eq!(stats.queued_messages, 0);
+    // Clearing hot native rows forces a clean reload from SlateDB.
+    rig.engine.clear_hot_native();
+    let NqOut::Stats(reloaded) = native_group(&rig.engine, hash, NqOp::Get).await.unwrap() else {
+        panic!("expected stats after reload");
+    };
+    assert_eq!(reloaded, stats);
+    assert!(state_reads.total() >= 1);
+    rig.stop().await;
+}
+
+#[test]
+fn native_hot_cache_bounds_key_parsing_and_row_lookup() {
+    use super::resident::{HotRow, HotRows, NativeHot, parse_native_offset_key};
+    use crate::native_queue::keys;
+    use crate::native_queue::rows::StateRow;
+    use std::collections::BTreeMap;
+
+    let hash = [0x42u8; 16];
+    let dkey = keys::by_offset(&hash, keys::DELIVERY, 7);
+    let rkey = keys::by_offset(&hash, keys::RANGE, 3);
+    assert_eq!(parse_native_offset_key(&dkey), Some((keys::DELIVERY, 7)));
+    assert_eq!(parse_native_offset_key(&rkey), Some((keys::RANGE, 3)));
+    assert_eq!(parse_native_offset_key(&dkey[..25]), None);
+    let mut bad_tag = dkey;
+    bad_tag[16] = b'S';
+    assert_eq!(parse_native_offset_key(&bad_tag), None);
+
+    let mut hot = NativeHot::new(StateRow::default());
+    assert!(!hot.has_delivery(0));
+    assert!(!hot.has_range(0));
+    for i in 0..256u64 {
+        hot.seed_delivery(i, vec![1]);
+    }
+    assert!(hot.has_delivery(0) && hot.has_delivery(255));
+    // 257th insert clears the bounded map so memory stays capped.
+    hot.seed_delivery(256, vec![9]);
+    assert!(!hot.has_delivery(0) && hot.has_delivery(256));
+
+    for i in 0..32u64 {
+        hot.seed_range(i, Some(vec![2]));
+    }
+    assert!(hot.has_range(0) && hot.has_range(31));
+    hot.seed_range(32, None);
+    assert!(!hot.has_range(0) && hot.has_range(32));
+
+    let mut rows = HotRows::default();
+    assert!(matches!(rows.native_row(keys::DELIVERY, 1), HotRow::Miss));
+    rows.seed_native_if_absent(hot);
+    assert!(rows.native().is_some());
+    // Second seed_native_if_absent does not overwrite an already-resident cache.
+    let other = StateRow {
+        frontier: 99,
+        ..StateRow::default()
+    };
+    rows.seed_native_if_absent(NativeHot::new(other));
+    assert_eq!(rows.native().unwrap().state.frontier, 0);
+    assert!(matches!(
+        rows.native_row(keys::DELIVERY, 256),
+        HotRow::Hit(Some(ref v)) if v == &[9]
+    ));
+    assert!(matches!(
+        rows.native_row(keys::RANGE, 32),
+        HotRow::Hit(None)
+    ));
+    assert!(matches!(rows.native_row(keys::LEASES, 0), HotRow::Miss));
+
+    // Applying a stage updates deliveries/ranges, clears on delete, and drops when !exists.
+    let mut staged = BTreeMap::new();
+    staged.insert(keys::by_offset(&hash, keys::DELIVERY, 256), None);
+    staged.insert(keys::by_offset(&hash, keys::DELIVERY, 10), Some(vec![7]));
+    staged.insert(keys::by_offset(&hash, keys::RANGE, 5), Some(vec![8]));
+    let mut st = StateRow {
+        range_bytes: 10,
+        ..StateRow::default()
+    };
+    rows.keep_native(&st, true, &staged);
+    assert!(matches!(rows.native_row(keys::DELIVERY, 256), HotRow::Miss));
+    assert!(matches!(
+        rows.native_row(keys::DELIVERY, 10),
+        HotRow::Hit(Some(ref v)) if v == &[7]
+    ));
+    assert!(matches!(
+        rows.native_row(keys::RANGE, 5),
+        HotRow::Hit(Some(ref v)) if v == &[8]
+    ));
+    st.deleting = true;
+    rows.keep_native(&st, true, &BTreeMap::new());
+    assert!(matches!(rows.native_row(keys::DELIVERY, 10), HotRow::Miss));
+    rows.keep_native(&st, false, &BTreeMap::new());
+    assert!(rows.native().is_none());
+}

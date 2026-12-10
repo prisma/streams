@@ -45,7 +45,7 @@ async fn a_sealed_lane_expires_through_the_pages_its_sweeper_read() {
     op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
     seal(&e).await;
     let retention = state(&db).await.cfg.retention_ms;
-    set_clock(&db, c + retention + 1).await;
+    set_clock(&e, &db, c + retention + 1).await;
     let alone = op(
         &e,
         NqOp::Sweep {
@@ -142,7 +142,7 @@ async fn a_sealed_untaken_message_is_shown_from_the_pages_its_reader_prepared() 
     let claim = NqOp::Claim {
         max: 2,
         max_bytes: 1 << 20,
-        lease_ms: 30_000,
+        lease_ms: Some(30_000),
         prepared: pages,
     };
     let NqOut::Claimed { deliveries, .. } = op(&e, claim).await.unwrap() else {
@@ -297,7 +297,7 @@ async fn a_claim_in_its_seals_own_group_leases_no_page_the_seal_took() {
         let claim = NqOp::Claim {
             max: 2,
             max_bytes: 1 << 20,
-            lease_ms: 30_000,
+            lease_ms: Some(30_000),
             prepared: Vec::new(),
         };
         op(&e, claim).await
@@ -337,7 +337,7 @@ async fn a_sweep_step_counts_its_prepared_pages_toward_the_step() {
     seal(&e).await;
     send_many(&e, SWEEP_STEP).await;
     let retention = state(&db).await.cfg.retention_ms;
-    set_clock(&db, c + retention + 1).await;
+    set_clock(&e, &db, c + retention + 1).await;
     let pages = prepared(&e).await;
     assert_eq!(offsets(&pages), [0, 1]);
     op(&e, NqOp::Sweep { prepared: pages }).await.unwrap();
@@ -355,7 +355,7 @@ async fn a_sweep_that_reaches_the_sealed_boundary_asks_for_no_pages() {
     seal(&e).await;
     send_many(&e, 1).await;
     let retention = state(&db).await.cfg.retention_ms;
-    set_clock(&db, c + retention + 1).await;
+    set_clock(&e, &db, c + retention + 1).await;
     let swept = op(
         &e,
         NqOp::Sweep {

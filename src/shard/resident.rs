@@ -9,7 +9,7 @@
 //! holds (TLA-005-F5). An evicted handle takes its records with it, and the
 //! next one reloads them. A billed stream's billing meta is resident the same
 //! way, on the handle's applied tail (layout 6, f3: `billing_for_commit`).
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
@@ -20,6 +20,102 @@ use super::{ShardEngine, StreamHandle, StreamState, TailFields, TailRing, now_ms
 pub(super) mod peak;
 use crate::queue::{ConsumerLifecycle, ConsumerRecord};
 
+/// Maximum resident delivery rows kept per hot native queue handle.
+const MAX_HOT_DELIVERIES: usize = 256;
+/// Maximum resident range rows kept per hot native queue handle.
+const MAX_HOT_RANGES: usize = 32;
+
+/// Lookup result for a cached native-queue row on a resident handle.
+pub(in crate::shard) enum HotRow {
+    Hit(Option<Vec<u8>>),
+    Miss,
+}
+
+/// A native queue's committed hot rows held on its resident `StreamHandle`
+/// across commit groups. Only written from `keep_hot_rows()` (committed
+/// state) or seeded read-only from `engine.db` during `warm_native`.
+pub(in crate::shard) struct NativeHot {
+    pub(in crate::shard) state: crate::native_queue::rows::StateRow,
+    /// Encoded live delivery rows by offset; deleted deliveries are removed.
+    deliveries: HashMap<u64, Vec<u8>>,
+    /// Encoded range rows by range index (`None` caches known absence).
+    ranges: HashMap<u64, Option<Vec<u8>>>,
+}
+
+impl NativeHot {
+    pub(in crate::shard) fn new(state: crate::native_queue::rows::StateRow) -> Self {
+        Self {
+            state,
+            deliveries: HashMap::new(),
+            ranges: HashMap::new(),
+        }
+    }
+
+    pub(in crate::shard) fn has_delivery(&self, offset: u64) -> bool {
+        self.deliveries.contains_key(&offset)
+    }
+
+    pub(in crate::shard) fn has_range(&self, index: u64) -> bool {
+        self.ranges.contains_key(&index)
+    }
+
+    pub(in crate::shard) fn seed_delivery(&mut self, offset: u64, raw: Vec<u8>) {
+        if self.deliveries.len() >= MAX_HOT_DELIVERIES {
+            self.deliveries.clear();
+        }
+        self.deliveries.insert(offset, raw);
+    }
+
+    pub(in crate::shard) fn seed_range(&mut self, index: u64, raw: Option<Vec<u8>>) {
+        if self.ranges.len() >= MAX_HOT_RANGES {
+            self.ranges.clear();
+        }
+        self.ranges.insert(index, raw);
+    }
+
+    fn apply_stage(
+        &mut self,
+        state: &crate::native_queue::rows::StateRow,
+        rows: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) {
+        self.state = state.clone();
+        if state.deleting {
+            self.deliveries.clear();
+            self.ranges.clear();
+            return;
+        }
+        if state.range_bytes == 0 {
+            let idx = crate::native_queue::range::index_of(state.frontier);
+            self.seed_range(idx, None);
+        }
+        for (key, value) in rows {
+            let Some((fam, offset)) = parse_native_offset_key(key) else {
+                continue;
+            };
+            match (fam, value) {
+                (crate::native_queue::keys::DELIVERY, Some(raw)) => {
+                    self.seed_delivery(offset, raw.clone());
+                }
+                (crate::native_queue::keys::DELIVERY, None) => {
+                    self.deliveries.remove(&offset);
+                }
+                (crate::native_queue::keys::RANGE, val) => self.seed_range(offset, val.clone()),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Parse a queue row key of the form `hash ‖ 'Q' ‖ fam ‖ u64 BE`.
+pub(in crate::shard) fn parse_native_offset_key(key: &[u8]) -> Option<(u8, u64)> {
+    if key.len() != 26 || key[16] != crate::keyspace::QUEUE_TAG {
+        return None;
+    }
+    let fam = key[crate::native_queue::keys::FAMILY_AT];
+    let offset = u64::from_be_bytes(key[18..26].try_into().ok()?);
+    Some((fam, offset))
+}
+
 /// The rows a resident handle holds for the committer.
 #[derive(Default)]
 pub(crate) struct HotRows {
@@ -28,6 +124,8 @@ pub(crate) struct HotRows {
     /// the store again, so names a stream churns through do not pile up.
     // mt-lint: allow(name-keyed-map): consumer names are scoped by the handle's tenant-qualified stream hash
     configs: HashMap<String, ConsumerRecord>,
+    /// Native queue committed state, active deliveries, and range rows.
+    native: Option<NativeHot>,
 }
 
 impl HotRows {
@@ -39,6 +137,66 @@ impl HotRows {
     ) {
         for (consumer, record) in configs {
             self.keep_config(consumer, record);
+        }
+    }
+
+    /// Hold a committed native queue stage on this resident handle; clears
+    /// when the queue no longer exists.
+    pub(super) fn keep_native(
+        &mut self,
+        state: &crate::native_queue::rows::StateRow,
+        exists: bool,
+        rows: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) {
+        if !exists {
+            self.native = None;
+            return;
+        }
+        match &mut self.native {
+            Some(hot) => hot.apply_stage(state, rows),
+            None => {
+                let mut hot = NativeHot::new(state.clone());
+                hot.apply_stage(state, rows);
+                self.native = Some(hot);
+            }
+        }
+    }
+
+    /// Seed committed native queue rows loaded from the store during
+    /// `warm_native`, only when nothing is resident yet.
+    pub(super) fn seed_native_if_absent(&mut self, hot: NativeHot) {
+        if self.native.is_none() {
+            self.native = Some(hot);
+        }
+    }
+
+    /// The resident native queue rows, if loaded.
+    pub(in crate::shard) fn native(&self) -> Option<&NativeHot> {
+        self.native.as_ref()
+    }
+
+    /// Mutable access to resident native queue rows, if loaded.
+    pub(in crate::shard) fn native_mut(&mut self) -> Option<&mut NativeHot> {
+        self.native.as_mut()
+    }
+
+    /// Look up a cached `DELIVERY` or `RANGE` row value.
+    pub(in crate::shard) fn native_row(&self, fam: u8, offset: u64) -> HotRow {
+        let Some(hot) = self.native.as_ref() else {
+            return HotRow::Miss;
+        };
+        if fam == crate::native_queue::keys::DELIVERY {
+            hot.deliveries
+                .get(&offset)
+                .cloned()
+                .map_or(HotRow::Miss, |v| HotRow::Hit(Some(v)))
+        } else if fam == crate::native_queue::keys::RANGE {
+            hot.ranges
+                .get(&offset)
+                .cloned()
+                .map_or(HotRow::Miss, HotRow::Hit)
+        } else {
+            HotRow::Miss
         }
     }
 
@@ -111,6 +269,53 @@ impl ShardEngine {
             .iter()
             .filter_map(|handle| Some((handle.hash, handle.state.lock().ok()?.applied.next)))
             .collect()
+    }
+
+    /// Resident handle for `hash`, if currently loaded.
+    pub(in crate::shard) fn resident_handle(&self, hash: &[u8; 16]) -> Option<Arc<StreamHandle>> {
+        self.streams.lock().ok()?.get(hash).cloned()
+    }
+
+    /// Look up a cached `StateRow` on `hash`'s resident handle.
+    pub(in crate::shard) fn hot_native_state(
+        &self,
+        hash: &[u8; 16],
+    ) -> Option<crate::native_queue::rows::StateRow> {
+        let handle = self.resident_handle(hash)?;
+        handle.hot(|h| h.native().map(|n| n.state.clone()))?
+    }
+
+    /// Look up a cached `DELIVERY` or `RANGE` row from the resident handle
+    /// named by `key`.
+    pub(in crate::shard) fn hot_native_row(&self, key: &[u8]) -> HotRow {
+        let Some((fam, offset)) = parse_native_offset_key(key) else {
+            return HotRow::Miss;
+        };
+        let Ok(hash) = <[u8; 16]>::try_from(&key[..16]) else {
+            return HotRow::Miss;
+        };
+        let Some(handle) = self.resident_handle(&hash) else {
+            return HotRow::Miss;
+        };
+        handle
+            .hot(|h| h.native_row(fam, offset))
+            .unwrap_or(HotRow::Miss)
+    }
+
+    /// Tests: clear resident native-queue caches on every loaded handle so
+    /// cold-start or direct-DB-mutation tests read the store.
+    #[cfg(test)]
+    pub(crate) fn clear_hot_native(&self) {
+        let handles: Vec<Arc<StreamHandle>> = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for handle in handles {
+            handle.hot(|h| h.native = None);
+        }
     }
 }
 

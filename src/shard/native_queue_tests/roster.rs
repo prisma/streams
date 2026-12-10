@@ -55,10 +55,10 @@ async fn the_sweeper_reaches_every_rostered_queue_past_its_first_page() {
     for created in futures_util::future::join_all(creates).await {
         created.expect("created");
     }
-    rostered_at(&db, (0..DUE).map(due), 1).await;
+    rostered_at(&e, &db, (0..DUE).map(due), 1).await;
     // Real queues due in a thousand years, last; ahead of the due queues, a
     // page of due rows that name no queue.
-    rostered_at(&db, (0..REAL_NOT_DUE).map(not_due), i64::MAX).await;
+    rostered_at(&e, &db, (0..REAL_NOT_DUE).map(not_due), i64::MAX).await;
     for n in REAL_NOT_DUE..NOT_DUE {
         db.put(keys::roster(0, &not_due(n)), []).await.unwrap();
     }
@@ -101,7 +101,12 @@ async fn the_sweeper_reaches_every_rostered_queue_past_its_first_page() {
 }
 
 /// Put `hashes`' queues on the roster, due `at`, their state rows agreeing.
-async fn rostered_at(db: &slatedb::Db, hashes: impl Iterator<Item = [u8; 16]>, at: i64) {
+async fn rostered_at(
+    e: &crate::shard::ShardEngine,
+    db: &slatedb::Db,
+    hashes: impl Iterator<Item = [u8; 16]>,
+    at: i64,
+) {
     for hash in hashes {
         let key = keys::state(&hash);
         let mut s = StateRow::decode(&db.get(&key).await.unwrap().unwrap()).unwrap();
@@ -109,6 +114,7 @@ async fn rostered_at(db: &slatedb::Db, hashes: impl Iterator<Item = [u8; 16]>, a
         db.put(&key, s.encode()).await.unwrap();
         db.put(keys::roster(at, &hash), []).await.unwrap();
     }
+    e.clear_hot_native();
 }
 
 /// A tick's due queues are swept together, not one after another: each
@@ -134,7 +140,7 @@ async fn the_sweeper_sweeps_a_ticks_due_queues_together() {
         created.expect("created");
     }
     let held = crate::shard::test_support::hold_native_state_reads("nq-roster-together");
-    rostered_at(&db, (0..QUEUES).map(due), 0).await;
+    rostered_at(&e, &db, (0..QUEUES).map(due), 0).await;
     let deadline = Instant::now() + SWEPT_WITHIN;
     while held.in_flight() < 64 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;

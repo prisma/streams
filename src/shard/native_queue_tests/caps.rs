@@ -81,7 +81,7 @@ async fn a_claim_leases_nothing_new_at_the_open_delivery_cap() {
     let (e, db, _c) = clocked("nq-cap-open", capped(1_000)).await;
     op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
     // Retries the cap counts beside the leases (no rows behind them).
-    edit_state(&db, |s| s.retrying = 999).await;
+    edit_state(&e, &db, |s| s.retrying = 999).await;
     assert_eq!(claim(&e, 1).await.len(), 1, "999 + 1: the cap itself");
     assert!(claim(&e, 1).await.is_empty(), "1,000 open: nothing new");
     let s = state(&db).await;
@@ -92,7 +92,7 @@ async fn a_claim_leases_nothing_new_at_the_open_delivery_cap() {
 async fn a_claim_leases_nothing_new_at_the_failed_cap_and_a_fail_is_never_refused() {
     let (e, db, _c) = clocked("nq-cap-failed", capped(1_000)).await;
     op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
-    edit_state(&db, |s| s.failed = 999).await;
+    edit_state(&e, &db, |s| s.failed = 999).await;
     let d = claim(&e, 1).await;
     assert_eq!(d.len(), 1, "999 failed of 1,000");
     op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Fail)]))
@@ -109,7 +109,7 @@ async fn a_claim_leases_nothing_new_at_the_failed_cap_and_a_fail_is_never_refuse
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_scheduled_send_past_the_scheduled_cap_is_refused_and_an_immediate_one_never() {
     let (e, db, c) = clocked("nq-cap-scheduled", capped(1_000)).await;
-    edit_state(&db, |s| s.scheduled = 999).await;
+    edit_state(&e, &db, |s| s.scheduled = 999).await;
     let later = c + 60_000;
     assert_eq!(
         op(
@@ -134,7 +134,10 @@ async fn a_scheduled_send_past_the_scheduled_cap_is_refused_and_an_immediate_one
 async fn a_scheduled_page_rides_inline_only_under_the_inline_budget() {
     let (e, db, c) = clocked("nq-cap-inline", QueueConfig::default()).await;
     let at = c + 60_000;
-    edit_state(&db, |s| s.inline_bytes = SCHEDULED_INLINE_BUDGET_BYTES - 10).await;
+    edit_state(&e, &db, |s| {
+        s.inline_bytes = SCHEDULED_INLINE_BUDGET_BYTES - 10
+    })
+    .await;
     op(&e, send_op(vec![scheduled("over the budget", at)]))
         .await
         .unwrap();
@@ -151,13 +154,13 @@ async fn a_scheduled_page_rides_inline_only_under_the_inline_budget() {
         state(&db).await.inline_bytes,
         SCHEDULED_INLINE_BUDGET_BYTES - 10
     );
-    edit_state(&db, |s| s.inline_bytes = 0).await;
+    edit_state(&e, &db, |s| s.inline_bytes = 0).await;
     op(&e, send_op(vec![scheduled("under it", at)]))
         .await
         .unwrap();
     let page = super::stored(&e, 1);
     assert_eq!(state(&db).await.inline_bytes, page, "counted inline");
-    set_clock(&db, at).await;
+    set_clock(&e, &db, at).await;
     let d = claim(&e, 2).await;
     let acks = d.iter().map(|v| (v.offset, v.lease_gen, SettleKind::Ack));
     op(&e, settle(acks.collect())).await.unwrap();
@@ -169,7 +172,7 @@ async fn a_scheduled_page_rides_inline_only_under_the_inline_budget() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn at_the_scheduled_cap_a_send_due_now_is_taken_and_one_more_scheduled_is_refused() {
     let (e, db, c) = clocked("nq-cap-scheduled-edge", capped(1_000)).await;
-    edit_state(&db, |s| s.scheduled = 1_000).await;
+    edit_state(&e, &db, |s| s.scheduled = 1_000).await;
     let NqOut::Sent(sent) = op(&e, send_op(vec![scheduled("now", c)])).await.unwrap() else {
         panic!("a send answers sent")
     };

@@ -7,11 +7,13 @@
 //! at every sweep its debt brings it to an hour later: its state row, its
 //! index blocks and its settled rows have left the memtable and the cache.
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use super::stage::{NativeStage, index_range, key_time};
 use crate::native_queue::{NqOp, keys};
+use crate::shard::resident::NativeHot;
 use crate::shard::transaction::CommitTransaction;
-use crate::shard::{ShardEngine, now_ms};
+use crate::shard::{ShardEngine, StreamHandle, now_ms};
 
 /// What a group's operations on one native queue read before they stage.
 #[derive(Default)]
@@ -48,92 +50,181 @@ impl NativeReads {
     }
 }
 
+/// Context for warming one queue before a commit group stages.
+struct WarmTarget<'a> {
+    engine: &'a ShardEngine,
+    hash: &'a [u8; 16],
+    handle: Option<&'a Arc<StreamHandle>>,
+}
+
+impl WarmTarget<'_> {
+    fn seed(&self, seeded: &mut Option<NativeHot>, f: impl FnOnce(&mut NativeHot)) {
+        if let Some(hot) = seeded.as_mut() {
+            f(hot);
+            return;
+        }
+        let Some(h) = self.handle else {
+            return;
+        };
+        h.hot(|hot| {
+            if let Some(n) = hot.native_mut() {
+                f(n);
+            }
+        });
+    }
+}
+
 impl CommitTransaction<'_> {
     /// Read what the group's operations on the native queue `hash` will
     /// read: its state row, the stored rows a claim's or a sweep's walk of
-    /// each index reads, and each settled delivery's delivery row. The
-    /// reads are the operations' own, from the same shard log, so the
-    /// operations stage exactly as they would without them; a read that
-    /// fails here is read again, and refuses its own operation, when the
-    /// operation stages.
+    /// each index reads, and each settled delivery's delivery row. Rows
+    /// already resident on `handle`'s `HotRows` are skipped; rows loaded
+    /// cold from the store are returned in `NativeHot` so the caller seeds
+    /// the handle once and staging never re-reads them.
     pub(in crate::shard::transaction) async fn warm_native(
         engine: &ShardEngine,
         hash: &[u8; 16],
+        handle: Option<&Arc<StreamHandle>>,
         reads: &NativeReads,
-    ) {
-        let Ok(mut st) = NativeStage::load(engine, hash).await else {
-            return;
+    ) -> Option<NativeHot> {
+        let target = WarmTarget {
+            engine,
+            hash,
+            handle,
+        };
+        let mut seeded: Option<NativeHot> = None;
+        let cached = handle.and_then(|h| h.hot(|hot| hot.native().map(|n| n.state.clone()))?);
+        let mut st = match cached {
+            Some(state) => NativeStage::from_cached(state),
+            None => {
+                let Ok(st) = NativeStage::load(engine, hash).await else {
+                    return None;
+                };
+                if st.exists {
+                    seeded = Some(NativeHot::new(st.state.clone()));
+                }
+                st
+            }
         };
         if !st.exists {
-            return;
+            return seeded;
         }
         if reads.claim > 0 {
-            Self::warm_claim(engine, hash, &mut st, reads.claim).await;
+            Self::warm_claim(&target, &mut seeded, &mut st, reads.claim).await;
         }
         if reads.sweep {
-            Self::warm_sweep(engine, hash, &mut st).await;
+            Self::warm_sweep(&target, &mut seeded, &mut st).await;
         }
-        Self::warm_settles(engine, hash, &reads.settles).await;
+        Self::warm_settles(&target, &mut seeded, &reads.settles).await;
+        seeded
     }
 
     /// The stored rows a claim of at most `max` messages walks, of each
     /// index whose floor says something is due (`nq_candidates`).
-    async fn warm_claim(engine: &ShardEngine, hash: &[u8; 16], st: &mut NativeStage, max: usize) {
+    async fn warm_claim(
+        target: &WarmTarget<'_>,
+        seeded: &mut Option<NativeHot>,
+        st: &mut NativeStage,
+        max: usize,
+    ) {
         let t = now_ms().max(st.state.clock);
         let want = super::claim::due_want(max);
         for fam in super::claim::FAMILIES {
             if !st.state.floors.of(fam).is_some_and(|floor| *floor > t) {
-                Self::warm_index(engine, hash, st, fam, (want, Some(t))).await;
+                Self::warm_index(target.engine, target.hash, st, fam, (want, Some(t))).await;
             }
         }
-        Self::warm_lane(engine, hash, st).await;
+        Self::warm_lane(target, seeded, st).await;
     }
 
     /// The stored rows a sweep walks: every family it sweeps, the retry
     /// index only once a retry's cycle deadline has come (`nq_sweep`).
-    async fn warm_sweep(engine: &ShardEngine, hash: &[u8; 16], st: &mut NativeStage) {
+    async fn warm_sweep(
+        target: &WarmTarget<'_>,
+        seeded: &mut Option<NativeHot>,
+        st: &mut NativeStage,
+    ) {
         let t = now_ms().max(st.state.clock);
         let step = crate::native_queue::SWEEP_STEP;
         for fam in SWEPT {
             if fam != keys::RETRIES || st.state.floors.retry_cycle <= t {
-                Self::warm_index(engine, hash, st, fam, (step, None)).await;
+                Self::warm_index(target.engine, target.hash, st, fam, (step, None)).await;
             }
         }
         let lane_due = st.state.lane_expire_at;
         if lane_due != 0 && lane_due <= t {
-            Self::warm_lane(engine, hash, st).await;
+            Self::warm_lane(target, seeded, st).await;
         }
     }
 
     /// The delivery row of each settled delivery (`nq_settle_one`), which
     /// carries the message's facts, and the range rows holding them.
-    async fn warm_settles(engine: &ShardEngine, hash: &[u8; 16], offsets: &BTreeSet<u64>) {
-        let ranges: BTreeSet<Vec<u8>> = offsets.iter().map(|o| keys::range(hash, *o)).collect();
-        let keys = offsets
-            .iter()
-            .map(|offset| keys::by_offset(hash, keys::DELIVERY, *offset))
-            .chain(ranges);
-        for key in keys {
-            #[cfg(test)]
-            crate::shard::test_support::held_native_row_read(&engine.prefix).await;
-            if engine.db.get(key).await.is_err() {
-                return;
+    async fn warm_settles(
+        target: &WarmTarget<'_>,
+        seeded: &mut Option<NativeHot>,
+        offsets: &BTreeSet<u64>,
+    ) {
+        for &offset in offsets {
+            let cached = target
+                .handle
+                .and_then(|h| h.hot(|hot| hot.native().is_some_and(|n| n.has_delivery(offset))))
+                .unwrap_or(false);
+            if cached {
+                continue;
             }
+            #[cfg(test)]
+            crate::shard::test_support::held_native_row_read(&target.engine.prefix).await;
+            match target
+                .engine
+                .db
+                .get(keys::by_offset(target.hash, keys::DELIVERY, offset))
+                .await
+            {
+                Ok(Some(raw)) => {
+                    let bytes = raw.to_vec();
+                    target.seed(seeded, |n| n.seed_delivery(offset, bytes));
+                }
+                Ok(None) => {}
+                Err(_) => return,
+            }
+        }
+        let range_indices: BTreeSet<u64> = offsets
+            .iter()
+            .map(|o| crate::native_queue::range::index_of(*o))
+            .collect();
+        for index in range_indices {
+            Self::warm_range_index(target, seeded, index).await;
         }
     }
 
     /// The range row at the lane's frontier, which a claim or a sweep of
     /// the lane reads (`nq_range`). The lane's pages are unsealed in the
     /// handle the group loads beside this (S3b-DESIGN §6.1).
-    async fn warm_lane(engine: &ShardEngine, hash: &[u8; 16], st: &NativeStage) {
+    async fn warm_lane(target: &WarmTarget<'_>, seeded: &mut Option<NativeHot>, st: &NativeStage) {
+        let index = crate::native_queue::range::index_of(st.state.frontier);
+        Self::warm_range_index(target, seeded, index).await;
+    }
+
+    async fn warm_range_index(target: &WarmTarget<'_>, seeded: &mut Option<NativeHot>, index: u64) {
+        let cached = target
+            .handle
+            .and_then(|h| h.hot(|hot| hot.native().is_some_and(|n| n.has_range(index))))
+            .unwrap_or(false)
+            || seeded.as_ref().is_some_and(|n| n.has_range(index));
+        if cached {
+            return;
+        }
         #[cfg(test)]
-        crate::shard::test_support::held_native_row_read(&engine.prefix).await;
-        // A read that fails here is read again when the operation stages.
-        engine
+        crate::shard::test_support::held_native_row_read(&target.engine.prefix).await;
+        if let Ok(raw) = target
+            .engine
             .db
-            .get(keys::range(hash, st.state.frontier))
+            .get(keys::by_offset(target.hash, keys::RANGE, index))
             .await
-            .ok();
+        {
+            let value = raw.map(|b| b.to_vec());
+            target.seed(seeded, |n| n.seed_range(index, value));
+        }
     }
 
     /// The stored rows a walk of `fam` reads: from where it starts

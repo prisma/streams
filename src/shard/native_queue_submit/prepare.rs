@@ -48,6 +48,9 @@ impl ShardEngine {
         max_bytes: usize,
     ) -> Result<(Vec<(u64, Bytes)>, u64), String> {
         let sealed = self.queue_sealed_boundary(hash).await?;
+        if sealed == 0 {
+            return Ok((Vec::new(), 0));
+        }
         let Some(start) = self.queue_prepare_start(hash, from).await? else {
             return Ok((Vec::new(), sealed));
         };
@@ -81,16 +84,19 @@ impl ShardEngine {
         hash: [u8; 16],
         from: PrepareFrom,
     ) -> Result<Option<u64>, String> {
-        let raw = self
-            .db
-            .get(keys::state(&hash))
-            .await
-            .map_err(|e| e.to_string())?;
-        let Some(raw) = raw else {
-            return Ok(None);
+        let frontier = if let Some(state) = self.hot_native_state(&hash) {
+            state.frontier
+        } else {
+            let raw = self
+                .db
+                .get(keys::state(&hash))
+                .await
+                .map_err(|e| e.to_string())?;
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            StateRow::decode(&raw)?.frontier
         };
-        let state = StateRow::decode(&raw)?;
-        let frontier = state.frontier;
         Ok(match from {
             PrepareFrom::Frontier => Some(frontier),
             PrepareFrom::From(offset) => Some(offset.max(frontier)),

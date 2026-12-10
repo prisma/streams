@@ -131,15 +131,21 @@ impl ClaimBudget {
     }
 }
 
+pub(super) type ClaimArgs = (usize, u64, Option<i64>, Vec<(u64, bytes::Bytes)>);
+
 impl CommitTransaction<'_> {
     pub(super) async fn nq_claim(
         &mut self,
         local: &StreamOverlay,
         st: &mut NativeStage,
-        args: (usize, u64, i64, Vec<(u64, bytes::Bytes)>),
+        args: ClaimArgs,
         t: i64,
     ) -> NqResult {
         let (max, max_bytes, lease_ms, prepared) = args;
+        let lease_ms = lease_ms.unwrap_or(st.state.cfg.group.lease_ms).clamp(
+            crate::native_queue::MIN_LEASE_MS,
+            crate::native_queue::MAX_LEASE_MS,
+        );
         let (hash, next) = (local.handle.hash, local.fields.next);
         if st.state.paused {
             return Ok(NqOut::Claimed {

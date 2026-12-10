@@ -252,7 +252,11 @@ async fn send(state: &AppState, c: &Call<'_>, batch: bool) -> Answer {
     }
     let sent = c.svc.send(&t, &key, inputs).await?;
     if batch {
-        return Ok(json(StatusCode::CREATED, &json!({ "results": sent })));
+        #[derive(Serialize)]
+        struct BatchOut<T> {
+            results: T,
+        }
+        return Ok(json(StatusCode::CREATED, &BatchOut { results: sent }));
     }
     let status = if sent.iter().any(|s| s.duplicate) {
         StatusCode::OK
@@ -291,14 +295,29 @@ async fn message(state: &AppState, c: &Call<'_>, id: &str) -> Answer {
 
 /// The `:verb` operations of the queue and of its default group.
 async fn verb_call(state: &AppState, c: &Call<'_>, verb: &str) -> Answer {
+    #[derive(Serialize)]
+    struct ResultsOut<T> {
+        results: T,
+    }
+    #[derive(Serialize)]
+    struct PausedOut {
+        paused: bool,
+    }
     let t = c.target().await?;
-    let body = match verb {
+    match verb {
         "settle" => {
             let input: SettleInput = required(&c.body)?;
-            json!({ "results": c.svc.settle(&t, input.ops).await? })
+            let results = c.svc.settle(&t, input.ops).await?;
+            Ok(json(StatusCode::OK, &ResultsOut { results }))
         }
-        "pause" | "resume" => json!({ "paused": c.svc.pause(&t, verb == "pause").await? }),
-        "redrive" => value(&c.svc.redrive(&t, doc::<RedriveInput>(&c.body)?).await?)?,
+        "pause" | "resume" => {
+            let paused = c.svc.pause(&t, verb == "pause").await?;
+            Ok(json(StatusCode::OK, &PausedOut { paused }))
+        }
+        "redrive" => {
+            let out = c.svc.redrive(&t, doc::<RedriveInput>(&c.body)?).await?;
+            Ok(json(StatusCode::OK, &value(&out)?))
+        }
         "discard" | "cancel" => {
             let input: IdsInput = doc(&c.body)?;
             let n = c.svc.count_op(&t, &input.ids, verb == "cancel").await?;
@@ -307,11 +326,10 @@ async fn verb_call(state: &AppState, c: &Call<'_>, verb: &str) -> Answer {
             } else {
                 "discarded"
             };
-            json!({ field: n })
+            Ok(json(StatusCode::OK, &json!({ field: n })))
         }
-        _ => return republish(state, c, &t).await,
-    };
-    Ok(json(StatusCode::OK, &body))
+        _ => republish(state, c, &t).await,
+    }
 }
 
 /// `groups/default:claim`: enforces `read_bytes_per_sec`, claims messages,

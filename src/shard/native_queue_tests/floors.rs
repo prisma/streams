@@ -34,7 +34,7 @@ fn claim_op(max: usize, max_bytes: u64) -> NqOp {
     NqOp::Claim {
         max,
         max_bytes,
-        lease_ms: LEASE,
+        lease_ms: Some(LEASE),
         prepared: Vec::new(),
     }
 }
@@ -91,9 +91,9 @@ async fn a_claim_that_takes_the_due_work_raises_the_floor_to_the_next_entry() {
     op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Ack)]))
         .await
         .unwrap();
-    set_clock(&db, c + 59_999).await;
+    set_clock(&e, &db, c + 59_999).await;
     assert!(claim(&e, 10).await.is_empty(), "a millisecond early");
-    set_clock(&db, c + 60_000).await;
+    set_clock(&e, &db, c + 60_000).await;
     assert_eq!(
         offsets(&claim(&e, 10).await),
         vec![1],
@@ -119,7 +119,7 @@ async fn a_claim_reads_no_availability_entry_below_a_future_floor() {
     let key = keys::by_time(&HASH, keys::AVAIL, c + 1_000, 7);
     let planted = encode_scheduled(c, 1, &[]);
     db.put(&key, &planted).await.unwrap();
-    set_clock(&db, c + 30_000).await;
+    set_clock(&e, &db, c + 30_000).await;
     assert!(
         claim(&e, 10).await.is_empty(),
         "the claim read the index below its floor"
@@ -135,14 +135,14 @@ async fn a_put_below_a_raised_floor_lowers_it_and_the_next_claim_takes_it() {
         .unwrap();
     claim(&e, 10).await;
     assert_eq!(state(&db).await.floors.avail, c + 60_000);
-    set_clock(&db, c + 1_000).await;
+    set_clock(&e, &db, c + 1_000).await;
     op(&e, send_op(vec![due_at("c", c + 2_000)])).await.unwrap();
     assert_eq!(
         state(&db).await.floors.avail,
         c + 2_000,
         "the send lowered it"
     );
-    set_clock(&db, c + 2_000).await;
+    set_clock(&e, &db, c + 2_000).await;
     let d = claim(&e, 10).await;
     assert_eq!(offsets(&d), vec![2]);
     assert_eq!(state(&db).await.floors.avail, c + 60_000);
@@ -170,7 +170,7 @@ async fn a_claim_cut_short_leaves_the_floor_at_the_first_entry_it_did_not_take()
             .await
             .unwrap();
     }
-    set_clock(&db, c + 4).await;
+    set_clock(&e, &db, c + 4).await;
     let mut held = claim(&e, 2).await;
     assert_eq!(offsets(&held), vec![0, 1]);
     assert_eq!(state(&db).await.floors.avail, c + 3, "stopped by max");
@@ -182,7 +182,7 @@ async fn a_claim_cut_short_leaves_the_floor_at_the_first_entry_it_did_not_take()
     assert_eq!(state(&db).await.floors.avail, i64::MAX);
     // The retry index, one retry due each millisecond from c + 4.
     for (i, v) in (4..).zip(&held) {
-        set_clock(&db, c + i).await;
+        set_clock(&e, &db, c + i).await;
         let now = SettleKind::Retry { delay_ms: Some(0) };
         op(&e, settle(vec![(v.offset, v.lease_gen, now)]))
             .await
@@ -201,7 +201,7 @@ async fn a_claim_raises_the_floor_past_an_entry_its_group_cancelled() {
     op(&e, send_op(later)).await.unwrap();
     // Offset 1 is due: the claim reads the scheduled index, and its group
     // cancelled the entry first.
-    set_clock(&db, c + 60_000).await;
+    set_clock(&e, &db, c + 60_000).await;
     let d = claim_after(&e, NqOp::Cancel { offsets: vec![1] }, 10).await;
     assert_eq!(offsets(&d), vec![0]);
     assert_eq!(
@@ -217,9 +217,9 @@ async fn a_claim_raises_the_floor_past_an_entry_its_group_cancelled() {
         Some(c + 120_000 + RETENTION),
         "offset 2 keeps the queue parked at its retention end"
     );
-    set_clock(&db, c + 119_999).await;
+    set_clock(&e, &db, c + 119_999).await;
     assert!(claim(&e, 10).await.is_empty());
-    set_clock(&db, c + 120_000).await;
+    set_clock(&e, &db, c + 120_000).await;
     assert_eq!(offsets(&claim(&e, 10).await), vec![2]);
 }
 
@@ -230,7 +230,7 @@ async fn a_claim_raises_the_floor_to_a_later_entry_its_group_sent() {
     let d = claim_after(&e, send_op(vec![due_at("b", c + 60_000)]), 10).await;
     assert_eq!(offsets(&d), vec![0]);
     assert_eq!(state(&db).await.floors.avail, c + 60_000);
-    set_clock(&db, c + 60_000).await;
+    set_clock(&e, &db, c + 60_000).await;
     assert_eq!(offsets(&claim(&e, 10).await), vec![1]);
 }
 
@@ -256,9 +256,9 @@ async fn a_claim_raises_the_retry_floor_past_a_retry_its_group_cancelled() {
         c + 120_000,
         "past the cancelled retry to the next live one"
     );
-    set_clock(&db, c + 119_999).await;
+    set_clock(&e, &db, c + 119_999).await;
     assert!(claim(&e, 10).await.is_empty());
-    set_clock(&db, c + 120_000).await;
+    set_clock(&e, &db, c + 120_000).await;
     assert_eq!(offsets(&claim(&e, 10).await), vec![2]);
 }
 
@@ -271,7 +271,7 @@ async fn a_claim_cut_short_by_expired_entries_never_passes_an_entry_it_did_not_r
     )
     .await
     .unwrap();
-    set_clock(&db, c + RETENTION).await;
+    set_clock(&e, &db, c + RETENTION).await;
     // A claim of one reads 18 pages from the frontier: all have expired,
     // and the send its group staged lies past them.
     let d = claim_after(&e, send_op(vec![msg("late")]), 1).await;
@@ -292,12 +292,12 @@ async fn a_due_retry_waiting_for_a_claim_does_not_delay_an_earlier_lease_expiry(
     op(&e, settle(vec![(d[1].offset, d[1].lease_gen, now)]))
         .await
         .unwrap();
-    set_clock(&db, c + 1).await;
+    set_clock(&e, &db, c + 1).await;
     // The retry is due and waits for a claim; the lease of offset 0 expires
     // at c + 30 s, and the sweep must look then, not a minute on.
     assert_eq!(swept(&e).await.0, Some(c + LEASE));
     assert_eq!(roster(&db).await, Some(c + LEASE));
-    set_clock(&db, c + LEASE).await;
+    set_clock(&e, &db, c + LEASE).await;
     swept(&e).await;
     let s = state(&db).await;
     assert_eq!((s.leased, s.retrying), (0, 2), "the lease expired on time");
@@ -312,7 +312,7 @@ async fn claims_and_acks_leave_a_parked_roster_where_the_sweep_put_it() {
     claim(&e, 1).await;
     assert_eq!(swept(&e).await.0, Some(c + LEASE));
     for i in 1..3_i64 {
-        set_clock(&db, c + i * 1_000).await;
+        set_clock(&e, &db, c + i * 1_000).await;
         let d = claim(&e, 1).await;
         op(
             &e,
@@ -348,7 +348,7 @@ async fn floors_fall_with_every_put_and_rise_with_the_scans_that_find_the_heads(
         c + LEASE,
         "a delete leaves the floor low"
     );
-    set_clock(&db, c + 1).await;
+    set_clock(&e, &db, c + 1).await;
     assert_eq!(swept(&e).await.0, Some(c + RETENTION), "offset 1 untaken");
     let f = state(&db).await.floors;
     assert_eq!(
@@ -382,15 +382,15 @@ async fn a_waiting_retry_is_swept_only_at_its_cycle_deadline() {
     op(&e, settle(vec![(0, d[0].lease_gen, retry)]))
         .await
         .unwrap();
-    set_clock(&db, c + 2 * HOUR_MS).await;
+    set_clock(&e, &db, c + 2 * HOUR_MS).await;
     // Due since an hour and unclaimed: only a claim moves it, so the sweep
     // parks at its cycle deadline (its retention end).
     assert_eq!(swept(&e).await.0, Some(c + RETENTION));
     assert_eq!(state(&db).await.retrying, 1);
-    set_clock(&db, c + RETENTION - 1).await;
+    set_clock(&e, &db, c + RETENTION - 1).await;
     swept(&e).await;
     assert_eq!(state(&db).await.failed, 0, "a millisecond early: kept");
-    set_clock(&db, c + RETENTION).await;
+    set_clock(&e, &db, c + RETENTION).await;
     swept(&e).await;
     let s = state(&db).await;
     assert_eq!(
@@ -402,4 +402,28 @@ async fn a_waiting_retry_is_swept_only_at_its_cycle_deadline() {
         "the failed message keeps the queue on the roster"
     );
     op(&e, NqOp::Get).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn default_lease_claim_uses_queue_config_in_one_op() {
+    let mut cfg = QueueConfig::default();
+    cfg.group.lease_ms = 45_000;
+    let (e, db, c) = clocked("nq-default-lease", cfg).await;
+    op(&e, send_op(vec![msg("a")])).await.unwrap();
+    let NqOut::Claimed { deliveries, .. } = op(
+        &e,
+        NqOp::Claim {
+            max: 1,
+            max_bytes: 1 << 20,
+            lease_ms: None,
+            prepared: Vec::new(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected claimed");
+    };
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].lease_deadline, c + 45_000);
+    assert_eq!(roster(&db).await, Some(c + 45_000));
 }

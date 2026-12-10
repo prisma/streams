@@ -210,7 +210,7 @@ async fn a_claim_takes_due_retries_within_the_byte_limit_and_never_early_ones() 
     let take = |max_bytes: u64| NqOp::Claim {
         max: 10,
         max_bytes,
-        lease_ms: 30_000,
+        lease_ms: Some(30_000),
         prepared: Vec::new(),
     };
     let offsets = |o: NqOut| match o {
@@ -246,7 +246,7 @@ async fn claim_within(e: &super::ShardEngine, max_bytes: u64) -> Vec<u64> {
     let take = NqOp::Claim {
         max: 10,
         max_bytes,
-        lease_ms: 30_000,
+        lease_ms: Some(30_000),
         prepared: Vec::new(),
     };
     match op(e, take).await.unwrap() {
@@ -308,7 +308,7 @@ async fn a_claim_takes_the_message_at_the_frontier_and_skips_one_past_its_retent
     assert_eq!(delivery(&db, 0).await.state, DState::Leased);
     assert_eq!(state(&db).await.frontier, 1);
     // The second message's retention ends: a claim skips it into the gap.
-    set_clock(&db, c + RETENTION).await;
+    set_clock(&e, &db, c + RETENTION).await;
     assert!(claim(&e, 1).await.is_empty());
     let s = state(&db).await;
     assert_eq!(
@@ -374,7 +374,7 @@ async fn a_policy_retry_waits_its_jittered_backoff_and_fails_once_attempts_are_s
         .await
         .unwrap();
     assert_eq!(delivery(&db, 0).await.due_at, c + delay);
-    set_clock(&db, c + delay).await;
+    set_clock(&e, &db, c + delay).await;
     let d = claim(&e, 1).await;
     assert_eq!(d[0].attempt, 2);
     op(&e, settle(vec![(0, d[0].lease_gen, policy)]))
@@ -398,7 +398,7 @@ async fn debt_ages_from_its_first_deletion_and_a_pass_clears_what_it_captured() 
         .unwrap();
     let first = state(&db).await;
     assert_eq!((first.debt_bytes, first.debt_oldest_at), (a, c));
-    set_clock(&db, c + 1_000).await;
+    set_clock(&e, &db, c + 1_000).await;
     op(&e, settle(vec![(1, d[1].lease_gen, SettleKind::Ack)]))
         .await
         .unwrap();
@@ -436,7 +436,7 @@ async fn a_retry_scheduled_later_is_not_claimed_before_its_time_nor_failed_by_a_
         .await
         .unwrap();
     assert!(claim(&e, 1).await.is_empty(), "an hour early");
-    set_clock(&db, c + HOUR_MS).await;
+    set_clock(&e, &db, c + HOUR_MS).await;
     // Due but inside its cycle: the sweep leaves it for a claim.
     op(
         &e,

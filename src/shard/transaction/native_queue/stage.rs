@@ -67,6 +67,16 @@ impl NativeStage {
         }
     }
 
+    pub(in crate::shard::transaction) fn from_cached(state: StateRow) -> Self {
+        Self {
+            gauged: queue_gauges::categories(&state),
+            loaded_frontier: state.frontier,
+            state,
+            exists: true,
+            ..Self::absent()
+        }
+    }
+
     pub(in crate::shard::transaction) fn absent() -> Self {
         Self {
             state: StateRow::default(),
@@ -125,6 +135,9 @@ impl NativeStage {
 
 impl super::super::CommitTransaction<'_> {
     pub(super) async fn nq_load(&self, hash: &[u8; 16]) -> Result<NativeStage, NqRefusal> {
+        if let Some(state) = self.engine.hot_native_state(hash) {
+            return Ok(NativeStage::from_cached(state));
+        }
         NativeStage::load(self.engine, hash).await
     }
 
@@ -148,6 +161,9 @@ impl super::super::CommitTransaction<'_> {
     ) -> Result<Option<Vec<u8>>, String> {
         if let Some(staged) = st.rows.get(key) {
             return Ok(staged.clone());
+        }
+        if let crate::shard::resident::HotRow::Hit(cached) = self.engine.hot_native_row(key) {
+            return Ok(cached);
         }
         #[cfg(test)]
         crate::shard::test_support::held_native_row_read(&self.engine.prefix).await;

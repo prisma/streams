@@ -378,6 +378,7 @@ async fn indebted(r: &Rig, hash: [u8; 16], debt: u64) -> StateRow {
     s.debt_generation = 1;
     s.debt_oldest_at = crate::shard::now_ms();
     r.db.put(keys::state(&hash), s.encode()).await.unwrap();
+    r.engine.clear_hot_native();
     let change = NqOp::Pause { paused: false };
     r.engine.submit_native_queue(hash, change).await.unwrap();
     let roster = keys::rostered(&r.db, &hash).await;
