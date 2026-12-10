@@ -201,7 +201,7 @@ impl BillingOverlay {
     }
 }
 
-const TLS_WRITE_CIPHER_CAP: usize = 512;
+const TLS_WRITE_CIPHER_CAP: usize = 4_096;
 type WriteCipherKey = ([u8; crate::crypto::KEY_LEN], [u8; 16]);
 type WriteCipherMap =
     std::collections::HashMap<WriteCipherKey, Arc<crate::crypto_page::PageCipher>>;

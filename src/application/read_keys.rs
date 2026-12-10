@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 const MAX_CIPHERS: usize = 64;
-const TLS_CIPHER_CAP: usize = 512;
+const TLS_CIPHER_CAP: usize = 4_096;
 
 type CipherKey = ([u8; KEY_LEN], [u8; 16], [u8; 16], u32, Box<str>);
 type FingerprintKey = ([u8; KEY_LEN], [u8; 16]);

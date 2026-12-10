@@ -36,3 +36,24 @@ fn a_merge_on_any_other_key_is_refused() {
         assert!(op.merge_batch(&Bytes::from(other), None, &x).is_err());
     }
 }
+
+#[test]
+fn pending_from_binary_searches_wrapped_deque() {
+    let mut pending = super::pending::PendingPages::default();
+    for i in 0..8u64 {
+        pending.push((i * 2, i * 2 + 1, Bytes::from_static(b"p")));
+    }
+    // Pop front then push more to wrap the ring buffer across both slices.
+    pending.seal_below(6);
+    for i in 8..14u64 {
+        pending.push((i * 2, i * 2 + 1, Bytes::from_static(b"p")));
+    }
+    for from in 0..32u64 {
+        let got: Vec<(u64, u64)> = pending.from(from).map(|(a, b, _)| (*a, *b)).collect();
+        let want: Vec<(u64, u64)> = (3..14u64)
+            .map(|i| (i * 2, i * 2 + 1))
+            .filter(|(_, last)| *last >= from)
+            .collect();
+        assert_eq!(got, want, "from={from}");
+    }
+}

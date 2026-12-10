@@ -161,7 +161,14 @@ impl PendingPages {
 
     /// The pages at or above `from`, oldest first.
     pub(crate) fn from(&self, from: u64) -> impl Iterator<Item = &PendingPage> {
-        self.pages.iter().filter(move |(_, last, _)| *last >= from)
+        let (front, back) = self.pages.as_slices();
+        let f = front.partition_point(|(_, last, _)| *last < from);
+        let b = if f < front.len() {
+            0
+        } else {
+            back.partition_point(|(_, last, _)| *last < from)
+        };
+        front[f..].iter().chain(back[b..].iter())
     }
 
     /// Tests: whether no page is held (a staged group's is not counted).
