@@ -135,7 +135,7 @@ impl ShardEngine {
         sp.check_abort(super::test_hooks::SealStep::WalFlushed)?;
         // (2)
         let snapshot_at = Instant::now();
-        let windows = self.admitted_windows(self.seal_snapshot());
+        let windows = trim_hot_queue_tips(self.admitted_windows(self.seal_snapshot()), trigger);
         let mut report = SealReport::default();
         if !windows.is_empty() {
             self.seal_windows(sp, &windows, &mut report).await?;
@@ -650,6 +650,43 @@ fn advances(windows: &[Window], report: &mut SealReport) -> Vec<SealAdvance> {
                 #[cfg(test)]
                 snapshot_remainder: w.applied_beyond.clone(),
             }
+        })
+        .collect()
+}
+
+/// On write-driven seals, keep a native queue's live untaken tip
+/// `[frontier, upto)` unsealed when pages behind `frontier` are already
+/// sealing (`from < frontier < upto`), so imminent claims serve freshly-sent
+/// messages from memory without an S3 round-trip. Age and requested seals
+/// still seal the whole window.
+fn trim_hot_queue_tips(windows: Vec<Window>, trigger: Trigger) -> Vec<Window> {
+    if !matches!(
+        trigger,
+        Trigger::WalObjects | Trigger::Unsealed | Trigger::Deferred | Trigger::Memtable
+    ) {
+        return windows;
+    }
+    windows
+        .into_iter()
+        .map(|mut w| {
+            let Some(frontier) = w
+                .handle
+                .hot(|h| h.native().map(|n| n.state.frontier))
+                .flatten()
+            else {
+                return w;
+            };
+            let split = w.pages.partition_point(|(_, last, _)| *last < frontier);
+            if split == 0 || split == w.pages.len() {
+                return w;
+            }
+            w.pages.truncate(split);
+            w.upto = frontier;
+            #[cfg(test)]
+            if let Ok(st) = w.handle.state.lock() {
+                w.applied_beyond = st.pending.from(frontier).cloned().collect();
+            }
+            w
         })
         .collect()
 }

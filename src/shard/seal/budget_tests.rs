@@ -245,3 +245,146 @@ fn a_window_takes_only_tiling_pages_below_the_durable_frontier() {
     let gap = pending(&[0, 1, 3, 4]);
     assert_eq!(window(&gap, 5), (vec![0, 1], 2), "no page after a gap");
 }
+
+async fn queue_send_two(engine: &crate::shard::ShardEngine, hash: [u8; 16]) {
+    use crate::native_queue::{NqOp, SendMessage};
+    let msg = |b: &'static [u8]| SendMessage {
+        envelope: bytes::Bytes::from_static(b),
+        deliver_at: None,
+        dedup_tag: None,
+    };
+    engine
+        .submit_native_queue(
+            hash,
+            NqOp::Send {
+                messages: vec![msg(b"a"), msg(b"b")],
+                subkey: [0x11; 32],
+                key_version: 0,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn queue_claim_ack_one(
+    engine: &crate::shard::ShardEngine,
+    hash: [u8; 16],
+    prepared: Vec<crate::native_queue::PreparedPage>,
+) -> u64 {
+    use crate::native_queue::{NqOp, NqOut, SettleItem, SettleKind, Token};
+    let NqOut::Claimed { deliveries, .. } = engine
+        .submit_native_queue(
+            hash,
+            NqOp::Claim {
+                max: 1,
+                max_bytes: 1 << 20,
+                lease_ms: Some(30_000),
+                prepared,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("claim answers deliveries");
+    };
+    assert_eq!(deliveries.len(), 1);
+    let d = &deliveries[0];
+    engine
+        .submit_native_queue(
+            hash,
+            NqOp::Settle {
+                items: vec![SettleItem {
+                    token: Token {
+                        offset: d.offset,
+                        lease_gen: d.lease_gen,
+                    },
+                    kind: SettleKind::Ack,
+                    code: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    d.offset
+}
+
+/// On write-driven seals (`WalObjects`, `Unsealed`, `Deferred`, `Memtable`), a
+/// native queue that has already moved its frontier past `absorbed` seals
+/// `[absorbed, frontier)` and leaves its untaken tip `[frontier, next)`
+/// unsealed so imminent claims serve it from memory without an S3 read.
+/// An unread backlog (`frontier == absorbed`) and `Requested`/`Age` seals
+/// still seal the whole window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_routine_seal_leaves_a_queues_untaken_tip_unsealed() {
+    use crate::native_queue::{NqOp, PrepareFrom, QueueConfig};
+    assert_eq!(super::SealSettings::default().max_streams, 4096);
+    let rig = rig("budget-hot-tip", manual(), Duration::from_millis(2)).await;
+    let hash = [0x42u8; 16];
+    rig.engine
+        .submit_native_queue(
+            hash,
+            NqOp::Create {
+                cfg: QueueConfig::default(),
+                container: [0x11; 16],
+            },
+        )
+        .await
+        .unwrap();
+    for trigger in [
+        Trigger::WalObjects,
+        Trigger::Unsealed,
+        Trigger::Deferred,
+        Trigger::Memtable,
+    ] {
+        queue_send_two(&rig.engine, hash).await;
+        let first = queue_claim_ack_one(&rig.engine, hash, Vec::new()).await;
+        let report = rig.engine.seal_once(trigger).await.unwrap();
+        assert_eq!(report.pages, 1, "{trigger:?} seals behind frontier only");
+        assert!(rig.engine.unsealed_page_for_tests(&hash, first).is_none());
+        assert!(
+            rig.engine
+                .unsealed_page_for_tests(&hash, first + 1)
+                .is_some()
+        );
+        let (prep, _) = rig
+            .engine
+            .prepare_queue_pages(hash, PrepareFrom::Frontier, usize::MAX)
+            .await
+            .unwrap();
+        assert!(prep.is_empty(), "claim at tip needs zero S3 reads");
+        let tip = queue_claim_ack_one(&rig.engine, hash, Vec::new()).await;
+        let drained = rig.engine.seal_once(Trigger::WalObjects).await.unwrap();
+        assert_eq!(drained.pages, 1, "frontier == next seals remaining page");
+        assert!(rig.engine.unsealed_page_for_tests(&hash, tip).is_none());
+    }
+    // Unread backlog (frontier == absorbed) still seals on a routine trigger.
+    queue_send_two(&rig.engine, hash).await;
+    let backlog = rig.engine.seal_once(Trigger::WalObjects).await.unwrap();
+    assert_eq!(backlog.pages, 2, "unread backlog at frontier == absorbed");
+    let (prep, _) = rig
+        .engine
+        .prepare_queue_pages(hash, PrepareFrom::Frontier, usize::MAX)
+        .await
+        .unwrap();
+    queue_claim_ack_one(&rig.engine, hash, prep.clone()).await;
+    queue_claim_ack_one(&rig.engine, hash, prep).await;
+    // Age and Requested still seal the whole window when from < frontier < upto.
+    for trigger in [Trigger::Requested, Trigger::Age] {
+        queue_send_two(&rig.engine, hash).await;
+        let first = queue_claim_ack_one(&rig.engine, hash, Vec::new()).await;
+        let full = rig.engine.seal_once(trigger).await.unwrap();
+        assert_eq!(full.pages, 2, "{trigger:?} seals whole window");
+        assert!(
+            rig.engine
+                .unsealed_page_for_tests(&hash, first + 1)
+                .is_none()
+        );
+        let (prep, _) = rig
+            .engine
+            .prepare_queue_pages(hash, PrepareFrom::Frontier, usize::MAX)
+            .await
+            .unwrap();
+        queue_claim_ack_one(&rig.engine, hash, prep).await;
+    }
+    rig.engine.begin_close();
+}

@@ -238,6 +238,7 @@ async fn engine(
     engine.layout.seal.configure(|s| {
         *s = SealSettings {
             auto: false,
+            max_streams: 1024,
             ..SealSettings::default()
         };
     });

@@ -182,7 +182,7 @@ impl Default for SealSettings {
             tick: Duration::from_millis(250),
             max_pages_per_chunk: 8192,
             max_object_bytes: 64 << 20,
-            max_streams: 1024,
+            max_streams: 4096,
             auto: true,
             backoff_min: Duration::from_millis(500),
             backoff_max: Duration::from_secs(16),
