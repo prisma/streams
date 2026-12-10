@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "55446a1e9539fa7742cb0dc7d0751401dc526498688cb1673e57581d54162e12",
+      "log_sha256": "00e4b306b09296e55a6267c12cc1596a6672137ceefbaec62c705dddf12c606c",
       "role": "baseline",
-      "seconds": 47.6,
+      "seconds": 39.8,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"the boundary moves forward from the snapshot's boundary within the log\""
       ],
-      "log_sha256": "b695114cbfdb7d1e21fde7fb93e968d962a20e58a12ec771b5491ac040523e21",
+      "log_sha256": "71a07fe7727968396c294e6c3484b5f8d5b027aef8f1734dc9c522ca3c99e386",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 84.9,
+      "seconds": 39.3,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"the boundary moves forward from the snapshot's boundary within the log\""
       ],
-      "log_sha256": "04e6f166ecd1aa5a2be15ebe2d7bbb152a2fec3115868d8a3821ae71a0bf3623",
+      "log_sha256": "e0f3fdb98e2726dcc8ce7c19d0933bc41e52d81da24c7de15c4292dccee8bb60",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 196.7,
+      "seconds": 38.2,
       "verdict": "fail"
     },
     {
@@ -57,7 +57,7 @@
       "failed_checks": [
         "attempt to subtract with overflow"
       ],
-      "log_sha256": "2b1d23adcee2eb135fb222e9838fdd6dac31a96fbc47573d591474d00e5246d7",
+      "log_sha256": "9d439e2b6f2c48b683cde08765621f12bab524b41a8f9f07a7925fae8ca81259",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -65,7 +65,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 185.3,
+      "seconds": 37.9,
       "verdict": "fail"
     }
   ],
@@ -84,7 +84,7 @@
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
       "src/shard/commit_plan.rs": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
       "src/shard/commit_plan/proofs.rs": "8261cd8738051f9028800b24a54ad0499518c56b4114248b4ed82fff16673c12",
-      "src/shard/transaction/seal.rs": "b9f58a9ed80b35596c09123937c5de41efaffa884b4249a43ecbc5c1a8bd64a4",
+      "src/shard/transaction/seal.rs": "a737c25a5ee0c2cd934dba4b13a0ff4ae8c1cd44cb3042fe872a05a178cb50ab",
       "verification/kani/controls/KANI-046-seal-from-anywhere.patch": "b5aef3caa7747bffdb66b50ac1396688fb3831d7c0686edbe9234e3170f3d77f",
       "verification/kani/controls/KANI-046-seal-past-the-ledger.patch": "71268baff61c1a5f1ddfd3a97624217f1db4e23f70ac3347fa12118aebc7a4ba",
       "verification/kani/controls/KANI-046-seal-past-the-log.patch": "fce7aace6e92df12c353d408092796c04917e3224b6f104cb85336d26d2ef144"
@@ -201,10 +201,10 @@
       }
     }
   },
-  "inputs_sha256": "b5488f39f8f89c1121843f2e497c9f9c8eb352db70c42179fa27ac6191986841",
+  "inputs_sha256": "8f962528c1096eb6c50117077676ff40e80a9cc1c60eff2f4c09420f69ec0cb6",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "0928bb8a5a08a07503788af128f04e67e64f28b9"
   },
   "schema": 2,
   "tools": {
