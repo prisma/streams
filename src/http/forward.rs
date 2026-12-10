@@ -451,6 +451,28 @@ impl hyper::body::Body for Deferred {
     }
 }
 
+/// Eagerly buffer a small unread body whose declared `Content-Length` fits
+/// `KEPT_BYTES` so forwarded queue POSTs (`foreign_queue` returns 409 before
+/// reading the body) go out as one fixed-length HTTP/1.1 write instead of
+/// `Transfer-Encoding: chunked`. Returns `None` if reading the body fails or
+/// exceeds `KEPT_BYTES` (nothing has been sent to the owner yet).
+async fn buffer_small_stream(headers: &HeaderMap, body: ReplayBody) -> Option<ReplayBody> {
+    let ReplayBody::Stream(stream) = body else {
+        return Some(body);
+    };
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if !declared.is_some_and(|n| n <= KEPT_BYTES as u64) {
+        return Some(ReplayBody::Stream(stream));
+    }
+    match tokio::time::timeout(ANSWER_MARGIN, axum::body::to_bytes(stream, KEPT_BYTES)).await {
+        Ok(Ok(bytes)) if bytes.is_empty() => Some(ReplayBody::Empty),
+        Ok(Ok(bytes)) => Some(ReplayBody::Single(bytes)),
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
 /// Send `held` to the owner `(name, base URL)`, once. `refused` is this
 /// instance's own `409`, answered when the owner cannot be reached.
 async fn forward(
@@ -461,6 +483,9 @@ async fn forward(
     refused: Response,
 ) -> Response {
     let Some(client) = state.peer.forward_client() else {
+        return refused;
+    };
+    let Some(body) = buffer_small_stream(&held.headers, held.body).await else {
         return refused;
     };
     let open_wait = Duration::from_millis(state.config.shard.open_wait_ms);
@@ -476,7 +501,7 @@ async fn forward(
     // `reqwest`/`hyper` frames `Empty` with no body (even if a client sent a
     // bogus Content-Length on GET/HEAD) and sets the exact length on `Single`.
     for (name, value) in &held.headers {
-        if forward_header(name, &held.body) {
+        if forward_header(name, &body) {
             request = request.header(name, value);
         }
     }
@@ -484,7 +509,7 @@ async fn forward(
     let request = request
         .header(FORWARDED, forwarded_value(version, last))
         .header(OVERRIDES_VERSION, state.fleet.standing().tags().tag());
-    let request = match held.body {
+    let request = match body {
         ReplayBody::Empty => request,
         ReplayBody::Single(bytes) => request.body(bytes),
         ReplayBody::Stream(body) => {
@@ -842,5 +867,55 @@ mod tests {
         let raw_trunc = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhi".to_vec();
         let resp = super::relayed(serve_once(raw_trunc).await, "o1").await;
         assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn buffer_small_stream_collects_fixed_bodies_within_kept_bytes() {
+        let mut h_empty = axum::http::HeaderMap::new();
+        h_empty.insert(axum::http::header::CONTENT_LENGTH, "0".parse().unwrap());
+        assert!(matches!(
+            super::buffer_small_stream(&h_empty, super::ReplayBody::Stream(Body::empty())).await,
+            Some(super::ReplayBody::Empty)
+        ));
+
+        let at_cap = vec![b'a'; super::KEPT_BYTES];
+        let mut h_cap = axum::http::HeaderMap::new();
+        h_cap.insert(
+            axum::http::header::CONTENT_LENGTH,
+            super::KEPT_BYTES.to_string().parse().unwrap(),
+        );
+        assert!(matches!(
+            super::buffer_small_stream(&h_cap, super::ReplayBody::Stream(Body::from(at_cap.clone())))
+                .await,
+            Some(super::ReplayBody::Single(ref b)) if b.len() == super::KEPT_BYTES
+        ));
+
+        let over_cap = vec![b'b'; super::KEPT_BYTES + 1];
+        let mut h_over = axum::http::HeaderMap::new();
+        h_over.insert(
+            axum::http::header::CONTENT_LENGTH,
+            (super::KEPT_BYTES + 1).to_string().parse().unwrap(),
+        );
+        assert!(matches!(
+            super::buffer_small_stream(
+                &h_over,
+                super::ReplayBody::Stream(Body::from(over_cap.clone()))
+            )
+            .await,
+            Some(super::ReplayBody::Stream(_))
+        ));
+
+        let h_none = axum::http::HeaderMap::new();
+        assert!(matches!(
+            super::buffer_small_stream(&h_none, super::ReplayBody::Stream(Body::from("hi"))).await,
+            Some(super::ReplayBody::Stream(_))
+        ));
+
+        // Declared small but actual body exceeds KEPT_BYTES -> None (refused safely).
+        assert!(
+            super::buffer_small_stream(&h_cap, super::ReplayBody::Stream(Body::from(over_cap)))
+                .await
+                .is_none()
+        );
     }
 }

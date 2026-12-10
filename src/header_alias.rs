@@ -58,10 +58,17 @@ async fn fold_request(mut request: Request, next: Next) -> Response {
 /// pair is returned, and the request it came from is refused.
 fn fold(headers: &mut HeaderMap) -> Result<(), (&'static str, &'static str)> {
     for (alias, name) in REQUEST_ALIASES {
-        let aliased: Vec<HeaderValue> = headers.get_all(alias).iter().cloned().collect();
-        if aliased.is_empty() {
+        if !headers.contains_key(alias) {
             continue;
         }
+        let multi = headers.get_all(alias).iter().nth(1).is_some();
+        if !multi && !headers.contains_key(name) {
+            if let Some(value) = headers.remove(alias) {
+                headers.insert(name, value);
+            }
+            continue;
+        }
+        let aliased: Vec<HeaderValue> = headers.get_all(alias).iter().cloned().collect();
         let named = headers.get_all(name);
         if named.iter().next().is_none() {
             for value in aliased {
