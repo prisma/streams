@@ -682,7 +682,20 @@ async fn native_queue_hot_rows_skip_store_reads_and_drop_on_reject() {
     };
     assert_eq!(reloaded, stats);
     assert!(state_reads.total() >= 1);
+    assert_pressure_binding(&rig.engine, &hash);
     rig.stop().await;
+}
+
+fn assert_pressure_binding(engine: &ShardEngine, hash: &[u8; 16]) {
+    let handle = engine.resident_handle(hash).unwrap();
+    assert!(!handle.has_pressure());
+    let quotas = crate::quota::QuotaRegistry::default();
+    let pid = crate::tenant::ProjectId::new("proj_hot").unwrap();
+    let _guard = quotas
+        .admit(&pid, &crate::project_policy::ProjectQuotas::default(), 0)
+        .unwrap();
+    handle.bind_pressure(quotas.pressure_handle(&pid).unwrap());
+    assert!(handle.has_pressure());
 }
 
 #[test]
@@ -709,7 +722,10 @@ fn native_hot_cache_bounds_key_parsing_and_row_lookup() {
         hot.seed_delivery(i, vec![1]);
     }
     assert!(hot.has_delivery(0) && hot.has_delivery(255));
-    // 257th insert clears the bounded map so memory stays capped.
+    // Updating an existing delivery at exact cap must not wipe sibling entries.
+    hot.seed_delivery(0, vec![5]);
+    assert!(hot.has_delivery(0) && hot.has_delivery(255));
+    // 257th distinct insert clears the bounded map so memory stays capped.
     hot.seed_delivery(256, vec![9]);
     assert!(!hot.has_delivery(0) && hot.has_delivery(256));
 
@@ -717,13 +733,18 @@ fn native_hot_cache_bounds_key_parsing_and_row_lookup() {
         hot.seed_range(i, Some(vec![2]));
     }
     assert!(hot.has_range(0) && hot.has_range(31));
+    // Updating an existing range at exact cap must not wipe sibling entries.
+    hot.seed_range(0, Some(vec![6]));
+    assert!(hot.has_range(0) && hot.has_range(31));
     hot.seed_range(32, None);
     assert!(!hot.has_range(0) && hot.has_range(32));
 
     let mut rows = HotRows::default();
+    assert!(rows.native_mut().is_none());
     assert!(matches!(rows.native_row(keys::DELIVERY, 1), HotRow::Miss));
     rows.seed_native_if_absent(hot);
     assert!(rows.native().is_some());
+    assert!(rows.native_mut().is_some());
     // Second seed_native_if_absent does not overwrite an already-resident cache.
     let other = StateRow {
         frontier: 99,
@@ -750,7 +771,7 @@ fn native_hot_cache_bounds_key_parsing_and_row_lookup() {
         range_bytes: 10,
         ..StateRow::default()
     };
-    rows.keep_native(&st, true, &staged);
+    rows.keep_native(st.clone(), true, staged);
     assert!(matches!(rows.native_row(keys::DELIVERY, 256), HotRow::Miss));
     assert!(matches!(
         rows.native_row(keys::DELIVERY, 10),
@@ -761,8 +782,8 @@ fn native_hot_cache_bounds_key_parsing_and_row_lookup() {
         HotRow::Hit(Some(ref v)) if v == &[8]
     ));
     st.deleting = true;
-    rows.keep_native(&st, true, &BTreeMap::new());
+    rows.keep_native(st.clone(), true, BTreeMap::new());
     assert!(matches!(rows.native_row(keys::DELIVERY, 10), HotRow::Miss));
-    rows.keep_native(&st, false, &BTreeMap::new());
+    rows.keep_native(st, false, BTreeMap::new());
     assert!(rows.native().is_none());
 }

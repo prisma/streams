@@ -10,7 +10,7 @@ impl CommitTransaction<'_> {
     /// engine and its handles with it.
     pub(super) fn keep_hot_rows(&mut self) {
         let mut settled_gauges = false;
-        for local in self.streams.values() {
+        for local in self.streams.values_mut() {
             if local
                 .queue
                 .native
@@ -34,13 +34,13 @@ impl CommitTransaction<'_> {
     }
 }
 
-fn keep_stream_hot(local: &super::overlay::StreamOverlay) {
+fn keep_stream_hot(local: &mut super::overlay::StreamOverlay) {
     let configs = &local.queue.configs;
-    let native = local.queue.native.as_ref();
+    let native = local.queue.native.take();
     local.handle.hot(|hot| {
         hot.keep(configs);
         if let Some(st) = native {
-            hot.keep_native(&st.state, st.exists, &st.rows);
+            hot.keep_native(st.state, st.exists, st.rows);
         }
     });
 }

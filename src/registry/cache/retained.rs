@@ -15,7 +15,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::registry::{CachedDesc, LAYOUT_VERSION, PersistedDescriptor, StreamDesc};
+#[cfg(test)]
+use crate::registry::CachedDesc;
+use crate::registry::{LAYOUT_VERSION, PersistedDescriptor, StreamDesc};
 use crate::tenant::TenantStreamRef;
 
 /// The retained tier's byte budget until it is configurable: 64 MiB.
@@ -266,8 +268,18 @@ impl Retained {
 
     /// Keep what a hot slot held as it leaves the hot tier: an ordinary
     /// descriptor served with an ETag. Anything else leaves nothing.
+    #[cfg(test)]
     pub(super) fn keep(&mut self, sref: &TenantStreamRef, held: &CachedDesc) {
-        let (Some(desc), Some(etag)) = (held.desc.as_ref(), held.etag.as_deref()) else {
+        self.keep_parts(sref, held.desc.as_ref(), held.etag.as_deref());
+    }
+
+    pub(super) fn keep_parts(
+        &mut self,
+        sref: &TenantStreamRef,
+        desc: Option<&StreamDesc>,
+        etag: Option<&str>,
+    ) {
+        let (Some(desc), Some(etag)) = (desc, etag) else {
             return;
         };
         let Some(mut entry) = Entry::of(desc, etag, &mut self.interned) else {

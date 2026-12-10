@@ -21,7 +21,7 @@
 //! own answer. An invalidation of a stream with no slot is a no-op: absence
 //! is never a generation, so no read in flight could publish against it.
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use object_store::path::Path as ObjPath;
@@ -93,6 +93,24 @@ struct Slots {
     retained: retained::Retained,
 }
 
+/// A hot cache slot's payload: shared `Arc<StreamDesc>` so cache hits clone
+/// only a reference count instead of deep-cloning descriptor strings/vectors.
+struct SlotEntry {
+    desc: Option<Arc<StreamDesc>>,
+    at: Instant,
+    etag: Option<String>,
+}
+
+impl From<CachedDesc> for SlotEntry {
+    fn from(entry: CachedDesc) -> Self {
+        Self {
+            desc: entry.desc.map(Arc::new),
+            at: entry.at,
+            etag: entry.etag,
+        }
+    }
+}
+
 /// One stream's slot. `entry` is `None` after an invalidation or under a
 /// read's claim: the slot survives to carry the generation a read in
 /// flight compares against.
@@ -110,14 +128,18 @@ struct Slot {
     /// What the slot is charged against the byte cap: `slot_bytes` of its
     /// entry, estimated when the slot was filled, emptied or claimed.
     bytes: usize,
-    entry: Option<CachedDesc>,
+    entry: Option<SlotEntry>,
 }
 
-/// The estimated bytes a slot holding `entry` holds: `SLOT_BYTES`, and
+/// The estimated bytes a slot holding `desc` holds: `SLOT_BYTES`, and
 /// for a descriptor the heap of its variable parts (`descriptor_heap`).
-fn slot_bytes(entry: Option<&CachedDesc>) -> usize {
-    let desc = entry.and_then(|e| e.desc.as_ref());
+fn slot_bytes_of(desc: Option<&StreamDesc>) -> usize {
     SLOT_BYTES + desc.map_or(0, descriptor_heap)
+}
+
+#[cfg(test)]
+fn slot_bytes(entry: Option<&CachedDesc>) -> usize {
+    slot_bytes_of(entry.and_then(|e| e.desc.as_ref()))
 }
 
 /// The heap block an allocation of `len` bytes takes: mimalloc's blocks
@@ -171,13 +193,13 @@ pub(super) fn descriptor_heap(desc: &StreamDesc) -> usize {
 /// What a read found in the cache.
 enum Lookup {
     /// Served from the cache; no store traffic.
-    Fresh(Option<StreamDesc>),
+    Fresh(Option<Arc<StreamDesc>>),
     /// Go to the store. `seen` is the slot generation to publish against;
     /// `held` is the expired entry's ETag and descriptor for a conditional
     /// refresh.
     Fetch {
         seen: u64,
-        held: Option<(String, Option<StreamDesc>)>,
+        held: Option<(String, Option<Arc<StreamDesc>>)>,
     },
 }
 
@@ -210,8 +232,8 @@ impl Slots {
     /// slots untouched for a TTL purge first, then the least recently
     /// touched fall out until it fits. Either way the slot takes a fresh
     /// generation, which is returned.
-    fn put(&mut self, sref: crate::tenant::TenantStreamRef, entry: Option<CachedDesc>) -> u64 {
-        let bytes = slot_bytes(entry.as_ref());
+    fn put(&mut self, sref: crate::tenant::TenantStreamRef, entry: Option<SlotEntry>) -> u64 {
+        let bytes = slot_bytes_of(entry.as_ref().and_then(|e| e.desc.as_deref()));
         // The slot's own bytes are replaced, never a reason to evict it.
         if let Some(held) = self.by_ref.remove(&sref) {
             self.bytes -= held.bytes;
@@ -297,7 +319,7 @@ impl Slots {
                 freed += slot.bytes;
                 slot.entry
                     .iter()
-                    .for_each(|entry| retained.keep(sref, entry));
+                    .for_each(|e| retained.keep_parts(sref, e.desc.as_deref(), e.etag.as_deref()));
             }
             !gone
         });
@@ -354,7 +376,7 @@ impl DescriptorCache {
     /// A writer's fill (what `create` wrote) published under a fresh
     /// generation, unconditionally.
     fn insert(&self, sref: crate::tenant::TenantStreamRef, entry: CachedDesc) {
-        self.slots().put(sref, Some(entry));
+        self.slots().put(sref, Some(SlotEntry::from(entry)));
     }
 
     /// A write's publication: the slot is emptied under a fresh
@@ -396,7 +418,7 @@ impl DescriptorCache {
         let held = slots
             .retained
             .take(sref)
-            .map(|(etag, desc)| (etag, Some(desc)));
+            .map(|(etag, desc)| (etag, Some(Arc::new(desc))));
         Lookup::Fetch {
             seen: slots.put(sref.clone(), None),
             held,
@@ -411,7 +433,7 @@ impl DescriptorCache {
         let slots = self.slots();
         let entry = slots.by_ref.get(sref)?.entry.as_ref()?;
         Some((
-            entry.desc.clone(),
+            entry.desc.as_deref().cloned(),
             within(entry.at, Instant::now(), slots.ttl),
         ))
     }
@@ -419,28 +441,28 @@ impl DescriptorCache {
     /// Publish a read's answer only if the slot is exactly as the read
     /// found it. A moved generation means a write landed after the store
     /// served this read; the answer must not outlive that write.
-    fn settle(&self, sref: &crate::tenant::TenantStreamRef, seen: u64, entry: CachedDesc) {
+    fn settle(&self, sref: &crate::tenant::TenantStreamRef, seen: u64, entry: SlotEntry) {
         let mut slots = self.slots();
         if slots.generation(sref) == Some(seen) {
             slots.put(sref.clone(), Some(entry));
         }
     }
 
-    /// Serve `sref` from the cache, or `fetch` it (handing over the ETag
-    /// to revalidate against, if any) and publish the answer under the
-    /// contract above. The answer is returned to the caller either way.
-    async fn fill<E>(
+    /// Serve `sref` from the cache as a shared `Arc<StreamDesc>`, or `fetch` it
+    /// (handing over the ETag to revalidate against, if any) and publish the
+    /// answer under the contract above.
+    async fn fill_arc<E>(
         &self,
         sref: &crate::tenant::TenantStreamRef,
         fetch: impl AsyncFnOnce(Option<String>) -> Result<Option<Fetched>, E>,
-    ) -> Result<Option<StreamDesc>, E> {
+    ) -> Result<Option<Arc<StreamDesc>>, E> {
         let (seen, held) = match self.lookup(sref) {
             Lookup::Fresh(desc) => return Ok(desc),
             Lookup::Fetch { seen, held } => (seen, held),
         };
         let if_none_match = held.as_ref().map(|(etag, _)| etag.clone());
         let (desc, etag) = match fetch(if_none_match).await? {
-            Some(Fetched { desc, etag }) => (desc, etag),
+            Some(Fetched { desc, etag }) => (desc.map(Arc::new), etag),
             // 304: the held entry is current. (A 304 to an unconditional
             // GET is a store fault; it publishes an absence, as before.)
             None => held.map_or((None, None), |(etag, desc)| (desc, Some(etag))),
@@ -448,13 +470,27 @@ impl DescriptorCache {
         self.settle(
             sref,
             seen,
-            CachedDesc {
+            SlotEntry {
                 desc: desc.clone(),
                 at: Instant::now(),
                 etag,
             },
         );
         Ok(desc)
+    }
+
+    /// Serve `sref` from the cache, or `fetch` it (handing over the ETag
+    /// to revalidate against, if any) and publish the answer under the
+    /// contract above. The answer is returned to the caller either way.
+    #[cfg(test)]
+    async fn fill<E>(
+        &self,
+        sref: &crate::tenant::TenantStreamRef,
+        fetch: impl AsyncFnOnce(Option<String>) -> Result<Option<Fetched>, E>,
+    ) -> Result<Option<StreamDesc>, E> {
+        self.fill_arc(sref, fetch)
+            .await
+            .map(|o| o.map(|d| (*d).clone()))
     }
 
     #[cfg(test)]
@@ -642,6 +678,15 @@ impl Registry {
         &self,
         sref: &crate::tenant::TenantStreamRef,
     ) -> Result<Option<StreamDesc>, object_store::Error> {
+        self.get_arc(sref).await.map(|o| o.map(|d| (*d).clone()))
+    }
+
+    /// Look up `sref`'s descriptor as a shared `Arc<StreamDesc>`, avoiding
+    /// deep-cloning descriptor strings and vectors on cache hits.
+    pub(crate) async fn get_arc(
+        &self,
+        sref: &crate::tenant::TenantStreamRef,
+    ) -> Result<Option<Arc<StreamDesc>>, object_store::Error> {
         #[cfg(test)]
         if self.take_fail_next_get(sref) {
             return Err(object_store::Error::Generic {
@@ -650,7 +695,7 @@ impl Registry {
             });
         }
         self.cache
-            .fill(sref, async |if_none_match| {
+            .fill_arc(sref, async |if_none_match| {
                 let path = desc_path(&self.cell, sref);
                 self.fetch_descriptor(&path, sref, if_none_match).await
             })

@@ -60,14 +60,14 @@ impl NativeHot {
     }
 
     pub(in crate::shard) fn seed_delivery(&mut self, offset: u64, raw: Vec<u8>) {
-        if self.deliveries.len() >= MAX_HOT_DELIVERIES {
+        if self.deliveries.len() >= MAX_HOT_DELIVERIES && !self.deliveries.contains_key(&offset) {
             self.deliveries.clear();
         }
         self.deliveries.insert(offset, raw);
     }
 
     pub(in crate::shard) fn seed_range(&mut self, index: u64, raw: Option<Vec<u8>>) {
-        if self.ranges.len() >= MAX_HOT_RANGES {
+        if self.ranges.len() >= MAX_HOT_RANGES && !self.ranges.contains_key(&index) {
             self.ranges.clear();
         }
         self.ranges.insert(index, raw);
@@ -75,31 +75,34 @@ impl NativeHot {
 
     fn apply_stage(
         &mut self,
-        state: &crate::native_queue::rows::StateRow,
-        rows: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        state: crate::native_queue::rows::StateRow,
+        rows: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     ) {
-        self.state = state.clone();
-        if state.deleting {
+        let deleting = state.deleting;
+        let range_bytes = state.range_bytes;
+        let frontier = state.frontier;
+        self.state = state;
+        if deleting {
             self.deliveries.clear();
             self.ranges.clear();
             return;
         }
-        if state.range_bytes == 0 {
-            let idx = crate::native_queue::range::index_of(state.frontier);
+        if range_bytes == 0 {
+            let idx = crate::native_queue::range::index_of(frontier);
             self.seed_range(idx, None);
         }
         for (key, value) in rows {
-            let Some((fam, offset)) = parse_native_offset_key(key) else {
+            let Some((fam, offset)) = parse_native_offset_key(&key) else {
                 continue;
             };
             match (fam, value) {
                 (crate::native_queue::keys::DELIVERY, Some(raw)) => {
-                    self.seed_delivery(offset, raw.clone());
+                    self.seed_delivery(offset, raw);
                 }
                 (crate::native_queue::keys::DELIVERY, None) => {
                     self.deliveries.remove(&offset);
                 }
-                (crate::native_queue::keys::RANGE, val) => self.seed_range(offset, val.clone()),
+                (crate::native_queue::keys::RANGE, val) => self.seed_range(offset, val),
                 _ => {}
             }
         }
@@ -144,9 +147,9 @@ impl HotRows {
     /// when the queue no longer exists.
     pub(super) fn keep_native(
         &mut self,
-        state: &crate::native_queue::rows::StateRow,
+        state: crate::native_queue::rows::StateRow,
         exists: bool,
-        rows: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        rows: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     ) {
         if !exists {
             self.native = None;
@@ -155,7 +158,7 @@ impl HotRows {
         match &mut self.native {
             Some(hot) => hot.apply_stage(state, rows),
             None => {
-                let mut hot = NativeHot::new(state.clone());
+                let mut hot = NativeHot::new(crate::native_queue::rows::StateRow::default());
                 hot.apply_stage(state, rows);
                 self.native = Some(hot);
             }
@@ -272,7 +275,7 @@ impl ShardEngine {
     }
 
     /// Resident handle for `hash`, if currently loaded.
-    pub(in crate::shard) fn resident_handle(&self, hash: &[u8; 16]) -> Option<Arc<StreamHandle>> {
+    pub(crate) fn resident_handle(&self, hash: &[u8; 16]) -> Option<Arc<StreamHandle>> {
         self.streams.lock().ok()?.get(hash).cloned()
     }
 
@@ -320,6 +323,11 @@ impl ShardEngine {
 }
 
 impl StreamHandle {
+    /// Whether this handle's container pressure attribution is already bound.
+    pub(crate) fn has_pressure(&self) -> bool {
+        self.pressure.get().is_some()
+    }
+
     /// Run `f` on the handle's hot rows under its state lock. A poisoned
     /// state holds nothing resident: `None`, and the caller reads the store.
     pub(super) fn hot<T>(&self, f: impl FnOnce(&mut HotRows) -> T) -> Option<T> {

@@ -191,7 +191,7 @@ impl From<QueueFailure> for CreateFailure {
 /// One live queue: its descriptor, its storage hash (the engine identity
 /// its rows and pages live under) and the engine that owns it.
 pub(crate) struct QueueTarget {
-    pub(crate) desc: StreamDesc,
+    pub(crate) desc: Arc<StreamDesc>,
     pub(crate) hash: [u8; 16],
     engine: Arc<crate::shard::ShardEngine>,
 }
@@ -234,7 +234,7 @@ impl QueueService {
     /// The live queue `sref` names: 404 `queue_not_found` for a missing,
     /// deleted or non-queue stream.
     pub(crate) async fn target(&self, sref: &TenantStreamRef) -> Result<QueueTarget, QueueFailure> {
-        let desc = match self.registry.get(sref).await {
+        let desc = match self.registry.get_arc(sref).await {
             Ok(Some(d)) if super::creation::desc_alive(&d) && is_queue_kind(&d.content_type) => d,
             Ok(_) => return Err(not_found()),
             Err(e) => {
@@ -270,7 +270,12 @@ impl QueueService {
     /// committer (matching `application::append::submit`; drains stay
     /// admitted).
     async fn admit_send(&self, t: &QueueTarget) -> Result<(), QueueFailure> {
-        if let Some(adm) = self.quotas.pressure_handle(&t.desc.project_id)
+        let bound = t
+            .engine
+            .resident_handle(&t.hash)
+            .is_some_and(|h| h.has_pressure());
+        if !bound
+            && let Some(adm) = self.quotas.pressure_handle(&t.desc.project_id)
             && let Ok(h) = t.engine.stream_handle(t.hash).await
         {
             h.bind_pressure(adm);
