@@ -186,15 +186,10 @@ async fn held_wal_race(late: bool) -> HeldRace {
     let handle = engine.stream_handle(hash).await.unwrap();
     let before_commit = Hold::new();
     *sp.hooks.before_commit.lock().unwrap() = Some(before_commit.clone());
+    let _unhold = super::tests::ReleaseHold(store.clone());
     let reads = async {
         let t0 = std::time::Instant::now();
-        while before_commit.entered.load(Ordering::Acquire) == 0 {
-            assert!(
-                t0.elapsed() < Duration::from_secs(10),
-                "the seal never reached its commit"
-            );
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        before_commit.wait_entered().await;
         let parked = store.hold_class(StoreOp::Put, ObjClass::Wal, u64::MAX);
         before_commit.release();
         wait_applied_not_durable(&handle, n, t0).await;
@@ -214,7 +209,12 @@ async fn held_wal_race(late: bool) -> HeldRace {
         store.release_hold();
         during
     };
-    let (report, during) = tokio::join!(engine.seal_once(Trigger::Requested), reads);
+    let seal = async {
+        let r = engine.seal_once(Trigger::Requested).await;
+        before_commit.abort_wait();
+        r
+    };
+    let (report, during) = tokio::join!(seal, reads);
     let report = report.expect("the seal completes once WAL PUTs flow");
     assert!(report.pages > 0, "the seal sealed the stream's pages");
     let after = [

@@ -192,10 +192,12 @@ pub(super) async fn rounds(
                 .collect();
             append_recorded(&rig.engine, oracle, *hash, records).await;
         }
-        rig.engine
+        let report = rig
+            .engine
             .seal_once(Trigger::Requested)
             .await
             .expect("seal");
+        assert!(report.pages > 0, "round sealed nothing");
     }
 }
 
@@ -507,7 +509,12 @@ async fn a_fenced_writers_object_is_swept_by_the_new_owner() {
         hold.release();
         fresh
     };
-    let (result, fresh) = tokio::join!(rig.engine.seal_once(Trigger::Requested), fence);
+    let seal = async {
+        let r = rig.engine.seal_once(Trigger::Requested).await;
+        hold.abort_wait();
+        r
+    };
+    let (result, fresh) = tokio::join!(seal, fence);
     assert!(
         result.is_err(),
         "the fenced seal does not commit: {result:?}"

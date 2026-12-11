@@ -40,10 +40,21 @@ use crate::spill::object::{ObjectId, decode_chunk};
 use crate::spill::object_path;
 use crate::spill::pending::{parse_pages, pending_key};
 
+/// Releases any `FaultStore` hold if a test unwinds before releasing it,
+/// preventing background SlateDB WAL flushes from stalling runtime teardown.
+pub(super) struct ReleaseHold(pub(super) Arc<crate::dst::FaultStore>);
+
+impl Drop for ReleaseHold {
+    fn drop(&mut self) {
+        self.0.release_hold();
+    }
+}
+
 pub(super) struct Rig {
     pub(super) engine: Arc<ShardEngine>,
     pub(super) store: Arc<dyn ObjectStore>,
     pub(super) fault: Arc<crate::dst::FaultStore>,
+    pub(super) _release: ReleaseHold,
     pub(super) prefix: String,
     pub(super) path: String,
     pub(super) metrics: Arc<ShardLogMetrics>,
@@ -147,6 +158,7 @@ pub(super) async fn rig_with(
     Rig {
         engine,
         store,
+        _release: ReleaseHold(fault.clone()),
         fault,
         metrics: crate::spill::metrics::of_log(&path)
             .expect("the builder registered the log's metrics"),
@@ -679,14 +691,7 @@ async fn a_forced_flush_drops_the_operands_an_applied_seal_shadowed() {
     let hold = Hold::new();
     *sp.hooks.before_commit.lock().unwrap() = Some(hold.clone());
     let park_wal = async {
-        let t0 = Instant::now();
-        while hold.entered.load(Ordering::Acquire) == 0 {
-            assert!(
-                t0.elapsed() < Duration::from_secs(10),
-                "the seal never reached its commit"
-            );
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        hold.wait_entered().await;
         rig.fault.hold_class(
             crate::dst::StoreOp::Put,
             crate::dst::ObjClass::Wal,
@@ -694,8 +699,17 @@ async fn a_forced_flush_drops_the_operands_an_applied_seal_shadowed() {
         );
         hold.release();
     };
-    let (sealed, ()) =
-        futures_util::future::join(rig.engine.seal_once(Trigger::Requested), park_wal).await;
+    let seal = async {
+        let out = rig.engine.seal_once(Trigger::Requested).await;
+        hold.abort_wait();
+        out
+    };
+    let (sealed, ()) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures_util::future::join(seal, park_wal),
+    )
+    .await
+    .expect("seal did not apply within 10 s");
     assert!(
         matches!(sealed, Err(SealError::Aborted(SealStep::Applied))),
         "{sealed:?}"

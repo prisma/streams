@@ -253,10 +253,14 @@ async fn stop(engine: &Arc<ShardEngine>) {
 
 /// Seals every stream with unsealed pages on `engine`.
 async fn seal_all(engine: &Arc<ShardEngine>) {
+    let mut seals = 0usize;
     for _ in 0..1_000 {
         match engine.seal_once(super::super::Trigger::Requested).await {
-            Ok(report) if report.object.is_some() => {}
-            Ok(_) => return,
+            Ok(report) if report.object.is_some() => seals += 1,
+            Ok(_) => {
+                assert!(seals > 0, "seal_all sealed no objects");
+                return;
+            }
             Err(e) => panic!("a seal of the seeded streams: {e:?}"),
         }
     }

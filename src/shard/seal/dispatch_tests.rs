@@ -141,8 +141,10 @@ async fn age_after_a_seal_with_a_stream_applied_during_it(control: bool) -> Opti
     let b_handle = rig.engine.stream_handle(b).await.unwrap();
     let flush = sp.flush_lock.lock().await;
     let hold = Hold::new();
+    let seal_done = std::sync::atomic::AtomicBool::new(false);
     let seal = async {
         let report = rig.engine.seal_once(Trigger::Requested).await;
+        seal_done.store(true, Ordering::Release);
         // The age clock as the seal left it, before B's group is durable.
         let oldest = rig.engine.seal_measure().oldest;
         *sp.hooks.dispatch_hold.lock().unwrap() = None;
@@ -160,6 +162,10 @@ async fn age_after_a_seal_with_a_stream_applied_during_it(control: bool) -> Opti
     let drive = async {
         let t0 = Instant::now();
         while a_handle.state.lock().unwrap().durable.absorbed < 1 {
+            assert!(
+                !seal_done.load(Ordering::Acquire),
+                "A's seal finished without advancing absorbed"
+            );
             assert!(
                 t0.elapsed() < Duration::from_secs(10),
                 "A's seal never durable"

@@ -446,6 +446,18 @@ async fn a_seal_skips_uploading_a_resolved_queue_prefix_to_object_storage() {
         ),
         (1, 0)
     );
+    let empty = rig.engine.seal_once(Trigger::Age).await.unwrap();
+    assert_eq!(empty.pages, 0);
+    assert_eq!(
+        (
+            counters.seals.load(std::sync::atomic::Ordering::Relaxed),
+            counters
+                .empty_seals
+                .load(std::sync::atomic::Ordering::Relaxed)
+        ),
+        (1, 1),
+        "a seal with zero pages counts as empty_seals, not seals"
+    );
     assert!(rig.engine.live_chunks(hash).await.unwrap().is_empty());
     assert!(
         seal_hint_rows(&rig.engine.db).await.is_empty(),

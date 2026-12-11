@@ -106,10 +106,12 @@ async fn sealed_rounds(
                 .collect();
             append_recorded(&rig.engine, oracle, hash, records).await;
         }
-        rig.engine
+        let report = rig
+            .engine
             .seal_once(Trigger::Requested)
             .await
             .expect("seal");
+        assert!(report.pages > 0, "sealed_rounds sealed nothing");
     }
 }
 

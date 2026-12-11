@@ -55,7 +55,15 @@ async fn a_consolidation_stands_down_while_collection_is_off() {
     for _ in 0..12 {
         let records = vec![random_bytes(&mut rng, 500)];
         append_recorded(&rig.engine, &oracle, hash, records).await;
-        rig.engine.seal_once(Trigger::Requested).await.unwrap();
+        assert!(
+            rig.engine
+                .seal_once(Trigger::Requested)
+                .await
+                .unwrap()
+                .pages
+                > 0,
+            "setup seal sealed nothing"
+        );
     }
     let oracle = oracle.into_inner().unwrap();
     let c = &rig.engine.layout.seal.fold.consolidator;
@@ -90,7 +98,15 @@ async fn a_cold_walk_consolidates_small_chunks_and_counts_the_orphans() {
             vec![random_bytes(&mut rng, 500)],
         )
         .await;
-        rig.engine.seal_once(Trigger::Requested).await.unwrap();
+        assert!(
+            rig.engine
+                .seal_once(Trigger::Requested)
+                .await
+                .unwrap()
+                .pages
+                > 0,
+            "setup seal sealed nothing"
+        );
         if i == 11 {
             rig.engine.fold_once().await.unwrap();
         }
@@ -177,7 +193,15 @@ async fn a_consolidation_never_overwrites_a_stored_object() {
             vec![random_bytes(&mut rng, 500)],
         )
         .await;
-        rig.engine.seal_once(Trigger::Requested).await.unwrap();
+        assert!(
+            rig.engine
+                .seal_once(Trigger::Requested)
+                .await
+                .unwrap()
+                .pages
+                > 0,
+            "setup seal sealed nothing"
+        );
     }
     let next = ObjectId {
         home: 0,

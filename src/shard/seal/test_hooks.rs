@@ -21,6 +21,7 @@ pub(crate) enum SealStep {
 /// A gate a seal parks at until released.
 pub(crate) struct Hold {
     pub(crate) entered: AtomicU64,
+    aborted: AtomicBool,
     release: tokio::sync::watch::Sender<bool>,
 }
 
@@ -28,6 +29,7 @@ impl Hold {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             entered: AtomicU64::new(0),
+            aborted: AtomicBool::new(false),
             release: tokio::sync::watch::Sender::new(false),
         })
     }
@@ -36,11 +38,21 @@ impl Hold {
         self.release.send_replace(true);
     }
 
+    /// Mark the awaited operation finished so `wait_entered` fails immediately
+    /// instead of waiting out its timeout when the operation returns early.
+    pub(crate) fn abort_wait(&self) {
+        self.aborted.store(true, Ordering::Release);
+    }
+
     /// Wait until something parked here; a test whose code under test
     /// never reaches the hold fails within ten seconds instead of hanging.
     pub(crate) async fn wait_entered(&self) {
         let t0 = std::time::Instant::now();
         while self.entered.load(Ordering::Acquire) == 0 {
+            assert!(
+                !self.aborted.load(Ordering::Acquire),
+                "awaited operation finished without reaching the hold"
+            );
             assert!(
                 t0.elapsed() < Duration::from_secs(10),
                 "nothing reached the hold"

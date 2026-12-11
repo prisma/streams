@@ -64,9 +64,11 @@ fn send(n: usize, len: usize) -> NqOp {
 }
 
 async fn seal(e: &Arc<ShardEngine>) {
-    e.seal_once(crate::shard::seal::Trigger::Requested)
+    let report = e
+        .seal_once(crate::shard::seal::Trigger::Requested)
         .await
         .unwrap();
+    assert!(report.pages > 0, "queue cleaner setup seal sealed nothing");
 }
 
 /// A claim of up to `max` of `QUEUE`, its sealed pages prepared: each
