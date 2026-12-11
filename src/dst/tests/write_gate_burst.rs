@@ -116,8 +116,15 @@ async fn loaded(store: Arc<FaultStore>, quotas: Quotas, appends: usize, reads: u
                 .all(|s| *s < 300)
         );
     }
-    // Past the descriptor cache's 5 s TTL, so every request's next descriptor read is at the
-    // store, and past two of fair shedding's 5 s epochs, so the setup's load is out of its window.
+    let pid = crate::tenant::ProjectId::new(&project(0)).unwrap();
+    for name in &names {
+        let sref = crate::tenant::TenantStreamRef::new(
+            pid.clone(),
+            crate::tenant::CanonicalStreamName::new(name).unwrap(),
+        );
+        cell.state.registry.expire_cache_for_tests(&sref);
+    }
+    // Past two of fair shedding's 5 s epochs, so the setup's load is out of its window.
     tokio::time::sleep(Duration::from_secs(11)).await;
     cell
 }

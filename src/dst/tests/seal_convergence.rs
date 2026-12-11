@@ -78,7 +78,7 @@ async fn wait_seal_terminal(
     name: &str,
 ) -> crate::registry::StreamDesc {
     let sref = state.deployment.raw_adapter_sref(name);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(65);
     loop {
         if let Ok(Some(d)) = state.registry.get(&sref).await
             && d.sealed

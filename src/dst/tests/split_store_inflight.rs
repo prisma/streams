@@ -769,6 +769,14 @@ fn refused(answers: &[(u16, Duration)]) -> Vec<u16> {
         .collect()
 }
 
+/// Expire every `load-{n}` descriptor past the cache's TTL so its next read revalidates.
+fn expire_loads(state: &crate::http::AppState, streams: usize) {
+    for n in 0..streams {
+        let sref = state.deployment.raw_adapter_sref(&format!("load-{n}"));
+        state.registry.expire_cache_for_tests(&sref);
+    }
+}
+
 /// A pile after a move-in open (Addendum 16): `split_pause`'s parent of `streams` streams, every
 /// engine closed and every descriptor past the cache's TTL, then `touches` appends to as many
 /// distinct streams sent at once (the first opens the leaf). The window over the pile, its call
@@ -776,8 +784,7 @@ fn refused(answers: &[(u16, Duration)]) -> Vec<u16> {
 async fn pile_measured(streams: usize, touches: usize) -> (Measured, [(usize, u64); 2]) {
     let (rig, gauge, io) = gauged(streams).await;
     engine_shutdown(&rig.state).await;
-    // Past the descriptor cache's 5 s TTL: every stream's next read revalidates at the store.
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    expire_loads(&rig.state, streams);
     let begun = gauge.start();
     let answers = pile(rig.addr, touches).await;
     let answered = begun.elapsed();
@@ -940,7 +947,7 @@ async fn the_gauge_counts_a_stream_queued_for_its_permit_only_once_it_holds_it()
 /// nothing in flight when `touches` is 0: the split's pause and phases, and the pools.
 async fn split_under_pile(streams: usize, touches: usize) -> String {
     let (rig, _gauge, io) = gauged(streams).await;
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    expire_loads(&rig.state, streams);
     let parent = rig.state.shards.open("").expect("the leaf is open");
     let clock = rig.state.runtime.clock.clone();
     let split = async {
