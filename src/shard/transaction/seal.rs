@@ -45,10 +45,7 @@ impl CommitTransaction<'_> {
             SealCommit::Barrier(_) => return,
         };
         let SealBatch {
-            dir_key,
-            dir_value,
-            ref_key,
-            ref_value,
+            object,
             streams,
             resp,
         } = seal;
@@ -65,6 +62,7 @@ impl CommitTransaction<'_> {
             };
             refusal = refusal.or_else(|| moved_since_snapshot(&local, adv));
             if local.handle.native_queue.load(Ordering::Relaxed)
+                && adv.sealed_from < adv.upto
                 && let Err(why) = self.seed_trim_seq().await
             {
                 refusal.get_or_insert(why);
@@ -89,8 +87,8 @@ impl CommitTransaction<'_> {
         for ((mut local, adv), applied) in overlays.into_iter().zip(streams).zip(remainders) {
             apply_seal(&mut local.fields, adv.from, adv.upto, adv.bytes);
             local.frames.retired_bytes += adv.bytes;
-            if local.handle.native_queue.load(Ordering::Relaxed) {
-                self.stage_seal_hint(&adv.hash, (adv.from, adv.upto));
+            if local.handle.native_queue.load(Ordering::Relaxed) && adv.sealed_from < adv.upto {
+                self.stage_seal_hint(&adv.hash, (adv.sealed_from, adv.upto));
             }
             #[cfg(test)]
             let prebuilt = self
@@ -106,8 +104,10 @@ impl CommitTransaction<'_> {
             });
             self.streams.insert(adv.hash, local);
         }
-        self.batch.put(dir_key, dir_value);
-        self.batch.put(ref_key, ref_value);
+        if let Some(obj) = object {
+            self.batch.put(obj.dir_key, obj.dir_value);
+            self.batch.put(obj.ref_key, obj.ref_value);
+        }
         self.extra_writes = true;
         self.effects.seals.push(resp);
     }

@@ -4228,6 +4228,25 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-11 ("Raise `DescriptorCache` TTL Above 5 Seconds -> raise to 30 seconds").
 - **Check against commit:** written with the change.
 
+### #288 (this record's commit) — Sealer skips uploading permanently resolved native-queue prefixes to object storage
+
+- **Program item:** 4-server Native Queues throughput & cost campaign (Owner Decision 2, approved 2026-12-11: "Skip-Sealing 100% Resolved Queue Prefixes -> let's do this").
+- **Surface:** product (`/v1/queues`; internal spill/reclamation path, timing of `reclaimed` on already-resolved messages).
+- **Endpoint:** `src/shard/seal/queue_skip.rs` (`ShardEngine::resolved_queue_prefix`, `advance_reclaimed_over_skip_gaps`), `src/shard/seal/steps.rs` (`skip_resolved_queue_prefixes`, `commit_skipped_windows`, `chunk_inputs`, `advances`), `src/shard/transaction/seal.rs` (`stage_seal`), `src/shard/seal/gc/trim.rs` (`trim_queue`), `verification/tla/queue/QueueReclamation.tla` (`SkipSeal`, `TrimCommit`).
+- **Condition:** a native-queue seal snapshots `[from, upto)` where a prefix `[from, sealed_from)` lies durably behind `frontier` with neither an open `DELIVERY` row (leased, retrying, or failed) nor a scheduled `sbits` bit, and the queue is not deleting.
+- **Before:** the sealer uploaded every page in `[from, upto)` into an S3 segment object, wrote directory/refcount/hint rows, and relied on later `gc::trim` and `gc::clean` passes to delete the already-dead chunks.
+- **After:** `[from, sealed_from)` is retired directly through the normal `CommitOp::Seal` remainder path (`absorbed` advances to `upto`, `unabsorbed_bytes` and `pending` drop the retired pages, and `forced_flush` clears shadowed merge operands) without writing S3 segment chunks, directory rows, refcount rows, or trim hints for `[from, sealed_from)`. When every window in a seal is 100% skip-sealed, zero S3 segment PUTs occur. Any live/referenced suffix `[sealed_from, upto)` still seals normally, and `trim_queue` collapses skip-sealed gaps into `Head::Trimming.reclaimed` so `'k'` interval rows never accumulate. Already-acked/discarded messages already answered `reclaimed` on `GET /v1/queues/{name}/messages/{id}` once resolved; no live, leased, retrying, failed, scheduled, or untaken message is ever skipped.
+- **Retry semantics:** unchanged. All status codes, error codes, and retryable flags are unchanged.
+- **Who is affected:** all native-queue workloads where consumers keep up within the seal window: eliminates steady-state S3 segment PUTs (`put:other`), segment GETs, and GC trim/clean I/O.
+- **Pinning tests:**
+  - `shard::seal::budget_tests::a_seal_skips_uploading_a_resolved_queue_prefix_to_object_storage` (red before: `left: Some(ObjectId { home: 0, epoch: 1, seq: 1 }), right: None`).
+  - `shard::seal::budget_tests::a_seal_skips_only_resolved_prefixes_and_protects_live_references`.
+  - `shard::seal::queue_skip::tests::advance_reclaimed_collapses_leading_interior_and_trailing_skip_gaps`.
+  - `shard::native_queue_tests::trim::trim_pass_collapses_skip_sealed_gaps_into_reclaimed`.
+- **Risk reason:** medium. Touches the spill/reclamation boundary; formally modeled in `QueueReclamation.tla` (`TLA-047`, `SkipSeal` + `TrimCommit` gap-collapse), fails closed on any missing/deleting/corrupt state or reference row, and uses the exact lock-free durable read order (`StateRow` first, references second) proven by `gc/trim.rs`.
+- **Status:** RATIFIED by the owner on 2026-12-11 ("2. Skip-Sealing 100% Resolved Queue Prefixes -> let's do this").
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

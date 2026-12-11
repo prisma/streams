@@ -20,14 +20,27 @@ pub(crate) struct SealAdvance {
     pub(crate) hash: [u8; 16],
     /// The stream's sealed boundary the snapshot found.
     pub(crate) from: u64,
-    /// Its new boundary: every page below it is in the object.
+    /// First offset uploaded to the segment object (`from <= sealed_from <= upto`).
+    /// `[from, sealed_from)` was skip-sealed (already permanently resolved queue
+    /// pages; no S3 chunk written).
+    pub(crate) sealed_from: u64,
+    /// Its new boundary: every page in `[sealed_from, upto)` is in the object,
+    /// and every page in `[from, sealed_from)` was skip-sealed.
     pub(crate) upto: u64,
-    /// The sealed pages' stored bytes.
+    /// The retired pages' stored bytes (skipped + uploaded).
     pub(crate) bytes: u64,
     /// Tests (REVIEW-6A F1 negative control): the remainder as a seal task
     /// would pre-build it, from the pages the snapshot knew.
     #[cfg(test)]
     pub(crate) snapshot_remainder: Vec<PendingPage>,
+}
+
+/// Directory and refcount rows written when a seal uploaded a segment object.
+pub(crate) struct SealObjectRows {
+    pub(crate) dir_key: Vec<u8>,
+    pub(crate) dir_value: Vec<u8>,
+    pub(crate) ref_key: Vec<u8>,
+    pub(crate) ref_value: Vec<u8>,
 }
 
 /// What the sealer and the collector hand the committer
@@ -43,10 +56,8 @@ pub(crate) enum SealCommit {
 
 /// A seal's commit, staged by the committer (`transaction::seal`).
 pub(crate) struct SealBatch {
-    pub(crate) dir_key: Vec<u8>,
-    pub(crate) dir_value: Vec<u8>,
-    pub(crate) ref_key: Vec<u8>,
-    pub(crate) ref_value: Vec<u8>,
+    /// `None` when every stream in the seal was a 100% skip-sealed queue prefix.
+    pub(crate) object: Option<SealObjectRows>,
     pub(crate) streams: Vec<SealAdvance>,
     /// Answered with the refusal when the committer refuses the seal;
     /// dropped with the group's durable effects when it accepts it.
@@ -87,6 +98,10 @@ pub(crate) struct SealReport {
     pub(crate) chunks: usize,
     pub(crate) pages: u64,
     pub(crate) page_bytes: u64,
+    /// Resolved native-queue pages retired without uploading an S3 chunk.
+    pub(crate) skipped_pages: u64,
+    /// Stored bytes of those skipped queue pages.
+    pub(crate) skipped_bytes: u64,
     /// The bytes of the pending rows' remainders the commit put.
     pub(crate) remainder_bytes: u64,
 }
@@ -95,6 +110,8 @@ pub(crate) struct SealReport {
 struct Window {
     handle: Arc<StreamHandle>,
     from: u64,
+    /// First offset to upload to the segment object (`from <= sealed_from <= upto`).
+    sealed_from: u64,
     upto: u64,
     /// The budget cut the window short of the stream's durable end.
     cut: bool,
@@ -115,7 +132,7 @@ impl ShardEngine {
         self.note_seal_start();
         let result = self.seal_steps(sp, trigger).await;
         let counter = match &result {
-            Ok(r) if r.object.is_none() => &sp.counters.empty_seals,
+            Ok(r) if r.object.is_none() && r.pages == 0 => &sp.counters.empty_seals,
             Ok(_) => &sp.counters.seals,
             Err(SealError::Refused(_)) => &sp.counters.refused,
             Err(_) => &sp.counters.failures,
@@ -136,6 +153,7 @@ impl ShardEngine {
         // (2)
         let snapshot_at = Instant::now();
         let windows = trim_hot_queue_tips(self.admitted_windows(self.seal_snapshot()), trigger);
+        let windows = self.skip_resolved_queue_prefixes(windows).await?;
         let mut report = SealReport::default();
         if !windows.is_empty() {
             self.seal_windows(sp, &windows, &mut report).await?;
@@ -275,6 +293,7 @@ impl ShardEngine {
         Some(Window {
             handle,
             from,
+            sealed_from: from,
             upto,
             cut: upto < next,
             pages,
@@ -312,6 +331,23 @@ impl ShardEngine {
             .collect()
     }
 
+    /// Mark each native-queue window's durably resolved prefix `[from, sealed_from)`
+    /// to skip segment-object upload while still advancing `absorbed` to `upto`.
+    async fn skip_resolved_queue_prefixes(
+        &self,
+        mut windows: Vec<Window>,
+    ) -> Result<Vec<Window>, SealError> {
+        for w in &mut windows {
+            if w.handle.native_queue.load(Ordering::Relaxed) {
+                w.sealed_from = self
+                    .resolved_queue_prefix(&w.handle.hash, w.from, w.upto)
+                    .await
+                    .map_err(SealError::Store)?;
+            }
+        }
+        Ok(windows)
+    }
+
     /// Steps 3-7a for a non-empty snapshot.
     async fn seal_windows(
         self: &Arc<Self>,
@@ -321,6 +357,9 @@ impl ShardEngine {
     ) -> Result<(), SealError> {
         // (3)
         let inputs = chunk_inputs(windows, sp.settings().max_pages_per_chunk.max(1));
+        if inputs.is_empty() {
+            return self.commit_skipped_windows(sp, windows, report).await;
+        }
         let summaries = inputs
             .iter()
             .map(KeySummary::of)
@@ -367,14 +406,16 @@ impl ShardEngine {
         let remainder_before = sp.counters.remainder_bytes.load(Ordering::Relaxed);
         let (resp, answer) = tokio::sync::oneshot::channel();
         let commit = SealCommit::Seal(SealBatch {
-            dir_key: directory::directory_key(id),
-            dir_value: directory::encode_row(&rows),
-            ref_key: gc::refcount_key(id),
-            ref_value: gc::encode_refcount(&gc::Refcount {
-                live_bytes: encoded.chunks.iter().map(|c| u64::from(c.entry.len)).sum(),
-                live_chunks: inputs.len() as u64,
-                created_ms: crate::shard::now_ms().unsigned_abs(),
-                object_len: encoded.len as u64,
+            object: Some(SealObjectRows {
+                dir_key: directory::directory_key(id),
+                dir_value: directory::encode_row(&rows),
+                ref_key: gc::refcount_key(id),
+                ref_value: gc::encode_refcount(&gc::Refcount {
+                    live_bytes: encoded.chunks.iter().map(|c| u64::from(c.entry.len)).sum(),
+                    live_chunks: inputs.len() as u64,
+                    created_ms: crate::shard::now_ms().unsigned_abs(),
+                    object_len: encoded.len as u64,
+                }),
             }),
             streams,
             resp,
@@ -399,6 +440,38 @@ impl ShardEngine {
             self.publish_directory(&entries);
         }
         Ok(())
+    }
+
+    /// Commit a seal whose windows were 100% skip-sealed resolved queue
+    /// prefixes: zero S3 object upload or directory rows, same remainder
+    /// commit and durability barrier as a normal seal.
+    async fn commit_skipped_windows(
+        self: &Arc<Self>,
+        sp: &SealState,
+        windows: &[Window],
+        report: &mut SealReport,
+    ) -> Result<(), SealError> {
+        report.streams = windows.len();
+        let streams = advances(windows, report);
+        sp.counters
+            .page_bytes
+            .fetch_add(report.page_bytes, Ordering::Relaxed);
+        let remainder_before = sp.counters.remainder_bytes.load(Ordering::Relaxed);
+        let (resp, answer) = tokio::sync::oneshot::channel();
+        let commit = SealCommit::Seal(SealBatch {
+            object: None,
+            streams,
+            resp,
+        });
+        self.submit_seal(commit, answer, windows).await?;
+        report.remainder_bytes = sp
+            .counters
+            .remainder_bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(remainder_before);
+        #[cfg(test)]
+        sp.check_abort(super::test_hooks::SealStep::Applied)?;
+        self.wait_sealed_durable(windows).await
     }
 
     /// Step 4: the segment object's PUT, create-only, metered.
@@ -605,12 +678,16 @@ pub(super) fn durable_pages(
     (pages, due)
 }
 
-/// One chunk per run of at most `max_pages` pages of a stream.
+/// One chunk per run of at most `max_pages` pages of a stream, skipping any
+/// resolved native-queue prefix `[from, sealed_from)`.
 fn chunk_inputs(windows: &[Window], max_pages: usize) -> Vec<ChunkInput> {
     let mut inputs = Vec::new();
     for window in windows {
         let queue = window.handle.native_queue.load(Ordering::Relaxed);
-        for run in super::queue_cut::runs(&window.pages, queue, max_pages) {
+        let skip = window
+            .pages
+            .partition_point(|(first, _, _)| *first < window.sealed_from);
+        for run in super::queue_cut::runs(&window.pages[skip..], queue, max_pages) {
             let Some(&(first, _, _)) = run.first() else {
                 continue;
             };
@@ -640,11 +717,21 @@ fn advances(windows: &[Window], report: &mut SealReport) -> Vec<SealAdvance> {
         .iter()
         .map(|w| {
             let bytes: u64 = w.pages.iter().map(|(_, _, raw)| raw.len() as u64).sum();
+            let skip = w
+                .pages
+                .partition_point(|(first, _, _)| *first < w.sealed_from);
+            let skipped_bytes: u64 = w.pages[..skip]
+                .iter()
+                .map(|(_, _, raw)| raw.len() as u64)
+                .sum();
             report.pages += w.pages.len() as u64;
             report.page_bytes += bytes;
+            report.skipped_pages += skip as u64;
+            report.skipped_bytes += skipped_bytes;
             SealAdvance {
                 hash: w.handle.hash,
                 from: w.from,
+                sealed_from: w.sealed_from,
                 upto: w.upto,
                 bytes,
                 #[cfg(test)]

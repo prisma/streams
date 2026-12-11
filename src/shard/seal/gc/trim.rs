@@ -259,7 +259,8 @@ impl ShardEngine {
         };
         let mut released = before.clone();
         let mut again = HintRanges::default();
-        for c in self.trim_candidates(hash, ranges, &before).await? {
+        let live = self.live_chunks(hash).await?;
+        for c in self.trim_candidates(&live, ranges, &before) {
             if pass.report.examined >= pass.chunks {
                 again.add(c.first, c.last.saturating_add(1));
                 continue;
@@ -271,6 +272,9 @@ impl ShardEngine {
                 pass.report.released += 1;
             }
         }
+        if released != before {
+            super::super::queue_skip::advance_reclaimed_over_skip_gaps(&live, &mut released);
+        }
         self.stage_trim_rows(hash, (&before, &released, frontier), &again, pass);
         Ok(())
     }
@@ -278,23 +282,22 @@ impl ShardEngine {
     /// A queue's chunks a pass looks at: those its hints name and the first
     /// one at its prefix, none released, none of a seal in flight (whose
     /// object counts nothing yet), in offset order.
-    async fn trim_candidates(
+    fn trim_candidates(
         &self,
-        hash: [u8; 16],
+        live: &[DirEntry],
         ranges: &[(u64, u64)],
         released: &Released,
-    ) -> Result<Vec<DirEntry>, GcError> {
+    ) -> Vec<DirEntry> {
         let in_flight = self.gc_state().in_flight();
-        let live = self.live_chunks(hash).await?;
-        Ok(live
-            .into_iter()
+        live.iter()
             .filter(|e| e.object.epoch != self.writer_epoch || !in_flight.contains(&e.object.seq))
             .filter(|e| !released.holds(e.first, e.last))
             .filter(|e| {
                 e.first == released.reclaimed
                     || ranges.iter().any(|&(a, b)| e.first < b && a <= e.last)
             })
-            .collect())
+            .cloned()
+            .collect()
     }
 
     /// Whether anything still references an offset of `[first, last]`: an

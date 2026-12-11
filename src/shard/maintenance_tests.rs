@@ -308,13 +308,16 @@ fn seal_op(
     let id = made_up_object(engine);
     let (resp, refusal) = oneshot::channel();
     let commit = SealCommit::Seal(SealBatch {
-        dir_key: crate::spill::directory::directory_key(id),
-        dir_value: Vec::new(),
-        ref_key: crate::spill::gc::refcount_key(id),
-        ref_value: Vec::new(),
+        object: Some(crate::shard::seal::SealObjectRows {
+            dir_key: crate::spill::directory::directory_key(id),
+            dir_value: Vec::new(),
+            ref_key: crate::spill::gc::refcount_key(id),
+            ref_value: Vec::new(),
+        }),
         streams: vec![SealAdvance {
             hash,
             from: window.start,
+            sealed_from: window.start,
             upto: window.end,
             bytes,
             snapshot_remainder: Vec::new(),

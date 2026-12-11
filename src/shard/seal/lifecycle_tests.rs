@@ -860,13 +860,16 @@ async fn a_seal_its_stream_moved_away_from_is_refused() {
     };
     let (resp, refusal) = tokio::sync::oneshot::channel();
     let commit = super::SealCommit::Seal(super::SealBatch {
-        dir_key: crate::spill::directory::directory_key(id),
-        dir_value: Vec::new(),
-        ref_key: crate::spill::gc::refcount_key(id),
-        ref_value: Vec::new(),
+        object: Some(super::SealObjectRows {
+            dir_key: crate::spill::directory::directory_key(id),
+            dir_value: Vec::new(),
+            ref_key: crate::spill::gc::refcount_key(id),
+            ref_value: Vec::new(),
+        }),
         streams: vec![super::SealAdvance {
             hash,
             from: 1,
+            sealed_from: 1,
             upto: 2,
             bytes: 1,
             snapshot_remainder: Vec::new(),

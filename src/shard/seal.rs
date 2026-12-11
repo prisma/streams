@@ -78,6 +78,7 @@ mod memory_tests;
 mod minted;
 mod open;
 mod queue_cut;
+mod queue_skip;
 #[cfg(test)]
 mod range_tests;
 pub(crate) mod read;
@@ -94,6 +95,8 @@ mod tests;
 #[cfg(test)]
 mod trigger_tests;
 
+#[cfg(test)]
+pub(crate) use steps::SealObjectRows;
 pub(crate) use steps::{SealAdvance, SealBatch, SealCommit, SealError, SealReport};
 
 /// What starts a seal, and the deadlines that flush the memtable whatever

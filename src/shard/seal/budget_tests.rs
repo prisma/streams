@@ -388,3 +388,160 @@ async fn a_routine_seal_leaves_a_queues_untaken_tip_unsealed() {
     }
     rig.engine.begin_close();
 }
+
+/// A native queue whose prefix `[absorbed, frontier)` has already been acked
+/// (no open delivery and no scheduled bit) retires those pages without
+/// uploading a segment object to S3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_seal_skips_uploading_a_resolved_queue_prefix_to_object_storage() {
+    use crate::native_queue::{NqOp, NqRefusal, QueueConfig};
+    let rig = rig("budget-skip-resolved", manual(), Duration::from_millis(2)).await;
+    let hash = [0x43u8; 16];
+    rig.engine
+        .submit_native_queue(
+            hash,
+            NqOp::Create {
+                cfg: QueueConfig::default(),
+                container: [0x12; 16],
+            },
+        )
+        .await
+        .unwrap();
+    queue_send_two(&rig.engine, hash).await;
+    queue_claim_ack_one(&rig.engine, hash, Vec::new()).await;
+    queue_claim_ack_one(&rig.engine, hash, Vec::new()).await;
+
+    let report = rig.engine.seal_once(Trigger::Age).await.unwrap();
+    assert_eq!(
+        report.object, None,
+        "resolved queue pages must upload no S3 object"
+    );
+    assert_eq!((report.streams, report.chunks, report.pages), (1, 0, 2));
+    assert_eq!(report.skipped_pages, 2);
+    assert!(report.page_bytes > 0 && report.skipped_bytes == report.page_bytes);
+    let counters = &rig.engine.seal_state().counters;
+    assert_eq!(
+        (
+            counters.seals.load(std::sync::atomic::Ordering::Relaxed),
+            counters
+                .empty_seals
+                .load(std::sync::atomic::Ordering::Relaxed)
+        ),
+        (1, 0)
+    );
+    assert!(rig.engine.live_chunks(hash).await.unwrap().is_empty());
+    assert!(rig.engine.unsealed_page_for_tests(&hash, 0).is_none());
+    assert!(rig.engine.unsealed_page_for_tests(&hash, 1).is_none());
+    let msg = rig
+        .engine
+        .submit_native_queue(
+            hash,
+            NqOp::Message {
+                offset: 0,
+                prepared: Vec::new(),
+            },
+        )
+        .await;
+    assert_eq!(msg.unwrap_err(), NqRefusal::Reclaimed);
+    rig.engine.begin_close();
+}
+
+/// Partial resolved prefixes upload only `[sealed_from, upto)`: an open
+/// `DELIVERY` row, a scheduled `sbits` bit, or a deleting queue stops skip-seal
+/// from retiring referenced pages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_seal_skips_only_resolved_prefixes_and_protects_live_references() {
+    use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage};
+    let rig = rig("budget-skip-partial", manual(), Duration::from_millis(2)).await;
+    let create = |hash| {
+        rig.engine.submit_native_queue(
+            hash,
+            NqOp::Create {
+                cfg: QueueConfig::default(),
+                container: [0x13; 16],
+            },
+        )
+    };
+    // Case 1: open DELIVERY at offset 2 stops skip-seal at 2; [0, 2) skipped, [2, 4) uploaded.
+    let h1 = [0x44u8; 16];
+    create(h1).await.unwrap();
+    queue_send_two(&rig.engine, h1).await;
+    queue_send_two(&rig.engine, h1).await;
+    queue_claim_ack_one(&rig.engine, h1, Vec::new()).await;
+    queue_claim_ack_one(&rig.engine, h1, Vec::new()).await;
+    let NqOut::Claimed { deliveries, .. } = rig
+        .engine
+        .submit_native_queue(
+            h1,
+            NqOp::Claim {
+                max: 1,
+                max_bytes: 1 << 20,
+                lease_ms: Some(30_000),
+                prepared: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("claim answers deliveries");
+    };
+    assert_eq!(deliveries[0].offset, 2);
+    let r1 = rig.engine.seal_once(Trigger::Age).await.unwrap();
+    assert!(r1.object.is_some());
+    assert_eq!((r1.pages, r1.skipped_pages), (4, 2));
+    assert!(r1.skipped_bytes > 0 && r1.skipped_bytes < r1.page_bytes);
+    let spans: Vec<(u64, u64)> = rig
+        .engine
+        .live_chunks(h1)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.first, c.last))
+        .collect();
+    assert_eq!(spans, [(2, 3)], "only [2, 4) uploaded; [0, 2) skipped");
+
+    // Case 2: scheduled sbits bit at offset 0 protects it even after frontier moves to 2.
+    let h2 = [0x45u8; 16];
+    create(h2).await.unwrap();
+    let future = crate::shard::now_ms() + 60_000;
+    let send_sched = NqOp::Send {
+        messages: vec![
+            SendMessage {
+                envelope: bytes::Bytes::from_static(b"sched"),
+                dedup_tag: None,
+                deliver_at: Some(future),
+            },
+            SendMessage {
+                envelope: bytes::Bytes::from_static(b"now"),
+                dedup_tag: None,
+                deliver_at: None,
+            },
+        ],
+        subkey: [0x11u8; 32],
+        key_version: 0,
+    };
+    rig.engine
+        .submit_native_queue(h2, send_sched)
+        .await
+        .unwrap();
+    assert_eq!(queue_claim_ack_one(&rig.engine, h2, Vec::new()).await, 1);
+    let r2 = rig.engine.seal_once(Trigger::Age).await.unwrap();
+    assert!(r2.object.is_some());
+    assert_eq!((r2.pages, r2.skipped_pages), (2, 0));
+    assert_eq!(rig.engine.live_chunks(h2).await.unwrap()[0].first, 0);
+
+    // Case 3: deleting queue does not skip-seal (left to purge).
+    let h3 = [0x46u8; 16];
+    create(h3).await.unwrap();
+    queue_send_two(&rig.engine, h3).await;
+    queue_claim_ack_one(&rig.engine, h3, Vec::new()).await;
+    queue_claim_ack_one(&rig.engine, h3, Vec::new()).await;
+    rig.engine
+        .submit_native_queue(h3, NqOp::BeginDelete)
+        .await
+        .unwrap();
+    let r3 = rig.engine.seal_once(Trigger::Age).await.unwrap();
+    assert!(r3.object.is_some());
+    assert_eq!(r3.skipped_pages, 0);
+    rig.engine.begin_close();
+}

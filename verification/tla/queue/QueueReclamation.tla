@@ -204,6 +204,19 @@ Seal ==
                    reclaimed, rel, cursor, tr, ph, phead, krel, crashes, sched>>
     /\ UNCHANGED Coll
 
+\* Skip-sealing a permanently resolved prefix (edge change #288): advances
+\* `sealed` over offsets already behind `frontier` and unreferenced, creating
+\* no segment object, no directory entry, and no trim hint.
+SkipSeal ==
+    /\ alive /\ sealed < next
+    /\ \E s \in (sealed + 1)..next :
+          /\ \A o \in sealed..(s - 1) : ~Needed(o)
+          /\ sealed' = s
+    /\ UNCHANGED <<next, frontier, refs, alive, objOf, nobj, hints, nextHint,
+                   sched, idx>>
+    /\ UNCHANGED Gc
+    /\ UNCHANGED Coll
+
 \* The frontier steps over its offset, leasing it (a reference) or passing it.
 Step ==
     /\ alive /\ frontier < next
@@ -211,7 +224,7 @@ Step ==
           /\ lease => frontier \notin sched
           /\ refs' = IF lease THEN refs \cup {frontier} ELSE refs
     /\ frontier' = frontier + 1
-    /\ IF frontier < sealed THEN Hint(frontier, frontier + 1)
+    /\ IF frontier < sealed /\ objOf[frontier] # 0 THEN Hint(frontier, frontier + 1)
        ELSE UNCHANGED <<hints, nextHint>>
     /\ UNCHANGED <<next, alive, sealed, objOf, nobj>>
     /\ UNCHANGED Gc /\ UNCHANGED Extra
@@ -222,7 +235,7 @@ Step ==
 Resolve(o) ==
     /\ alive /\ o \in refs
     /\ refs' = refs \ {o} /\ sched' = sched \ {o}
-    /\ IF o < sealed THEN Hint(o, o + 1) ELSE UNCHANGED <<hints, nextHint>>
+    /\ IF o < sealed /\ objOf[o] # 0 THEN Hint(o, o + 1) ELSE UNCHANGED <<hints, nextHint>>
     /\ IF Debt
        THEN /\ debt' = debt + 1 /\ dgen' = dgen + 1 /\ dirty' = dirty \cup {o}
        ELSE UNCHANGED <<debt, dgen, dirty>>
@@ -253,8 +266,8 @@ TrimStart ==
     /\ LET after == {h \in hints : h[1] > cursor}
            cut == Lowest({h[1] : h \in after}, PassHints)
            taken == {h \in after : h[1] \in cut}
-           named == {o \in 0..(sealed-1) : \E h \in taken : h[2] <= o /\ o < h[3]}
-           cands == {o \in named \cup ({reclaimed} \cap 0..(sealed-1)) : ~Released(o)}
+           named == {o \in 0..(sealed-1) : objOf[o] # 0 /\ \E h \in taken : h[2] <= o /\ o < h[3]}
+           cands == {o \in named \cup ({reclaimed} \cap {x \in 0..(sealed-1) : objOf[x] # 0}) : ~Released(o)}
        IN /\ after # {}
           /\ tr' = [phase |-> "check", fs |-> frontier, taken |-> taken,
                     todo |-> cands, done |-> 0, unref |-> {}, again |-> {}]
@@ -289,7 +302,15 @@ Retired == {o \in tr.unref : o < IF FrontierAtCommit THEN frontier ELSE tr.fs}
 TrimCommit ==
     /\ tr.phase = "check" /\ tr.todo = {}
     /\ LET k == rel \cup Retired
-           r == Prefix(reclaimed, k)
+           r0 == Prefix(reclaimed, k)
+           r == IF Retired # {}
+                THEN LET unrel == {o \in 0..(sealed-1) : objOf[o] # 0 /\ o >= r0 /\ o \notin k}
+                         rem == {o \in k : o >= r0}
+                         target == IF unrel # {} THEN Min(unrel)
+                                   ELSE IF rem # {} THEN Max(rem) + 1
+                                   ELSE r0
+                     IN Max({r0, target})
+                ELSE r0
            again == tr.again
        IN /\ R' = [b \in Objs |-> R[b] - Cardinality({o \in Retired : objOf[o] = b})]
           /\ reclaimed' = r
@@ -354,7 +375,7 @@ ReclaimRows ==
 \* read decremented; 'k' deleted with it; the prefix at head.
 ReclaimDecrement ==
     /\ ph = "rows" /\ tr = NoPass /\ ReclaimLast
-    /\ LET due == {o \in reclaimed..(phead-1) : o \notin krel}
+    /\ LET due == {o \in reclaimed..(phead-1) : objOf[o] # 0 /\ o \notin krel}
        IN R' = [b \in Objs |-> R[b] - Cardinality({o \in due : objOf[o] = b})]
     /\ reclaimed' = Max({reclaimed, phead}) /\ rel' = {}
     /\ ph' = "done"
@@ -481,7 +502,7 @@ Unmoved == <<next, frontier, refs, alive, sealed, hints, nextHint, deleted, pins
 
 CleanGather(o) ==
     /\ Cleaner /\ cl = NoClean /\ nobj < MaxObjs
-    /\ o < sealed /\ objOf[o] \notin deleted /\ StillLive(o)
+    /\ o < sealed /\ objOf[o] # 0 /\ objOf[o] \notin deleted /\ StillLive(o)
     /\ cl' = [phase |-> "copied", o |-> o]
     /\ UNCHANGED <<objOf, nobj, R, cleaned>>
     /\ UNCHANGED Unmoved
@@ -505,7 +526,7 @@ CleanAbandon ==
     /\ UNCHANGED Unmoved
 
 Base ==
-    \/ Send \/ SendScheduled \/ Seal \/ Step \/ Delete \/ \E o \in Offs : Resolve(o)
+    \/ Send \/ SendScheduled \/ Seal \/ SkipSeal \/ Step \/ Delete \/ \E o \in Offs : Resolve(o)
     \/ Fold \/ Recount \/ \E o \in Offs : Consolidate(o)
     \/ TrimStart \/ TrimCheck \/ TrimCommit
     \/ PurgeRequest \/ PurgeStep \/ PurgeOnTrimming \/ ReclaimRows \/ ReclaimDecrement
@@ -579,7 +600,7 @@ CursorBehindEveryHint == \A h \in hints : h[1] > cursor
 \* is in the pass in progress.
 EveryHintHandled ==
     \A o \in 0..(sealed-1) :
-       (alive /\ ~Needed(o) /\ ~Released(o) /\ hstate \in {"none", "Trimming"}) =>
+       (alive /\ objOf[o] # 0 /\ ~Needed(o) /\ ~Released(o) /\ hstate \in {"none", "Trimming"}) =>
           \/ \E h \in hints : h[1] > cursor /\ h[2] <= o /\ o < h[3]
           \/ (tr # NoPass /\ \E h \in tr.taken : h[2] <= o /\ o < h[3])
 

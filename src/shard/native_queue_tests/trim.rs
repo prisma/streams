@@ -442,12 +442,14 @@ async fn a_chunk_of_a_seal_in_flight_is_never_given_back() {
     e.trim_pass().await.unwrap();
     assert_eq!(head(&e).await, Some(Head::trimming(1, 1)));
     op(&e, send_op(vec![msg("late")])).await.unwrap();
-    let leased = claim(&e, 1).await;
-    ack(&e, &leased).await;
     let hold = crate::shard::seal::test_hooks::Hold::new();
     *e.layout.seal.hooks.after_publish.lock().unwrap() = Some(hold.clone());
     let pass = async {
         hold.wait_entered().await;
+        // Claim and ack while the chunk's seal is still in flight (published
+        // in the directory, not yet committed).
+        let leased = claim(&e, 1).await;
+        ack(&e, &leased).await;
         // A hint naming the in-flight chunk at the prefix (as a racing
         // batch could leave one), drawn from the shard's sequence.
         let row = hints::encode(&[(1, 2)]);
@@ -859,4 +861,35 @@ async fn a_fold_drops_no_entry_of_an_interval_whose_wal_write_has_not_landed() {
     assert_eq!(report.unwrap().released, 1);
     let spans: Vec<(u64, u64)> = chunks(&e).await.iter().map(|c| c.0).collect();
     assert_eq!(spans, [(0, 0), (2, 2), (3, 3)], "[2, 2] kept");
+}
+
+/// Skip-sealed resolved prefixes leave no chunks in the directory; when a later
+/// chunk is retired, `trim_pass` collapses the skip-sealed gap into
+/// `Head::Trimming.reclaimed` so `'k'` intervals never leak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn trim_pass_collapses_skip_sealed_gaps_into_reclaimed() {
+    let (e, _db, _c) = clocked("nq-trim-skip-gap", QueueConfig::default()).await;
+    op(&e, send_op(vec![msg("a"), msg("b"), msg("c"), msg("d")]))
+        .await
+        .unwrap();
+    let leased = claim(&e, 3).await;
+    // Ack 0 and 1, keep 2 leased, leave 3 untaken: seal skips [0, 2) and uploads [2, 4).
+    ack(&e, &leased[..2]).await;
+    let report = e.seal_once(crate::shard::seal::Trigger::Age).await.unwrap();
+    let obj = report.object.expect("chunks [2, 3] uploaded");
+    assert_eq!(report.skipped_pages, 2);
+    assert_eq!(chunks(&e).await, [((2, 3), 1)]);
+
+    // Claim and ack 3; 2 is still leased so chunk [2, 3] cannot retire yet.
+    let tail = claim(&e, 1).await;
+    ack(&e, &tail).await;
+    assert_eq!(e.trim_pass().await.unwrap().released, 0);
+    assert_eq!(head(&e).await, None);
+
+    // Ack 2: chunk [2, 3] retires and reclaimed jumps across [0, 2) to 4 with no 'k' rows.
+    ack(&e, &leased[2..3]).await;
+    assert_eq!(e.trim_pass().await.unwrap().released, 1);
+    assert_eq!(head(&e).await, Some(Head::trimming(4, 4)));
+    assert_eq!(e.intervals(&HASH).await.unwrap(), []);
+    assert_eq!(counted(&e, obj).await, 0);
 }

@@ -67,7 +67,8 @@ fn restart(name: &str, db: &Arc<slatedb::Db>, old: Arc<ShardEngine>) -> Arc<Shar
     )
 }
 
-/// Unsealed offsets are named by no hint; the seal names `[0, 3)`; a
+/// Unsealed offsets are named by no hint; the seal skips already-acked
+/// offset 0 (edge change #288) and names only the uploaded pages `[1, 3)`; a
 /// claim over sealed pages names the offsets it passed; an ack of a
 /// sealed message names it; a claim across the boundary names only the
 /// sealed part, and an ack of an unsealed message nothing.
@@ -88,8 +89,8 @@ async fn a_group_names_exactly_the_sealed_offsets_it_touched_in_one_hint_row() {
             .iter()
             .map(|r| (r.1, r.2.clone()))
             .collect::<Vec<_>>(),
-        [(HASH, vec![(0, 3)])],
-        "the seal names its pages"
+        [(HASH, vec![(1, 3)])],
+        "the seal names its uploaded pages (resolved prefix [0, 1) was skip-sealed)"
     );
     let g = sealed[0].0;
     let two = claim_sealed(&e, 1).await;
