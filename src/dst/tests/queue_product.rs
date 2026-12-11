@@ -112,6 +112,8 @@ async fn a_sent_message_is_claimed_decrypted_and_acked() {
         (st, &v["name"], &v["config"]["group"]["maxAttempts"]),
         (201, &json!("jobs"), &json!(5))
     );
+    // Keep the page unsealed across ack so fast_sealer cannot skip-seal it before the page check.
+    queue_engine(&state, "jobs").await.0.pause_seal(true);
     assert_eq!(
         q(addr, "PUT", "/v1/queues/jobs", json!({})).await.0,
         200,

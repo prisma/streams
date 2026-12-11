@@ -5243,7 +5243,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "9a1cb2201bb73f36938592afc4e923ff2a244a4e3dbe0271eb5a5b39da751107",
+    "function_sha256": "e2d6ec9a92cd30b0b506887213335a16300e9a347475e95ea66a1450beb6caac",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/queue_product.rs",
