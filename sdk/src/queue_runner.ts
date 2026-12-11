@@ -217,12 +217,12 @@ export class SettleBatcher {
   flush(): void {
     clearTimeout(this.timer);
     this.timer = undefined;
-    const batch = this.pending;
-    this.pending = [];
-    if (batch.length === 0) return;
-    const flight = this.deliver(batch);
-    this.flights.add(flight);
-    void flight.finally(() => this.flights.delete(flight));
+    while (this.pending.length > 0) {
+      const batch = this.pending.splice(0, MAX_SETTLE_OPS);
+      const flight = this.deliver(batch);
+      this.flights.add(flight);
+      void flight.finally(() => this.flights.delete(flight));
+    }
   }
 
   /** Sends what is pending now and waits for every request in flight. */

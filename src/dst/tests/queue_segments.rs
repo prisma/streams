@@ -812,3 +812,78 @@ async fn ops_trailing_claim_failure_preserves_prior_results_and_avoids_self_wake
     assert_eq!(res[1]["error"]["retryable"], false);
     engine_shutdown(&state).await;
 }
+
+/// Edge change #289 (MF-B): when a non-trailing `claim(waitMs: 0)` fails
+/// post-Turn-1 (e.g. `read_memory_busy`), `:ops` returns 200 preserving
+/// every already-committed op both before and after the claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn ops_non_trailing_claim_failure_preserves_subsequent_committed_ops() {
+    let (state, addr) = http_rig(mem()).await;
+    let key = super::fixture_requests::PRISMA_KEY;
+    assert_eq!(
+        ops_raw(addr, "PUT", "/v1/queues/nontail", Some(key), "{}")
+            .await
+            .0,
+        201
+    );
+    let (engine, _hash) = queue_engine(&state, "nontail").await;
+    engine.pause_seal(true);
+    assert_eq!(
+        ops_raw(
+            addr,
+            "POST",
+            "/v1/queues/nontail/messages",
+            Some(key),
+            r#"{"body":{"n":1}}"#
+        )
+        .await
+        .0,
+        201
+    );
+    // Force reserve_leased to fail post-Turn-1 with read_memory_busy.
+    state.admission.set_read_memory_capacity(1);
+    let _held =
+        crate::admission::read_memory::ReadHold::try_reserve(&state.admission, None, 1, 1).unwrap();
+
+    // Case 1: [claim(waitMs: 0), send(m2)] — claim is op 0, send(m2) already committed.
+    let body1 = r#"{"ops":[
+        {"op":"claim","max":1,"waitMs":0},
+        {"op":"send","messages":[{"body":{"n":2}}]}
+    ]}"#;
+    let (st1, v1) = ops_raw(addr, "POST", "/v1/queues/nontail:ops", Some(key), body1).await;
+    assert_eq!(
+        st1, 200,
+        "committed send after failed claim must not be discarded: {v1}"
+    );
+    let r1 = v1["results"].as_array().unwrap();
+    assert_eq!(r1.len(), 2, "{v1}");
+    assert_eq!(r1[0]["op"], "error");
+    assert_eq!(r1[0]["error"]["code"], "read_memory_busy");
+    assert_eq!(r1[1]["op"], "send");
+    assert_eq!(r1[1]["results"].as_array().unwrap().len(), 1);
+
+    // Case 2: [send(m3), claim(waitMs: 0), send(m4)] — both sends committed around failed claim.
+    let body2 = r#"{"ops":[
+        {"op":"send","messages":[{"body":{"n":3}}]},
+        {"op":"claim","max":1,"waitMs":0},
+        {"op":"send","messages":[{"body":{"n":4}}]}
+    ]}"#;
+    let (st2, v2) = ops_raw(addr, "POST", "/v1/queues/nontail:ops", Some(key), body2).await;
+    assert_eq!(st2, 200, "{v2}");
+    let r2 = v2["results"].as_array().unwrap();
+    assert_eq!(
+        r2.len(),
+        3,
+        "op after failed claim must still be rendered: {v2}"
+    );
+    assert_eq!(r2[0]["op"], "send");
+    assert_eq!(r2[1]["op"], "error");
+    assert_eq!(r2[1]["error"]["code"], "read_memory_busy");
+    assert_eq!(r2[2]["op"], "send");
+
+    // All 4 messages are durably queued and none left leased after unlease.
+    let (_, stats) = ops_raw(addr, "GET", "/v1/queues/nontail", None, "").await;
+    assert_eq!(stats["stats"]["queuedMessages"], 4);
+    assert_eq!(stats["stats"]["leased"], 0);
+    engine_shutdown(&state).await;
+}

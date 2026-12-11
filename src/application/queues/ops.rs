@@ -310,6 +310,13 @@ fn prepare_settle(
     ))
 }
 
+struct StepOut {
+    output: QueueOpOutput,
+    /// True only when Turn 1 (`nq_batch`) stopped on a refusal and executed no
+    /// subsequent operations.
+    stop: bool,
+}
+
 impl QueueService {
     /// Execute a multi-operation batch against one queue (`POST /v1/queues/{name}:ops`).
     pub(crate) async fn ops(
@@ -421,15 +428,18 @@ impl QueueService {
         steps: Vec<PreparedStep>,
         st: &mut FinishState<'_>,
     ) -> Result<Vec<QueueOpOutput>, QueueFailure> {
-        let mut outputs = Vec::with_capacity(steps.len());
-        for step in steps {
-            let has_prior = !outputs.is_empty();
-            let Some(out) = self.finish_step(step, st, has_prior).await? else {
+        let total = steps.len();
+        let mut outputs = Vec::with_capacity(total);
+        for (idx, step) in steps.into_iter().enumerate() {
+            let is_last = idx + 1 == total;
+            let Some(done) = self
+                .finish_step(step, st, (!outputs.is_empty(), is_last))
+                .await?
+            else {
                 break;
             };
-            let stopped = matches!(out, QueueOpOutput::Error { .. });
-            outputs.push(out);
-            if stopped {
+            outputs.push(done.output);
+            if done.stop {
                 break;
             }
         }
@@ -443,8 +453,8 @@ impl QueueService {
         &self,
         step: PreparedStep,
         st: &mut FinishState<'_>,
-        has_prior: bool,
-    ) -> Result<Option<QueueOpOutput>, QueueFailure> {
+        pos: (bool, bool),
+    ) -> Result<Option<StepOut>, QueueFailure> {
         match step {
             PreparedStep::Settle {
                 tokens,
@@ -453,7 +463,7 @@ impl QueueService {
             } => finish_settle(tokens, parsed, wakes, st),
             PreparedStep::Send => finish_send(st),
             PreparedStep::Stats => finish_stats(st),
-            PreparedStep::Claim(claim) => self.finish_claim_step(claim, st, has_prior).await,
+            PreparedStep::Claim(claim) => self.finish_claim_step(claim, st, pos).await,
         }
     }
 
@@ -461,8 +471,9 @@ impl QueueService {
         &self,
         claim: ClaimState,
         st: &mut FinishState<'_>,
-        has_prior: bool,
-    ) -> Result<Option<QueueOpOutput>, QueueFailure> {
+        pos: (bool, bool),
+    ) -> Result<Option<StepOut>, QueueFailure> {
+        let (has_prior, is_last) = pos;
         match st.raw.next() {
             Some(Ok(NqOut::Claimed {
                 deliveries,
@@ -477,6 +488,7 @@ impl QueueService {
                 if should_wake {
                     crate::native_queue::wake(&st.t.hash);
                 }
+                let has_other_committed = has_prior || st.raw.as_slice().iter().any(Result::is_ok);
                 let first = FirstClaim {
                     deliveries,
                     paused,
@@ -487,16 +499,25 @@ impl QueueService {
                         st.t,
                         require_key(st.key)?,
                         first,
-                        (claim, st.first_woken.take()),
+                        (claim, st.first_woken.take(), is_last),
                     )
                     .await
                 {
-                    Ok(claimed) => Ok(Some(QueueOpOutput::Claim(claimed))),
-                    Err(f) if has_prior => Ok(Some(failure_view(f))),
+                    Ok(claimed) => Ok(Some(StepOut {
+                        output: QueueOpOutput::Claim(claimed),
+                        stop: false,
+                    })),
+                    Err(f) if has_other_committed => Ok(Some(StepOut {
+                        output: failure_view(f),
+                        stop: false,
+                    })),
                     Err(f) => Err(f),
                 }
             }
-            Some(Err(refusal)) => Ok(Some(op_error(refusal))),
+            Some(Err(refusal)) => Ok(Some(StepOut {
+                output: op_error(refusal),
+                stop: true,
+            })),
             Some(Ok(other)) => Err(unexpected(&other)),
             None => Ok(None),
         }
@@ -507,19 +528,23 @@ impl QueueService {
         t: &QueueTarget,
         key: &QueueKey,
         first: FirstClaim,
-        tail: (ClaimState, Option<Woken>),
+        tail: (ClaimState, Option<Woken>, bool),
     ) -> Result<Claimed, QueueFailure> {
-        let (tail, mut first_woken) = tail;
+        let (tail, mut first_woken, is_last) = tail;
         let (mut deliveries, mut paused, mut limited) =
             (first.deliveries, first.paused, first.limited);
         let (mut through, mut resealed) = (tail.through, 0);
         loop {
-            let raced = deliveries.is_empty() && !paused && resealed < RESEAL_RETRIES;
+            let raced = is_last && deliveries.is_empty() && !paused && resealed < RESEAL_RETRIES;
             let now = tokio::time::Instant::now();
             if raced && self.resealed_past(t, through).await? {
                 resealed += 1;
                 let _ = first_woken.take();
-            } else if !deliveries.is_empty() || paused || tail.wait_ms == 0 || now >= tail.deadline
+            } else if !deliveries.is_empty()
+                || paused
+                || !is_last
+                || tail.wait_ms == 0
+                || now >= tail.deadline
             {
                 self.reserve_leased(t, &deliveries).await?;
                 let messages = self.leased_messages(t, key, &deliveries).await?;
@@ -575,7 +600,7 @@ fn finish_settle(
     parsed: Vec<bool>,
     wakes: bool,
     st: &mut FinishState<'_>,
-) -> Result<Option<QueueOpOutput>, QueueFailure> {
+) -> Result<Option<StepOut>, QueueFailure> {
     let settled = if !parsed.iter().any(|&ok| ok) {
         Vec::new()
     } else {
@@ -584,36 +609,56 @@ fn finish_settle(
                 st.wake_queue |= wakes;
                 r
             }
-            Some(Err(refusal)) => return Ok(Some(op_error(refusal))),
+            Some(Err(refusal)) => {
+                return Ok(Some(StepOut {
+                    output: op_error(refusal),
+                    stop: true,
+                }));
+            }
             Some(Ok(other)) => return Err(unexpected(&other)),
             None => return Ok(None),
         }
     };
-    Ok(Some(QueueOpOutput::Settle {
-        results: render_settled(tokens, parsed, settled),
+    Ok(Some(StepOut {
+        output: QueueOpOutput::Settle {
+            results: render_settled(tokens, parsed, settled),
+        },
+        stop: false,
     }))
 }
 
-fn finish_send(st: &mut FinishState<'_>) -> Result<Option<QueueOpOutput>, QueueFailure> {
+fn finish_send(st: &mut FinishState<'_>) -> Result<Option<StepOut>, QueueFailure> {
     match st.raw.next() {
         Some(Ok(NqOut::Sent(r))) => {
             st.wake_queue = true;
-            Ok(Some(QueueOpOutput::Send {
-                results: r.iter().map(|s| sent(st.t, s)).collect(),
+            Ok(Some(StepOut {
+                output: QueueOpOutput::Send {
+                    results: r.iter().map(|s| sent(st.t, s)).collect(),
+                },
+                stop: false,
             }))
         }
-        Some(Err(refusal)) => Ok(Some(op_error(refusal))),
+        Some(Err(refusal)) => Ok(Some(StepOut {
+            output: op_error(refusal),
+            stop: true,
+        })),
         Some(Ok(other)) => Err(unexpected(&other)),
         None => Ok(None),
     }
 }
 
-fn finish_stats(st: &mut FinishState<'_>) -> Result<Option<QueueOpOutput>, QueueFailure> {
+fn finish_stats(st: &mut FinishState<'_>) -> Result<Option<StepOut>, QueueFailure> {
     match st.raw.next() {
-        Some(Ok(NqOut::Stats(row))) => Ok(Some(QueueOpOutput::Stats {
-            stats: QueueStatsView::of(&row),
+        Some(Ok(NqOut::Stats(row))) => Ok(Some(StepOut {
+            output: QueueOpOutput::Stats {
+                stats: QueueStatsView::of(&row),
+            },
+            stop: false,
         })),
-        Some(Err(refusal)) => Ok(Some(op_error(refusal))),
+        Some(Err(refusal)) => Ok(Some(StepOut {
+            output: op_error(refusal),
+            stop: true,
+        })),
         Some(Ok(other)) => Err(unexpected(&other)),
         None => Ok(None),
     }

@@ -515,6 +515,11 @@ async fn a_seal_skips_only_resolved_prefixes_and_protects_live_references() {
         panic!("claim answers deliveries");
     };
     assert_eq!(deliveries[0].offset, 2);
+    // Reset trim_seq to verify partial skip-seal still seeds it before hinting.
+    rig.engine
+        .layout
+        .trim_seq
+        .store(0, std::sync::atomic::Ordering::Relaxed);
     let r1 = rig.engine.seal_once(Trigger::Age).await.unwrap();
     assert!(r1.object.is_some());
     assert_eq!((r1.pages, r1.skipped_pages), (4, 2));
