@@ -22,12 +22,14 @@
 // Used inside functions only: index.ts imports this module, so at load time
 // one of the two is not evaluated yet.
 import { StreamsError } from "./index.js";
+import { createBatcher, type BatcherOptions, type QueueBatcher } from "./queue_batcher.js";
 import {
   drainQueue, durationMs, runWorker, SettleDecision,
   type Duration, type Handler, type Worker, type WorkerOptions,
 } from "./queue_runner.js";
 import { subtle } from "./webcrypto.js";
 
+export { type BatcherOptions, type QueueBatcher } from "./queue_batcher.js";
 export {
   HandlerAbortedError, RetryLater, SettleDecision,
   type Duration, type Handler, type Worker, type WorkerOptions,
@@ -382,6 +384,13 @@ export class Queue<T = unknown> {
     const body = await this.json<{ results: SendResult[] }>("POST", this.path("/messages:batch"),
       { ...JSON_TYPE, ...this.kh("send") }, JSON.stringify({ messages }), once);
     return body.results;
+  }
+
+  /** Opt-in coalescing producer that buffers concurrent `send()` calls for up
+   * to `maxWaitMs` (default 10 ms) and submits them via `sendBatch()`. Call
+   * `close()` on shutdown to flush buffered messages. */
+  batcher(options: BatcherOptions = {}): QueueBatcher<T> {
+    return createBatcher((items) => this.sendBatch(items), options);
   }
 
   // ---- claim and settle -------------------------------------------------

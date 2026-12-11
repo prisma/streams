@@ -510,6 +510,14 @@ await emails.sendBatch([
   { body: { to: "b@example.com", template: "digest" }, dedupKey: "digest-2" },
 ]);
 
+// Or coalesce concurrent sends automatically over a short window (opt-in):
+const batcher = emails.batcher({ maxWaitMs: 10, maxBatch: 100 });
+await Promise.all([
+  batcher.send({ to: "a@example.com", template: "digest" }, { dedupKey: "digest-3" }),
+  batcher.send({ to: "b@example.com", template: "digest" }, { dedupKey: "digest-4" }),
+]);
+await batcher.close();
+
 // Run a long-lived worker: return -> ack; throw RetryLater -> delayed retry;
 // throw anything else -> retry with queue backoff; return msg.fail() / msg.discard().
 // Workers back off automatically when a shard signals `limited: "shard_queue_state"`
