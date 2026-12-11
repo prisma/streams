@@ -578,8 +578,13 @@ NoDeleteWhileReferenced ==
        /\ b \notin Shared /\ pins[b] = 0
        /\ \A o \in 0..(sealed-1) : objOf[o] = b => ~Needed(o)
 
-\* Every running read's object is there.
-ReadsServed == \A r \in reads : r[2] \notin deleted
+\* Every needed sealed offset lives in a live segment object (SkipSeal never
+\* advances `sealed` over a needed offset without uploading an object).
+NeededSealedHasObject ==
+    \A o \in 0..(sealed-1) : Needed(o) => (objOf[o] # 0 /\ objOf[o] \notin deleted)
+
+\* Every running read's object is there (and never a skip-sealed 0 placeholder).
+ReadsServed == \A r \in reads : r[2] # 0 /\ r[2] \notin deleted
 
 \* The prefix stands at a chunk boundary within the sealed chunks.
 ReclaimedIsABoundary == reclaimed <= sealed

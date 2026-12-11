@@ -702,9 +702,12 @@ impl ShardEngine {
             Ok(r) => tracing::debug!(
                 shard = %self.prefix,
                 ?trigger,
+                object = ?r.object,
                 object_bytes = r.object_bytes,
                 streams = r.streams,
                 chunks = r.chunks,
+                skipped_pages = r.skipped_pages,
+                skipped_bytes = r.skipped_bytes,
                 remainder_bytes = r.remainder_bytes,
                 "sealed"
             ),

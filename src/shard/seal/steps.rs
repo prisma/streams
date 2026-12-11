@@ -110,14 +110,19 @@ pub(crate) struct SealReport {
 struct Window {
     handle: Arc<StreamHandle>,
     from: u64,
-    /// First offset to upload to the segment object (`from <= sealed_from <= upto`).
-    sealed_from: u64,
     upto: u64,
     /// The budget cut the window short of the stream's durable end.
     cut: bool,
     pages: Vec<PendingPage>,
     #[cfg(test)]
     applied_beyond: Vec<PendingPage>,
+}
+
+/// Segment object uploaded in steps 3-5, ready to be committed in step 6.
+struct UploadedObject {
+    rows: SealObjectRows,
+    entries: Vec<([u8; 16], DirEntry)>,
+    late: bool,
 }
 
 impl ShardEngine {
@@ -132,7 +137,7 @@ impl ShardEngine {
         self.note_seal_start();
         let result = self.seal_steps(sp, trigger).await;
         let counter = match &result {
-            Ok(r) if r.object.is_none() && r.pages == 0 => &sp.counters.empty_seals,
+            Ok(r) if r.pages == 0 => &sp.counters.empty_seals,
             Ok(_) => &sp.counters.seals,
             Err(SealError::Refused(_)) => &sp.counters.refused,
             Err(_) => &sp.counters.failures,
@@ -153,10 +158,11 @@ impl ShardEngine {
         // (2)
         let snapshot_at = Instant::now();
         let windows = trim_hot_queue_tips(self.admitted_windows(self.seal_snapshot()), trigger);
-        let windows = self.skip_resolved_queue_prefixes(windows).await?;
+        let sealed_from = self.skip_resolved_queue_prefixes(&windows).await?;
         let mut report = SealReport::default();
         if !windows.is_empty() {
-            self.seal_windows(sp, &windows, &mut report).await?;
+            self.seal_windows(sp, &windows, &sealed_from, &mut report)
+                .await?;
         }
         // (7b), after (7a) in `seal_windows`, every `seals_per_flush` seals.
         #[cfg(test)]
@@ -293,7 +299,6 @@ impl ShardEngine {
         Some(Window {
             handle,
             from,
-            sealed_from: from,
             upto,
             cut: upto < next,
             pages,
@@ -331,35 +336,35 @@ impl ShardEngine {
             .collect()
     }
 
-    /// Mark each native-queue window's durably resolved prefix `[from, sealed_from)`
-    /// to skip segment-object upload while still advancing `absorbed` to `upto`.
+    /// Compute each window's first uploaded offset (`from <= sealed_from <= upto`):
+    /// resolved native-queue prefixes `[from, sealed_from)` skip segment-object
+    /// upload while still advancing `absorbed` to `upto`.
     async fn skip_resolved_queue_prefixes(
         &self,
-        mut windows: Vec<Window>,
-    ) -> Result<Vec<Window>, SealError> {
-        for w in &mut windows {
-            if w.handle.native_queue.load(Ordering::Relaxed) {
-                w.sealed_from = self
-                    .resolved_queue_prefix(&w.handle.hash, w.from, w.upto)
+        windows: &[Window],
+    ) -> Result<Vec<u64>, SealError> {
+        let mut out = Vec::with_capacity(windows.len());
+        for w in windows {
+            let start = if w.handle.native_queue.load(Ordering::Relaxed) {
+                self.resolved_queue_prefix(&w.handle.hash, w.from, w.upto)
                     .await
-                    .map_err(SealError::Store)?;
-            }
+                    .map_err(SealError::Store)?
+            } else {
+                w.from
+            };
+            out.push(start);
         }
-        Ok(windows)
+        Ok(out)
     }
 
-    /// Steps 3-7a for a non-empty snapshot.
-    async fn seal_windows(
+    /// Steps 3-5 when at least one chunk needs uploading to object storage.
+    async fn upload_seal_object(
         self: &Arc<Self>,
         sp: &SealState,
-        windows: &[Window],
+        inputs: Vec<ChunkInput>,
+        streams: usize,
         report: &mut SealReport,
-    ) -> Result<(), SealError> {
-        // (3)
-        let inputs = chunk_inputs(windows, sp.settings().max_pages_per_chunk.max(1));
-        if inputs.is_empty() {
-            return self.commit_skipped_windows(sp, windows, report).await;
-        }
+    ) -> Result<UploadedObject, SealError> {
         let summaries = inputs
             .iter()
             .map(KeySummary::of)
@@ -373,7 +378,7 @@ impl ShardEngine {
         *report = SealReport {
             object: Some(id),
             object_bytes: encoded.len as u64,
-            streams: windows.len(),
+            streams,
             chunks: inputs.len(),
             ..SealReport::default()
         };
@@ -397,16 +402,9 @@ impl ShardEngine {
         }
         #[cfg(test)]
         sp.after_publish().await;
-        // (6)
         let rows: Vec<_> = encoded.chunks.iter().zip(&summaries).collect();
-        let streams = advances(windows, report);
-        sp.counters
-            .page_bytes
-            .fetch_add(report.page_bytes, Ordering::Relaxed);
-        let remainder_before = sp.counters.remainder_bytes.load(Ordering::Relaxed);
-        let (resp, answer) = tokio::sync::oneshot::channel();
-        let commit = SealCommit::Seal(SealBatch {
-            object: Some(SealObjectRows {
+        Ok(UploadedObject {
+            rows: SealObjectRows {
                 dir_key: directory::directory_key(id),
                 dir_value: directory::encode_row(&rows),
                 ref_key: gc::refcount_key(id),
@@ -416,7 +414,48 @@ impl ShardEngine {
                     created_ms: crate::shard::now_ms().unsigned_abs(),
                     object_len: encoded.len as u64,
                 }),
-            }),
+            },
+            entries,
+            late,
+        })
+    }
+
+    /// Steps 3-7a for a non-empty snapshot.
+    async fn seal_windows(
+        self: &Arc<Self>,
+        sp: &SealState,
+        windows: &[Window],
+        sealed_from: &[u64],
+        report: &mut SealReport,
+    ) -> Result<(), SealError> {
+        // (3)-(5): upload a segment object unless every page was skip-sealed.
+        let inputs = chunk_inputs(
+            windows,
+            sealed_from,
+            sp.settings().max_pages_per_chunk.max(1),
+        );
+        let uploaded = if inputs.is_empty() {
+            report.streams = windows.len();
+            None
+        } else {
+            Some(
+                self.upload_seal_object(sp, inputs, windows.len(), report)
+                    .await?,
+            )
+        };
+        // (6)
+        let streams = advances(windows, sealed_from, report);
+        sp.counters
+            .page_bytes
+            .fetch_add(report.page_bytes, Ordering::Relaxed);
+        let remainder_before = sp.counters.remainder_bytes.load(Ordering::Relaxed);
+        let (resp, answer) = tokio::sync::oneshot::channel();
+        let (object, entries, late) = match uploaded {
+            Some(u) => (Some(u.rows), u.entries, u.late),
+            None => (None, Vec::new(), false),
+        };
+        let commit = SealCommit::Seal(SealBatch {
+            object,
             streams,
             resp,
         });
@@ -440,38 +479,6 @@ impl ShardEngine {
             self.publish_directory(&entries);
         }
         Ok(())
-    }
-
-    /// Commit a seal whose windows were 100% skip-sealed resolved queue
-    /// prefixes: zero S3 object upload or directory rows, same remainder
-    /// commit and durability barrier as a normal seal.
-    async fn commit_skipped_windows(
-        self: &Arc<Self>,
-        sp: &SealState,
-        windows: &[Window],
-        report: &mut SealReport,
-    ) -> Result<(), SealError> {
-        report.streams = windows.len();
-        let streams = advances(windows, report);
-        sp.counters
-            .page_bytes
-            .fetch_add(report.page_bytes, Ordering::Relaxed);
-        let remainder_before = sp.counters.remainder_bytes.load(Ordering::Relaxed);
-        let (resp, answer) = tokio::sync::oneshot::channel();
-        let commit = SealCommit::Seal(SealBatch {
-            object: None,
-            streams,
-            resp,
-        });
-        self.submit_seal(commit, answer, windows).await?;
-        report.remainder_bytes = sp
-            .counters
-            .remainder_bytes
-            .load(Ordering::Relaxed)
-            .saturating_sub(remainder_before);
-        #[cfg(test)]
-        sp.check_abort(super::test_hooks::SealStep::Applied)?;
-        self.wait_sealed_durable(windows).await
     }
 
     /// Step 4: the segment object's PUT, create-only, metered.
@@ -680,13 +687,11 @@ pub(super) fn durable_pages(
 
 /// One chunk per run of at most `max_pages` pages of a stream, skipping any
 /// resolved native-queue prefix `[from, sealed_from)`.
-fn chunk_inputs(windows: &[Window], max_pages: usize) -> Vec<ChunkInput> {
+fn chunk_inputs(windows: &[Window], sealed_from: &[u64], max_pages: usize) -> Vec<ChunkInput> {
     let mut inputs = Vec::new();
-    for window in windows {
+    for (window, &start) in windows.iter().zip(sealed_from) {
         let queue = window.handle.native_queue.load(Ordering::Relaxed);
-        let skip = window
-            .pages
-            .partition_point(|(first, _, _)| *first < window.sealed_from);
+        let skip = window.pages.partition_point(|(first, _, _)| *first < start);
         for run in super::queue_cut::runs(&window.pages[skip..], queue, max_pages) {
             let Some(&(first, _, _)) = run.first() else {
                 continue;
@@ -712,14 +717,13 @@ fn chunk_inputs(windows: &[Window], max_pages: usize) -> Vec<ChunkInput> {
 }
 
 /// Each window's advance, counted into `report`.
-fn advances(windows: &[Window], report: &mut SealReport) -> Vec<SealAdvance> {
+fn advances(windows: &[Window], sealed_from: &[u64], report: &mut SealReport) -> Vec<SealAdvance> {
     windows
         .iter()
-        .map(|w| {
+        .zip(sealed_from)
+        .map(|(w, &start)| {
             let bytes: u64 = w.pages.iter().map(|(_, _, raw)| raw.len() as u64).sum();
-            let skip = w
-                .pages
-                .partition_point(|(first, _, _)| *first < w.sealed_from);
+            let skip = w.pages.partition_point(|(first, _, _)| *first < start);
             let skipped_bytes: u64 = w.pages[..skip]
                 .iter()
                 .map(|(_, _, raw)| raw.len() as u64)
@@ -731,7 +735,7 @@ fn advances(windows: &[Window], report: &mut SealReport) -> Vec<SealAdvance> {
             SealAdvance {
                 hash: w.handle.hash,
                 from: w.from,
-                sealed_from: w.sealed_from,
+                sealed_from: start,
                 upto: w.upto,
                 bytes,
                 #[cfg(test)]

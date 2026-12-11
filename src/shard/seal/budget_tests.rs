@@ -389,6 +389,18 @@ async fn a_routine_seal_leaves_a_queues_untaken_tip_unsealed() {
     rig.engine.begin_close();
 }
 
+async fn seal_hint_rows(db: &slatedb::Db) -> Vec<(u64, [u8; 16], Vec<(u64, u64)>)> {
+    let (from, to) = crate::native_queue::hints::key_range();
+    let mut scan = db.scan(from..to).await.unwrap();
+    let mut out = Vec::new();
+    while let Some(kv) = scan.next().await.unwrap() {
+        let (seq, hash) = crate::native_queue::hints::parse_key(&kv.key).unwrap();
+        let ranges = crate::native_queue::hints::decode(&kv.value).unwrap();
+        out.push((seq, hash, ranges));
+    }
+    out
+}
+
 /// A native queue whose prefix `[absorbed, frontier)` has already been acked
 /// (no open delivery and no scheduled bit) retires those pages without
 /// uploading a segment object to S3.
@@ -410,6 +422,11 @@ async fn a_seal_skips_uploading_a_resolved_queue_prefix_to_object_storage() {
     queue_send_two(&rig.engine, hash).await;
     queue_claim_ack_one(&rig.engine, hash, Vec::new()).await;
     queue_claim_ack_one(&rig.engine, hash, Vec::new()).await;
+    // Reset trim_seq to verify a 100% skip-sealed commit does not even seed it.
+    rig.engine
+        .layout
+        .trim_seq
+        .store(0, std::sync::atomic::Ordering::Relaxed);
 
     let report = rig.engine.seal_once(Trigger::Age).await.unwrap();
     assert_eq!(
@@ -430,6 +447,18 @@ async fn a_seal_skips_uploading_a_resolved_queue_prefix_to_object_storage() {
         (1, 0)
     );
     assert!(rig.engine.live_chunks(hash).await.unwrap().is_empty());
+    assert!(
+        seal_hint_rows(&rig.engine.db).await.is_empty(),
+        "a 100% skip-sealed queue writes no trim hint row"
+    );
+    assert_eq!(
+        rig.engine
+            .layout
+            .trim_seq
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "a 100% skip-sealed queue does not advance trim_seq"
+    );
     assert!(rig.engine.unsealed_page_for_tests(&hash, 0).is_none());
     assert!(rig.engine.unsealed_page_for_tests(&hash, 1).is_none());
     let msg = rig
@@ -499,17 +528,20 @@ async fn a_seal_skips_only_resolved_prefixes_and_protects_live_references() {
         .map(|c| (c.first, c.last))
         .collect();
     assert_eq!(spans, [(2, 3)], "only [2, 4) uploaded; [0, 2) skipped");
-
+    assert_eq!(
+        seal_hint_rows(&rig.engine.db).await,
+        vec![(1, h1, vec![(2, 4)])],
+        "partial skip-seal hints only the uploaded [2, 4) range"
+    );
     // Case 2: scheduled sbits bit at offset 0 protects it even after frontier moves to 2.
     let h2 = [0x45u8; 16];
     create(h2).await.unwrap();
-    let future = crate::shard::now_ms() + 60_000;
     let send_sched = NqOp::Send {
         messages: vec![
             SendMessage {
                 envelope: bytes::Bytes::from_static(b"sched"),
                 dedup_tag: None,
-                deliver_at: Some(future),
+                deliver_at: Some(crate::shard::now_ms() + 60_000),
             },
             SendMessage {
                 envelope: bytes::Bytes::from_static(b"now"),
@@ -526,10 +558,8 @@ async fn a_seal_skips_only_resolved_prefixes_and_protects_live_references() {
         .unwrap();
     assert_eq!(queue_claim_ack_one(&rig.engine, h2, Vec::new()).await, 1);
     let r2 = rig.engine.seal_once(Trigger::Age).await.unwrap();
-    assert!(r2.object.is_some());
-    assert_eq!((r2.pages, r2.skipped_pages), (2, 0));
+    assert!(r2.object.is_some() && (r2.pages, r2.skipped_pages) == (2, 0));
     assert_eq!(rig.engine.live_chunks(h2).await.unwrap()[0].first, 0);
-
     // Case 3: deleting queue does not skip-seal (left to purge).
     let h3 = [0x46u8; 16];
     create(h3).await.unwrap();
@@ -541,7 +571,6 @@ async fn a_seal_skips_only_resolved_prefixes_and_protects_live_references() {
         .await
         .unwrap();
     let r3 = rig.engine.seal_once(Trigger::Age).await.unwrap();
-    assert!(r3.object.is_some());
-    assert_eq!(r3.skipped_pages, 0);
+    assert!(r3.object.is_some() && r3.skipped_pages == 0);
     rig.engine.begin_close();
 }
