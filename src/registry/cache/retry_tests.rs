@@ -54,3 +54,16 @@ async fn a_corrupt_descriptor_is_not_read_again() {
     assert!(super::is_corrupt_descriptor(&corrupt), "{corrupt}");
     assert_eq!(store.gets(), 1);
 }
+
+/// Edge change #287: the registry descriptor cache TTL is 30 s.
+#[test]
+fn registry_descriptor_cache_ttl_is_thirty_seconds() {
+    let reg = Registry::new(
+        Arc::new(object_store::memory::InMemory::new()),
+        &crate::tenant::CellId::new("test-cell").unwrap(),
+    );
+    assert_eq!(
+        reg.cache_ttl_for_tests(),
+        std::time::Duration::from_secs(30)
+    );
+}

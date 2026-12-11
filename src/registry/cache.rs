@@ -533,7 +533,7 @@ impl Registry {
 
     /// Whether the in-process descriptor cache already holds an alive,
     /// non-queue, unsplit stream descriptor for `sref` (zero store I/O).
-    /// Used by a forward-eligible non-owner to avoid repeating 5 s S3 304
+    /// Used by a forward-eligible non-owner to avoid repeating 30 s S3 304
     /// revalidations before forwarding to the owning instance, which always
     /// validates against its own fresh descriptor.
     pub(crate) fn cached_unsplit_stream(&self, sref: &crate::tenant::TenantStreamRef) -> bool {
@@ -777,6 +777,11 @@ impl Registry {
     #[cfg(test)]
     pub(super) fn expire_for_tests(&self, sref: &crate::tenant::TenantStreamRef) {
         self.cache.expire_for_tests(sref);
+    }
+
+    #[cfg(test)]
+    pub(super) fn cache_ttl_for_tests(&self) -> Duration {
+        self.cache.slots().ttl
     }
 }
 

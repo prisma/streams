@@ -4212,6 +4212,22 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-10 ("Decision 2 -> approved, please do it now and verify its effectiveness").
 - **Check against commit:** written with the change.
 
+### #287 (this record's commit) — Registry descriptor cache TTL raised from 5 s to 30 s
+
+- **Program item:** 4-server Native Queues throughput & cost campaign (Owner Decision 4, approved 2026-12-11: "raise to 30 seconds").
+- **Surface:** both (product `/v1/streams`, `/v1/queues`, and raw `/v1/stream`; cross-instance descriptor convergence window).
+- **Endpoint:** `src/registry.rs` (`Registry::new`, `DescriptorCache::new(Duration::from_secs(30))`).
+- **Condition:** any descriptor lookup (`Registry::get`, `Registry::get_arc`) on a cached descriptor or cached absence across a multi-server cell.
+- **Before:** `Registry::new` constructed `DescriptorCache` with a 5-second TTL, revalidating every active stream/queue descriptor against the ops object store via conditional `If-None-Match` GET (`304`) every 5 s (~1,640 S3 GETs/s at 8,192 active queues).
+- **After:** `Registry::new` constructs `DescriptorCache` with a 30-second TTL, reducing descriptor revalidation Class B GETs and outbound HTTP client CPU by 6x. Same-instance mutations still call `cache.invalidate()` immediately; cross-instance propagation of a remote delete, recreate, or negative-cache absence increases from up to 5 s to up to 30 s (remaining inside the existing 60 s issuer offboarding walk window).
+- **Retry semantics:** unchanged. All status codes, error codes, and retryable flags are unchanged.
+- **Who is affected:** multi-server cells serving thousands of active streams/queues: ~6x fewer registry `304` S3 Class B GETs and ~6-9% lower cell CPU at 8k+ active queues; non-owning peers may retain a cached descriptor or absence for up to 30 s before revalidating.
+- **Pinning tests:**
+  - `registry::cache::retry_tests::registry_descriptor_cache_ttl_is_thirty_seconds` (red before: `left: 5s, right: 30s`).
+- **Risk reason:** low. Owning instances already invalidate their own cache synchronously on every create/delete/update, and 30 s stays inside the 45-60 s policy/offboarding convergence windows already documented in `WIRE-MATRIX.md`.
+- **Status:** RATIFIED by the owner on 2026-12-11 ("Raise `DescriptorCache` TTL Above 5 Seconds -> raise to 30 seconds").
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

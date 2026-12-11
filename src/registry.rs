@@ -823,7 +823,7 @@ impl Registry {
         Registry {
             store,
             cell: Arc::from(cell.as_str()),
-            cache: cache::DescriptorCache::new(Duration::from_secs(5)),
+            cache: cache::DescriptorCache::new(Duration::from_secs(30)),
             #[cfg(test)]
             fail_next_get: Mutex::new(std::collections::HashSet::new()),
             #[cfg(test)]
