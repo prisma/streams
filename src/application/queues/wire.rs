@@ -107,3 +107,107 @@ pub(crate) struct RedriveInput {
 pub(crate) struct WakeupInput {
     pub(crate) url: String,
 }
+
+/// One operation inside `POST /v1/queues/{name}:ops` (edge change #289).
+///
+/// Deserialized from a `RawValue` slice rather than `#[serde(tag = "op")]`
+/// because `SendInput.body` uses `Box<RawValue>`, which cannot deserialize
+/// through serde's internal `Content` buffer.
+#[derive(Debug)]
+pub(crate) enum QueueOpInput {
+    Send { messages: Vec<SendInput> },
+    Settle { ops: Vec<SettleOp> },
+    Claim(ClaimInput),
+    Stats,
+}
+
+#[derive(Deserialize)]
+struct OpTag<'a> {
+    op: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SendOpWire {
+    #[serde(rename = "op")]
+    _op: String,
+    messages: Vec<SendInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettleOpWire {
+    #[serde(rename = "op")]
+    _op: String,
+    ops: Vec<SettleOp>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClaimOpWire {
+    #[serde(rename = "op")]
+    _op: String,
+    #[serde(default)]
+    max: Option<i64>,
+    #[serde(default)]
+    max_bytes: Option<i64>,
+    #[serde(default)]
+    lease_ms: Option<i64>,
+    #[serde(default)]
+    wait_ms: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StatsOpWire {
+    #[serde(rename = "op")]
+    _op: String,
+}
+
+impl<'de> Deserialize<'de> for QueueOpInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let text = raw.get();
+        let tag: OpTag<'_> = serde_json::from_str(text).map_err(serde::de::Error::custom)?;
+        match tag.op {
+            "send" => {
+                let wire: SendOpWire =
+                    serde_json::from_str(text).map_err(serde::de::Error::custom)?;
+                Ok(Self::Send {
+                    messages: wire.messages,
+                })
+            }
+            "settle" => {
+                let wire: SettleOpWire =
+                    serde_json::from_str(text).map_err(serde::de::Error::custom)?;
+                Ok(Self::Settle { ops: wire.ops })
+            }
+            "claim" => {
+                let wire: ClaimOpWire =
+                    serde_json::from_str(text).map_err(serde::de::Error::custom)?;
+                Ok(Self::Claim(ClaimInput {
+                    max: wire.max,
+                    max_bytes: wire.max_bytes,
+                    lease_ms: wire.lease_ms,
+                    wait_ms: wire.wait_ms,
+                }))
+            }
+            "stats" => {
+                let _: StatsOpWire =
+                    serde_json::from_str(text).map_err(serde::de::Error::custom)?;
+                Ok(Self::Stats)
+            }
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["send", "settle", "claim", "stats"],
+            )),
+        }
+    }
+}
+
+/// Request document for `POST /v1/queues/{name}:ops` (edge change #289).
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OpsInput {
+    pub(crate) ops: Vec<QueueOpInput>,
+}

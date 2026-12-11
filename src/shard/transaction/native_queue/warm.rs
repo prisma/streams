@@ -45,6 +45,11 @@ impl NativeReads {
                     .extend(items.iter().map(|item| item.token.offset));
             }
             NqOp::Sweep { .. } => self.sweep = true,
+            NqOp::Batch(ops) => {
+                for sub in ops {
+                    self.add(sub);
+                }
+            }
             _ => {}
         }
     }

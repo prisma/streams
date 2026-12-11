@@ -534,3 +534,195 @@ async fn queue_reads_enforce_read_quota_failed_byte_cap_and_read_memory() {
     drop(_held);
     engine_shutdown(&cell.state).await;
 }
+
+async fn ops_raw(
+    addr: Addr,
+    method: &str,
+    path: &str,
+    key: Option<&str>,
+    body: &str,
+) -> (u16, Value) {
+    let headers: Vec<(&str, &str)> = key
+        .map(|k| vec![("streams-encryption-key", k)])
+        .unwrap_or_default();
+    let (st, _, b) =
+        super::fixture_requests::preq(addr, method, path, &headers, body.as_bytes()).await;
+    let v = if b.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&b).unwrap_or(Value::Null)
+    };
+    (st, v)
+}
+
+/// Edge change #289: `POST /v1/queues/{name}:ops` runs `send + claim + stats`,
+/// atomic `settle + claim` at `maxInFlight = 1`, and keyless `settle + stats`
+/// in single round-trips.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn ops_runs_send_claim_settle_and_stats_in_one_round_trip() {
+    let (state, addr) = http_rig(mem()).await;
+    let key = super::fixture_requests::PRISMA_KEY;
+    let cfg = r#"{"group":{"maxInFlight":1,"leaseMs":30000}}"#;
+    let (st, _) = ops_raw(addr, "PUT", "/v1/queues/jobs", Some(key), cfg).await;
+    assert_eq!(st, 201);
+
+    let body = r#"{"ops":[
+        {"op":"send","messages":[{"body":{"n":1}},{"body":{"n":2}}]},
+        {"op":"claim","max":1,"waitMs":0},
+        {"op":"stats"}
+    ]}"#;
+    let (st, v) = ops_raw(addr, "POST", "/v1/queues/jobs:ops", Some(key), body).await;
+    assert_eq!(st, 200, "{v}");
+    let res = v["results"].as_array().unwrap();
+    assert_eq!(res.len(), 3);
+    assert_eq!(res[0]["op"], "send");
+    assert_eq!(res[0]["results"].as_array().unwrap().len(), 2);
+    assert_eq!(res[1]["op"], "claim");
+    assert_eq!(res[1]["messages"][0]["body"]["n"], 1);
+    let token1 = res[1]["messages"][0]["token"].as_str().unwrap().to_owned();
+    assert_eq!(res[2]["stats"]["leased"], 1);
+    assert_eq!(res[2]["stats"]["due"], 1);
+
+    let next_body = format!(
+        r#"{{"ops":[{{"op":"settle","ops":[{{"token":"{token1}","op":"ack"}}]}},{{"op":"claim","max":1,"waitMs":0}}]}}"#
+    );
+    let (st, v) = ops_raw(addr, "POST", "/v1/queues/jobs:ops", Some(key), &next_body).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["results"][0]["results"][0]["outcome"], "ok");
+    assert_eq!(v["results"][1]["messages"][0]["body"]["n"], 2);
+    let token2 = v["results"][1]["messages"][0]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let finish_body = format!(
+        r#"{{"ops":[{{"op":"settle","ops":[{{"token":"{token2}","op":"ack"}}]}},{{"op":"stats"}}]}}"#
+    );
+    let (st, v) = ops_raw(addr, "POST", "/v1/queues/jobs:ops", None, &finish_body).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["results"][0]["results"][0]["outcome"], "ok");
+    assert_eq!(v["results"][1]["stats"]["queuedMessages"], 0);
+    assert_eq!(v["results"][1]["stats"]["leased"], 0);
+    engine_shutdown(&state).await;
+}
+
+/// Edge change #289: a trailing `claim` with `waitMs > 0` commits preceding
+/// `settle` durably first and wakes promptly when a concurrent `send` arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn ops_settle_commits_before_long_poll_tail_claim_wakes() {
+    let (state, addr) = http_rig(mem()).await;
+    let key = super::fixture_requests::PRISMA_KEY;
+    assert_eq!(
+        ops_raw(addr, "PUT", "/v1/queues/lp", Some(key), "{}")
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        ops_raw(
+            addr,
+            "POST",
+            "/v1/queues/lp/messages",
+            Some(key),
+            r#"{"body":{"n":1}}"#
+        )
+        .await
+        .0,
+        201
+    );
+    let (st, c) = ops_raw(
+        addr,
+        "POST",
+        "/v1/queues/lp/groups/default:claim",
+        Some(key),
+        r#"{"max":1,"waitMs":0}"#,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let tok = c["messages"][0]["token"].as_str().unwrap().to_owned();
+
+    let started = std::time::Instant::now();
+    let ops_body = format!(
+        r#"{{"ops":[{{"op":"settle","ops":[{{"token":"{tok}","op":"ack"}}]}},{{"op":"claim","max":1,"waitMs":5000}}]}}"#
+    );
+    let worker = ops_raw(addr, "POST", "/v1/queues/lp:ops", Some(key), &ops_body);
+    let producer = async {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(
+            ops_raw(
+                addr,
+                "POST",
+                "/v1/queues/lp/messages",
+                Some(key),
+                r#"{"body":{"n":2}}"#
+            )
+            .await
+            .0,
+            201
+        );
+    };
+    let ((st, v), ()) = futures_util::future::join(worker, producer).await;
+    let elapsed = started.elapsed();
+    assert_eq!(st, 200, "{v}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "stalled: {elapsed:?}"
+    );
+    assert_eq!(v["results"][0]["results"][0]["outcome"], "ok");
+    assert_eq!(v["results"][1]["messages"][0]["body"]["n"], 2);
+    engine_shutdown(&state).await;
+}
+
+/// Edge change #289: `:ops` enforces batch validation limits and reports
+/// mid-batch refusals truthfully after earlier ops commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn ops_validates_limits_and_reports_mid_batch_refusals() {
+    let (state, addr) = http_rig(mem()).await;
+    let key = super::fixture_requests::PRISMA_KEY;
+    assert_eq!(
+        ops_raw(
+            addr,
+            "PUT",
+            "/v1/queues/val",
+            Some(key),
+            r#"{"maxQueuedMessages":1}"#
+        )
+        .await
+        .0,
+        201
+    );
+    let invalid = [
+        (r#"{"ops":[]}"#, "invalid_ops"),
+        (
+            r#"{"ops":[{"op":"claim","waitMs":1000},{"op":"stats"}]}"#,
+            "invalid_ops",
+        ),
+        (r#"{"ops":[{"op":"claim"},{"op":"claim"}]}"#, "invalid_ops"),
+        (
+            r#"{"ops":[{"op":"send","messages":[]}]}"#,
+            "invalid_message",
+        ),
+    ];
+    for (body, code) in invalid {
+        let (st, v) = ops_raw(addr, "POST", "/v1/queues/val:ops", Some(key), body).await;
+        assert_eq!(
+            (st, v["error"]["code"].as_str()),
+            (400, Some(code)),
+            "{body}: {v}"
+        );
+    }
+
+    let body = r#"{"ops":[
+        {"op":"send","messages":[{"body":{"n":1}}]},
+        {"op":"send","messages":[{"body":{"n":2}}]},
+        {"op":"stats"}
+    ]}"#;
+    let (st, v) = ops_raw(addr, "POST", "/v1/queues/val:ops", Some(key), body).await;
+    assert_eq!(st, 200, "{v}");
+    let res = v["results"].as_array().unwrap();
+    assert_eq!(res.len(), 2);
+    assert_eq!(res[0]["op"], "send");
+    assert_eq!(res[1]["op"], "error");
+    assert_eq!(res[1]["error"]["code"], "queue_full");
+    engine_shutdown(&state).await;
+}

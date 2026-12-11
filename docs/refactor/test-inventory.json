@@ -10735,6 +10735,39 @@
     "scenarios": []
   },
   {
+    "name": "ops_runs_send_claim_settle_and_stats_in_one_round_trip",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "8191e5f635ee618984822f05c8394409a19950c0a63de53da28f061643bb18ce",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_segments.rs",
+    "scenarios": []
+  },
+  {
+    "name": "ops_settle_commits_before_long_poll_tail_claim_wakes",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "f1f306ae528b6209710e57a9916fcf3425c0989e3cc3f90cba880f60028085e9",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_segments.rs",
+    "scenarios": []
+  },
+  {
+    "name": "ops_validates_limits_and_reports_mid_batch_refusals",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "5975b25cc64d2dc9de9f7fa3ce86350d2839739d840b8968fba9de094bf8315c",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_segments.rs",
+    "scenarios": []
+  },
+  {
     "name": "oracle_accepts_a_faithful_read",
     "attributes": [
       "#[test]"

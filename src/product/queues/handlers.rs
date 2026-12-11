@@ -13,9 +13,9 @@ use serde_json::json;
 use super::super::AppState;
 use super::{Resource, failure_response};
 use crate::application::queues::{
-    ClaimInput, CreateFailure, FailureClass, IdsInput, PageAt, QueueFailure, QueueService,
-    QueueTarget, RedriveInput, SendBatchInput, SendInput, SettleInput, View, WakeupInput,
-    decode_key, fail,
+    ClaimInput, CreateFailure, FailureClass, IdsInput, OpsInput, PageAt, QueueFailure,
+    QueueService, QueueTarget, RedriveInput, SendBatchInput, SendInput, SettleInput, View,
+    WakeupInput, decode_key, fail, summarize_ops,
 };
 use crate::native_queue::QueueConfig;
 
@@ -80,6 +80,7 @@ pub(super) async fn dispatch(
         (Resource::MessagesBatch, _) => send(state, &call, true).await,
         (Resource::Message(id), _) => message(state, &call, &id).await,
         (Resource::GroupVerb("claim"), _) => claim(state, &call).await,
+        (Resource::QueueVerb("ops"), _) => ops(state, &call).await,
         (Resource::QueueVerb(verb) | Resource::GroupVerb(verb), _) => {
             verb_call(state, &call, verb).await
         }
@@ -329,6 +330,69 @@ async fn verb_call(state: &AppState, c: &Call<'_>, verb: &str) -> Answer {
             Ok(json(StatusCode::OK, &json!({ field: n })))
         }
         _ => republish(state, c, &t).await,
+    }
+}
+
+/// `POST /v1/queues/{name}:ops`: run multiple queue operations in one atomic
+/// committer turn and one WAL durability barrier (edge change #289).
+async fn ops(state: &AppState, c: &Call<'_>) -> Answer {
+    #[derive(Serialize)]
+    struct OpsOut<T> {
+        results: T,
+    }
+    let input: OpsInput = required(&c.body)?;
+    let plan = summarize_ops(&input.ops);
+    if plan.has_claim
+        && let Some(refusal) = super::super::check_read_quota(state, c.principal)
+    {
+        return Ok(refusal);
+    }
+    let body_bytes = u64::try_from(c.body.len()).unwrap_or(u64::MAX);
+    let _queued_charge = if plan.send_messages > 0
+        && let Some(p) = c.principal
+    {
+        match state
+            .quotas
+            .charge_queued(&p.project_id, &p.quotas, body_bytes)
+        {
+            Ok(g) => g,
+            Err(r) => {
+                return Ok(crate::audit::tag_project(
+                    super::super::quota_refusal_response(&r),
+                    &p.project_id,
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let t = c.target().await?;
+    let key = if plan.needs_key {
+        Some(QueueService::key(&t, c.key_header())?)
+    } else {
+        None
+    };
+    if plan.send_messages > 0
+        && let Some(p) = c.principal
+        && let Err(r) = state.quotas.admit_append(
+            &p.project_id,
+            &p.quotas,
+            body_bytes,
+            plan.send_messages,
+            crate::shard::now_ms(),
+        )
+    {
+        return Ok(crate::audit::tag_project(
+            super::super::quota_refusal_response(&r),
+            &p.project_id,
+        ));
+    }
+    let results = c.svc.ops(&t, key.as_ref(), input.ops).await?;
+    let out = OpsOut { results };
+    if plan.has_claim {
+        json_read(state, c, &out)
+    } else {
+        Ok(json(StatusCode::OK, &out))
     }
 }
 

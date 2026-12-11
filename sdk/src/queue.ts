@@ -192,6 +192,21 @@ export type SettleOp =
   | { token: string; op: "discard"; code?: string }
   | { token: string; op: "release" };
 
+/** One operation inside `Queue.ops()` (`POST /v1/queues/{name}:ops`). */
+export type QueueBatchOp<T> =
+  | { op: "send"; messages: SendItem<T>[] }
+  | { op: "settle"; ops: SettleOp[] }
+  | ({ op: "claim" } & Omit<ClaimOptions, "signal">)
+  | { op: "stats" };
+
+/** One result returned by `Queue.ops()` in request order. */
+export type QueueBatchResult<T> =
+  | { op: "send"; results: SendResult[] }
+  | { op: "settle"; results: SettleOutcome[] }
+  | ({ op: "claim" } & ClaimResult<T>)
+  | { op: "stats"; stats: QueueStats }
+  | { op: "error"; error: { code: string; message: string; retryable: boolean } };
+
 export interface SettleOutcome {
   token: string;
   outcome: "ok" | "stale" | "expired";
@@ -419,6 +434,57 @@ export class Queue<T = unknown> {
     const body = await this.json<{ results: SettleOutcome[] }>("POST", this.group(":settle"), headers,
       JSON.stringify({ ops }));
     return body.results;
+  }
+
+  /** Runs up to 16 operations (`send`, `settle`, `claim`, `stats`) against this
+   * queue in one HTTP request and one committer turn (`POST /v1/queues/{name}:ops`). */
+  async ops(
+    ops: QueueBatchOp<T>[],
+    options: { signal?: AbortSignal } = {},
+  ): Promise<QueueBatchResult<T>[]> {
+    const needsKey = ops.some((op) =>
+      op.op === "send"
+      || op.op === "claim"
+      || (op.op === "settle" && op.ops.some((s) => "error" in s && s.error !== undefined)));
+    const once = ops.some((op) => op.op === "send" && op.messages.some((m) => m.dedupKey === undefined));
+    const wire = ops.map((op) => {
+      if (op.op === "send") return { op: "send", messages: op.messages.map(sendDoc) };
+      if (op.op === "claim") {
+        return {
+          op: "claim",
+          max: op.max,
+          maxBytes: op.maxBytes,
+          leaseMs: op.lease === undefined ? undefined : durationMs(op.lease, "lease"),
+          waitMs: op.waitMs,
+        };
+      }
+      return op;
+    });
+    const headers = needsKey ? { ...JSON_TYPE, ...this.kh("queue ops") } : JSON_TYPE;
+    type RawOpOut =
+      | { op: "send"; results: SendResult[] }
+      | { op: "settle"; results: SettleOutcome[] }
+      | { op: "claim"; messages: RawMessage[]; paused?: boolean; limited?: "shard_queue_state" }
+      | { op: "stats"; stats: QueueStats }
+      | { op: "error"; error: { code: string; message: string; retryable: boolean } };
+    const body = await this.json<{ results: RawOpOut[] }>(
+      "POST",
+      `${this.path()}:ops`,
+      headers,
+      JSON.stringify({ ops: wire }),
+      once,
+      options.signal,
+    );
+    return body.results.map((item): QueueBatchResult<T> => {
+      if (item.op !== "claim") return item;
+      const claimed: { op: "claim" } & ClaimResult<T> = {
+        op: "claim",
+        messages: item.messages.map((raw) => this.claimed(raw)),
+        paused: item.paused === true,
+      };
+      if (item.limited !== undefined) claimed.limited = item.limited;
+      return claimed;
+    });
   }
 
   /** Runs `handler` on claimed messages until `stop()` (§9.1). */

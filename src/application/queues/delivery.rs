@@ -14,7 +14,7 @@ use crate::native_queue::{
 };
 
 /// The longest a claim parks for work (§6.1, under the edge's 30 s).
-const MAX_WAIT_MS: i64 = 25_000;
+pub(super) const MAX_WAIT_MS: i64 = 25_000;
 const DEFAULT_MAX_BYTES: i64 = 1 << 20;
 const MAX_CLAIM_BYTES: i64 = 8 << 20;
 /// Settle operations in one request.
@@ -34,20 +34,20 @@ pub(crate) struct Sent {
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Settled {
-    token: String,
-    outcome: SettleOutcome,
-    accepted_late: bool,
+    pub(super) token: String,
+    pub(super) outcome: SettleOutcome,
+    pub(super) accepted_late: bool,
 }
 
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Claimed {
-    messages: Vec<Message>,
-    paused: bool,
+    pub(super) messages: Vec<Message>,
+    pub(super) paused: bool,
     /// `"shard_queue_state"` when the shard's queue state bound leased
     /// nothing new (edge change #246); absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
-    limited: Option<&'static str>,
+    pub(super) limited: Option<&'static str>,
 }
 
 impl QueueService {
@@ -178,7 +178,11 @@ impl QueueService {
         }
     }
 
-    async fn resealed_past(&self, t: &QueueTarget, through: u64) -> Result<bool, QueueFailure> {
+    pub(super) async fn resealed_past(
+        &self,
+        t: &QueueTarget,
+        through: u64,
+    ) -> Result<bool, QueueFailure> {
         let sealed = t
             .engine
             .queue_sealed_boundary(t.hash)
@@ -187,7 +191,7 @@ impl QueueService {
         Ok(sealed > through)
     }
 
-    fn claim_op(&self, input: &ClaimInput) -> Result<ClaimOp, QueueFailure> {
+    pub(super) fn claim_op(&self, input: &ClaimInput) -> Result<ClaimOp, QueueFailure> {
         let negative = [input.max, input.max_bytes, input.lease_ms, input.wait_ms]
             .iter()
             .any(|v| v.is_some_and(|v| v < 0));
@@ -221,7 +225,7 @@ impl QueueService {
     /// refused: 429 `container_memory_pressure` at its project's line, 503
     /// `read_memory_busy` for the instance's read memory, both retryable
     /// after 1 s.
-    async fn reserve_leased(
+    pub(super) async fn reserve_leased(
         &self,
         t: &QueueTarget,
         deliveries: &[DeliveryView],
@@ -245,7 +249,7 @@ impl QueueService {
     /// envelope will not open fails alone as `unreadable` and the others
     /// are answered. A read the store does not answer gives every lease
     /// back without spending an attempt or a release and answers 503 (§6.1).
-    async fn leased_messages(
+    pub(super) async fn leased_messages(
         &self,
         t: &QueueTarget,
         key: &QueueKey,
@@ -389,7 +393,7 @@ impl QueueService {
     }
 }
 
-fn sent(t: &QueueTarget, r: &SendResult) -> Sent {
+pub(super) fn sent(t: &QueueTarget, r: &SendResult) -> Sent {
     Sent {
         id: t.id(r.offset),
         enqueued_at: r.enqueued_at,
@@ -399,14 +403,14 @@ fn sent(t: &QueueTarget, r: &SendResult) -> Sent {
 }
 
 /// A claim's committer arguments, reissued on each long-poll round.
-struct ClaimOp {
-    max: usize,
-    max_bytes: u64,
-    lease_ms: Option<i64>,
+pub(super) struct ClaimOp {
+    pub(super) max: usize,
+    pub(super) max_bytes: u64,
+    pub(super) lease_ms: Option<i64>,
 }
 
 impl ClaimOp {
-    fn clone_claim(&self, prepared: Vec<(u64, bytes::Bytes)>) -> NqOp {
+    pub(super) fn clone_claim(&self, prepared: Vec<(u64, bytes::Bytes)>) -> NqOp {
         NqOp::Claim {
             max: self.max,
             max_bytes: self.max_bytes,
@@ -425,7 +429,7 @@ pub(super) const RESEAL_RETRIES: u32 = 3;
 /// never the claim's budget. Room for them is waited for until `deadline`;
 /// with none by then the claim is refused as one whose leased messages find
 /// no room is (`503 read_memory_busy`), before it leases anything.
-async fn prepare_lane(
+pub(super) async fn prepare_lane(
     t: &QueueTarget,
     max_bytes: u64,
     deadline: tokio::time::Instant,
@@ -519,7 +523,7 @@ fn internal(view: &DeliveryView, kind: SettleKind) -> SettleItem {
 
 /// One operation for the committer: `code` is at most 64 characters of
 /// `[a-z0-9_.-]`, `error` text at most 1 KiB (§6.2).
-fn settle_item(token: Token, op: &SettleOp) -> Result<SettleItem, QueueFailure> {
+pub(super) fn settle_item(token: Token, op: &SettleOp) -> Result<SettleItem, QueueFailure> {
     let invalid = |m: &str| fail(FailureClass::Invalid, "invalid_settle", m);
     if op.code.as_deref().is_some_and(|c| !valid_code(c)) {
         return Err(invalid("code is at most 64 characters of [a-z0-9_.-]"));

@@ -96,3 +96,81 @@ async fn a_queue_created_again_starts_its_frontier_past_the_earlier_incarnations
     let d = claim(&e, 5).await;
     assert_eq!(d.iter().map(|v| v.offset).collect::<Vec<_>>(), vec![3]);
 }
+
+/// `NqOp::Batch` executes `Send`, `Claim`, `Settle`, and `Get` sequentially on
+/// one `NativeStage` within a single committer turn, returns first-op refusals
+/// directly, and stops cleanly with an inline error after earlier steps commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn nq_batch_executes_mixed_ops_and_handles_refusals_truthfully() {
+    let cfg = QueueConfig {
+        max_queued_messages: Some(2),
+        ..Default::default()
+    };
+    let (e, _db, _c) = clocked("nq-batch", cfg).await;
+
+    // Single turn: send 2, claim 1, read stats.
+    let batch = NqOp::Batch(vec![
+        send_op(vec![msg("one"), msg("two")]),
+        NqOp::Claim {
+            max: 1,
+            max_bytes: 1 << 20,
+            lease_ms: Some(30_000),
+            prepared: Vec::new(),
+        },
+        NqOp::Get,
+    ]);
+    let NqOut::Batch(results) = op(&e, batch).await.unwrap() else {
+        panic!("expected NqOut::Batch");
+    };
+    assert_eq!(results.len(), 3);
+    let first_delivery = match &results[1] {
+        Ok(NqOut::Claimed { deliveries, .. }) => {
+            assert_eq!(deliveries.len(), 1);
+            deliveries[0].clone()
+        }
+        other => panic!("expected claimed delivery: {other:?}"),
+    };
+    assert!(matches!(
+        &results[2],
+        Ok(NqOut::Stats(s)) if s.queued_messages == 2 && s.leased == 1
+    ));
+
+    // First-op refusal returns Err directly.
+    let first_err = op(&e, NqOp::Batch(vec![send_op(vec![msg("overflow")])])).await;
+    assert_eq!(
+        first_err.unwrap_err(),
+        crate::native_queue::NqRefusal::QueueFull
+    );
+
+    // Mid-batch refusal after settle commits returns Ok(Batch([Ok(Settled), Err(QueueFull)])).
+    // Settle acks offset 0 (leaving 1 queued), then sending 2 exceeds max_queued_messages=2.
+    let partial = NqOp::Batch(vec![
+        super::settle(vec![(
+            first_delivery.offset,
+            first_delivery.lease_gen,
+            crate::native_queue::SettleKind::Ack,
+        )]),
+        send_op(vec![msg("a"), msg("b")]),
+        NqOp::Get,
+    ]);
+    let NqOut::Batch(partial_res) = op(&e, partial).await.unwrap() else {
+        panic!("expected NqOut::Batch");
+    };
+    assert_eq!(
+        partial_res.len(),
+        2,
+        "later ops stop after mid-batch refusal"
+    );
+    assert!(matches!(&partial_res[0], Ok(NqOut::Settled(r)) if r.len() == 1));
+    assert_eq!(
+        partial_res[1].as_ref().unwrap_err(),
+        &crate::native_queue::NqRefusal::QueueFull
+    );
+
+    // Unsupported sub-op returns Internal error.
+    let bad = op(&e, NqOp::Batch(vec![NqOp::Pause { paused: true }])).await;
+    assert!(matches!(
+        bad,
+        Err(crate::native_queue::NqRefusal::Internal(_))
+    ));
+}

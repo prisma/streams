@@ -9,7 +9,9 @@
  * module cycle at load time.
  */
 
-import type { ClaimOptions, ClaimResult, QueueMessage, SettleOp, SettleOutcome } from "./queue.js";
+import type {
+  ClaimOptions, ClaimResult, QueueBatchOp, QueueBatchResult, QueueMessage, SettleOp, SettleOutcome,
+} from "./queue.js";
 
 // ---------------------------------------------------------------------
 // Durations
@@ -88,6 +90,9 @@ export interface WorkerOptions<T> {
   /** A claim's long poll (default 25,000 ms, at most 25,000). With 0, an
    * empty claim backs off 1 s doubling to 30 s before the next. */
   waitMs?: number;
+  /** Piggyback pending settles onto the next claim via `POST /v1/queues/{name}:ops`
+   * (default false). Reduces worker round-trips from 2 to 1 under continuous load. */
+  combineSettleAndClaim?: boolean;
   /** Called before the handler; an error it throws is the handler's. */
   onMessage?: (msg: QueueMessage<T>) => void | Promise<void>;
   /** Called with each settle operation's answer. */
@@ -106,10 +111,11 @@ export interface Worker {
   readonly closed: Promise<void>;
 }
 
-/** The two requests the runner makes (a `Queue` is one). */
+/** The requests the runner makes (a `Queue` is one). */
 export interface QueueOps<T> {
   claim(options: ClaimOptions): Promise<ClaimResult<T>>;
   settle(ops: SettleOp[]): Promise<SettleOutcome[]>;
+  ops?(ops: QueueBatchOp<T>[], options?: { signal?: AbortSignal }): Promise<QueueBatchResult<T>[]>;
 }
 
 /** Runner options with the queue's own `onInvalid`. */
@@ -187,6 +193,17 @@ export class SettleBatcher {
       if (this.pending.length >= MAX_SETTLE_OPS) this.flush();
       else this.timer ??= setTimeout(() => this.flush(), COALESCE_MS);
     });
+  }
+
+  /** Takes any buffered settles without sending them, cancelling the coalesce
+   * timer so a combined `:ops` request can carry them alongside the next claim. */
+  takePending(): PendingOp[] {
+    if (this.pending.length === 0) return [];
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    const batch = this.pending;
+    this.pending = [];
+    return batch;
   }
 
   flush(): void {
@@ -306,10 +323,7 @@ class WorkerRun<T> implements Worker {
       this.claimController = new AbortController();
       let result: ClaimResult<T>;
       try {
-        result = await this.queue.claim({
-          max, maxBytes: this.options.maxBytes, lease: this.leaseMs, waitMs: this.waitMs,
-          signal: this.claimController.signal,
-        });
+        result = await this.claimNext(max, this.claimController.signal);
       } catch (error) {
         if (this.stopped) break;
         this.options.onError?.(error);
@@ -344,6 +358,56 @@ class WorkerRun<T> implements Worker {
     // A drain or a fatal claim failure ends the worker by itself.
     if (this.fatal) void this.stopUntil(Date.now() + DEFAULT_STOP_MS);
     else if (this.drain) void this.stopUntil(this.drain.stopAt);
+  }
+
+  private async claimNext(max: number, signal: AbortSignal): Promise<ClaimResult<T>> {
+    if (this.options.combineSettleAndClaim && this.queue.ops) {
+      const pending = this.batcher.takePending();
+      if (pending.length > 0) {
+        let out: QueueBatchResult<T>[];
+        try {
+          out = await this.queue.ops(
+            [
+              { op: "settle", ops: pending.map((p) => p.op) },
+              {
+                op: "claim",
+                max,
+                maxBytes: this.options.maxBytes,
+                lease: this.leaseMs,
+                waitMs: this.waitMs,
+              },
+            ],
+            { signal },
+          );
+        } catch (error) {
+          for (const p of pending) p.reject(error);
+          throw error;
+        }
+        const settleRes = out[0];
+        if (settleRes?.op === "settle") {
+          pending.forEach((p, i) => {
+            const pos = settleRes.results[i];
+            p.resolve(
+              pos?.token === p.op.token
+                ? pos
+                : settleRes.results.find((r) => r.token === p.op.token),
+            );
+          });
+        } else {
+          for (const p of pending) p.resolve(undefined);
+        }
+        const claimRes = out[1];
+        if (claimRes?.op === "claim") {
+          const res: ClaimResult<T> = { messages: claimRes.messages, paused: claimRes.paused };
+          if (claimRes.limited !== undefined) res.limited = claimRes.limited;
+          return res;
+        }
+        return { messages: [], paused: false };
+      }
+    }
+    return this.queue.claim({
+      max, maxBytes: this.options.maxBytes, lease: this.leaseMs, waitMs: this.waitMs, signal,
+    });
   }
 
   private drainOver(): boolean {

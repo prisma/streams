@@ -34,7 +34,9 @@ use super::super::{AppState, project_memory_gate};
 use super::Resource;
 use crate::admission::body::BodyRefusal;
 use crate::application::append::{AppendCode, AppendFailure, FailureClass as AppendFailureClass};
-use crate::application::queues::{FailureClass, SettleInput, SettleVerb, fail};
+use crate::application::queues::{
+    FailureClass, OpsInput, QueueOpInput, SettleInput, SettleVerb, fail,
+};
 use crate::auth::RequestPrincipal;
 use crate::quota::BufferedBodyGuard;
 
@@ -121,22 +123,28 @@ async fn inflight_refused(state: &AppState, resource: &Resource) -> Option<Respo
 }
 
 /// Whether the request writes as an append does: a send (one message or a
-/// batch) or a settle.
+/// batch), a settle, or a multi-op queue batch (`:ops`).
 fn writes_like_append(resource: &Resource) -> bool {
     matches!(
         resource,
-        Resource::Messages | Resource::MessagesBatch | Resource::GroupVerb("settle")
+        Resource::Messages
+            | Resource::MessagesBatch
+            | Resource::GroupVerb("settle")
+            | Resource::QueueVerb("ops")
     )
 }
 
 /// The RSS write gate's refusal before the body, as an append meets it
 /// (`application::append::memory_gate`, edge changes #183 and #184: 429
 /// `rate_limited`, Retry-After 2, after the gate's tarpit; a spared project
-/// passes up to the hard line): of a send, and of a settle only past the
-/// hard line (`admit_lease_ending_write`, #191 as ruled), its extends
-/// judged once its body is read (`extend_shed`).
+/// passes up to the hard line): of a send, and of a settle or `:ops` batch only
+/// past the hard line (`admit_lease_ending_write`, #191 as ruled), with any
+/// `send` or `extend` inside them judged once the body is read (`extend_shed`).
 async fn rss_shed(state: &AppState, resource: &Resource) -> Option<Response> {
-    if *resource == Resource::GroupVerb("settle") {
+    if matches!(
+        resource,
+        Resource::GroupVerb("settle") | Resource::QueueVerb("ops")
+    ) {
         state.admission.admit_lease_ending_write().err()?;
         return Some(memory_refusal().await);
     }
@@ -148,16 +156,30 @@ async fn rss_shed(state: &AppState, resource: &Resource) -> Option<Response> {
     Some(render_product_append_error(failure))
 }
 
-/// The RSS write gate's refusal of a settle that extends a lease, once its
-/// body is read: an extend keeps its lease and is a write as an append is,
-/// under the append's rule; a settle that only ends leases passed before
-/// its body. A body that does not parse is the handler's 400.
+/// The RSS write gate's refusal of a settle that extends a lease or an `:ops`
+/// batch that sends or extends, once its body is read: sends and extends add or
+/// keep memory under the append rule, whereas lease-ending settles and claims
+/// drain the queue up to the hard line. A body that does not parse is the
+/// handler's 400.
 async fn extend_shed(state: &AppState, resource: &Resource, body: &Bytes) -> Option<Response> {
-    if *resource != Resource::GroupVerb("settle") {
-        return None;
-    }
-    let input = serde_json::from_slice::<SettleInput>(body).ok()?;
-    if !input.ops.iter().any(|op| op.op == SettleVerb::Extend) {
+    let adds_or_extends = match resource {
+        Resource::GroupVerb("settle") => serde_json::from_slice::<SettleInput>(body)
+            .ok()?
+            .ops
+            .iter()
+            .any(|op| op.op == SettleVerb::Extend),
+        Resource::QueueVerb("ops") => serde_json::from_slice::<OpsInput>(body)
+            .ok()?
+            .ops
+            .iter()
+            .any(|op| match op {
+                QueueOpInput::Send { .. } => true,
+                QueueOpInput::Settle { ops } => ops.iter().any(|s| s.op == SettleVerb::Extend),
+                QueueOpInput::Claim(_) | QueueOpInput::Stats => false,
+            }),
+        _ => return None,
+    };
+    if !adds_or_extends {
         return None;
     }
     let gate = crate::application::append::memory_gate(&state.admission);

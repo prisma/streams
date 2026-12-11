@@ -4247,6 +4247,26 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-11 ("2. Skip-Sealing 100% Resolved Queue Prefixes -> let's do this").
 - **Check against commit:** written with the change.
 
+### #289 (this record's commit) — Multi-operation queue batch verb `POST /v1/queues/{name}:ops`
+
+- **Program item:** 4-server Native Queues throughput & cost campaign (Owner Decision 3, approved 2026-12-11: generic multi-operation queue request verb).
+- **Surface:** product (`/v1/queues/{name}:ops`, SDK `Queue.ops()`, opt-in `Queue.process({ combineSettleAndClaim: true })`).
+- **Endpoint:** `src/product/queues.rs` (`QUEUE_VERBS`), `src/product/queues/handlers.rs` (`ops`), `src/product/queues/overload.rs` (`writes_like_append`, `rss_shed`, `extend_shed`), `src/application/queues/ops.rs` (`QueueService::ops`), `src/application/queues/wire.rs` (`OpsInput`, `QueueOpInput`), `src/native_queue/mod.rs` (`NqOp::Batch`, `NqOut::Batch`), `src/shard/transaction/native_queue/mod.rs` (`nq_batch`), `src/shard/transaction/native_queue/warm.rs` (`NativeReads::add`), `src/http/forward.rs` (`requested_wait`), `sdk/src/queue.ts`, `sdk/src/queue_runner.ts`.
+- **Condition:** client posts `{ "ops": [ ... ] }` to `POST /v1/queues/{name}:ops` with 1..=16 operations (`send`, `settle`, `claim`, `stats`), at most one `claim`, `waitMs > 0` allowed only on the final operation, total send messages <= 1,000, and total settle items <= 1,000.
+- **Before:** continuous workers required separate HTTP requests and WAL durability waits for `POST .../groups/default:settle` and `POST .../groups/default:claim` (and separate requests for follow-up `send` or `stats`).
+- **After:** `POST /v1/queues/{name}:ops` runs all operations in order on one `NativeStage` within a single committer turn and one WAL durability barrier, returning `200 OK { "results": [...] }` in request order. If the first op refuses, the request answers that refusal's HTTP status directly; if a later op refuses after earlier ops already staged writes, that op is returned as `{ "op": "error", "error": { code, message, retryable } }` and later ops stop. When a trailing `claim` carries `waitMs > 0` and returns empty while not paused, preceding writes commit durably and wake waiters first, and only the trailing `claim` parks/retries. Quota, encryption-key, L0 backpressure, RSS write-shed (`send` and `extend` under soft line; lease-ending `settle` + `claim` up to hard line), and 25 s forward wait-bound semantics match the individual verbs.
+- **Retry semantics:** `settle` + `claim` + `stats` are retryable on transport/transient failures; batches carrying a `send` without `dedupKey` are non-idempotent (`once = true` in the SDK).
+- **Who is affected:** queue workers and producers opting into `POST /v1/queues/{name}:ops` or `Queue.ops()` / `process({ combineSettleAndClaim: true })`: cuts steady-state worker HTTP requests and WAL waits in half (total 1-msg touch round-trips 3 -> 2).
+- **Pinning tests:**
+  - `product::queues::ops_tests::ops_verb_parses_as_a_queue_verb` (red before: `left: ("jobs:ops", Queue), right: ("jobs", QueueVerb("ops"))`).
+  - `shard::native_queue_tests::admin::nq_batch_executes_mixed_ops_and_handles_refusals_truthfully`.
+  - `dst::dst_tests::queue_segments::{ops_runs_send_claim_settle_and_stats_in_one_round_trip, ops_settle_commits_before_long_poll_tail_claim_wakes, ops_validates_limits_and_reports_mid_batch_refusals}`.
+  - `http::forward::tests::the_answer_bound_adds_the_requests_own_wait`.
+  - `sdk/scripts/queue-ops.test.mjs`.
+- **Risk reason:** low. Purely additive endpoint reusing the existing `nq_send`, `nq_settle`, `nq_claim`, `prepare_lane`, `reserve_leased`, and quota/overload gates without altering any existing route.
+- **Status:** RATIFIED by the owner on 2026-12-11 ("3. Combined claim+ack Wire Verb -> let's do this. Is there a more generic way to do it, such that you can do a request with multiple operations... Use your judgement and implement it in the best way possible.").
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

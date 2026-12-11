@@ -358,6 +358,9 @@ pub(crate) enum NqOp {
         url: Option<String>,
         name: String,
     },
+    /// Multiple queue operations applied sequentially inside one committer turn
+    /// and one WAL durability barrier (`POST /v1/queues/{name}:ops`, edge #289).
+    Batch(Vec<NqOp>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -495,6 +498,9 @@ pub(crate) enum NqOut {
         url: Option<String>,
         version: u32,
     },
+    /// Ordered outcomes of `NqOp::Batch`; stops at the first mid-batch refusal
+    /// after earlier steps already staged writes.
+    Batch(Vec<NqResult>),
 }
 
 pub(crate) type NqResult = Result<NqOut, NqRefusal>;

@@ -68,7 +68,7 @@ pub(crate) enum Resource {
     GroupView(&'static str),
 }
 
-const QUEUE_VERBS: [&str; 2] = ["cancel", "republish"];
+const QUEUE_VERBS: [&str; 3] = ["cancel", "republish", "ops"];
 const GROUP_VERBS: [&str; 6] = ["claim", "settle", "pause", "resume", "redrive", "discard"];
 const GROUP_VIEWS: [&str; 3] = ["failed", "pending", "wakeup"];
 
@@ -394,3 +394,6 @@ async fn queue_entry_inner(
         None => resp,
     }
 }
+
+#[cfg(test)]
+mod ops_tests;
