@@ -123,7 +123,8 @@ pub(crate) enum QueueOpInput {
 
 #[derive(Deserialize)]
 struct OpTag<'a> {
-    op: &'a str,
+    #[serde(borrow)]
+    op: std::borrow::Cow<'a, str>,
 }
 
 #[derive(Deserialize)]
@@ -169,7 +170,7 @@ impl<'de> Deserialize<'de> for QueueOpInput {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
         let text = raw.get();
         let tag: OpTag<'_> = serde_json::from_str(text).map_err(serde::de::Error::custom)?;
-        match tag.op {
+        match tag.op.as_ref() {
             "send" => {
                 let wire: SendOpWire =
                     serde_json::from_str(text).map_err(serde::de::Error::custom)?;

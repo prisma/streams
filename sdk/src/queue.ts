@@ -405,7 +405,25 @@ export class Queue<T = unknown> {
    * to `maxWaitMs` (default 10 ms) and submits them via `sendBatch()`. Call
    * `close()` on shutdown to flush buffered messages. */
   batcher(options: BatcherOptions = {}): QueueBatcher<T> {
-    return createBatcher((items) => this.sendBatch(items), options);
+    return createBatcher(
+      (item) => {
+        const json = JSON.stringify(sendDoc(item));
+        return { json, bytes: json.length + 1, once: item.dedupKey === undefined };
+      },
+      async (items) => {
+        const payload = `{"messages":[${items.map((i) => i.json).join(",")}]}`;
+        const once = items.some((i) => i.once);
+        const body = await this.json<{ results: SendResult[] }>(
+          "POST",
+          this.path("/messages:batch"),
+          { ...JSON_TYPE, ...this.kh("send") },
+          payload,
+          once,
+        );
+        return body.results;
+      },
+      options,
+    );
   }
 
   // ---- claim and settle -------------------------------------------------

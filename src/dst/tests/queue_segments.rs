@@ -726,3 +726,89 @@ async fn ops_validates_limits_and_reports_mid_batch_refusals() {
     assert_eq!(res[1]["error"]["code"], "queue_full");
     engine_shutdown(&state).await;
 }
+
+/// Edge change #289 (MF-4 & MF-5):
+/// 1) An empty `{ settle, claim(waitMs > 0) }` must not self-wake its own
+///    `first_woken` waiter (no spurious wakeup when Turn 1 left no work).
+/// 2) When a trailing long-poll `claim` fails after Turn 1 already committed
+///    `settle` (e.g. `queue_deleting`), `:ops` returns 200 preserving the
+///    committed `settle` output and reporting `{ op: "error" }` on the claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn ops_trailing_claim_failure_preserves_prior_results_and_avoids_self_wake() {
+    let (state, addr) = http_rig(mem()).await;
+    let key = super::fixture_requests::PRISMA_KEY;
+    assert_eq!(
+        ops_raw(addr, "PUT", "/v1/queues/opserr", Some(key), "{}")
+            .await
+            .0,
+        201
+    );
+    let (_engine, hash) = queue_engine(&state, "opserr").await;
+    for n in 1..=2 {
+        let body = format!(r#"{{"body":{{"n":{n}}}}}"#);
+        assert_eq!(
+            ops_raw(addr, "POST", "/v1/queues/opserr/messages", Some(key), &body)
+                .await
+                .0,
+            201
+        );
+    }
+    let (st, c) = ops_raw(
+        addr,
+        "POST",
+        "/v1/queues/opserr/groups/default:claim",
+        Some(key),
+        r#"{"max":2,"waitMs":0}"#,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let tok1 = c["messages"][0]["token"].as_str().unwrap().to_owned();
+
+    // Observer waiter enabled before Turn 1: empty {settle(tok1), claim(waitMs)}
+    // must NOT fire wake(&hash) while parking.
+    let w = crate::native_queue::waiter(&hash);
+    let mut obs = Box::pin(w.notified_owned());
+    obs.as_mut().enable();
+    let ops_body = format!(
+        r#"{{"ops":[{{"op":"settle","ops":[{{"token":"{tok1}","op":"ack"}}]}},{{"op":"claim","max":1,"waitMs":5000}}]}}"#
+    );
+    let worker = ops_raw(addr, "POST", "/v1/queues/opserr:ops", Some(key), &ops_body);
+    let mut obs_woke_before_delete = false;
+    let driver = async {
+        // Wait 120ms for Turn 1 to commit and park; obs must not wake on Turn 1.
+        let woke = tokio::time::timeout(std::time::Duration::from_millis(120), &mut obs).await;
+        obs_woke_before_delete = woke.is_ok();
+        // Now delete the queue and wake the parked tail claim so it fails with
+        // queue_deleting / queue_not_found after Turn 1's settle already committed.
+        assert_eq!(
+            ops_raw(addr, "DELETE", "/v1/queues/opserr", None, "")
+                .await
+                .0,
+            202
+        );
+        crate::native_queue::wake(&hash);
+    };
+    let ((st, v), ()) = futures_util::future::join(worker, driver).await;
+    assert!(
+        !obs_woke_before_delete,
+        "empty {{settle, claim(waitMs>0)}} must not self-wake on Turn 1"
+    );
+    assert_eq!(
+        st, 200,
+        "committed settle must be returned when trailing claim fails: {v}"
+    );
+    let res = v["results"].as_array().unwrap();
+    assert_eq!(res.len(), 2, "{v}");
+    assert_eq!(res[0]["op"], "settle");
+    assert_eq!(res[0]["results"][0]["outcome"], "ok");
+    assert_eq!(res[1]["op"], "error");
+    assert!(
+        matches!(
+            res[1]["error"]["code"].as_str(),
+            Some("queue_deleting" | "queue_not_found")
+        ),
+        "unexpected error code: {v}"
+    );
+    assert_eq!(res[1]["error"]["retryable"], false);
+    engine_shutdown(&state).await;
+}

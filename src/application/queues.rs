@@ -15,7 +15,7 @@ mod wire;
 pub(crate) use admin::{PageAt, View};
 pub(crate) use deletion::QueueDeletion;
 pub(crate) use envelope::Message;
-pub(crate) use ops::summarize_ops;
+pub(crate) use ops::{QueueStatsView, summarize_ops};
 pub(crate) use wire::{
     ClaimInput, IdsInput, OpsInput, QueueOpInput, RedriveInput, SendBatchInput, SendInput,
     SettleInput, SettleVerb, WakeupInput,

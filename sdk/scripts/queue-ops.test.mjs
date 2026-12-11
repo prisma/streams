@@ -81,12 +81,14 @@ test("process({ combineSettleAndClaim: true }) piggybacks pending ack onto the n
 
   const seen = [];
   const settled = [];
+  const errors = [];
   const worker = queue.process(
     async (msg) => { seen.push(msg.body.n); },
     {
       concurrency: 1,
       combineSettleAndClaim: true,
       onSettle: (msg, _op, outcome) => settled.push([msg.id, outcome.outcome]),
+      onError: (err) => errors.push(err),
     },
   );
   await until(() => seen.length === 2 && settled.length >= 1);
@@ -94,9 +96,47 @@ test("process({ combineSettleAndClaim: true }) piggybacks pending ack onto the n
   await worker.closed;
 
   assert.deepEqual(seen, [1, 2]);
+  assert.equal(settled.length, 2, "stop() must restore and drain aborted in-flight combined settles");
+  assert.equal(errors.length, 0, "clean stop() must not surface AbortError on combined :ops");
   const opsReqs = requests.filter((r) => r.path.endsWith(":ops"));
   assert.ok(opsReqs.length >= 1, "combined settle+claim used :ops");
   assert.equal(opsReqs[0].body.ops[0].op, "settle");
   assert.deepEqual(opsReqs[0].body.ops[0].ops, [{ token: "lt_1", op: "ack" }]);
   assert.equal(opsReqs[0].body.ops[1].op, "claim");
+});
+
+test("process({ combineSettleAndClaim: true }) resolves settles and surfaces fatal claim error", async () => {
+  let step = 0;
+  const { queue } = cell((r) => {
+    if (r.path.endsWith(":claim")) {
+      assert.equal(step++, 0);
+      return json({ messages: [wireMessage(1, { n: 1 })] });
+    }
+    if (r.path.endsWith(":ops")) {
+      assert.equal(step++, 1);
+      return json({
+        results: [
+          { op: "settle", results: [{ token: "lt_1", outcome: "ok", acceptedLate: false }] },
+          { op: "error", error: { code: "queue_deleting", message: "deleting", retryable: false } },
+        ],
+      });
+    }
+    throw new Error(`unexpected ${r.method} ${r.path}`);
+  });
+
+  const settled = [];
+  const errors = [];
+  const worker = queue.process(
+    async () => {},
+    {
+      concurrency: 1,
+      combineSettleAndClaim: true,
+      onSettle: (msg, _op, outcome) => settled.push([msg.id, outcome.outcome]),
+      onError: (err) => errors.push(err),
+    },
+  );
+  await assert.rejects(worker.closed, (e) => e.code === "queue_deleting");
+  assert.equal(settled.length, 1);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].code, "queue_deleting");
 });

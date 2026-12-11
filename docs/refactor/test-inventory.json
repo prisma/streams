@@ -10757,6 +10757,17 @@
     "scenarios": []
   },
   {
+    "name": "ops_trailing_claim_failure_preserves_prior_results_and_avoids_self_wake",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "485032d139cad90d92fc726e79f653960e6ad05d9b6ca39b377eed272788bf2b",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_segments.rs",
+    "scenarios": []
+  },
+  {
     "name": "ops_validates_limits_and_reports_mid_batch_refusals",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

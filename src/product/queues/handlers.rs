@@ -184,29 +184,13 @@ async fn stats(c: &Call<'_>) -> Answer {
     if s.deleting {
         c.svc.resume_cleanup(&t);
     }
-    // Due: queued and not open nor scheduled for later (S3b-DESIGN §14.2).
-    let open = s.leased.saturating_add(s.retrying);
-    let waiting = open.saturating_add(s.scheduled);
     Ok(json(
         StatusCode::OK,
         &json!({
             "name": c.name(),
             "config": s.cfg,
             "deleting": s.deleting,
-            "stats": {
-                "due": s.queued_messages.saturating_sub(waiting),
-                "scheduled": s.scheduled,
-                "leased": s.leased,
-                "retrying": s.retrying,
-                "failed": s.failed,
-                "oldestDueAgeMs": null,
-                "nextAvailableAt": null,
-                "paused": s.paused,
-                "retentionGap": { "count": s.gap_count },
-                "queuedBytes": s.queued_bytes,
-                "queuedMessages": s.queued_messages,
-                "counters": s.counters,
-            },
+            "stats": crate::application::queues::QueueStatsView::of(&s),
         }),
     ))
 }

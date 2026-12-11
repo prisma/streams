@@ -9,6 +9,7 @@
  * module cycle at load time.
  */
 
+import { StreamsError } from "./index.js";
 import type {
   ClaimOptions, ClaimResult, QueueBatchOp, QueueBatchResult, QueueMessage, SettleOp, SettleOutcome,
 } from "./queue.js";
@@ -206,6 +207,13 @@ export class SettleBatcher {
     return batch;
   }
 
+  /** Restores previously taken settles (e.g. when shutdown aborts an in-flight
+   * combined `:ops` request) so `drain()` flushes them reliably via `:settle`. */
+  restore(ops: PendingOp[]): void {
+    if (ops.length === 0) return;
+    this.pending.unshift(...ops);
+  }
+
   flush(): void {
     clearTimeout(this.timer);
     this.timer = undefined;
@@ -380,6 +388,10 @@ class WorkerRun<T> implements Worker {
             { signal },
           );
         } catch (error) {
+          if (this.stopped) {
+            this.batcher.restore(pending);
+            throw error;
+          }
           for (const p of pending) p.reject(error);
           throw error;
         }
@@ -401,6 +413,9 @@ class WorkerRun<T> implements Worker {
           const res: ClaimResult<T> = { messages: claimRes.messages, paused: claimRes.paused };
           if (claimRes.limited !== undefined) res.limited = claimRes.limited;
           return res;
+        }
+        if (claimRes?.op === "error") {
+          throw new StreamsError(0, claimRes.error.code, claimRes.error.message, claimRes.error.retryable);
         }
         return { messages: [], paused: false };
       }

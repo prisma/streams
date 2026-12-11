@@ -123,3 +123,21 @@ test("batcher validates option bounds before buffering", async () => {
   assert.throws(() => queue.batcher({ maxInFlight: 0 }), RangeError);
   assert.throws(() => queue.batcher({ maxQueued: 0 }), RangeError);
 });
+
+test("batcher validates send options upfront so one invalid caller does not poison sibling callers", async () => {
+  const { queue, requests } = cell(sentBatch);
+  const batcher = queue.batcher({ maxWaitMs: 25, maxBatch: 10 });
+  const good1 = batcher.send({ n: 1 });
+  const bad = batcher.send({ n: 2 }, { delay: "5s", deliverAt: Date.now() + 5_000 });
+  const good2 = batcher.send({ n: 3 });
+
+  await assert.rejects(
+    bad,
+    (e) => e instanceof StreamsError && e.code === "invalid_send_options" && e.retryable === false,
+  );
+  const [r1, r2] = await Promise.all([good1, good2]);
+  assert.deepEqual([r1.id, r2.id], ["msg_1", "msg_3"]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].body.messages.length, 2);
+  await batcher.close();
+});

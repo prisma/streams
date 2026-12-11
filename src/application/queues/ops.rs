@@ -261,10 +261,17 @@ fn seal_send_op(
     })
 }
 
-fn prepare_settle(
+pub(super) struct ParsedSettle {
+    pub(super) items: Vec<crate::native_queue::SettleItem>,
+    pub(super) tokens: Vec<String>,
+    pub(super) parsed: Vec<bool>,
+    pub(super) wakes: bool,
+}
+
+pub(super) fn parse_settle_ops(
     t: &QueueTarget,
     ops: Vec<SettleOp>,
-) -> Result<(Option<NqOp>, PreparedStep), QueueFailure> {
+) -> Result<ParsedSettle, QueueFailure> {
     let mut items = Vec::new();
     let mut tokens = Vec::with_capacity(ops.len());
     let mut parsed = Vec::with_capacity(ops.len());
@@ -279,13 +286,26 @@ fn prepare_settle(
     let wakes = items
         .iter()
         .any(|item| !matches!(item.kind, SettleKind::Extend { .. }));
-    let nq_op = (!items.is_empty()).then_some(NqOp::Settle { items });
+    Ok(ParsedSettle {
+        items,
+        tokens,
+        parsed,
+        wakes,
+    })
+}
+
+fn prepare_settle(
+    t: &QueueTarget,
+    ops: Vec<SettleOp>,
+) -> Result<(Option<NqOp>, PreparedStep), QueueFailure> {
+    let s = parse_settle_ops(t, ops)?;
+    let nq_op = (!s.items.is_empty()).then_some(NqOp::Settle { items: s.items });
     Ok((
         nq_op,
         PreparedStep::Settle {
-            tokens,
-            parsed,
-            wakes,
+            tokens: s.tokens,
+            parsed: s.parsed,
+            wakes: s.wakes,
         },
     ))
 }
@@ -365,6 +385,7 @@ impl QueueService {
                     steps.push(step);
                 }
                 QueueOpInput::Claim(input) => {
+                    let _ = require_key(key)?;
                     let claim = self.claim_op(&input)?;
                     let wait_ms = input.wait_ms.unwrap_or(0).clamp(0, MAX_WAIT_MS);
                     let deadline =
@@ -402,7 +423,8 @@ impl QueueService {
     ) -> Result<Vec<QueueOpOutput>, QueueFailure> {
         let mut outputs = Vec::with_capacity(steps.len());
         for step in steps {
-            let Some(out) = self.finish_step(step, st).await? else {
+            let has_prior = !outputs.is_empty();
+            let Some(out) = self.finish_step(step, st, has_prior).await? else {
                 break;
             };
             let stopped = matches!(out, QueueOpOutput::Error { .. });
@@ -421,6 +443,7 @@ impl QueueService {
         &self,
         step: PreparedStep,
         st: &mut FinishState<'_>,
+        has_prior: bool,
     ) -> Result<Option<QueueOpOutput>, QueueFailure> {
         match step {
             PreparedStep::Settle {
@@ -430,7 +453,7 @@ impl QueueService {
             } => finish_settle(tokens, parsed, wakes, st),
             PreparedStep::Send => finish_send(st),
             PreparedStep::Stats => finish_stats(st),
-            PreparedStep::Claim(claim) => self.finish_claim_step(claim, st).await,
+            PreparedStep::Claim(claim) => self.finish_claim_step(claim, st, has_prior).await,
         }
     }
 
@@ -438,31 +461,40 @@ impl QueueService {
         &self,
         claim: ClaimState,
         st: &mut FinishState<'_>,
+        has_prior: bool,
     ) -> Result<Option<QueueOpOutput>, QueueFailure> {
-        if st.wake_queue {
-            crate::native_queue::wake(&st.t.hash);
-            st.wake_queue = false;
-        }
         match st.raw.next() {
             Some(Ok(NqOut::Claimed {
                 deliveries,
                 paused,
                 limited,
             })) => {
+                // Only wake other waiters when Turn 1 did not drain the queue
+                // ahead of parking on `first_woken`, avoiding a self-wakeup
+                // that would immediately trigger a redundant second Claim turn.
+                let should_wake = std::mem::take(&mut st.wake_queue)
+                    && (!deliveries.is_empty() || claim.wait_ms == 0 || paused);
+                if should_wake {
+                    crate::native_queue::wake(&st.t.hash);
+                }
                 let first = FirstClaim {
                     deliveries,
                     paused,
                     limited,
                 };
-                let claimed = self
+                match self
                     .finish_batch_claim(
                         st.t,
                         require_key(st.key)?,
                         first,
                         (claim, st.first_woken.take()),
                     )
-                    .await?;
-                Ok(Some(QueueOpOutput::Claim(claimed)))
+                    .await
+                {
+                    Ok(claimed) => Ok(Some(QueueOpOutput::Claim(claimed))),
+                    Err(f) if has_prior => Ok(Some(failure_view(f))),
+                    Err(f) => Err(f),
+                }
             }
             Some(Err(refusal)) => Ok(Some(op_error(refusal))),
             Some(Ok(other)) => Err(unexpected(&other)),
@@ -594,7 +626,7 @@ async fn park_until(nap: Duration, woken: Woken) {
     }
 }
 
-fn render_settled(
+pub(super) fn render_settled(
     tokens: Vec<String>,
     parsed: Vec<bool>,
     results: Vec<crate::native_queue::SettleResult>,
@@ -627,7 +659,10 @@ fn render_empty_settles(steps: Vec<PreparedStep>) -> Vec<QueueOpOutput> {
 }
 
 fn op_error(refusal: NqRefusal) -> QueueOpOutput {
-    let f = QueueFailure::from(refusal);
+    failure_view(QueueFailure::from(refusal))
+}
+
+fn failure_view(f: QueueFailure) -> QueueOpOutput {
     QueueOpOutput::Error {
         error: OpErrorView {
             code: f.code,

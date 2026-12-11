@@ -42,9 +42,14 @@ export interface QueueBatcher<T> {
   readonly pending: number;
 }
 
-interface Entry<T> {
-  item: SendItem<T>;
+export interface PreparedSend {
+  json: string;
   bytes: number;
+  once: boolean;
+}
+
+interface Entry {
+  prepared: PreparedSend;
   resolve: (result: SendResult) => void;
   reject: (error: unknown) => void;
 }
@@ -66,37 +71,21 @@ function nonNegativeMs(value: number | undefined, fallback: number, name: string
   return Math.round(value);
 }
 
-function estimateBytes<T>(item: SendItem<T>): number {
-  let bytes = 64;
-  if (item.body instanceof Uint8Array) {
-    bytes += Math.ceil(item.body.byteLength / 3) * 4;
-  } else {
-    const json = JSON.stringify(item.body);
-    bytes += json === undefined ? 4 : json.length;
-  }
-  if (item.key !== undefined) bytes += item.key.length + 12;
-  if (item.dedupKey !== undefined) bytes += item.dedupKey.length + 16;
-  if (item.contentType !== undefined) bytes += item.contentType.length + 20;
-  if (item.headers !== undefined) {
-    for (const [k, v] of Object.entries(item.headers)) bytes += k.length + v.length + 8;
-  }
-  return bytes;
-}
-
 class Batcher<T> implements QueueBatcher<T> {
   private readonly maxWaitMs: number;
   private readonly maxBatch: number;
   private readonly maxBytes: number;
   private readonly maxInFlight: number;
   private readonly maxQueued: number;
-  private buffer: Entry<T>[] = [];
+  private buffer: Entry[] = [];
   private bufferBytes = 0;
   private timer?: ReturnType<typeof setTimeout>;
   private readonly flights = new Set<Promise<void>>();
   private closed = false;
 
   constructor(
-    private readonly sendBatch: (items: SendItem<T>[]) => Promise<SendResult[]>,
+    private readonly prepare: (item: SendItem<T>) => PreparedSend,
+    private readonly sendBatch: (items: PreparedSend[]) => Promise<SendResult[]>,
     options: BatcherOptions,
   ) {
     this.maxWaitMs = nonNegativeMs(options.maxWaitMs, DEFAULT_MAX_WAIT_MS, "maxWaitMs");
@@ -124,23 +113,22 @@ class Batcher<T> implements QueueBatcher<T> {
         ),
       );
     }
-    const item: SendItem<T> = { ...options, body };
-    let bytes: number;
+    let prepared: PreparedSend;
     try {
-      bytes = estimateBytes(item);
+      prepared = this.prepare({ ...options, body });
     } catch (error) {
       return Promise.reject(error);
     }
 
     // If adding this item would exceed maxBytes and earlier items are already
     // waiting, dispatch the earlier items first so we keep batches bounded.
-    if (this.buffer.length > 0 && this.bufferBytes + bytes > this.maxBytes) {
+    if (this.buffer.length > 0 && this.bufferBytes + prepared.bytes > this.maxBytes) {
       this.pump(true);
     }
 
     return new Promise<SendResult>((resolve, reject) => {
-      this.buffer.push({ item, bytes, resolve, reject });
-      this.bufferBytes += bytes;
+      this.buffer.push({ prepared, resolve, reject });
+      this.bufferBytes += prepared.bytes;
       if (this.buffer.length >= this.maxBatch || this.bufferBytes >= this.maxBytes) {
         this.pump(true);
       } else {
@@ -182,7 +170,7 @@ class Batcher<T> implements QueueBatcher<T> {
     }
   }
 
-  private takeBatch(force: boolean): Entry<T>[] | undefined {
+  private takeBatch(force: boolean): Entry[] | undefined {
     if (this.buffer.length === 0) return undefined;
     if (!force && this.buffer.length < this.maxBatch && this.bufferBytes < this.maxBytes) {
       return undefined;
@@ -190,7 +178,7 @@ class Batcher<T> implements QueueBatcher<T> {
     let count = 0;
     let bytes = 0;
     while (count < this.buffer.length && count < this.maxBatch) {
-      const next = this.buffer[count].bytes;
+      const next = this.buffer[count].prepared.bytes;
       if (count > 0 && bytes + next > this.maxBytes) break;
       bytes += next;
       count++;
@@ -220,10 +208,10 @@ class Batcher<T> implements QueueBatcher<T> {
     }
   }
 
-  private async deliver(batch: Entry<T>[]): Promise<void> {
+  private async deliver(batch: Entry[]): Promise<void> {
     let results: SendResult[];
     try {
-      results = await this.sendBatch(batch.map((e) => e.item));
+      results = await this.sendBatch(batch.map((e) => e.prepared));
     } catch (error) {
       for (const entry of batch) entry.reject(error);
       return;
@@ -245,8 +233,9 @@ class Batcher<T> implements QueueBatcher<T> {
 }
 
 export function createBatcher<T>(
-  sendBatch: (items: SendItem<T>[]) => Promise<SendResult[]>,
+  prepare: (item: SendItem<T>) => PreparedSend,
+  sendBatch: (items: PreparedSend[]) => Promise<SendResult[]>,
   options: BatcherOptions = {},
 ): QueueBatcher<T> {
-  return new Batcher(sendBatch, options);
+  return new Batcher(prepare, sendBatch, options);
 }

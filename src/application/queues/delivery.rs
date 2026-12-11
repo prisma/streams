@@ -306,24 +306,20 @@ impl QueueService {
                 "a settle carries at most 1,000 operations",
             ));
         }
-        let mut items = Vec::new();
-        let mut parsed = Vec::with_capacity(ops.len());
-        for op in &ops {
-            let token = crate::native_queue::keys::parse_lease_token(&t.hash, &op.token);
-            if let Some(token) = token {
-                items.push(settle_item(token, op)?);
-            }
-            parsed.push(token.is_some());
-        }
-        let results = if items.is_empty() {
+        let parsed = super::ops::parse_settle_ops(t, ops)?;
+        let results = if parsed.items.is_empty() {
             Vec::new()
         } else {
-            let wakes = items
-                .iter()
-                .any(|item| !matches!(item.kind, SettleKind::Extend { .. }));
-            let settled = self.op(t, NqOp::Settle { items }).await?;
+            let settled = self
+                .op(
+                    t,
+                    NqOp::Settle {
+                        items: parsed.items,
+                    },
+                )
+                .await?;
             // Any lease-ending settle frees an in-flight slot or requeues work.
-            if wakes {
+            if parsed.wakes {
                 crate::native_queue::wake(&t.hash);
             }
             match settled {
@@ -331,19 +327,11 @@ impl QueueService {
                 other => return Err(unexpected(&other)),
             }
         };
-        let mut results = results.into_iter();
-        Ok(ops
-            .into_iter()
-            .zip(parsed)
-            .map(|(op, ok)| {
-                let r = ok.then(|| results.next()).flatten();
-                Settled {
-                    token: op.token,
-                    outcome: r.as_ref().map_or(SettleOutcome::Stale, |r| r.outcome),
-                    accepted_late: r.is_some_and(|r| r.accepted_late),
-                }
-            })
-            .collect())
+        Ok(super::ops::render_settled(
+            parsed.tokens,
+            parsed.parsed,
+            results,
+        ))
     }
 
     /// Republish (§7.3): each named message's envelope, read with the

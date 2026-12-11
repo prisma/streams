@@ -265,3 +265,51 @@ impl CommitTransaction<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::NativeReads;
+    use crate::native_queue::{NqOp, SettleItem, SettleKind, Token};
+
+    #[test]
+    fn batch_op_registers_child_claim_settle_and_sweep_reads() {
+        let mut reads = NativeReads::default();
+        reads.add(&NqOp::Batch(vec![
+            NqOp::Settle {
+                items: vec![
+                    SettleItem {
+                        token: Token {
+                            offset: 7,
+                            lease_gen: 1,
+                        },
+                        kind: SettleKind::Ack,
+                        code: None,
+                    },
+                    SettleItem {
+                        token: Token {
+                            offset: 12,
+                            lease_gen: 2,
+                        },
+                        kind: SettleKind::Release,
+                        code: None,
+                    },
+                ],
+            },
+            NqOp::Claim {
+                max: 5,
+                max_bytes: 1024,
+                lease_ms: None,
+                prepared: Vec::new(),
+            },
+            NqOp::Sweep {
+                prepared: Vec::new(),
+            },
+        ]));
+        assert_eq!(reads.claim, 5);
+        assert_eq!(
+            reads.settles.iter().copied().collect::<Vec<_>>(),
+            vec![7, 12]
+        );
+        assert!(reads.sweep);
+    }
+}
