@@ -556,9 +556,11 @@ export function verify(qs, finalStats, ctx) {
       checks.server_stats = false;
       reasons.push(`${q.name}: no server stats`);
     } else {
-      // The server's `due` counts scheduled messages too and reports
-      // `scheduled` as null; the sum of non-terminal messages is the same.
-      const nonterminal = s.due + (s.scheduled ?? 0) + s.leased + (s.retrying ?? 0);
+      // Prefer `queuedMessages` (authoritative non-terminal count); `scheduled`
+      // is a storage-slice gauge that retains failed scheduled entries until
+      // failure retention expires, so summing `due + scheduled + leased + retrying`
+      // double-counts retained scheduled failures.
+      const nonterminal = s.queuedMessages ?? (s.due + (s.scheduled ?? 0) + s.leased + (s.retrying ?? 0));
       totals.server_nonterminal += nonterminal;
       // Messages whose send outcome is unknown may or may not be held.
       const lost = pending - nonterminal;

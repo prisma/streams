@@ -47,7 +47,8 @@ export function startFakeQueues(opts = {}) {
         else s.retrying++;
       }
     }
-    return { ...s, paused: false, counters: { ...q.counters } };
+    const queuedMessages = s.due + s.scheduled + s.leased + s.retrying;
+    return { ...s, queuedMessages, paused: false, counters: { ...q.counters } };
   }
   function enqueue(q, name, send) {
     const t = now();
