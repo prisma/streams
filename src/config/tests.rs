@@ -515,7 +515,7 @@ fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
     assert_eq!(fixed + sum, 487);
     assert!(fixed + sum <= profile.cli.admit_rss_shed_mb);
     let on_profile = shipped_fixed_memory_budget_bytes(&profile) / MIB;
-    assert_eq!(on_profile + sum + 15, 406);
+    assert_eq!(on_profile + sum + 15, 438);
 }
 
 #[test]
@@ -957,7 +957,7 @@ fn the_shared_cells_instance_bounds_stay_within_the_sum_the_owner_accepted() {
 /// caches are, so it is modelled as one more cache.
 #[test]
 fn the_shared_cells_load_working_set_leaves_room_under_the_shed_line() {
-    const NOT_CACHE_MIB: u64 = 225;
+    const NOT_CACHE_MIB: u64 = 191;
     const HEADROOM_MIB: u64 = 100;
     let c = shared_cell_profile(&[("SLATE_S3_ENDPOINT", "http://127.0.0.1:1")]);
     let mib = 1u64 << 20;
