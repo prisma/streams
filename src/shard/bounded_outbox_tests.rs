@@ -2,6 +2,31 @@
 #![cfg(test)]
 use super::*;
 
+fn seed_r09_outbox(hash: [u8; 16]) -> WriteBatch {
+    let meta = crate::billing::SegmentBillingMetaV1 {
+        v: 1,
+        stream_id: "s".into(),
+        usage_version: 8,
+        month_year: 2026,
+        month_month: 7,
+        ..Default::default()
+    };
+    let mut batch = WriteBatch::new();
+    for id in 0..130u64 {
+        let mut h = [0; 16];
+        h[..8].copy_from_slice(&id.to_be_bytes());
+        seed_billing(&mut batch, &h, &meta, &TailFields::default());
+    }
+    for n in 0..35u32 {
+        batch.put(
+            crate::billing::usage_month_final_key(&hash, 2020 + (n / 12) as i32, n % 12 + 1),
+            serde_json::to_vec(&meta.to_snapshot(true)).unwrap(),
+        );
+    }
+    batch.put(crate::billing::usage_debt_key(&hash), b"");
+    batch
+}
+
 #[expect(
     clippy::let_underscore_must_use,
     reason = "r09_dirty_and_final_pages_are_bounded_and_partial_ack_preserves_debt; the fixture ignores a delivery or join result whose only failure is the shutdown it stages itself; treating it as fallible would add branches the pinned sequence never takes"
@@ -15,28 +40,8 @@ async fn r09_dirty_and_final_pages_are_bounded_and_partial_ack_preserves_debt() 
             .await
             .unwrap(),
     );
-    let meta = crate::billing::SegmentBillingMetaV1 {
-        v: 1,
-        stream_id: "s".into(),
-        usage_version: 8,
-        month_year: 2026,
-        month_month: 7,
-        ..Default::default()
-    };
-    let mut batch = WriteBatch::new();
-    for id in 0..130u64 {
-        let mut hash = [0; 16];
-        hash[..8].copy_from_slice(&id.to_be_bytes());
-        seed_billing(&mut batch, &hash, &meta, &TailFields::default());
-    }
     let hash = [0; 16];
-    for n in 0..35u32 {
-        batch.put(
-            crate::billing::usage_month_final_key(&hash, 2020 + (n / 12) as i32, n % 12 + 1),
-            serde_json::to_vec(&meta.to_snapshot(true)).unwrap(),
-        );
-    }
-    db.write(batch).await.unwrap();
+    db.write(seed_r09_outbox(hash)).await.unwrap();
     let engine = ShardEngine::start(
         "r09-outbox".into(),
         db.clone(),
@@ -151,4 +156,113 @@ async fn the_usage_debt_index_follows_the_finals() {
         "no final left: no debt"
     );
     engine.begin_close();
+}
+
+fn seed_billing_cache_batch(debt_hash: [u8; 16]) -> WriteBatch {
+    let meta = crate::billing::SegmentBillingMetaV1 {
+        v: 1,
+        stream_id: "s".into(),
+        usage_version: 1,
+        month_year: 2026,
+        month_month: 7,
+        ..Default::default()
+    };
+    let mut batch = WriteBatch::new();
+    for i in 0..80u32 {
+        let mut h = [0x11; 16];
+        h[12..16].copy_from_slice(&i.to_be_bytes());
+        batch.put(tail_key(&h), vec![7u8; 256]);
+    }
+    let final_key = crate::billing::usage_month_final_key(&debt_hash, 2026, 6);
+    batch.put(
+        &final_key,
+        serde_json::to_vec(&meta.to_snapshot(true)).unwrap(),
+    );
+    batch.put(crate::billing::usage_debt_key(&debt_hash), b"");
+    batch
+}
+
+/// Probing month finals for a stream without a usage-debt row skips the
+/// prefix scan (zero compacted table GETs via bloom filter), and repeated
+/// debt/final scans read from the block cache instead of re-fetching SSTs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn billing_outbox_probes_avoid_uncached_sst_reads() {
+    use crate::rollup::scan_cache_tests::TableGets;
+    use crate::runtime::block_cache::BlockCache;
+    let store = Arc::new(TableGets::default());
+    let cache = Arc::new(BlockCache::with_capacity(16 << 20));
+    let settings = slatedb::config::Settings {
+        l0_sst_size_bytes: 4 << 10,
+        ..Default::default()
+    };
+    let db = Arc::new(
+        crate::keyspace::db_builder("billing-scan-cache", store.clone())
+            .with_settings(settings)
+            .with_db_cache(
+                cache.clone(),
+                crate::runtime::block_cache::scope_of("billing-scan-cache"),
+            )
+            .build()
+            .await
+            .unwrap(),
+    );
+    let mut clean_hash = [0x11; 16];
+    clean_hash[12..16].copy_from_slice(&40u32.to_be_bytes());
+    let debt_hash = [0x22; 16];
+    db.write(seed_billing_cache_batch(debt_hash)).await.unwrap();
+    db.flush_with_options(slatedb::config::FlushOptions {
+        flush_type: slatedb::config::FlushType::MemTable,
+    })
+    .await
+    .unwrap();
+    cache.release();
+    // Warm SST index/filter blocks via one unrelated point lookup.
+    assert!(db.get(b"warm-filter-probe").await.unwrap().is_none());
+    assert!(
+        store.count() > 0,
+        "memtable flush must have produced a compacted L0 SST"
+    );
+    let engine = ShardEngine::start(
+        "billing-scan-cache".into(),
+        db.clone(),
+        store.clone(),
+        ShardConfig::default(),
+        None,
+        Default::default(),
+    );
+    assert!(super::billing_ops::debt_scan_options().cache_blocks);
+    // Warm up the SST index/filter, then check a stream with no usage debt.
+    let before = store.count();
+    let (none_finals, more) = engine
+        .usage_month_finals_page(clean_hash, 32)
+        .await
+        .unwrap();
+    assert!(none_finals.is_empty() && !more);
+    assert_eq!(
+        store.count() - before,
+        0,
+        "absent usage_debt_key skips scanning compacted SST data blocks"
+    );
+
+    // Repeated finals, debt, and holds_finals_besides scans reuse cached blocks.
+    let (found, more) = engine.usage_month_finals_page(debt_hash, 32).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(!more);
+    assert!(engine.has_billing_debt().await.unwrap());
+    assert!(engine.holds_finals_besides(debt_hash, &[]).await);
+
+    let before = store.count();
+    let (found_again, more) = engine.usage_month_finals_page(debt_hash, 32).await.unwrap();
+    assert_eq!(found_again.len(), 1);
+    assert!(!more);
+    assert!(engine.has_billing_debt().await.unwrap());
+    assert!(engine.holds_finals_besides(debt_hash, &[]).await);
+    assert_eq!(
+        store.count() - before,
+        0,
+        "second finals/debt/holds_finals_besides probes must hit the block cache"
+    );
+
+    engine.begin_close();
+    db.close().await.unwrap();
 }

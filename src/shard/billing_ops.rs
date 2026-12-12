@@ -16,6 +16,16 @@ use tokio::sync::oneshot;
 /// closed. Process-wide; tests read it, no debug surface reports it.
 pub(crate) static BILLING_OPS_REFUSED: AtomicU64 = AtomicU64::new(0);
 
+/// Billing outbox scans (`USAGE_DEBT` and `FINALS`) cache the blocks they read
+/// so repeated drain/residency probes reuse the shard's block cache instead of
+/// re-fetching compacted SST data blocks from object storage on every round.
+pub(super) fn debt_scan_options() -> slatedb::config::ScanOptions {
+    slatedb::config::ScanOptions {
+        cache_blocks: true,
+        ..slatedb::config::ScanOptions::default()
+    }
+}
+
 impl ShardEngine {
     /// The usage dirty set whole (§6.3, layout 6): every segment whose
     /// usage counters hold versions `_usage` has not acknowledged, as
@@ -36,9 +46,10 @@ impl ShardEngine {
         }
         let mut prefix = crate::keyspace::SENTINEL.to_vec();
         prefix.push(crate::keyspace::tag::USAGE_DEBT);
+        let opts = debt_scan_options();
         Ok(self
             .db
-            .scan_prefix(prefix, ..)
+            .scan_prefix_with_options(prefix, .., &opts)
             .await?
             .next()
             .await?
@@ -63,7 +74,8 @@ impl ShardEngine {
     /// probe, a missing one parks a shard that still owes the ledger.
     pub(crate) async fn holds_finals_besides(&self, hash: [u8; 16], besides: &[Vec<u8>]) -> bool {
         let prefix = crate::keyspace::finals_row(&hash, 0);
-        let Ok(mut rows) = self.db.scan_prefix(&prefix, ..).await else {
+        let opts = debt_scan_options();
+        let Ok(mut rows) = self.db.scan_prefix_with_options(&prefix, .., &opts).await else {
             return true;
         };
         loop {
@@ -78,14 +90,29 @@ impl ShardEngine {
 
     /// Bounded finals for a single dirty segment. More finals keep it in the
     /// usage dirty set even after this page's exact keys are acked.
+    ///
+    /// Every month final is committed atomically with `usage_debt_key(&hash)`
+    /// (`stage_billing_rows`) and the debt key is deleted only after the last
+    /// final is acked (`usage_ack`), so a point lookup on the debt index
+    /// avoids scanning compacted SST data blocks for ordinary segments that
+    /// carry no month finals.
     pub(crate) async fn usage_month_finals_page(
         &self,
         hash: [u8; 16],
         limit: usize,
     ) -> anyhow::Result<(Vec<(Vec<u8>, crate::billing::SegmentSnapshot)>, bool)> {
         anyhow::ensure!(limit > 0, "final page limit must be positive");
+        if self
+            .db
+            .get(&crate::billing::usage_debt_key(&hash))
+            .await?
+            .is_none()
+        {
+            return Ok((Vec::new(), false));
+        }
         let prefix = crate::keyspace::finals_row(&hash, 0);
-        let mut scan = self.db.scan_prefix(&prefix, ..).await?;
+        let opts = debt_scan_options();
+        let mut scan = self.db.scan_prefix_with_options(&prefix, .., &opts).await?;
         let mut rows = Vec::new();
         while let Some(kv) = scan.next().await? {
             if rows.len() == limit {
