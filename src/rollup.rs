@@ -552,6 +552,30 @@ pub(crate) fn read_faults() -> &'static ReadFaults {
     FAULTS.get_or_init(Default::default)
 }
 
+/// Block cache admission policy for `UsageRollup`: admit index, filter, and
+/// hot point-read rollup prefix data blocks on both memtable flush and
+/// compaction output, while keeping write-once `ops/raw/` archive and outbox
+/// receipt blocks out of the shared 16 MiB telemetry cache.
+pub(crate) fn rollup_cache_policy() -> slatedb::BlockCachePolicy {
+    use slatedb::CacheTarget;
+    let targets = [
+        CacheTarget::Index,
+        CacheTarget::Filters,
+        CacheTarget::data::<&[u8], _>(b"container/".as_slice()..b"container0".as_slice()),
+        CacheTarget::data::<&[u8], _>(b"meta/".as_slice()..b"meta0".as_slice()),
+        CacheTarget::data::<&[u8], _>(b"month/".as_slice()..b"month0".as_slice()),
+        CacheTarget::data::<&[u8], _>(b"name/".as_slice()..b"name0".as_slice()),
+        CacheTarget::data::<&[u8], _>(b"ops/m1/".as_slice()..b"ops/m10".as_slice()),
+        CacheTarget::data::<&[u8], _>(b"segment/".as_slice()..b"segment0".as_slice()),
+        CacheTarget::data::<&[u8], _>(b"source/".as_slice()..b"source0".as_slice()),
+        // `'-'` (0x2D) < `'/'` (0x2F) < `'0'` (0x30): spans both `stored-seg/` and `stored/`.
+        CacheTarget::data::<&[u8], _>(b"stored-seg/".as_slice()..b"stored0".as_slice()),
+    ];
+    slatedb::BlockCachePolicy::default()
+        .with_flush_targets(&targets)
+        .with_compaction_output_targets(&targets)
+}
+
 impl UsageRollup {
     /// Test-only convenience: independent tests construct independent caches.
     #[cfg(test)]
@@ -588,6 +612,7 @@ impl UsageRollup {
         let db = crate::bootstrap::on_slatedb_rt(async move {
             Db::builder(path.as_str(), store)
                 .with_settings(settings)
+                .with_block_cache_policy(rollup_cache_policy())
                 .with_db_cache(cache, crate::runtime::block_cache::scope_of(path.as_str()))
                 .with_metrics_recorder(recorder)
                 .build()

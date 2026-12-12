@@ -164,3 +164,118 @@ async fn the_ops_raw_sweep_deletes_only_points_past_retention_and_counts_them() 
     );
     rollup.db.close().await.unwrap();
 }
+
+/// Hot point-read rollup prefixes stay admitted to the shared telemetry cache
+/// across compaction, while write-once `ops/raw/` blocks stay excluded so
+/// 7-day archive compaction never evicts hot billing or spool blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn rollup_cache_policy_admits_compacted_hot_prefixes_and_excludes_ops_raw() {
+    let store = Arc::new(TableGets::default());
+    let cache = Arc::new(BlockCache::with_capacity(16 << 20));
+    let rollup = super::UsageRollup::open_with_cache(store.clone(), "", &config(), cache.clone())
+        .await
+        .unwrap();
+    let hot_keys: [&[u8]; 9] = [
+        b"container/2026-10/p1",
+        b"meta/usage-cursor",
+        b"month/2026-10",
+        b"name/2026-10/p1/s1",
+        b"ops/m1/2026-10-01T00:00",
+        b"segment/2026-10/h1",
+        b"source/2026-10/src1",
+        b"stored-seg/p1/h1",
+        b"stored/p1",
+    ];
+    let flush = slatedb::config::FlushOptions {
+        flush_type: slatedb::config::FlushType::MemTable,
+    };
+    // Write 4 flushed L0s so the embedded compactor merges them into a sorted run.
+    // Pad `ops/raw/` across multiple 4 KiB SST data blocks so its middle block
+    // never shares a key span with an adjacent hot prefix.
+    for round in 0..4i64 {
+        for key in hot_keys {
+            rollup
+                .db
+                .put(key, format!("v{round}").as_bytes())
+                .await
+                .unwrap();
+        }
+        for i in 0..40i64 {
+            let key = super::k_ops_raw("i", round * 100 + i);
+            rollup.db.put(&key, &[b'r'; 512]).await.unwrap();
+        }
+        rollup.db.flush_with_options(flush.clone()).await.unwrap();
+    }
+    // Wait for the coordinator to commit the compacted sorted run to the manifest.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if rollup
+            .metrics
+            .gauge("slatedb.compactor.last_compaction_timestamp_sec")
+            > 0
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rollup compactor did not compact 4 L0s within 15s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // Reopen on the same shared cache so the reader immediately loads the
+    // compacted manifest (telemetry_settings uses a 300 s manifest poll).
+    rollup.db.close().await.unwrap();
+    let reopened = super::UsageRollup::open_with_cache(store.clone(), "", &config(), cache.clone())
+        .await
+        .unwrap();
+    assert_eq!(reopened.metrics.gauge("slatedb.db.l0_sst_count"), 0);
+    assert!(reopened.metrics.gauge("slatedb.db.sorted_run_count") >= 1);
+    // Reading every hot prefix from the compacted sorted run must hit the cache (0 GETs).
+    let before = store.count();
+    for key in hot_keys {
+        assert_eq!(
+            reopened.db.get(key).await.unwrap().as_deref(),
+            Some(&b"v3"[..])
+        );
+    }
+    assert_eq!(
+        store.count() - before,
+        0,
+        "compacted hot rollup prefixes must be admitted to the block cache"
+    );
+    // Reading a middle `ops/raw/` key from the compacted run must miss (excluded).
+    let before_raw = store.count();
+    let mid_raw = super::k_ops_raw("i", 220);
+    assert_eq!(
+        reopened.db.get(&mid_raw).await.unwrap().map(|v| v.len()),
+        Some(512)
+    );
+    assert!(
+        store.count() - before_raw >= 1,
+        "compacted ops/raw/ blocks must not be admitted to the block cache"
+    );
+    // Freshly flushed `ops/raw/` blocks must also stay excluded from flush_targets.
+    for i in 0..40i64 {
+        reopened
+            .db
+            .put(&super::k_ops_raw("j", 1_000 + i), &[b'q'; 512])
+            .await
+            .unwrap();
+    }
+    reopened.db.flush_with_options(flush).await.unwrap();
+    let before_flush_raw = store.count();
+    assert_eq!(
+        reopened
+            .db
+            .get(&super::k_ops_raw("j", 1_020))
+            .await
+            .unwrap()
+            .map(|v| v.len()),
+        Some(512)
+    );
+    assert!(
+        store.count() - before_flush_raw >= 1,
+        "flushed ops/raw/ blocks must not be admitted to the block cache"
+    );
+    reopened.db.close().await.unwrap();
+}
