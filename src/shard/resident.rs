@@ -37,17 +37,17 @@ pub(in crate::shard) enum HotRow {
 pub(in crate::shard) struct NativeHot {
     pub(in crate::shard) state: crate::native_queue::rows::StateRow,
     /// Encoded live delivery rows by offset; deleted deliveries are removed.
-    deliveries: HashMap<u64, Vec<u8>>,
+    deliveries: BTreeMap<u64, Vec<u8>>,
     /// Encoded range rows by range index (`None` caches known absence).
-    ranges: HashMap<u64, Option<Vec<u8>>>,
+    ranges: BTreeMap<u64, Option<Vec<u8>>>,
 }
 
 impl NativeHot {
     pub(in crate::shard) fn new(state: crate::native_queue::rows::StateRow) -> Self {
         Self {
             state,
-            deliveries: HashMap::new(),
-            ranges: HashMap::new(),
+            deliveries: BTreeMap::new(),
+            ranges: BTreeMap::new(),
         }
     }
 
@@ -61,14 +61,14 @@ impl NativeHot {
 
     pub(in crate::shard) fn seed_delivery(&mut self, offset: u64, raw: Vec<u8>) {
         if self.deliveries.len() >= MAX_HOT_DELIVERIES && !self.deliveries.contains_key(&offset) {
-            self.deliveries.clear();
+            self.deliveries.pop_first();
         }
         self.deliveries.insert(offset, raw);
     }
 
     pub(in crate::shard) fn seed_range(&mut self, index: u64, raw: Option<Vec<u8>>) {
         if self.ranges.len() >= MAX_HOT_RANGES && !self.ranges.contains_key(&index) {
-            self.ranges.clear();
+            self.ranges.pop_first();
         }
         self.ranges.insert(index, raw);
     }

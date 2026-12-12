@@ -725,9 +725,15 @@ fn native_hot_cache_bounds_key_parsing_and_row_lookup() {
     // Updating an existing delivery at exact cap must not wipe sibling entries.
     hot.seed_delivery(0, vec![5]);
     assert!(hot.has_delivery(0) && hot.has_delivery(255));
-    // 257th distinct insert clears the bounded map so memory stays capped.
+    // 257th distinct insert evicts only the oldest (lowest-offset) entry so
+    // hot sibling entries survive without cyclic cold reloads.
     hot.seed_delivery(256, vec![9]);
-    assert!(!hot.has_delivery(0) && hot.has_delivery(256));
+    assert!(
+        !hot.has_delivery(0)
+            && hot.has_delivery(1)
+            && hot.has_delivery(255)
+            && hot.has_delivery(256)
+    );
 
     for i in 0..32u64 {
         hot.seed_range(i, Some(vec![2]));
@@ -737,7 +743,7 @@ fn native_hot_cache_bounds_key_parsing_and_row_lookup() {
     hot.seed_range(0, Some(vec![6]));
     assert!(hot.has_range(0) && hot.has_range(31));
     hot.seed_range(32, None);
-    assert!(!hot.has_range(0) && hot.has_range(32));
+    assert!(!hot.has_range(0) && hot.has_range(1) && hot.has_range(31) && hot.has_range(32));
 
     let mut rows = HotRows::default();
     assert!(rows.native_mut().is_none());
