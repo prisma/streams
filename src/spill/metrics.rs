@@ -10,31 +10,66 @@
 //! builder built has none.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use slatedb_common::metrics::{DefaultMetricsRecorder, MetricValue, MetricsRecorder};
+use slatedb_common::metrics::{
+    CounterFn, DefaultMetricsRecorder, GaugeFn, MetricValue, MetricsRecorder, UpDownCounterFn,
+};
 
 /// The gauge holding the shard log's memtable freeze size.
 const FREEZE_BYTES: &str = "prisma_streams.shard_log.freeze_bytes";
 
-/// One shard log's recorder.
+struct SiteHandles {
+    gets: Arc<dyn CounterFn>,
+    calls: Arc<dyn CounterFn>,
+}
+
+/// One shard log's recorder and cached metric handles.
 pub(crate) struct ShardLogMetrics {
     recorder: Arc<DefaultMetricsRecorder>,
+    active: Arc<dyn UpDownCounterFn>,
+    started: Arc<dyn CounterFn>,
+    /// Serializes `(active, started)` transitions so `alone` is linearizable
+    /// without snapshotting the entire recorder.
+    call_state: Mutex<(u64, u64)>,
+    sites: Mutex<BTreeMap<&'static str, SiteHandles>>,
+    freeze: OnceLock<Arc<dyn GaugeFn>>,
 }
 
 impl ShardLogMetrics {
+    fn new() -> Arc<Self> {
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let active =
+            recorder.register_up_down_counter(CALL_SITES_ACTIVE, "call sites running", &[]);
+        let started = recorder.register_counter(CALL_SITES_STARTED, "call sites started", &[]);
+        Arc::new(Self {
+            recorder,
+            active,
+            started,
+            call_state: Mutex::new((0, 0)),
+            sites: Mutex::new(BTreeMap::new()),
+            freeze: OnceLock::new(),
+        })
+    }
+
     /// The recorder the shard log's builder takes.
     pub(crate) fn recorder(&self) -> Arc<dyn MetricsRecorder> {
         self.recorder.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn recorder_snapshot_for_test(&self) -> slatedb_common::metrics::Metrics {
+        self.recorder.snapshot()
     }
 
     /// Record the size at which this shard log's SlateDB freezes its
     /// memtable by itself (`L0_SST_SIZE_BYTES`), for the sealer's memtable
     /// trigger (`seal::memtable_trigger`); the shard log builder records it.
     pub(crate) fn note_freeze_bytes(&self, bytes: usize) {
-        let gauge =
+        let gauge = self.freeze.get_or_init(|| {
             self.recorder
-                .register_gauge(FREEZE_BYTES, "the memtable size SlateDB freezes at", &[]);
+                .register_gauge(FREEZE_BYTES, "the memtable size SlateDB freezes at", &[])
+        });
         gauge.set(i64::try_from(bytes).unwrap_or(i64::MAX));
     }
 
@@ -50,21 +85,48 @@ impl ShardLogMetrics {
             })
     }
 
+    pub(super) fn site_handles(
+        &self,
+        site: &'static str,
+    ) -> (Arc<dyn CounterFn>, Arc<dyn CounterFn>) {
+        let mut sites = self.sites.lock().unwrap_or_else(PoisonError::into_inner);
+        let handles = sites.entry(site).or_insert_with(|| {
+            let labels = [("site", site)];
+            let described = "a call site's reader GETs of its database's main store";
+            SiteHandles {
+                gets: self
+                    .recorder
+                    .register_counter(CALL_SITE_GETS, described, &labels),
+                calls: self.recorder.register_counter(
+                    CALL_SITE_CALLS,
+                    "a call site's calls",
+                    &labels,
+                ),
+            }
+        });
+        (handles.gets.clone(), handles.calls.clone())
+    }
+
     /// Attribute this database's reads until the returned guard drops to
     /// `site` (S-gap step 0: telemetry SST GETs per call site).
     pub(crate) fn call_site(self: &Arc<Self>, site: &'static str) -> CallSite {
-        self.recorder
-            .register_up_down_counter(CALL_SITES_ACTIVE, "call sites running", &[])
-            .increment(1);
-        self.recorder
-            .register_counter(CALL_SITES_STARTED, "call sites started", &[])
-            .increment(1);
+        let (started, alone) = {
+            let mut state = self
+                .call_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.0 += 1;
+            state.1 += 1;
+            self.active.increment(1);
+            self.started.increment(1);
+            (state.1, state.0 == 1)
+        };
         CallSite {
             metrics: self.clone(),
             site,
             gets: self.reader_gets(),
-            started: self.total(CALL_SITES_STARTED),
-            alone: self.total(CALL_SITES_ACTIVE) == 1,
+            started,
+            alone,
         }
     }
 
@@ -111,20 +173,6 @@ impl ShardLogMetrics {
                 .sum()
         };
         (of(CALL_SITE_CALLS), of(CALL_SITE_GETS))
-    }
-
-    /// A counter's or up-down counter's value now, summed over its labels.
-    fn total(&self, metric: &str) -> u64 {
-        self.recorder
-            .snapshot()
-            .by_name(metric)
-            .iter()
-            .map(|m| match m.value {
-                MetricValue::Counter(v) => v,
-                MetricValue::UpDownCounter(v) => v.unsigned_abs(),
-                _ => 0,
-            })
-            .sum()
     }
 
     /// A gauge's value now, summed over its labels (0 before SlateDB registers it).
@@ -232,19 +280,17 @@ impl Drop for CallSite {
     fn drop(&mut self) {
         let m = &self.metrics;
         let gets = m.reader_gets().saturating_sub(self.gets);
-        let alone = self.alone && m.total(CALL_SITES_STARTED) == self.started;
+        let alone = {
+            let mut state = m.call_state.lock().unwrap_or_else(PoisonError::into_inner);
+            let alone = self.alone && state.1 == self.started;
+            state.0 = state.0.saturating_sub(1);
+            m.active.increment(-1);
+            alone
+        };
         let site = if alone { self.site } else { "overlap" };
-        let labels = [("site", site)];
-        let described = "a call site's reader GETs of its database's main store";
-        m.recorder
-            .register_counter(CALL_SITE_GETS, described, &labels)
-            .increment(gets);
-        m.recorder
-            .register_counter(CALL_SITE_CALLS, "a call site's calls", &labels)
-            .increment(1);
-        m.recorder
-            .register_up_down_counter(CALL_SITES_ACTIVE, "call sites running", &[])
-            .increment(-1);
+        let (gets_counter, calls_counter) = m.site_handles(site);
+        gets_counter.increment(gets);
+        calls_counter.increment(1);
     }
 }
 
@@ -287,8 +333,30 @@ pub(crate) fn attribution() -> serde_json::Value {
     serde_json::Value::Object(out)
 }
 
-// mt-lint: allow(name-keyed-map): keyed by shard log path, never by a stream or tenant identity
-type Registry = Mutex<BTreeMap<String, Arc<ShardLogMetrics>>>;
+#[derive(Default)]
+struct LogRegistry {
+    // mt-lint: allow(name-keyed-map): keyed by shard log path, never by a stream or tenant identity
+    by_path: BTreeMap<String, Arc<ShardLogMetrics>>,
+}
+
+impl LogRegistry {
+    fn for_path(&mut self, path: &str) -> Arc<ShardLogMetrics> {
+        self.by_path
+            .entry(path.to_string())
+            .or_insert_with(ShardLogMetrics::new)
+            .clone()
+    }
+
+    fn get(&self, path: &str) -> Option<&Arc<ShardLogMetrics>> {
+        self.by_path.get(path)
+    }
+
+    fn iter(&self) -> std::collections::btree_map::Iter<'_, String, Arc<ShardLogMetrics>> {
+        self.by_path.iter()
+    }
+}
+
+type Registry = Mutex<LogRegistry>;
 
 fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -301,16 +369,7 @@ fn registry() -> &'static Registry {
     reason = "spill::metrics::for_log; a poisoned registry may hold a half-inserted recorder; recovering it could give two builds of one path two recorders and the sealer counters that never move"
 )]
 pub(crate) fn for_log(path: &str) -> Arc<ShardLogMetrics> {
-    registry()
-        .lock()
-        .unwrap()
-        .entry(path.to_string())
-        .or_insert_with(|| {
-            Arc::new(ShardLogMetrics {
-                recorder: Arc::new(DefaultMetricsRecorder::new()),
-            })
-        })
-        .clone()
+    registry().lock().unwrap().for_path(path)
 }
 
 /// The metrics of the shard log at `path`, if a shard log builder built it.

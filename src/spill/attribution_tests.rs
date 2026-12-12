@@ -191,3 +191,62 @@ fn a_gauge_is_read_at_its_value_summed_over_its_labels() {
     assert_eq!(m.gauge(name), 7);
     assert_eq!(m.gauge("tests.never_registered"), 0);
 }
+
+/// Call-site active/started counters are pre-registered once on construction
+/// and reused across guards (avoiding repeated duplicate metric registration
+/// warnings and recorder snapshots), while active/started and freeze gauges
+/// stay exact across sequential, overlapping, and repeated calls.
+#[test]
+fn call_site_and_freeze_handles_are_registered_once_and_reused() {
+    let m = super::metrics::for_log("tests/cached-handles");
+    let snap = m.recorder_snapshot_for_test();
+    assert_eq!(
+        snap.by_name("prisma_streams.call_site.active").len(),
+        1,
+        "call_site.active must be registered once at ShardLogMetrics creation"
+    );
+    assert_eq!(
+        snap.by_name("prisma_streams.call_site.started").len(),
+        1,
+        "call_site.started must be registered once at ShardLogMetrics creation"
+    );
+    m.note_freeze_bytes(4096);
+    m.note_freeze_bytes(8192);
+    assert_eq!(m.freeze_bytes(), Some(8192));
+    {
+        let _a = m.call_site("hot");
+    }
+    {
+        let _a = m.call_site("hot");
+    }
+    {
+        let a = m.call_site("hot");
+        let b = m.call_site("other");
+        drop(a);
+        drop(b);
+    }
+    assert_eq!(m.call_site_counts("hot"), (2, 0));
+    assert_eq!(m.call_site_counts("overlap"), (2, 0));
+    assert_eq!(m.counter("prisma_streams.call_site.started"), 4);
+    let snap = m.recorder_snapshot_for_test();
+    let active = snap
+        .by_name("prisma_streams.call_site.active")
+        .iter()
+        .map(|e| match e.value {
+            slatedb_common::metrics::MetricValue::UpDownCounter(v) => v,
+            _ => panic!("expected up-down counter"),
+        })
+        .sum::<i64>();
+    assert_eq!(active, 0, "all guards dropped: active must return to 0");
+    assert!(Arc::ptr_eq(
+        &m,
+        &super::metrics::for_log("tests/cached-handles")
+    ));
+    assert!(Arc::ptr_eq(
+        &m,
+        &super::metrics::of_log("tests/cached-handles").unwrap()
+    ));
+    let (g1, c1) = m.site_handles("hot");
+    let (g2, c2) = m.site_handles("hot");
+    assert!(Arc::ptr_eq(&g1, &g2) && Arc::ptr_eq(&c1, &c2));
+}
