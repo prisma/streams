@@ -66,6 +66,7 @@ struct Plan {
     start: u32,
     end: u32,
     whole: bool,
+    single_anchor: bool,
     first: u64,
     next: u64,
 }
@@ -420,8 +421,9 @@ impl ShardEngine {
         }
     }
 
-    /// A plan's bytes: from the chunk cache when it holds the whole chunk,
-    /// else one ranged GET (a whole chunk small enough is then cached).
+    /// A plan's bytes: from the chunk cache when it holds the whole chunk or
+    /// the plan's exact single-anchor slice, else one ranged GET (whole chunks
+    /// and single-anchor slices within `CHUNK_CACHE_MAX_ITEM` are then cached).
     async fn fetch_chunk(&self, plan: &Plan) -> Result<Bytes, RangeReadError> {
         let path =
             crate::spill::object_path(&self.object_root(plan.entry.object.home), plan.entry.object);
@@ -438,12 +440,27 @@ impl ShardEngine {
                 return Ok(body);
             }
         }
+        if plan.single_anchor
+            && let Some(slice) = cache.get(&key, plan.entry.chunk_off + u64::from(plan.start))
+        {
+            self.layout
+                .seal
+                .counters
+                .chunk_cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(slice);
+        }
         let body = self.get_chunk(plan).await?;
-        if plan.whole && body.len() as u64 <= CHUNK_CACHE_MAX_ITEM {
+        if (plan.whole || plan.single_anchor) && body.len() as u64 <= CHUNK_CACHE_MAX_ITEM {
             // The cache's own copy: over HTTP the body is a slice of the
             // connection's read buffer, whose whole 8 KiB the slice would pin.
             let owned = Bytes::copy_from_slice(&body);
-            cache.insert(&key, plan.entry.chunk_off, owned, body.len() as u64);
+            cache.insert(
+                &key,
+                plan.entry.chunk_off + u64::from(plan.start),
+                owned,
+                body.len() as u64,
+            );
         }
         Ok(body)
     }
@@ -526,6 +543,8 @@ impl Plan {
             .find(|a| a.offset >= upto || u64::from(a.byte.saturating_sub(start)) >= budget);
         let (end, next) = end_anchor.map_or((pages_end, entry.last + 1), |a| (a.byte, a.offset));
         let whole = page == 0 && end_anchor.is_none();
+        let next_anchor = entry.anchors.iter().find(|a| a.byte > start);
+        let single_anchor = !whole && end == next_anchor.map_or(pages_end, |a| a.byte);
         let (start, end) = if whole {
             (0, entry.chunk_len)
         } else {
@@ -536,6 +555,7 @@ impl Plan {
             start,
             end,
             whole,
+            single_anchor,
             first,
             next,
         })

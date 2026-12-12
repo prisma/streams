@@ -3,8 +3,10 @@
 //!
 //! - **Index cache**: run-index footers and runs, by object path and byte
 //!   offset, `INDEX_CACHE_BYTES`.
-//! - **Chunk cache**: whole sealed chunks of at most `CHUNK_CACHE_MAX_ITEM`
-//!   bytes, by segment object path and chunk offset, `CHUNK_CACHE_BYTES`.
+//! - **Chunk cache**: whole sealed chunks (at `chunk_off`) and single-anchor
+//!   slices (at `chunk_off + slice_start`, strictly inside the chunk) of at
+//!   most `CHUNK_CACHE_MAX_ITEM` bytes, by segment object path and byte
+//!   offset, `CHUNK_CACHE_BYTES`.
 //!
 //! Both are budget lines under the 500 MB shed line (`spill::budget`). An
 //! entry is charged what it holds: its value's bytes, its key twice and

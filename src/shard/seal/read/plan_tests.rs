@@ -231,8 +231,168 @@ fn a_plan_from_an_anchor_fetches_and_claims_exactly_its_span() {
     };
     let plan = Plan::of(entry, 3, 4, u64::MAX).expect("a plan");
     assert_eq!(
-        (plan.start, plan.end, plan.whole),
-        (5_000, pages_end, false)
+        (plan.start, plan.end, plan.whole, plan.single_anchor),
+        (5_000, pages_end, false, true)
     );
     assert_eq!(plan.len(), u64::from(pages_end - 5_000));
+}
+
+#[test]
+fn plan_single_anchor_classifies_whole_single_and_multi_anchor_spans() {
+    let entry = DirEntry {
+        object: ObjectId {
+            home: 0,
+            epoch: 1,
+            seq: 1,
+        },
+        chunk_off: 1_000,
+        chunk_len: 12_000,
+        first: 0,
+        last: 8,
+        page_count: 9,
+        max_ts_ms: 0,
+        keys: KeySummary::Keys(Vec::new()),
+        anchors: vec![
+            crate::spill::object::Anchor {
+                page: 3,
+                offset: 3,
+                byte: 4_000,
+            },
+            crate::spill::object::Anchor {
+                page: 6,
+                offset: 6,
+                byte: 8_000,
+            },
+        ],
+    };
+    let whole = Plan::of(entry.clone(), 0, 9, u64::MAX).unwrap();
+    assert!((whole.whole, whole.single_anchor) == (true, false));
+
+    let a0 = Plan::of(entry.clone(), 0, 1, u64::MAX).unwrap();
+    assert!((a0.whole, a0.single_anchor) == (false, true));
+
+    let a1 = Plan::of(entry.clone(), 3, 4, u64::MAX).unwrap();
+    assert_eq!(
+        (a1.start, a1.end, a1.whole, a1.single_anchor),
+        (4_000, 8_000, false, true)
+    );
+
+    let a2 = Plan::of(entry.clone(), 7, 8, u64::MAX).unwrap();
+    assert!((a2.whole, a2.single_anchor) == (false, true));
+
+    let multi_from_0 = Plan::of(entry.clone(), 0, 6, u64::MAX).unwrap();
+    assert_eq!(
+        (
+            multi_from_0.end,
+            multi_from_0.whole,
+            multi_from_0.single_anchor
+        ),
+        (8_000, false, false)
+    );
+
+    let multi_from_a0 = Plan::of(entry, 3, 9, u64::MAX).unwrap();
+    assert_eq!(
+        (
+            multi_from_a0.start,
+            multi_from_a0.whole,
+            multi_from_a0.single_anchor
+        ),
+        (4_000, false, false)
+    );
+}
+
+/// Single-anchor slices of a chunk over 256 KiB are cached at
+/// `chunk_off + start` so repeated point reads (such as queue claims) avoid
+/// re-fetching the 256 KiB anchor interval, while a wider multi-anchor read
+/// starting at the same offset never hits the shorter slice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn single_anchor_slices_are_cached_without_colliding_with_multi_anchor_reads() {
+    use crate::shard::Deliver;
+    use crate::shard::seal::Trigger;
+    use crate::shard::seal::tests::{append_lane, hashes, manual, random_bytes, rig_with};
+    use rand::{SeedableRng, rngs::StdRng};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let rig = rig_with("anchor-cache", manual(), 0, Duration::from_millis(2)).await;
+    let mut rng = StdRng::seed_from_u64(0xA4C0);
+    let hash = hashes(&mut rng, 1)[0];
+    for _ in 0..12 {
+        append_lane(
+            &rig.engine,
+            hash,
+            "",
+            vec![random_bytes(&mut rng, 64 << 10)],
+        )
+        .await;
+    }
+    rig.engine.seal_once(Trigger::Requested).await.unwrap();
+    let entries = rig
+        .engine
+        .layout
+        .seal
+        .directory
+        .read()
+        .unwrap()
+        .from(&hash, 0, 2);
+    assert_eq!(entries.len(), 1);
+    assert!(
+        entries[0].anchors.len() >= 2,
+        "need >= 2 anchors: {:?}",
+        entries[0].anchors
+    );
+
+    let handle = rig.engine.stream_handle(hash).await.unwrap();
+    let c = &rig.engine.layout.seal.counters;
+    let gets = || c.sealed_gets.load(Ordering::Relaxed);
+    let hits = || c.chunk_cache_hits.load(Ordering::Relaxed);
+    let read = |from, to, max_bytes| {
+        let w = RingScan {
+            from,
+            to,
+            max_bytes,
+        };
+        rig.engine
+            .read_stream_window(&handle, w, None, Deliver::Durable)
+    };
+
+    assert_eq!(read(0, 1, usize::MAX).await.unwrap().last_offset, Some(0));
+    assert_eq!(gets(), 1);
+
+    let hits_before = hits();
+    assert_eq!(read(1, 2, usize::MAX).await.unwrap().last_offset, Some(1));
+    assert_eq!(gets(), 1, "second point read in anchor 0 must hit cache");
+    assert_eq!(hits() - hits_before, 1);
+
+    let multi = read(0, 10, 350 << 10).await.unwrap();
+    assert!(multi.frames.len() >= 6);
+    assert_eq!(gets(), 2);
+
+    let a0 = entries[0].anchors[0];
+    let path = crate::spill::object_path(&rig.path, entries[0].object);
+    let cache_key = rig.engine.layout.seal.fold.cache_scope.key(&path);
+    assert_eq!(
+        read(a0.offset, 12, usize::MAX).await.unwrap().last_offset,
+        Some(11)
+    );
+    assert!(
+        crate::spill::cache::chunk_cache()
+            .get(&cache_key, entries[0].chunk_off + u64::from(a0.byte))
+            .is_none(),
+        "multi-anchor partial read must not insert into the chunk cache"
+    );
+
+    assert_eq!(
+        read(11, 12, usize::MAX).await.unwrap().last_offset,
+        Some(11)
+    );
+    assert_eq!(gets(), 4);
+    let hits_before = hits();
+    assert_eq!(
+        read(10, 11, usize::MAX).await.unwrap().last_offset,
+        Some(10)
+    );
+    assert_eq!(gets(), 4, "second point read in trailing anchor must hit");
+    assert_eq!(hits() - hits_before, 1);
+    rig.engine.begin_close();
 }
