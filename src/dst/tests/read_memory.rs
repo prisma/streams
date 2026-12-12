@@ -63,37 +63,43 @@ pub(super) async fn big_stream(cell: &Cell, i: usize) -> u64 {
     u64::try_from(page.to_string().len()).unwrap()
 }
 
-/// Project `i`'s JSON stream `q` with consumer `g`: 48 records of 64 KiB,
-/// each under its own routing key, so one pull leases all of them. Returns
-/// the length of the batch a pull of all 48 renders (taken by a pull whose
-/// leases a second consumer's are not).
+/// Project `i`'s binary stream `q` with consumer `g`: 1,000 records of
+/// 2,094 B (~2.00 MiB raw, within the 2 MiB coverage), each under its own
+/// 152-byte backslash routing key, so one pull leases all of them and renders
+/// ~3.4 MiB of JSON (base64 + escaped routing keys, exceeding the loopback TCP
+/// send buffer so the unread body stays held). Returns the length of the batch
+/// a pull of all 1,000 renders (taken by a pull whose leases a second
+/// consumer's are not).
 async fn queue_of_keys(cell: &Cell, i: usize) -> u64 {
+    use futures_util::StreamExt;
     let created = cell
-        .call(i, "PUT", "/v1/streams/q", br#"{"format":{"kind":"json"}}"#)
+        .call(i, "PUT", "/v1/streams/q", br#"{"format":{"kind":"bytes"}}"#)
         .await;
     assert_eq!(created.0, 201);
-    for n in 0..48 {
-        let record = padded(n);
-        let key = format!("k{n}");
-        let headers = [
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("authorization", cell.bearers[i].as_str()),
-            ("prisma-routing-key", key.as_str()),
-        ];
-        let (status, _, _) = preq(
-            cell.addr,
-            "POST",
-            "/v1/streams/q/records",
-            &headers,
-            record.as_bytes(),
-        )
+    let body = vec![b'x'; 2_094];
+    let pad = "\\".repeat(148);
+    futures_util::stream::iter(0..1_000usize)
+        .for_each_concurrent(32, |n| {
+            let body = &body;
+            let pad = &pad;
+            async move {
+                let key = format!("{n:04}{pad}");
+                let headers = [
+                    ("content-type", "application/octet-stream"),
+                    ("prisma-encryption-key", PRISMA_KEY),
+                    ("authorization", cell.bearers[i].as_str()),
+                    ("prisma-routing-key", key.as_str()),
+                ];
+                let (status, _, _) =
+                    preq(cell.addr, "POST", "/v1/streams/q/records", &headers, body).await;
+                assert_eq!(status, 200);
+            }
+        })
         .await;
-        assert_eq!(status, 200);
-    }
     for consumer in ["probe", "g"] {
         let path = format!("/v1/streams/q/consumers/{consumer}");
         let created = cell
-            .call(i, "PUT", &path, br#"{"maxBatchRecords":48}"#)
+            .call(i, "PUT", &path, br#"{"maxBatchRecords":1000}"#)
             .await;
         assert_eq!(created.0, 201, "{}", String::from_utf8_lossy(&created.2));
     }
@@ -102,13 +108,13 @@ async fn queue_of_keys(cell: &Cell, i: usize) -> u64 {
             i,
             "POST",
             "/v1/streams/q/consumers/probe:pull",
-            br#"{"max":48}"#,
+            br#"{"max":1000}"#,
         )
         .await;
     let messages: serde_json::Value = serde_json::from_slice(&pulled).unwrap();
     assert_eq!(
         (status, messages["messages"].as_array().map(Vec::len)),
-        (200, Some(48))
+        (200, Some(1_000))
     );
     u64::try_from(pulled.len()).unwrap()
 }
@@ -264,7 +270,7 @@ async fn a_page_is_held_until_its_client_reads_it_or_leaves() {
     assert_eq!(settle_at(&cell, 0, (0, 0)).await, (0, 0), "scan left");
 
     let batch = queue_of_keys(&cell, 0).await;
-    let pull = br#"{"max":48}"#;
+    let pull = br#"{"max":1000}"#;
     let pulling = never_read(&cell, 0, "POST", "/v1/streams/q/consumers/g:pull", pull).await;
     assert_eq!(
         settle_at(&cell, 0, (batch, batch)).await,
@@ -723,7 +729,7 @@ async fn a_woken_pull_without_room_for_its_coverage_answers_empty_and_leases_not
     let coverage = u64::try_from(crate::application::consumer::PULL_COVERAGE_BYTES).unwrap();
     cell.state
         .admission
-        .set_project_memory_pressure_bytes(coverage);
+        .set_project_memory_pressure_bytes(page + coverage / 2);
     let path = "/v1/streams/wq/consumers/g:pull";
     let started = Instant::now();
     let waiting = async {

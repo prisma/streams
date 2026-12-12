@@ -4267,6 +4267,18 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-11 ("3. Combined claim+ack Wire Verb -> let's do this. Is there a more generic way to do it, such that you can do a request with multiple operations... Use your judgement and implement it in the best way possible.").
 - **Check against commit:** written with the change.
 
+### #290 (this record's commit) — Consumer pull and settle-handoff read coverage lowered from 4 MiB to 2 MiB
+
+- **Program item:** Cost-efficiency campaign (owner-delegated Carbon ruling 4a, 2026-12-12).
+- **Surface:** product (`POST /v1/streams/{name}/consumers/{consumer}:pull`, `:settle` dead-letter handoff, `POST /v1/containers/{project}/live:wait` group walks).
+- **Endpoint:** `src/application/consumer/delivery.rs` (`PULL_COVERAGE_BYTES`).
+- **Condition:** a consumer pull walk or settle dead-letter handoff reads coverage from the consumer's cursor.
+- **Before:** `PULL_COVERAGE_BYTES` was `4 MiB`, causing 15 concurrent consumer pulls on a shared class-M tenant (`~61 MiB` weighted project line) to reserve `60 MiB` of read memory and trigger `294` false `429 container_memory_pressure` refusals while instance RSS was only `301/500 MiB`.
+- **After:** `PULL_COVERAGE_BYTES` is `2 MiB` (`16x` `MAX_RECORD_PAYLOAD_BYTES`), cutting concurrent pull read-memory reservations in half (`60 MiB -> 30 MiB`) while preserving exact lease, backlog, and dead-letter handoff semantics.
+- **Retry semantics:** unchanged.
+- **Status:** RATIFIED via owner-delegated Carbon ruling (2026-12-12).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

@@ -363,7 +363,7 @@ impl DeliveryRecords {
 /// The records one walk of one lineage segment reads from the consumer's
 /// cursor before it leases: what a pull's admission reserves for it
 /// (`product::read_memory`), held while the walk runs.
-pub(crate) const PULL_COVERAGE_BYTES: usize = 4 << 20;
+pub(crate) const PULL_COVERAGE_BYTES: usize = 2 << 20;
 
 struct DeliveryCoverage {
     keys_map: std::collections::HashMap<u64, [u8; 16]>,

@@ -3360,7 +3360,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "9a8e6fbfba3bcabfdccfbab43d4fb8a0651c20314eaa15e80af8f1bb0510cf60",
+    "function_sha256": "43c04c851734f01f16a8a0a3801591077cec0c2e1c30984090f3abdcb09675ad",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/read_memory.rs",
@@ -3502,7 +3502,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "dfc5697dd303ebe371e5a9e5d335137a090ad5e39c0259e9709e9fdd62dc1f11",
+    "function_sha256": "415994bee7eeef01f9abfbe37bb84be5ed4e5f1948c6f78dc2fdf6f00ec6af3c",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/shared_cell_capacity.rs",
@@ -6759,7 +6759,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c1089d2bba02204192183e778ebee556e715e8633ec1c704ef6e3517c199418d",
+    "function_sha256": "1f7736362c6c217c82567c1f24d9e7ba84b9a5b26fa06a3a68ceb1af34295449",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/read_memory.rs",
@@ -8712,7 +8712,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "6446388e29df7a3e9dc203caa72ba1057470bb0fba039a3aaa049da8fa32e581",
+    "function_sha256": "e863190d905e5c0acc71f7f47867e2e009a0c0beab189e41605a782fa2dcb664",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/shared_cell_capacity.rs",

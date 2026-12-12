@@ -474,7 +474,7 @@ async fn the_largest_creatable_descriptor_with_a_full_segment_map_fits_the_catal
 async fn empty_pulls_are_held_to_their_projects_read_quota_by_what_they_read() {
     let cell = open_cell(CellSpec {
         quotas: |_| ProjectQuotas {
-            read_bytes_per_sec: 4 << 20,
+            read_bytes_per_sec: 2 << 20,
             ..ProjectQuotas::default()
         },
         ..CellSpec::open(1)
@@ -482,7 +482,7 @@ async fn empty_pulls_are_held_to_their_projects_read_quota_by_what_they_read() {
     .await;
     let path = "/v1/streams/cover";
     assert_eq!(cell.call(0, "PUT", path, CREATE).await.0, 201);
-    for n in 0..48 {
+    for n in 0..28 {
         let record = padded(n);
         let key = format!("k{n}");
         let headers = [
@@ -496,7 +496,7 @@ async fn empty_pulls_are_held_to_their_projects_read_quota_by_what_they_read() {
     }
     let consumer = format!("{path}/consumers/g0");
     let created = cell
-        .call(0, "PUT", &consumer, br#"{"maxBatchRecords":48}"#)
+        .call(0, "PUT", &consumer, br#"{"maxBatchRecords":28}"#)
         .await;
     assert_eq!(created.0, 201);
     let pull = format!("{consumer}:pull");
@@ -506,16 +506,16 @@ async fn empty_pulls_are_held_to_their_projects_read_quota_by_what_they_read() {
             .and_then(|v| v["messages"].as_array().map(Vec::len))
     };
     let (status, _, body) = cell
-        .call(0, "POST", &pull, br#"{"max":48,"visibilityMs":600000}"#)
+        .call(0, "POST", &pull, br#"{"max":28,"visibilityMs":600000}"#)
         .await;
     assert_eq!(
         (status, messages(&body)),
-        (200, Some(48)),
+        (200, Some(28)),
         "the leasing pull"
     );
     let mut admitted = 0;
     for _ in 0..9 {
-        let (status, _, body) = cell.call(0, "POST", &pull, br#"{"max":48}"#).await;
+        let (status, _, body) = cell.call(0, "POST", &pull, br#"{"max":28}"#).await;
         if status != 200 {
             break;
         }
@@ -524,8 +524,8 @@ async fn empty_pulls_are_held_to_their_projects_read_quota_by_what_they_read() {
     }
     assert!(
         admitted < 8,
-        "{admitted} empty pulls admitted, each reading about 3 MiB of coverage, under a read \
-         quota of 4 MiB/s"
+        "{admitted} empty pulls admitted, each reading about 1.75 MiB of coverage, under a read \
+         quota of 2 MiB/s"
     );
     engine_shutdown(&cell.state).await;
 }
@@ -561,7 +561,7 @@ fn enqueued(cell: &Cell) -> u64 {
 async fn a_parked_pull_of_a_project_in_read_debt_does_not_walk_again() {
     let cell = open_cell(CellSpec {
         quotas: |_| ProjectQuotas {
-            read_bytes_per_sec: 512 << 10,
+            read_bytes_per_sec: 384 << 10,
             ..ProjectQuotas::default()
         },
         ..CellSpec::open(1)
