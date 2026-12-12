@@ -100,7 +100,21 @@ async fn billing_debt(state: &State) -> Rows {
         }
         match engine.has_billing_debt().await {
             Ok(false) => {}
-            Ok(true) => rows = Rows::Staged,
+            Ok(true) => {
+                // Fast-fail if `has_billing_debt` reports true while both
+                // the in-memory dirty set and stored debt index are empty
+                // (re-checked to rule out a concurrent ack or write).
+                let clean = engine.usage_debt_index().await.is_ok_and(|v| v.is_empty())
+                    && engine.usage_dirty_scan().await.is_ok_and(|v| v.is_empty())
+                    && matches!(engine.has_billing_debt().await, Ok(true))
+                    && engine.usage_debt_index().await.is_ok_and(|v| v.is_empty())
+                    && engine.usage_dirty_scan().await.is_ok_and(|v| v.is_empty());
+                assert!(
+                    !clean,
+                    "has_billing_debt() returned true while usage_dirty_scan() and usage_debt_index() are both empty"
+                );
+                rows = Rows::Staged;
+            }
             Err(_) => return Rows::Dirty,
         }
     }
