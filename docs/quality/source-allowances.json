@@ -39,20 +39,6 @@
       "category": "by-path-module",
       "count": 1,
       "owner": "crate::crypto",
-      "path": "src/bin/cryptobench.rs",
-      "syntax": "path = \"../crypto.rs\""
-    },
-    {
-      "category": "by-path-module",
-      "count": 1,
-      "owner": "crate::tenant",
-      "path": "src/bin/cryptobench.rs",
-      "syntax": "path = \"../tenant.rs\""
-    },
-    {
-      "category": "by-path-module",
-      "count": 1,
-      "owner": "crate::crypto",
       "path": "src/bin/keys.rs",
       "syntax": "path = \"../crypto.rs\""
     },
@@ -62,27 +48,6 @@
       "owner": "crate::tenant",
       "path": "src/bin/keys.rs",
       "syntax": "path = \"../tenant.rs\""
-    },
-    {
-      "category": "by-path-module",
-      "count": 1,
-      "owner": "crate::crypto",
-      "path": "src/bin/livebench.rs",
-      "syntax": "path = \"../crypto.rs\""
-    },
-    {
-      "category": "by-path-module",
-      "count": 1,
-      "owner": "crate::tenant",
-      "path": "src/bin/livebench.rs",
-      "syntax": "path = \"../tenant.rs\""
-    },
-    {
-      "category": "by-path-module",
-      "count": 1,
-      "owner": "crate::touch_keys",
-      "path": "src/bin/livebench.rs",
-      "syntax": "path = \"../touch_keys.rs\""
     },
     {
       "category": "by-path-module",
@@ -901,13 +866,6 @@
       "count": 1,
       "owner": "crate::drain_ownership_tests::r09_cancelled_optional_read_drain_requeues_owned_batches",
       "path": "src/billing_service.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 3,
-      "owner": "crate::main",
-      "path": "src/bin/livebench.rs",
       "syntax": "tokio::spawn"
     },
     {
@@ -2308,20 +2266,6 @@
       "count": 1,
       "owner": "crate::bench_read",
       "path": "src/bin/bench.rs",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::handle",
-      "path": "src/bin/edgesim.rs",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 4,
-      "owner": "crate::main",
-      "path": "src/bin/livebench.rs",
       "syntax": "serde_json::json"
     },
     {

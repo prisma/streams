@@ -21,10 +21,8 @@ Four workspace crates (`streams-slate` plus three quality/fuzz crates);
 | `pilot` | swiss-army harness: `MODE=lb` routing load balancer, `MODE=gen` load generator, `MODE=bench` calibrated probes |
 | `s3lite` | local S3 emulator with configurable latency (`--latency-ms`) and conditional-PUT support — the dev/CI store |
 | `streams-keys` | generates stream encryption keys (32-byte base64url) |
-| `bench` | single-node benchmark matrix (see [bench/run_matrix.sh](./bench/run_matrix.sh)) |
-| `livebench` | live end-to-end load harness (used for the PG-WAL invalidation stress) |
+| `bench` | single-node benchmark matrix |
 | `verify` | conformance/verification runner |
-| `edgesim`, `cryptobench` | edge-behavior simulator; crypto micro-benchmarks |
 
 There is no coordination service, no database, no local durable state. The
 object store is the only thing that must survive.
