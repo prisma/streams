@@ -834,8 +834,6 @@ def checks_for(report, text):
         checks.append('python3 -m unittest discover -s scripts/quality')
     elif path.startswith('scripts/dev/') and path.endswith('.py'):
         checks.append("python3 -m unittest discover -s scripts/dev -p 'test_*.py'")
-    elif path.startswith('scripts/effective-config/'):
-        checks.append('python3 -m unittest discover -s scripts/effective-config')
     elif re.fullmatch(r'scripts/[\w-]+\.py', path) and text and 'def self_test' in text:
         checks.append(f'python3 {path} --self-test')
     if path.startswith('verification/') or report.formal or path in GATE_INPUTS and 'formal' in GATE_INPUTS[path]:

@@ -113,7 +113,6 @@ The gates read these files. A hand edit either fails a gate or weakens it.
 | `docs/refactor/test-scenario-map.json`, `docs/dst/SCENARIO-CATALOG.md` | `scripts/scenario-map-report.py --check`; the map also by `test-inventory.py` and `review-evidence.py` | By hand. IDs and status labels must match between the two files. |
 | `docs/refactor/SCENARIO-MAP.md` | generated | `python3 scripts/scenario-map-report.py` without `--check` rewrites it. |
 | `docs/refactor/review-mechanisms.json`, `scenario-dispositions.json`, `clippy-review-dispositions.json`, `review-unit-relocations.json` | `scripts/review-evidence.py --check` | Re-pin by hand after editing a pinned test. |
-| `docs/refactor/test-inventory-before.json`, `test-relocations.json`, `test-adaptations.json`, `test-additions.json` | `test-inventory.py --compare` (evidence only) | Never. Frozen extraction evidence. |
 | `scripts/mt-audit-baseline.txt` | `scripts/multitenancy-audit.sh` | `bash scripts/multitenancy-audit.sh --regen`, in the commit that moves pinned lines. |
 | `verification/manifest.json` | `scripts/quality/formal.py` | By hand. Any edit makes CI run every obligation. |
 | `verification/receipts/*.json` | `formal.py check` | Only `formal.py run ... --record` writes them ([commands](../verification/README.md#commands)). |

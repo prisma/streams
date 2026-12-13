@@ -55,7 +55,6 @@ done
 python3 scripts/verify-rc-evidence.py --self-test --repo .
 bash scripts/multitenancy-audit.sh
 python3 -m unittest discover -s scripts/quality -v
-python3 -m unittest discover -s scripts/effective-config -v
 python3 -m unittest discover -s scripts/dev -v
 # The JSON goes to a file, so a failed clippy would otherwise stop here with
 # no finding on screen: the ratchet always reads it and prints what the

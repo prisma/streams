@@ -225,8 +225,8 @@ class ImpactTest(unittest.TestCase):
         self.assertGreater(checked, 50)
 
     def test_examples_are_crate_roots(self):
-        placed = impact.module_tree().placements.get('examples/effective_config.rs')
-        self.assertTrue(placed, 'examples/effective_config.rs is not reached from a crate root')
+        placed = impact.module_tree().placements.get('examples/readertest.rs')
+        self.assertTrue(placed, 'examples/readertest.rs is not reached from a crate root')
 
     def test_the_scanner_follows_cargo_target_dir(self):
         with mock.patch.dict('os.environ', {'CARGO_TARGET_DIR': '/elsewhere'}, clear=False):
