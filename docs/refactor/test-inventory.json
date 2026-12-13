@@ -11489,6 +11489,17 @@
     ]
   },
   {
+    "name": "product_routes_reject_tombstoned_descriptors_as_not_found",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "40e40774b80c917fd7efe75cb8a5ead1433e3ab2168ab0c5fc7992bbc4d68849",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/product_descriptor_reads.rs",
+    "scenarios": []
+  },
+  {
     "name": "product_scan_answers_each_cursor_verdict",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -14506,6 +14517,28 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_drain_bounds.rs",
+    "scenarios": []
+  },
+  {
+    "name": "topology_fork_split_and_sealed_publish_guards",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "30a2362f1a1447c9b588a5e5de31aa3cd6485d68bc7bba339d7cda5f11ffb222",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/topology_lifecycle.rs",
+    "scenarios": []
+  },
+  {
+    "name": "topology_split_and_merge_guards_and_counters",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "900dc0dfd69a64345dc96244f32ae6a245d3b7f9ad6294320b6036daf1eebd01",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/topology_lifecycle.rs",
     "scenarios": []
   },
   {

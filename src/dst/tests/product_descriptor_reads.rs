@@ -109,3 +109,40 @@ async fn a_product_descriptor_read_the_store_fails_is_retryable_and_corruption_i
     }
     engine_shutdown(&state).await;
 }
+
+/// A tombstoned (`deleted = true`) descriptor in the registry must be
+/// rejected by `resolve_live_desc` as `404 not_found` across metadata,
+/// append, and seal routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn product_routes_reject_tombstoned_descriptors_as_not_found() {
+    let (state, addr) = http_rig(mem()).await;
+    let (status, _, _) = preq(
+        addr,
+        "PUT",
+        "/v1/streams/typed-product-read",
+        &[("prisma-encryption-key", PRISMA_KEY)],
+        br#"{"format":{"kind":"json"}}"#,
+    )
+    .await;
+    assert_eq!(status, 201);
+    let sref = state.deployment.raw_adapter_sref("typed-product-read");
+    state
+        .registry
+        .cas_update(&sref, |d| {
+            d.deleted = true;
+            true
+        })
+        .await
+        .unwrap();
+    state.registry.invalidate(&sref);
+    for route in [ROUTES[0], ROUTES[1], ROUTES[3]] {
+        assert_eq!(
+            answer(addr, route).await,
+            (404, "not_found".into(), false, None),
+            "{} {}",
+            route.0,
+            route.1
+        );
+    }
+    engine_shutdown(&state).await;
+}

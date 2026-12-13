@@ -650,3 +650,146 @@ async fn nondeployment_pending_split_resumes() {
     assert_eq!(live, 2, "two live children after the split: {map:?}");
     engine_shutdown(&state).await;
 }
+
+/// Direct guard and counter assertions for `install_intent`,
+/// `execute_split_fenced`, and `execute_merge_fenced`: seal_gen_counter
+/// and map.version increment monotonically, sealed/boundary splits and
+/// sealed/non-adjacent merges are declined, and reversed-order adjacent
+/// merges succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn topology_split_and_merge_guards_and_counters() {
+    let (state, addr) = http_rig(mem()).await;
+    let (st, _, _) = preq(
+        addr,
+        "PUT",
+        "/v1/streams/topo-guards",
+        &[("prisma-encryption-key", PRISMA_KEY)],
+        br#"{"format":{"kind":"json"}}"#,
+    )
+    .await;
+    assert_eq!(st, 201);
+    let sref = state.deployment.raw_adapter_sref("topo-guards");
+    let topo = state.topology_service();
+    let epoch = state
+        .registry
+        .get(&sref)
+        .await
+        .unwrap()
+        .unwrap()
+        .stream_epoch
+        .clone();
+
+    let mid = 1u64 << 63;
+    assert!(crate::application::topology::execute_split_fenced(&topo, &sref, &epoch, 0, mid).await);
+    state.registry.invalidate(&sref);
+    let d1 = state.registry.get(&sref).await.unwrap().unwrap();
+    let m1 = d1.segments.as_ref().unwrap();
+    assert_eq!(d1.seal_gen_counter, 1);
+    assert_eq!(m1.version, 3);
+
+    // Sealed segment, lo boundary, and hi boundary must all be declined.
+    assert!(
+        !crate::application::topology::execute_split_fenced(&topo, &sref, &epoch, 0, 1u64 << 62)
+            .await
+    );
+    assert!(!crate::application::topology::execute_split_fenced(&topo, &sref, &epoch, 1, 0).await);
+    assert!(
+        !crate::application::topology::execute_split_fenced(&topo, &sref, &epoch, 1, mid).await
+    );
+
+    // Split segment 2 into seg 3 [mid, 3<<62) and seg 4 [3<<62, MAX).
+    assert!(
+        crate::application::topology::execute_split_fenced(&topo, &sref, &epoch, 2, 3u64 << 62)
+            .await
+    );
+    // Sealed-left, sealed-right, and live non-adjacent merges are declined.
+    assert!(!crate::application::topology::execute_merge_fenced(&topo, &sref, &epoch, 0, 1).await);
+    assert!(!crate::application::topology::execute_merge_fenced(&topo, &sref, &epoch, 1, 0).await);
+    assert!(!crate::application::topology::execute_merge_fenced(&topo, &sref, &epoch, 1, 4).await);
+    // Reversed-order adjacent live segments (b.hi == a.lo) merge cleanly.
+    assert!(crate::application::topology::execute_merge_fenced(&topo, &sref, &epoch, 3, 1).await);
+    engine_shutdown(&state).await;
+}
+
+/// Fork-parent / fork-child split refusal and `publish_transition`
+/// sealed-stream refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn topology_fork_split_and_sealed_publish_guards() {
+    let (state, addr) = http_rig(mem()).await;
+    create_json_stream(addr, "topo-parent").await;
+    let (_, h, _) = hreq(
+        addr,
+        "POST",
+        "/v1/stream/topo-parent",
+        &[("content-type", "application/json")],
+        br#"{"k":1}"#,
+    )
+    .await;
+    let boundary = h.get("stream-next-offset").cloned().unwrap_or_default();
+    let (st, _, _) = hreq(
+        addr,
+        "PUT",
+        "/v1/stream/topo-child",
+        &[
+            ("content-type", "application/json"),
+            ("stream-forked-from", "topo-parent"),
+            ("stream-fork-offset", &boundary),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 201);
+    let topo = state.topology_service();
+    let pref = state.deployment.raw_adapter_sref("topo-parent");
+    let cref = state.deployment.raw_adapter_sref("topo-child");
+    let p_epoch = state
+        .registry
+        .get(&pref)
+        .await
+        .unwrap()
+        .unwrap()
+        .stream_epoch
+        .clone();
+    let c_epoch = state
+        .registry
+        .get(&cref)
+        .await
+        .unwrap()
+        .unwrap()
+        .stream_epoch
+        .clone();
+    assert!(
+        !crate::application::topology::execute_split_fenced(&topo, &pref, &p_epoch, 0, 1u64 << 63)
+            .await
+    );
+    assert!(
+        !crate::application::topology::execute_split_fenced(&topo, &cref, &c_epoch, 0, 1u64 << 63)
+            .await
+    );
+
+    // Plant a pending split on an already-sealed stream: publish_transition
+    // must decline because d.sealed is true even though d.sealing is None.
+    create_json_stream(addr, "topo-sealed").await;
+    let sref = state.deployment.raw_adapter_sref("topo-sealed");
+    state
+        .registry
+        .cas_update(&sref, |d| {
+            let mut map = crate::segmap::SegmentMap::initial("", crate::shard::now_ms());
+            map.pending = Some(crate::segmap::PendingTransition {
+                kind: "split".into(),
+                segs: vec![0],
+                split_at: 1u64 << 63,
+                started_ms: crate::shard::now_ms(),
+                seal_gen: 1,
+            });
+            d.seal_gen_counter = 1;
+            d.sealed = true;
+            d.sealing = None;
+            d.segments = Some(map);
+            true
+        })
+        .await
+        .unwrap();
+    assert!(!crate::application::topology::resume(&topo, &sref).await);
+    engine_shutdown(&state).await;
+}
