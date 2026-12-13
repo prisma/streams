@@ -48,8 +48,37 @@ export function cell(route, queueOptions = { encryptionKey: KEY }) {
   return { client, queue: client.queue("emails", queueOptions), requests };
 }
 
-export const settles = (requests) => requests.filter((r) => r.path.endsWith(":settle"));
-export const claims = (requests) => requests.filter((r) => r.path.endsWith(":claim"));
+/** Answer a combined `:ops` request using `onClaim` and `onSettle` handlers. */
+export async function opsResponse(request, onClaim, onSettle = settledOk) {
+  const results = [];
+  for (const step of request.body.ops) {
+    if (step.op === "settle") {
+      const res = await onSettle({ ...request, body: { ops: step.ops } });
+      results.push({ op: "settle", ...(await res.json()) });
+    } else if (step.op === "claim") {
+      const res = await onClaim({ ...request, body: step });
+      results.push({ op: "claim", ...(await res.json()) });
+    } else {
+      throw new Error(`unexpected ops step: ${step.op}`);
+    }
+  }
+  return json({ results });
+}
+
+export const settles = (requests) => requests.flatMap((r) => {
+  if (r.path.endsWith(":settle")) return [r];
+  if (r.path.endsWith(":ops")) {
+    return r.body.ops.filter((o) => o.op === "settle").map((o) => ({ ...r, body: { ops: o.ops } }));
+  }
+  return [];
+});
+export const claims = (requests) => requests.flatMap((r) => {
+  if (r.path.endsWith(":claim")) return [r];
+  if (r.path.endsWith(":ops")) {
+    return r.body.ops.filter((o) => o.op === "claim").map(({ op: _op, ...rest }) => ({ ...r, body: rest }));
+  }
+  return [];
+});
 
 export function deferred() {
   let resolve;

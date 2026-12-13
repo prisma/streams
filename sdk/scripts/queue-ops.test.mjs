@@ -86,7 +86,6 @@ test("process({ combineSettleAndClaim: true }) piggybacks pending ack onto the n
     async (msg) => { seen.push(msg.body.n); },
     {
       concurrency: 1,
-      combineSettleAndClaim: true,
       onSettle: (msg, _op, outcome) => settled.push([msg.id, outcome.outcome]),
       onError: (err) => errors.push(err),
     },

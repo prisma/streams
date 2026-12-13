@@ -549,8 +549,10 @@ export default {
 Operator and inspection helpers on `Queue`: `get()`, `delete()`, `pause()`,
 `resume()`, `message(id)`, `deadLetters()`, `peek()`, `redrive()`, `discard()`,
 `cancel()`, `republish()`, `claim()`, `settle()`, `ops()`, `batcher()`, and
-`deleteWakeup()`. Pass `combineSettleAndClaim: true` to `process()` to piggyback
-pending settles onto the next claim via `POST /v1/queues/{name}:ops`.
+`deleteWakeup()`. `process()` piggybacks pending settles onto the next claim via
+`POST /v1/queues/{name}:ops` by default (`combineSettleAndClaim: true`); for
+high-throughput producers, use `queue.batcher()` to coalesce concurrent `send()`
+calls into `messages:batch`.
 
 ## Usage
 

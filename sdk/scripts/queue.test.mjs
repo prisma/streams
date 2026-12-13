@@ -162,7 +162,7 @@ test("the runner claims its free slots and coalesces the settles of one window i
   const settled = [];
   const worker = queue.process(async (msg) => {
     await new Promise((r) => setTimeout(r, 20 * msg.body.n));
-  }, { concurrency: 3, lease: "5m", onSettle: (msg, op, outcome) => settled.push([msg.id, op.op, outcome.outcome]) });
+  }, { concurrency: 3, lease: "5m", combineSettleAndClaim: false, onSettle: (msg, op, outcome) => settled.push([msg.id, op.op, outcome.outcome]) });
   await until(() => settled.length === 3);
   assert.deepEqual(claims(requests)[0].body, { max: 3, leaseMs: 300_000, waitMs: 25_000 });
   const s = settles(requests);
@@ -186,7 +186,7 @@ test("handler outcomes map to settle operations: RetryLater's delay, errors, fai
       case 4: return msg.discard("obsolete");
       default: return "anything";
     }
-  }, { concurrency: 5 });
+  }, { concurrency: 5, combineSettleAndClaim: false });
   await until(() => settles(requests).length === 1);
   const [s] = settles(requests);
   assert.deepEqual(s.body.ops, [
@@ -209,7 +209,7 @@ test("an invalid body is retried by default and failed with invalid_payload unde
     });
     const queue = client.queue("emails", { encryptionKey: KEY, onInvalid, parse: () => { throw new Error("schema"); } });
     let called = false;
-    const worker = queue.process(() => { called = true; });
+    const worker = queue.process(() => { called = true; }, { combineSettleAndClaim: false });
     await until(() => settles(requests).length === 1);
     assert.equal(called, false);
     assert.deepEqual(settles(requests)[0].body.ops,
@@ -220,7 +220,7 @@ test("an invalid body is retried by default and failed with invalid_payload unde
 
 test("auto-extend extends at half the lease while the handler runs", async () => {
   const { queue, requests } = workerCell([wireMessage(1)]);
-  const worker = queue.process(() => new Promise((r) => setTimeout(r, 900)), { lease: 200 });
+  const worker = queue.process(() => new Promise((r) => setTimeout(r, 900)), { lease: 200, combineSettleAndClaim: false });
   await until(() => settles(requests).some((s) => s.body.ops.some((o) => o.op === "ack")));
   const ops = settles(requests).flatMap((s) => s.body.ops);
   const extendOps = ops.filter((o) => o.op === "extend");
@@ -238,7 +238,7 @@ for (const outcome of ["stale", "expired"]) {
     let reason;
     const worker = queue.process((_msg, { signal }) => new Promise((_, reject) => {
       signal.addEventListener("abort", () => { reason = signal.reason; reject(signal.reason); });
-    }), { lease: 100 });
+    }), { lease: 100, combineSettleAndClaim: false });
     await until(() => reason !== undefined);
     assert.ok(reason instanceof HandlerAbortedError);
     assert.equal(reason.reason, outcome === "stale" ? "lease_stale" : "lease_expired");
@@ -277,7 +277,7 @@ test("stop() waits for started handlers, then aborts the rest and settles them r
   const worker = queue.process((msg, { signal }) => msg.body.n === 1
     ? new Promise((r) => setTimeout(r, 50))
     : new Promise(() => { signal.addEventListener("abort", () => { reason = signal.reason; }); }),
-  { concurrency: 2 });
+  { concurrency: 2, combineSettleAndClaim: false });
   await until(() => claims(requests).length === 2);
   const began = Date.now();
   await worker.stop({ timeout: 300 });

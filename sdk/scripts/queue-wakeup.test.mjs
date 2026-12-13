@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { HandlerAbortedError } from "../dist/index.js";
-import { cell, claims, deferred, json, settledOk, settles, wireMessage } from "./queue-helpers.mjs";
+import { cell, claims, deferred, json, opsResponse, settledOk, settles, wireMessage } from "./queue-helpers.mjs";
 
 const SECRET = "c2VjcmV0LWJ5dGVzLWZvci10aGUtd2FrZXVwLXRlc3Q"; // base64url
 const OTHER = "b3RoZXItc2VjcmV0LWJ5dGVz";
@@ -32,9 +32,11 @@ async function notification({ secret = SECRET, sentAt = Date.now(), queue = "ema
 /** A cell that hands out `batch` once, then answers empty claims. */
 function drainCell(batch) {
   let claimed = 0;
-  return cell((r) => r.path.endsWith(":claim")
-    ? json({ messages: claimed++ === 0 ? batch : [] })
-    : settledOk(r));
+  const onClaim = () => json({ messages: claimed++ === 0 ? batch : [] });
+  return cell((r) => {
+    if (r.path.endsWith(":ops")) return opsResponse(r, onClaim);
+    return r.path.endsWith(":claim") ? onClaim() : settledOk(r);
+  });
 }
 
 test("a signed, fresh notification answers 202 at once and drains through waitUntil", async () => {

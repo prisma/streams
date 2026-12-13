@@ -92,7 +92,7 @@ export interface WorkerOptions<T> {
    * empty claim backs off 1 s doubling to 30 s before the next. */
   waitMs?: number;
   /** Piggyback pending settles onto the next claim via `POST /v1/queues/{name}:ops`
-   * (default false). Reduces worker round-trips from 2 to 1 under continuous load. */
+   * (default true). Reduces worker round-trips from 2 to 1 under continuous load. */
   combineSettleAndClaim?: boolean;
   /** Called before the handler; an error it throws is the handler's. */
   onMessage?: (msg: QueueMessage<T>) => void | Promise<void>;
@@ -369,7 +369,7 @@ class WorkerRun<T> implements Worker {
   }
 
   private async claimNext(max: number, signal: AbortSignal): Promise<ClaimResult<T>> {
-    if (this.options.combineSettleAndClaim && this.queue.ops) {
+    if ((this.options.combineSettleAndClaim ?? true) && this.queue.ops) {
       const pending = this.batcher.takePending();
       if (pending.length > 0) {
         let out: QueueBatchResult<T>[];
