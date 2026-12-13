@@ -27,7 +27,7 @@ function namesTheServerReads(): Set<string> {
     grep(readFileSync(join(config, f), "utf8"), [
       /env\s*=\s*"([A-Z][A-Z0-9_]+)"/g,
       /\.get\(\s*"([A-Z][A-Z0-9_]+)"\s*\)/g,
-      /env_parse(?:::<[^>]+>)?\(\s*env,\s*"([A-Z][A-Z0-9_]+)"/g,
+      /env_(?:parse|set|flag)(?:::<[^>]+>)?\(\s*env,\s*"([A-Z][A-Z0-9_]+)"/g,
       /envf\(\s*"([A-Z][A-Z0-9_]+)"/g,
     ]);
   }

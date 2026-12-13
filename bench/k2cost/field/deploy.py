@@ -156,7 +156,7 @@ def known_names() -> dict:
         return out
     cfg = [p for p in glob.glob(os.path.join(F.ROOT, "src", "config", "*.rs")) if "test" not in os.path.basename(p)]
     binary = grep(cfg, [r'env\s*=\s*"([A-Z][A-Z0-9_]+)"', r'\.get\(\s*"([A-Z][A-Z0-9_]+)"\s*\)',
-                        r'env_parse(?:::<[^>]+>)?\(\s*env,\s*"([A-Z][A-Z0-9_]+)"', r'envf\(\s*"([A-Z][A-Z0-9_]+)"'])
+                        r'env_(?:parse|set|flag)(?:::<[^>]+>)?\(\s*env,\s*"([A-Z][A-Z0-9_]+)"', r'envf\(\s*"([A-Z][A-Z0-9_]+)"'])
     pilot = grep([os.path.join(F.ROOT, "src", "bin", "pilot.rs")] + glob.glob(os.path.join(F.ROOT, "src", "bin", "pilot", "*.rs")),
                  [r'(?:env|required)\("([A-Z][A-Z0-9_]+)"\)'])
     wrap = {}
