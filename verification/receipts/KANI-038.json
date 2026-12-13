@@ -6,18 +6,18 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "34ee0cc45f907dabf430b6a5572f698cb3200f2ecdc633958fc0147ba79da6ac",
+      "log_sha256": "d8e750a8598555b97e536cb3adfb0807b2b7c57056d49d91bd2c4f6c4d738aff",
       "role": "baseline",
-      "seconds": 41.9,
+      "seconds": 141.3,
       "verdict": "pass"
     },
     {
       "check": "KANI-038/exhausted",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "cb373ee451d60146821ce2ff59749bfa873a00eb953c533c1b2c7103629a4d59",
+      "log_sha256": "7e4be1a32b18ab48a90e9d04a84bf64cad40d096da602b8cb0a59db16d565b45",
       "role": "baseline",
-      "seconds": 38.8,
+      "seconds": 127.0,
       "verdict": "pass"
     },
     {
@@ -28,7 +28,7 @@
       "failed_checks": [
         "\"the adjacent sequence is admitted unless the collection is closed\""
       ],
-      "log_sha256": "b96801b99e3b3698f927075f009e6bfbe2250fa1d2398cd956809cfccfac9078",
+      "log_sha256": "7719ef5f6814f0528991cc233eb06d81f28bf5a4c9df1abff11c8f023dc8435f",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -36,7 +36,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 250.9,
+      "seconds": 104.2,
       "verdict": "fail"
     },
     {
@@ -47,7 +47,7 @@
       "failed_checks": [
         "\"a sequence beyond the successor is a gap naming the successor\""
       ],
-      "log_sha256": "c066d8bb25660f99056a315be31ba90c1bacbc60047dcb26e48ab2da4ff42d44",
+      "log_sha256": "44e6f5bd92dfd4b3ef712e0d6038da79321a10ad1c388c01b7ac0e51db623efa",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -55,7 +55,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 283.8,
+      "seconds": 153.5,
       "verdict": "fail"
     }
   ],
@@ -69,7 +69,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -190,10 +190,10 @@
       }
     }
   },
-  "inputs_sha256": "4670e492bb30eeb0a7de16186c3947fda234bd598fc38bbc724f71b78202ae80",
+  "inputs_sha256": "eff48327f96d421f69f82689fe322cfad3252abbc1c71be98b9cc0dac12f52e7",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

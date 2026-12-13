@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "c0b94d8c664bd415bdf34bcc191321999eaeee57e27040e6ca746f7c7ea8a288",
+      "log_sha256": "ea661b629930a729a3d9ffab68c2cec4ccf1aa86cd5a43489266cdbbac27ce49",
       "role": "baseline",
-      "seconds": 65.6,
+      "seconds": 84.3,
       "verdict": "pass"
     },
     {
@@ -17,9 +17,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "92d83652712244719794657c8c57ecfa5b7a8b716b0f41fefa06aa2675dead18",
+      "log_sha256": "cef74e50f1ede9abaa246b335fd5dffb34334ca262aa878da0f5095b00a65bdb",
       "role": "baseline",
-      "seconds": 183.2,
+      "seconds": 102.5,
       "verdict": "pass"
     },
     {
@@ -28,9 +28,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "73c165d74f75bdeb39e61daa1e8287c313972c7aec41b827d1b683e0236ca56d",
+      "log_sha256": "db4a7b661da6b0e7e8ba29f19fdd61b04180496d77789d2f8cf63bd156f9515e",
       "role": "baseline",
-      "seconds": 152.1,
+      "seconds": 168.0,
       "verdict": "pass"
     },
     {
@@ -39,9 +39,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "ddfda93d72bf6baffc583979c5ea2bebfd5be4a33b29ff8df022ea18a132e599",
+      "log_sha256": "ce6b808e3557db8af21a09130389da9c18102f8589e75b19da81215f3f1dae55",
       "role": "baseline",
-      "seconds": 120.3,
+      "seconds": 136.7,
       "verdict": "pass"
     },
     {
@@ -52,7 +52,7 @@
       "failed_checks": [
         "\"every key lies in exactly one terminal segment\""
       ],
-      "log_sha256": "c3917386c2c62568c423449d59cc0e1772c8b27e3f1c3388873ca858c8497fc8",
+      "log_sha256": "ab23554aec742b299d43dfa2363820413d4548a65d9037c42788bcd5fd997b54",
       "mutated": {
         "src/segmap.rs": {
           "baseline": "82ca57379a09ee725edc6dfcc21eab18574712e95a8ed834920227ad62edd202",
@@ -60,7 +60,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 93.9,
+      "seconds": 88.9,
       "verdict": "fail"
     },
     {
@@ -71,7 +71,7 @@
       "failed_checks": [
         "\"every key lies in exactly one terminal segment\""
       ],
-      "log_sha256": "c136738829d5377b72497d70b2632b9f7d03fbc2541baef7cc1d3190477c2ce0",
+      "log_sha256": "1c10c98890df8bd0384b12fc9f242d636d28e7688fc882e9ad82ecb1654b5493",
       "mutated": {
         "src/segmap.rs": {
           "baseline": "82ca57379a09ee725edc6dfcc21eab18574712e95a8ed834920227ad62edd202",
@@ -79,7 +79,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 47.1,
+      "seconds": 143.9,
       "verdict": "fail"
     },
     {
@@ -90,7 +90,7 @@
       "failed_checks": [
         "\"the route answers every key with the segment that holds it\""
       ],
-      "log_sha256": "7f57e1185a5d28d347455cd9a9c88dfbd94c38cb23c57caaefa804c0f99b0588",
+      "log_sha256": "ac637c448b25ecbe7fbf646b49a1acefa7b9c4dfa8f3fc321929e1edd36ab816",
       "mutated": {
         "src/segmap.rs": {
           "baseline": "82ca57379a09ee725edc6dfcc21eab18574712e95a8ed834920227ad62edd202",
@@ -98,7 +98,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 50.8,
+      "seconds": 161.0,
       "verdict": "fail"
     }
   ],
@@ -111,7 +111,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -233,10 +233,10 @@
       }
     }
   },
-  "inputs_sha256": "076ef6cda4e0f04253505dfb73542258249055285c2d9f73594c687dcd37ee73",
+  "inputs_sha256": "6215571f151a96636b31790cbe11880e144a94036ba868b9ac2964753e7055a7",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

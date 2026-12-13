@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "14588a174332248c978fef0ac3baecc774746e0b8ca0d12f7f6dd396eacec841",
+      "log_sha256": "0052c1055ba4706970c25d1e5c901c9c763bcbc437d99d0c98b1a63cb7a4bded",
       "role": "baseline",
-      "seconds": 69.4,
+      "seconds": 53.4,
       "verdict": "pass"
     },
     {
@@ -17,27 +17,27 @@
       "covers_satisfied": 1,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "c78d91517bff476c4c765efeffe597de9d1b405410268223d42d946d2df4223e",
+      "log_sha256": "494e5e46462d71cc5ae49f9500dce663a47145aa3217bd5b8b01aee576875fcd",
       "role": "baseline",
-      "seconds": 130.8,
+      "seconds": 81.7,
       "verdict": "pass"
     },
     {
       "check": "KANI-099/one-byte",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "eb5469c6df8a77861d162566bd5f0172fedb8fb5708ed848ed957335a8a2b91c",
+      "log_sha256": "f8fe76b7bf8d92d0976621f262de3c85a14157fda266a18124519f555d2e790a",
       "role": "baseline",
-      "seconds": 131.4,
+      "seconds": 89.2,
       "verdict": "pass"
     },
     {
       "check": "KANI-099/capped",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "2bf0cfccf3e2910e3a278cdbec0dcc5e4bbaaa191399abc641ea4fc86d930747",
+      "log_sha256": "0c1f70c39f4a68398b4d47c5be76b85d5db9d4ade5b938496dda76a7993d01fe",
       "role": "baseline",
-      "seconds": 190.1,
+      "seconds": 138.2,
       "verdict": "pass"
     },
     {
@@ -48,7 +48,7 @@
       "failed_checks": [
         "\"a bloom admits every key it holds\""
       ],
-      "log_sha256": "46a4b033db8595d7e5c00f263c0e7873971e67f679a77f13c052d6ee6bbdbdfb",
+      "log_sha256": "784e1611299b7ddbaa12a7898f0b56aea1de2727aea9a0785511bf4e9a9b6889",
       "mutated": {
         "src/spill/directory/row.rs": {
           "baseline": "2d715216180268030dc5271116f7098f21ff7023229e777f08193fdbf81a1a02",
@@ -56,7 +56,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 104.6,
+      "seconds": 47.3,
       "verdict": "fail"
     },
     {
@@ -67,7 +67,7 @@
       "failed_checks": [
         "\"every probe lies inside the bloom\""
       ],
-      "log_sha256": "188eedd22b0ace728de101d26e699e094e2ce6d01c573955b2ef5930efe5e111",
+      "log_sha256": "053662657200404f87645958d146fbefe9ccebc43462c2d91b4484fa7177ed1c",
       "mutated": {
         "src/spill/directory/row.rs": {
           "baseline": "2d715216180268030dc5271116f7098f21ff7023229e777f08193fdbf81a1a02",
@@ -75,7 +75,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 93.5,
+      "seconds": 76.8,
       "verdict": "fail"
     }
   ],
@@ -88,7 +88,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -210,10 +210,10 @@
       }
     }
   },
-  "inputs_sha256": "218f0bab1d424731f4b74856033e50f5fd5321e2aa1c8b6fdb45e32d7416ee2f",
+  "inputs_sha256": "2adf075e0c6dd7d636335b8a613d36242c17166afd9a834a024b23db361eb89b",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

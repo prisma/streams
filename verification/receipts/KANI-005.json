@@ -6,9 +6,9 @@
       "covers_satisfied": 4,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "3b28afdae43bf7c1e74fcabe4abdc8a6439fe81c520bcb606c857d1352bf69e0",
+      "log_sha256": "528f5d2da9f37c3c837576aec412b9df49dd0b7afdb13416f5ca8b4d93fa1b33",
       "role": "baseline",
-      "seconds": 76.3,
+      "seconds": 176.9,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a sealed span below the tail holds only positions before its end\""
       ],
-      "log_sha256": "367fac211dbb03d8149d68c1d5391f3fa912df946b86c8ddc7d1ddbaf4410b43",
+      "log_sha256": "0512e3fa0fd9429d0f1afe29ec415f93a07cbff8b08274efe33e3865f775dcd6",
       "mutated": {
         "src/sse/source/spans.rs": {
           "baseline": "a23a4ffcd7726ef863cda91e7e86e3d9cc560d100756dc887a21201e27bb5fec",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 322.4,
+      "seconds": 147.1,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"the local offset is relative to its span's start\""
       ],
-      "log_sha256": "4bd287a12b708cd24531ba82112c3e2dec61c30848374eb68dfc8a02c0acaed7",
+      "log_sha256": "16a7fa4924fc63526fa12207b7e19dedf49ab92154a551264bff787e740ec81d",
       "mutated": {
         "src/sse/source/spans.rs": {
           "baseline": "a23a4ffcd7726ef863cda91e7e86e3d9cc560d100756dc887a21201e27bb5fec",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 239.3,
+      "seconds": 87.7,
       "verdict": "fail"
     }
   ],
@@ -60,7 +60,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -181,10 +181,10 @@
       }
     }
   },
-  "inputs_sha256": "7361863e2e40fb2e1bcb53ff2fad8087dd0888d602a7c384718c2c44bfe3ee62",
+  "inputs_sha256": "babb12f203d0b362d63a99e722f40026bfa3c43fe65e8b8babb4d5074353f1cd",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

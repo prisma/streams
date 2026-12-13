@@ -4,9 +4,9 @@
       "check": "KANI-108/exact-sum",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "8af963dc973110474c5ea71fc610ccb56023a306449fb6bad91d2b58135f5c9f",
+      "log_sha256": "fa437251220bca6784e99d40f507f08e5d7d38f1d5ab77bf028e7527267a78dc",
       "role": "baseline",
-      "seconds": 59.0,
+      "seconds": 53.9,
       "verdict": "pass"
     },
     {
@@ -15,7 +15,7 @@
       "failed_checks": [
         "\"a merged row only for one length and a sum that fits\""
       ],
-      "log_sha256": "c8a764d1f214dc99c8fdc0b9ad95cc7937b4ca939b82702ed0c3f660d3920195",
+      "log_sha256": "5bdf8de84b55f4fe99013cf56442ddde95e4e53d8da5fa99cd495db58d4e8008",
       "mutated": {
         "src/spill/gc.rs": {
           "baseline": "74d47949767aaa1ad2157e0a5b8dbebf4955290531fc5ac0cfd644bb7806e9e0",
@@ -23,7 +23,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 290.4,
+      "seconds": 174.8,
       "verdict": "fail"
     },
     {
@@ -32,7 +32,7 @@
       "failed_checks": [
         "\"the merged row keeps the earlier creation\""
       ],
-      "log_sha256": "d8375cf7c5cb57b585595f561ffc2e115c9c6d45e96f8a2395204c2287959bd6",
+      "log_sha256": "c876e06a91018fa4f98b1da8c67e2e367da8fd125a9d03d4061387034ad49bd1",
       "mutated": {
         "src/spill/gc.rs": {
           "baseline": "74d47949767aaa1ad2157e0a5b8dbebf4955290531fc5ac0cfd644bb7806e9e0",
@@ -40,7 +40,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 194.2,
+      "seconds": 294.2,
       "verdict": "fail"
     }
   ],
@@ -53,7 +53,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -174,10 +174,10 @@
       }
     }
   },
-  "inputs_sha256": "ab54040cae14eb401a5b81cf16e272d52692f06b045b76f1dc1d567a39b1905c",
+  "inputs_sha256": "20dec34803a3490f862c5c45f43394fc4b4f756a73fa2c9faec473fcbbf53755",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

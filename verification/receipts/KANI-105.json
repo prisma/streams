@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "a24cb48bd963bce40e9a9bd42e0abe572968b2dff5333f819772c0d2e859a358",
+      "log_sha256": "34a293a720b2b70961a1cf362ecdb26181e6fad45cd0c7676bcccff6243dc499",
       "role": "baseline",
-      "seconds": 621.0,
+      "seconds": 539.8,
       "verdict": "pass"
     },
     {
@@ -17,9 +17,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "4a3b0e7a4d9512cc45d09477b395904696a335c6fd7b327848502ca787d8e098",
+      "log_sha256": "8b295e4e5c4ec3576730c05986a6ba4e8c4ad8f14a8e356d491b166f9136431d",
       "role": "baseline",
-      "seconds": 254.1,
+      "seconds": 251.7,
       "verdict": "pass"
     },
     {
@@ -28,9 +28,9 @@
       "covers_satisfied": 1,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "b6ce33caf330f3efdc24f18240dab6ab5c7b7f451d1eabfd25701059bdefdcad",
+      "log_sha256": "0dd40120ec3b40441e7173e3763dc844e3d89af957b3502057a6e4c6f9eed046",
       "role": "baseline",
-      "seconds": 171.2,
+      "seconds": 185.9,
       "verdict": "pass"
     },
     {
@@ -41,7 +41,7 @@
       "failed_checks": [
         "\"a read stops only where no span holds the offset\""
       ],
-      "log_sha256": "9ded2a76b6e2fc1db95e520fd59c56150ded31d5874a7e8f391d80259802acfe",
+      "log_sha256": "acf01912eb61de419e943737ebb5bd940a8d894da4bbf59dde5b03b87e7cfbc8",
       "mutated": {
         "src/spill/runindex/tiling.rs": {
           "baseline": "4f6acae991d0c9db6f960dd9b1429797fdeac807e0e30c9af44e14fdb5233708",
@@ -49,7 +49,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 487.5,
+      "seconds": 585.4,
       "verdict": "fail"
     },
     {
@@ -60,7 +60,7 @@
       "failed_checks": [
         "\"each pick is the best holder of its offset\""
       ],
-      "log_sha256": "d38c0debee3dc677dbec24fdf3cce76d5d1e9841d2a4b023a361b723f7aaf5df",
+      "log_sha256": "3a2c42c7e613fcee457589c3b16fecfd2ef367b9470819cb29849ef0b0ae3763",
       "mutated": {
         "src/spill/runindex/tiling.rs": {
           "baseline": "4f6acae991d0c9db6f960dd9b1429797fdeac807e0e30c9af44e14fdb5233708",
@@ -68,7 +68,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 446.0,
+      "seconds": 472.8,
       "verdict": "fail"
     },
     {
@@ -80,7 +80,7 @@
         "\"first offsets increase strictly\"",
         "\"last offsets increase strictly\""
       ],
-      "log_sha256": "59fb5c937831de63ff440fd574aa9da81e2717acbd04649f136a475245f516d0",
+      "log_sha256": "638b917d9e6230ba3dff00186841d990c51d25ce67ac4aabd094a4d66a7cca4c",
       "mutated": {
         "src/spill/runindex/tiling.rs": {
           "baseline": "4f6acae991d0c9db6f960dd9b1429797fdeac807e0e30c9af44e14fdb5233708",
@@ -88,7 +88,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 287.2,
+      "seconds": 238.1,
       "verdict": "fail"
     },
     {
@@ -99,7 +99,7 @@
       "failed_checks": [
         "\"each pick is the best holder of its offset\""
       ],
-      "log_sha256": "67d69c06d276977383e56bd15179d8e17f0f3a960373c71a648f32cadba2756b",
+      "log_sha256": "f6bc5c4f327d57b9a3e41cefe717215d274cfd11586d7dca83d1ddf20f9006d7",
       "mutated": {
         "src/spill/runindex/tiling.rs": {
           "baseline": "4f6acae991d0c9db6f960dd9b1429797fdeac807e0e30c9af44e14fdb5233708",
@@ -107,7 +107,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 511.1,
+      "seconds": 438.0,
       "verdict": "fail"
     },
     {
@@ -118,7 +118,7 @@
       "failed_checks": [
         "\"of equal spans the newest is kept\""
       ],
-      "log_sha256": "3b04165724052ecd486f0c84ca2f7f5c1a5f931155e7ac0c01fd37f7fd48d3d2",
+      "log_sha256": "a5cfbbf8617f90054ed0b4a0177dffa7259ffb38df645c9e4987f40d05c3446b",
       "mutated": {
         "src/spill/runindex/tiling.rs": {
           "baseline": "4f6acae991d0c9db6f960dd9b1429797fdeac807e0e30c9af44e14fdb5233708",
@@ -126,7 +126,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 304.4,
+      "seconds": 280.1,
       "verdict": "fail"
     }
   ],
@@ -140,7 +140,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -263,10 +263,10 @@
       }
     }
   },
-  "inputs_sha256": "56a60e3b878c8bf6a7c0c63a2c668772a9389d81a651f3e4d8ccc2cc5b9266d4",
+  "inputs_sha256": "558f030caa1121b6bb766980a6300dd507bc9d248c504b7ce04b3e0aca8d16dc",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

@@ -6,9 +6,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "a3421a373a77af03c842cc0e822261d9d4376d12e1b83615c09c97dcbdea0fad",
+      "log_sha256": "62498cae54d7a7eb785a8e1d50d487ead90e3d88e63dd3df9438f35a1ad34abe",
       "role": "baseline",
-      "seconds": 171.0,
+      "seconds": 259.8,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"the raw surface follows the contract\""
       ],
-      "log_sha256": "b2f7938647d3d7f976838e048569ff64109ae654ca7454c73c05fed4c61812db",
+      "log_sha256": "0b8f1add7c00db00778340c324c653e88525a1a7bb6aff28a6182920ac8d6ced",
       "mutated": {
         "src/application/lifecycle/claims.rs": {
           "baseline": "09dd48ed5ba0af5065a4a6dae46612fed9ee784a9cd10d526dc4921d75ae6277",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 336.2,
+      "seconds": 262.0,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"the product surface agrees with the raw surface\""
       ],
-      "log_sha256": "2a006844d51935aacc8c32d621c57b69eb845cf42aa9586b66268ece6becf282",
+      "log_sha256": "93d69472ff31eabbffca9a231c8910a7f04816203bf556ea562084c20331fc58",
       "mutated": {
         "src/application/append/contract.rs": {
           "baseline": "e73cf3c7c38560ad3334c1be40cbe314377b2083ac8dd26701f3c404a4ea1833",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 330.2,
+      "seconds": 216.8,
       "verdict": "fail"
     }
   ],
@@ -59,7 +59,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -181,10 +181,10 @@
       }
     }
   },
-  "inputs_sha256": "e4d8881537124540cb5b4af0c20cf52528c0239e190f690cc8b334c99274fa70",
+  "inputs_sha256": "60f6ce7e1b541397223559175f6f9f900e65480b4ec5de4081df437055b58345",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

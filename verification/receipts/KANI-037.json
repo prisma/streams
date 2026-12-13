@@ -6,9 +6,9 @@
       "covers_satisfied": 5,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "d39709e38f887b0392fb203a253921ee45db9148c1a524d669a1ace3abf3b37c",
+      "log_sha256": "69a7b22e8a2a9c84feda8e073b54e51c097cd9bd96ca8049a3271edb8dd02212",
       "role": "baseline",
-      "seconds": 38.6,
+      "seconds": 67.1,
       "verdict": "pass"
     },
     {
@@ -20,7 +20,7 @@
         "\"a known hash conflict at the remembered sequence is refused\"",
         "\"a duplicate is answered, not admitted or refused\""
       ],
-      "log_sha256": "da7de8d028cd541ca55bb288d2b88f44a7f0fdb5fdc7c9bea45e0829c106f246",
+      "log_sha256": "a587178aa2c09b202bc34e1879deb3e0d51d2ca4bba980d95449e1163d30eead",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -28,7 +28,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 235.2,
+      "seconds": 109.1,
       "verdict": "fail"
     },
     {
@@ -39,7 +39,7 @@
       "failed_checks": [
         "\"a known hash conflict at the remembered sequence is refused\""
       ],
-      "log_sha256": "cbde75916767a6502d27a8f584733e17d83f3765cd046b736ac829b8afc8545b",
+      "log_sha256": "948b1a126423311b8828b3c3255d91adba27c2f03aa81b79ad9a1d8a3bd51a9a",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -47,7 +47,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 179.6,
+      "seconds": 83.9,
       "verdict": "fail"
     },
     {
@@ -58,7 +58,7 @@
       "failed_checks": [
         "\"a duplicate is answered, not admitted or refused\""
       ],
-      "log_sha256": "517abc9ee0f54bba4aef8a66b7ceb12845ec44f48cc00dd9f2390b00ce50ccce",
+      "log_sha256": "6c3f057392892312d44c3c0a0aea6388a7e9b968442f2d0e0c642fb4eae8ae1f",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -66,7 +66,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 262.2,
+      "seconds": 43.6,
       "verdict": "fail"
     }
   ],
@@ -80,7 +80,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -202,10 +202,10 @@
       }
     }
   },
-  "inputs_sha256": "e91df2b7687f7ecc329daed078ff4837efd033c9f3168e59d8114a1f2b5f5d24",
+  "inputs_sha256": "dd086918d817bd85428f3180b4c28454fe487948b392b6891499b08abc44fe7b",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

@@ -6,9 +6,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "de449222fda9347c867e0a3ecbfbb1c31367314e911b9b1609b6fb89a0a5a2a6",
+      "log_sha256": "7365f29736bcba41c84cf1461eb79bed39a6969c3c5d98dc3736422a0f986dd1",
       "role": "baseline",
-      "seconds": 109.3,
+      "seconds": 60.8,
       "verdict": "pass"
     },
     {
@@ -17,9 +17,9 @@
       "covers_satisfied": 4,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "ac35ce86604490aee7979b0758be9cff88f39de57a3fd0d00e158fa4fa57ac6f",
+      "log_sha256": "20afa23462b6c1eac279b1c903bfc12c65cc4956ffac833c1af19780a682d813",
       "role": "baseline",
-      "seconds": 182.8,
+      "seconds": 86.4,
       "verdict": "pass"
     },
     {
@@ -30,7 +30,7 @@
       "failed_checks": [
         "\"an overflowing run is refused\""
       ],
-      "log_sha256": "cff607987ba24c7b91c2057bd52a60733748a370ed21d4a78daae57895fb2aa6",
+      "log_sha256": "edd610c8e8a3518a6a6fa1ce18e152a6b2737fdbe919f0585a84175400913f68",
       "mutated": {
         "src/crypto_page/varint.rs": {
           "baseline": "a6864544d19ee31c6ca5f839a2a3b83e1fb7ca9642be8d16ac7959add288bfce",
@@ -38,7 +38,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 84.2,
+      "seconds": 167.2,
       "verdict": "fail"
     },
     {
@@ -49,7 +49,7 @@
       "failed_checks": [
         "\"an overlong run is refused\""
       ],
-      "log_sha256": "9265682610cecb949b5fe96273c87fc5d4a7f33cb833670863cee64b33f5df8e",
+      "log_sha256": "282067f94427b797c9fbb2cb68a80b5939b7a450ec855851a835b67c38acf2a5",
       "mutated": {
         "src/crypto_page/varint.rs": {
           "baseline": "a6864544d19ee31c6ca5f839a2a3b83e1fb7ca9642be8d16ac7959add288bfce",
@@ -57,7 +57,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 66.5,
+      "seconds": 298.7,
       "verdict": "fail"
     },
     {
@@ -68,7 +68,7 @@
       "failed_checks": [
         "\"the minimal encoding of a u64 decodes to its value and consumes exactly itself\""
       ],
-      "log_sha256": "6dc9ab2972c121e8feb4715ee1ab3111df1f1f5e1839cf4de8fba71e4c1de846",
+      "log_sha256": "8a6cbbfc9dc639c84fa22ccabc8ee60432d5d90e6d397898945155db7ee85f71",
       "mutated": {
         "src/crypto_page/varint.rs": {
           "baseline": "a6864544d19ee31c6ca5f839a2a3b83e1fb7ca9642be8d16ac7959add288bfce",
@@ -76,7 +76,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 58.3,
+      "seconds": 208.5,
       "verdict": "fail"
     },
     {
@@ -87,7 +87,7 @@
       "failed_checks": [
         "\"put_varint writes the minimal encoding of its value\""
       ],
-      "log_sha256": "dbb64623f0d024d491e04fc00ddce2e6daa5a2183ad1662a8f43d3ee9b7e699b",
+      "log_sha256": "f4a58858bb6fbf6bbf09ee9690f6cc4a1eb67713e9c044d0fef2fe306d1cdd06",
       "mutated": {
         "src/crypto_page/varint.rs": {
           "baseline": "a6864544d19ee31c6ca5f839a2a3b83e1fb7ca9642be8d16ac7959add288bfce",
@@ -95,7 +95,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 52.6,
+      "seconds": 120.2,
       "verdict": "fail"
     }
   ],
@@ -108,7 +108,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -231,10 +231,10 @@
       }
     }
   },
-  "inputs_sha256": "58e710f0bd65595df9658a9517f3dd58e25d07ecb2ce05c71f920c81cf2f3974",
+  "inputs_sha256": "ac25ea70971edd9a49467274d400b7cccab03d06f29728246c2e02991e4bb915",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

@@ -6,9 +6,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "75f36c46d70b4fa2c1551aa1381956ed83f23b98e4d26d3c42c221b0ea4b3556",
+      "log_sha256": "e95e2c4ae049f336a94113f3de58dbac41cc68cbcac78e74e763948754a6fc89",
       "role": "baseline",
-      "seconds": 92.1,
+      "seconds": 116.4,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a plain seal never joins a claim that owes a final record\""
       ],
-      "log_sha256": "1575aaefec17b6949fd0944b5655422a41f0a90d05650d8f081d16cb4d6c424e",
+      "log_sha256": "fa4649eb286915e66012b69060747991d3a2444b942ebabea60b154fbaf304c6",
       "mutated": {
         "src/application/lifecycle/claims.rs": {
           "baseline": "09dd48ed5ba0af5065a4a6dae46612fed9ee784a9cd10d526dc4921d75ae6277",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 95.6,
+      "seconds": 315.6,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"only the claim's own operation, or a plain seal joining a claim that owes no final record, renews it\""
       ],
-      "log_sha256": "1abb95eba4cde5f5156aedff7e46ebc8dff956b604ebd5366ba62d8f387c9ca7",
+      "log_sha256": "8935d7008e277c2b326a65ea616b5f2803df3e078829f467e52604291d9e11f3",
       "mutated": {
         "src/application/lifecycle/claims.rs": {
           "baseline": "09dd48ed5ba0af5065a4a6dae46612fed9ee784a9cd10d526dc4921d75ae6277",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 117.1,
+      "seconds": 253.0,
       "verdict": "fail"
     },
     {
@@ -57,7 +57,7 @@
       "failed_checks": [
         "a declined step carries no installation"
       ],
-      "log_sha256": "64cb33296142559d56241ee6b4d98ddc5827d8322ac0180d49dcea28e497aa97",
+      "log_sha256": "70efc5200e3eb441656818de71ecafa2f79d4dac6bfd0fc6e341b29a57cd439f",
       "mutated": {
         "src/application/lifecycle/claims.rs": {
           "baseline": "09dd48ed5ba0af5065a4a6dae46612fed9ee784a9cd10d526dc4921d75ae6277",
@@ -65,7 +65,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 152.1,
+      "seconds": 122.2,
       "verdict": "fail"
     }
   ],
@@ -78,7 +78,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -200,10 +200,10 @@
       }
     }
   },
-  "inputs_sha256": "47fd5f344a646e5de0733ad5494a9fc3ac4e21260c2b6d0ee1217ab3d8c1e005",
+  "inputs_sha256": "180a948bf1d6fe7f7ad9457a54b4be4a9a4dc5ad9eaefe27fe486d80197447ca",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

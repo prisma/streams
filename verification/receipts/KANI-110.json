@@ -6,9 +6,9 @@
       "covers_satisfied": 5,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "7357eaecfcc2862b73086af4b3b8e84254db55e0c0a24c2934ab70fed74925ec",
+      "log_sha256": "f043f21f398bd25a122be262877be09df80ea7a6e068034993e950cf04220682",
       "role": "baseline",
-      "seconds": 39.8,
+      "seconds": 52.8,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a message is leased only before its retention end\""
       ],
-      "log_sha256": "8c4091891346dd29ceeb688b89cec786bdb69521814f665e6a585da936f14101",
+      "log_sha256": "fe0004a52b6ac98e21a6c98bc37a4ac05294c2f278c8382f938640bcfbecb423",
       "mutated": {
         "src/native_queue/frontier.rs": {
           "baseline": "81d640803db29dae08efbe1594f86c599d438e20a4cc62ff4fca857d0ea7abc9",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 242.7,
+      "seconds": 121.1,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"only a cancel bit, and no skip bit, passes it as cancelled\""
       ],
-      "log_sha256": "016acf9f21fb967c80852307004247907b04bfbdb46c53100717f0c8aa6aa573",
+      "log_sha256": "444a516f9ed4026f18bffa5b1ab7f4304f08e4d36a237cf75b08eae372dd8dd5",
       "mutated": {
         "src/native_queue/frontier.rs": {
           "baseline": "81d640803db29dae08efbe1594f86c599d438e20a4cc62ff4fca857d0ea7abc9",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 288.1,
+      "seconds": 90.0,
       "verdict": "fail"
     },
     {
@@ -58,7 +58,7 @@
         "\"a message is leased only before its retention end\"",
         "\"a message enters the gap only from its retention end\""
       ],
-      "log_sha256": "61031d4266b239618ac3b7f70f1485d80039ab2778c4d8392632b03cfa424813",
+      "log_sha256": "61734d3656e89d81bddfa82e5199e8a62ce74fadbd782206c3862c510a21ec0c",
       "mutated": {
         "src/native_queue/frontier.rs": {
           "baseline": "81d640803db29dae08efbe1594f86c599d438e20a4cc62ff4fca857d0ea7abc9",
@@ -66,7 +66,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 202.3,
+      "seconds": 89.3,
       "verdict": "fail"
     }
   ],
@@ -79,7 +79,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -202,10 +202,10 @@
       }
     }
   },
-  "inputs_sha256": "7ae1da82c3f3fa64b89ad5e773b4537e0d235bab9c0701320087ce73d7ed2f59",
+  "inputs_sha256": "5a61e38f0bfdb3de35dd6c7fd885e0b96b5e33760233cb4319847d7a7b0e8bde",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

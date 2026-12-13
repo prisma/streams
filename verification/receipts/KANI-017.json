@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "4ae53a1ee214b66041b2899036af5e46bd5777a84208cbae32d8e19b9e2bcff7",
+      "log_sha256": "8ae9fcbccd0627c54c8deffe79e8254f871ae8fb4a299c36d12c3a7eb0ffc409",
       "role": "baseline",
-      "seconds": 56.4,
+      "seconds": 108.2,
       "verdict": "pass"
     },
     {
@@ -17,9 +17,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "0abf2107b1b01ddaaca03ccc7a966fec49ea8db055f1e90aea779a7fa277cdb9",
+      "log_sha256": "3bcafcb115802bf3e30cca576b0ba739ff7429fd2d222f19851d29bf42d4633f",
       "role": "baseline",
-      "seconds": 127.7,
+      "seconds": 195.6,
       "verdict": "pass"
     },
     {
@@ -28,9 +28,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "98c49e1afd30a05a773abd71e5a43b26fb585febbaea2d92d8885e078528ab2e",
+      "log_sha256": "c54b1d6069c2b8818df13f76f81afe9719ef7558035831b299b711c376b4faf4",
       "role": "baseline",
-      "seconds": 47.8,
+      "seconds": 130.0,
       "verdict": "pass"
     },
     {
@@ -39,9 +39,9 @@
       "covers_satisfied": 1,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "6eac24ab68cfc450b1fb6466042d80dd9867d81fa547ce6e434cf9235abfde79",
+      "log_sha256": "36fc7eff2b1f46de6bdd67271dd11f5ddf5da3e267ad8fa81d02e810540b062b",
       "role": "baseline",
-      "seconds": 44.7,
+      "seconds": 114.5,
       "verdict": "pass"
     },
     {
@@ -52,7 +52,7 @@
       "failed_checks": [
         "\"an admitted page ends at the offset naming it\""
       ],
-      "log_sha256": "f35edffdf38b2d080c4612f389caa12e715db46a95f6dece1a3782641d5c3114",
+      "log_sha256": "bc0687c96c025a8e84467c9a8381e3af29b07a62e5b68327043fa1b5e7ff62d3",
       "mutated": {
         "src/crypto_page/header.rs": {
           "baseline": "1aed88e68a1a6cdc29c003bd57009c25c8438e1e68632b10a95570769d392b81",
@@ -60,7 +60,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 69.2,
+      "seconds": 146.6,
       "verdict": "fail"
     },
     {
@@ -71,7 +71,7 @@
       "failed_checks": [
         "\"an admitted page is exactly one whole page with its tag\""
       ],
-      "log_sha256": "6fa26bb9e180029e0b4c6fb615ad70bbc29ce6338597233554da56158cd96087",
+      "log_sha256": "2401aab8537643d219c52d949047e9c883d17762828d3c30c11b5713176f355b",
       "mutated": {
         "src/crypto_page/header.rs": {
           "baseline": "1aed88e68a1a6cdc29c003bd57009c25c8438e1e68632b10a95570769d392b81",
@@ -79,7 +79,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 44.9,
+      "seconds": 155.3,
       "verdict": "fail"
     },
     {
@@ -90,7 +90,7 @@
       "failed_checks": [
         "\"an admitted page holds 1 to 4,096 records\""
       ],
-      "log_sha256": "a2bdeac844f648078340bccafa3478043615deda3dd854358adf9d9e35f23826",
+      "log_sha256": "93acb2e030d4a904fe50a9e2e60b87b610ba9a1233a23889fc936b3aa9509e3b",
       "mutated": {
         "src/crypto_page/header.rs": {
           "baseline": "1aed88e68a1a6cdc29c003bd57009c25c8438e1e68632b10a95570769d392b81",
@@ -98,7 +98,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 49.5,
+      "seconds": 249.9,
       "verdict": "fail"
     },
     {
@@ -109,7 +109,7 @@
       "failed_checks": [
         "\"an admitted page ends at the offset naming it\""
       ],
-      "log_sha256": "f5ea6efe1285d558cc384ae5853fbc8415620707dbd002b837e72d2d693168d8",
+      "log_sha256": "1896ea8e5fbc605cd2779551ee1b22dc770a603350c8247609eb71b995ae2a3b",
       "mutated": {
         "src/crypto_page/header.rs": {
           "baseline": "1aed88e68a1a6cdc29c003bd57009c25c8438e1e68632b10a95570769d392b81",
@@ -117,7 +117,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 127.1,
+      "seconds": 229.5,
       "verdict": "fail"
     },
     {
@@ -128,7 +128,7 @@
       "failed_checks": [
         "\"an admitted page ends at the offset naming it\""
       ],
-      "log_sha256": "5ed346f4190c6d369ef2089f8a2e9a12317aaa560ff24d364e2c262e031380b6",
+      "log_sha256": "951c4b71752064e155989aa58dcf6896491bd948260d6473ce45b03a13f75e46",
       "mutated": {
         "src/crypto_page.rs": {
           "baseline": "d02605bd52438d04b1c0f876f916556117dadd9be1b54b5d8ba0d963230517e1",
@@ -136,7 +136,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 121.6,
+      "seconds": 131.1,
       "verdict": "fail"
     }
   ],
@@ -149,7 +149,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -276,10 +276,10 @@
       }
     }
   },
-  "inputs_sha256": "31f47e125fb103804bfdd1e3394794543f0cd3e474970e944eff0a0a283a2de0",
+  "inputs_sha256": "4144f948a04a480031dbdfd43ce0050e497818b0d1385d6d762c73aeafe465e7",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

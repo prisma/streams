@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "fdaeb2dc722f23b076cf3d9b27d607fa4e0f724b49af9d7c9640cde449c1b33b",
+      "log_sha256": "20f764603ef19f60ef8d107aaf50df6ffbf33ff8fa86e015a04d546782a06bf0",
       "role": "baseline",
-      "seconds": 46.8,
+      "seconds": 149.6,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a lower epoch is stale, whatever the sequence, hashes or closure\""
       ],
-      "log_sha256": "ff8af355461c150d2ad7da053fa347ec248f69948fc81027c58ba1e0b3117e14",
+      "log_sha256": "c32ab21cbe1c152a6f7fea0199e6ac7ef02e5def38132a9f47bbf1eb835f4241",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 273.0,
+      "seconds": 141.0,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"a new epoch must start at sequence 0\""
       ],
-      "log_sha256": "6eebcd5932ab9cc87cb9dc3ec24adcdb8cdc0d2b2a44a5e1ecbcbd8cc9312762",
+      "log_sha256": "083a9865f4d57997ccd0a8c81063d1697111232c3015da9fe57498ee6db9ced8",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 295.3,
+      "seconds": 118.4,
       "verdict": "fail"
     }
   ],
@@ -60,7 +60,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -181,10 +181,10 @@
       }
     }
   },
-  "inputs_sha256": "70ef0a63d6d78e84b224b747e6e1f3d9afff5b284fc800b1776aa81262de6976",
+  "inputs_sha256": "75e4b927a204292d0e349c10280b86ec461c6f7b450b72baa7980ec152e18bff",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

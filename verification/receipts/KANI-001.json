@@ -6,18 +6,18 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "2458440053e53880d285521a0462873efa26a86591ec4ff83669b659a3eb267f",
+      "log_sha256": "eb8989bfa57701f757602a22087c6dd97d511b83fefc756f0c9f19f43b4456cd",
       "role": "baseline",
-      "seconds": 379.1,
+      "seconds": 387.6,
       "verdict": "pass"
     },
     {
       "check": "KANI-001/canonical-digits",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "8d363b982b957d0b67c88599a9db25049028cbdf6cdc3305f13d5019f3d48404",
+      "log_sha256": "c273ec01be8a2945a40b457c4ffc11167e1a763c78d5c0c8d4208cd905a41962",
       "role": "baseline",
-      "seconds": 247.5,
+      "seconds": 340.0,
       "verdict": "pass"
     },
     {
@@ -28,7 +28,7 @@
       "failed_checks": [
         "\"epoch and next survive the round trip\""
       ],
-      "log_sha256": "08a8d9a33c5a59d759a66e0e9e6dbf3a6218812daf5361b20385789d9ac16aac",
+      "log_sha256": "d59c19a21e65a45bb16deab5ba4622926fc3d68d6b8043ca5c9029e25509faa8",
       "mutated": {
         "src/offsets.rs": {
           "baseline": "7f5bfa2ef61b991c1919aea7b51a9d587c7117f3c53f2184f4916a3ba54fd43c",
@@ -36,7 +36,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 362.2,
+      "seconds": 313.3,
       "verdict": "fail"
     }
   ],
@@ -50,7 +50,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -170,10 +170,10 @@
       }
     }
   },
-  "inputs_sha256": "0667b0e8d728d81fc7dc483297c1371b46e915c61505e1af7fa7fc509c9b570e",
+  "inputs_sha256": "a6e14b947d3d8a3a3e4bf107fe8d98979c8275dea8b39757767b67ad33e1212f",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

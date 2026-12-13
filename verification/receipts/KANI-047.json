@@ -6,9 +6,9 @@
       "covers_satisfied": 1,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "76693354fbdd41aabac33cc6ef334e0d2c54e6116ceb749af66e81a421e5a89b",
+      "log_sha256": "9aad59804905759b22808fb277e8814f46f29e9267c08fb84fa4e49875827f0c",
       "role": "baseline",
-      "seconds": 61.4,
+      "seconds": 55.3,
       "verdict": "pass"
     },
     {
@@ -17,9 +17,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "9eb1fbbbcc9efd6e00fcecc514c9a8797cf3bf7fc8647b0d3527cb45b87e67e6",
+      "log_sha256": "0b504c535b26bbe460060c70eb14b0bd0fb149f58531313bdbd0c54f92ce8410",
       "role": "baseline",
-      "seconds": 35.5,
+      "seconds": 115.7,
       "verdict": "pass"
     },
     {
@@ -30,7 +30,7 @@
       "failed_checks": [
         "\"a delta moves the backlog by exactly its bytes\""
       ],
-      "log_sha256": "270ebad7b63a402c7fefded55b7ec7ea6b2940179ef41163429b825963d05351",
+      "log_sha256": "3d80f5a207e599b7827a055b4b039aa45ec7bb5f028425ba138dcb1df489adcc",
       "mutated": {
         "src/shard/maintenance_row.rs": {
           "baseline": "7dc0dd913032aecc3bb304a83df685995b29ccec27b82c9f5baffb6f3eaff9a4",
@@ -38,7 +38,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 239.0,
+      "seconds": 188.3,
       "verdict": "fail"
     },
     {
@@ -49,7 +49,7 @@
       "failed_checks": [
         "attempt to subtract with overflow"
       ],
-      "log_sha256": "090fafce46c44bbe4e662f2c930afb67c281c517902fd1583955249829daebf4",
+      "log_sha256": "d3ee5f6fa461a6420fa0b22840441e6489abe5a1b46398e4697228a70fc0e145",
       "mutated": {
         "src/shard/maintenance_row.rs": {
           "baseline": "7dc0dd913032aecc3bb304a83df685995b29ccec27b82c9f5baffb6f3eaff9a4",
@@ -57,7 +57,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 247.5,
+      "seconds": 176.6,
       "verdict": "fail"
     }
   ],
@@ -70,7 +70,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -192,10 +192,10 @@
       }
     }
   },
-  "inputs_sha256": "fb150d6bef94478068c763a7915a86ebbc3ec0efd1ac02a8a5604976fe70d5ab",
+  "inputs_sha256": "4b1b086e8b6e2ce9337537fea90f29bf3785b0d539275ca0dabe5415426d502a",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

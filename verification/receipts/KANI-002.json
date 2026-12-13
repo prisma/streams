@@ -6,9 +6,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "d731b463a83d449ef3085985e9abcdc3e7671256596913a62d7c0581d6e88a94",
+      "log_sha256": "18da2265516f6d66458e2016c83699cdd0679bf20d4b0aa7e558934366896592",
       "role": "baseline",
-      "seconds": 387.5,
+      "seconds": 380.5,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a token resumes at the next it was issued for\""
       ],
-      "log_sha256": "a7ee7e78a1d4fbb88f3f761ff82ebbefd56d17e252c00965867c3e4a3dd559f7",
+      "log_sha256": "1c6bc6a62289ee9e29e867bebaba9a86bf36205f42010738180d0424ad612e89",
       "mutated": {
         "src/offsets.rs": {
           "baseline": "7f5bfa2ef61b991c1919aea7b51a9d587c7117f3c53f2184f4916a3ba54fd43c",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 375.7,
+      "seconds": 339.6,
       "verdict": "fail"
     }
   ],
@@ -41,7 +41,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -162,10 +162,10 @@
       }
     }
   },
-  "inputs_sha256": "7fffb42619cee24f837718c5b6fac073fabe2f75aa7b96145a62f166873f8077",
+  "inputs_sha256": "be11a30dbedfc156f3be0cec5c05a8eac09a78e628bd4122e6e179589ddac267",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

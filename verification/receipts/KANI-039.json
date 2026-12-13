@@ -6,9 +6,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "ac1ece7ec3d362cb9f322b43c02e1d9f517bb3edf9def382ff1d9ecdc39e890d",
+      "log_sha256": "763d97022b0c4cdf10364457288939a4b08fe3e230d3a7db0a6a503830baf744",
       "role": "baseline",
-      "seconds": 34.9,
+      "seconds": 97.7,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"a tagged operation is authorized exactly at or above the fence\""
       ],
-      "log_sha256": "47f9a20c7c6c2381a30e1ad54c83362dfe1c8fed3994850fe261ae170d5d1506",
+      "log_sha256": "43e29598f3e71d5c5dd0dd8ebf7ec6b8c284f71f0c3a954230bbe83ca5f79eca",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 249.9,
+      "seconds": 197.8,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"an untagged close is refused once a fence exists\""
       ],
-      "log_sha256": "c631f062eb2a4ed917dfc7d677c9ded20bfb63fd34fd0f17c09ca67c3d76aa9c",
+      "log_sha256": "6a793ccba08a4308c161a84611f027dcd31a815a90d4804638aa9bd2d7bb292c",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 210.5,
+      "seconds": 270.1,
       "verdict": "fail"
     }
   ],
@@ -59,7 +59,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -180,10 +180,10 @@
       }
     }
   },
-  "inputs_sha256": "ebf0860def238a3cb7b48e3f8269405953856e2c3eaab4a5a9928d3cdc29be14",
+  "inputs_sha256": "38ad62a6541c8b40251ff8001ce2dcce999e7edee56214af8cbe6c7e4e64d452",
   "run_on": {
     "dirty_tree": false,
-    "revision": "d080e9b0f580d8253cac9db39ee88a8c1d627239"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {

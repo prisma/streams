@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "0b422a3e4844781351d5d44b310ee181195319b0a2de2472ad09d19d15678bbc",
+      "log_sha256": "ed4763d3440abc1bb700fb88f9ca7c8fe0be545c87b64ac4d76b7480ec402d26",
       "role": "baseline",
-      "seconds": 33.5,
+      "seconds": 38.6,
       "verdict": "pass"
     },
     {
@@ -19,7 +19,7 @@
       "failed_checks": [
         "\"the boundary moves forward from the snapshot's boundary within the log\""
       ],
-      "log_sha256": "8d809cd4258e781435fea6f355d07eea2fa416b460378d62d9a3eb7f114cacc5",
+      "log_sha256": "d7991a750433dc7c9fd776094c43724a01233c2d9950a8c272d13551b9e80a24",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -27,7 +27,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 36.1,
+      "seconds": 245.2,
       "verdict": "fail"
     },
     {
@@ -38,7 +38,7 @@
       "failed_checks": [
         "\"the boundary moves forward from the snapshot's boundary within the log\""
       ],
-      "log_sha256": "34a00170f59b4493446821710969f17201ee2343c8d5dd07856f18542f150924",
+      "log_sha256": "6a7afeb6adab3600e3fd1af94ec702c5f2d921bfbef391cee8bc668e171c6e1e",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -46,7 +46,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 39.3,
+      "seconds": 127.1,
       "verdict": "fail"
     },
     {
@@ -57,7 +57,7 @@
       "failed_checks": [
         "attempt to subtract with overflow"
       ],
-      "log_sha256": "d8baa1f9baa3282210cc871784ccb8a82f6408e9f8b95d94907053a5d97ccfd6",
+      "log_sha256": "47e08a98c0990a93be119e88410538e3b8fbbb4907349cde2ddc54a649c00255",
       "mutated": {
         "src/shard/commit_plan.rs": {
           "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
@@ -65,7 +65,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 39.6,
+      "seconds": 92.9,
       "verdict": "fail"
     }
   ],
@@ -78,7 +78,7 @@
     },
     "files": {
       "Cargo.lock": "f8fb863000d400113d426127c733b35b9189995a36a925332c50aefc5ab7df9c",
-      "Cargo.toml": "105a71c5b3fbecd7074e1d2de664c1009de355d3eaa971c0c23454734ce3b72a",
+      "Cargo.toml": "37a6b67a0c0ab7f2016d68db536d578795bf3b388708b7e8353b0dc34c71f921",
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
@@ -201,10 +201,10 @@
       }
     }
   },
-  "inputs_sha256": "8f1e148ec24666f7ab5ccb745774516e507360ded619ea8f64003d4a1dab7976",
+  "inputs_sha256": "1748e7ef7cfbe7ab907c29f89b013f38ae813feb3b8970951f7734a03c69f393",
   "run_on": {
     "dirty_tree": false,
-    "revision": "eed2b8507e0a428ea3bd661bf1b1eb082463481d"
+    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
   },
   "schema": 2,
   "tools": {
