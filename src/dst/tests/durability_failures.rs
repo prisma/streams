@@ -2,7 +2,7 @@
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, preq};
 use super::fixture_storage::mem;
 
 // ---------------------------------------------------------------
@@ -117,16 +117,7 @@ async fn a_failed_group_write_fails_its_duplicate_too() {
 async fn a_reuse_verdict_dies_with_its_failed_group() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/dur006",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "dur006").await;
     let desc = descriptor(&state, "dur006").await;
     let seg = desc.resolve_segment("");
     let route = desc.segment_route_by_id(seg.seg_id).unwrap();

@@ -2,7 +2,7 @@
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, post_record, preq};
 use super::fixture_storage::{mem, open_engine_with_settings, skey};
 use crate::dst::{FaultPlan, FaultStore};
 
@@ -333,15 +333,7 @@ async fn producer_lanes_scoped_per_routing_key() {
 async fn product_append_and_append_many() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/orders",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "orders").await;
 
     // append([1,2,3]) = ONE array-valued message.
     let (st, _, b) = preq(
@@ -427,15 +419,7 @@ async fn product_append_and_append_many() {
 async fn product_append_producer_duplicate() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/pdup",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "pdup").await;
     let hdrs = [
         ("prisma-encryption-key", PRISMA_KEY),
         ("prisma-routing-key", "ga"),
@@ -489,15 +473,7 @@ async fn product_append_producer_duplicate() {
 async fn product_producer_hash_discipline() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/ph",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "ph").await;
 
     let (st, _, b) = preq(
         addr,
@@ -585,15 +561,7 @@ async fn product_producer_hash_survives_split() {
     let _l = gap_lock().lock().await;
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/psp",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "psp").await;
     let hdrs = vec![
         ("prisma-encryption-key", PRISMA_KEY),
         ("prisma-routing-key", "ga"),
@@ -694,15 +662,7 @@ async fn assert_bytes_stream_operation_contract(addr: std::net::SocketAddr) {
     )
     .await;
     assert_eq!(st, 405, "{}", String::from_utf8_lossy(&b));
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        "/v1/streams/blobs/records",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        b"raw-bytes-here",
-    )
-    .await;
-    assert_eq!(st, 200);
+    post_record(addr, "blobs", None, b"raw-bytes-here").await;
 }
 
 async fn assert_producer_conflict_taxonomy(addr: std::net::SocketAddr) {

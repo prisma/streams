@@ -51,25 +51,20 @@ async fn response_bytes(
     }
 }
 
-pub(super) async fn hreq(
+async fn send_http(
     addr: std::net::SocketAddr,
-    method: &str,
-    path: &str,
+    (method, path): (&str, &str),
     extra: &[(&str, &str)],
     body: &[u8],
+    default_key: Option<(&str, &str)>,
 ) -> (u16, std::collections::HashMap<String, String>, Vec<u8>) {
     use tokio::io::AsyncWriteExt;
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    // The rig key is supplied by default, but a caller that passes its
-    // OWN stream-encryption-key must not end up sending two — the
-    // server reads the first, so the injected one would silently win
-    // and a "wrong key" test would quietly exercise the right key.
     let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
-    if !extra
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("stream-encryption-key"))
+    if let Some((hk, hv)) = default_key
+        && !extra.iter().any(|(k, _)| k.eq_ignore_ascii_case(hk))
     {
-        req.push_str(&format!("stream-encryption-key: {RIG_KEY_B64}\r\n"));
+        req.push_str(&format!("{hk}: {hv}\r\n"));
     }
     req.push_str(&format!("content-length: {}\r\n", body.len()));
     for (k, v) in extra {
@@ -101,7 +96,6 @@ pub(super) async fn hreq(
     }
     let mut raw_body = buf[split + 4..].to_vec();
     if headers.get("transfer-encoding").map(|v| v == "chunked") == Some(true) {
-        // Connection: close + chunked — decode.
         let mut out = Vec::new();
         let mut rest: &[u8] = &raw_body;
         while let Some(le) = rest.windows(2).position(|w| w == b"\r\n") {
@@ -118,6 +112,25 @@ pub(super) async fn hreq(
         raw_body = out;
     }
     (status, headers, raw_body)
+}
+
+pub(super) async fn hreq(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, std::collections::HashMap<String, String>, Vec<u8>) {
+    // The rig key is supplied by default, but a caller that passes its OWN
+    // stream-encryption-key must not end up sending two.
+    send_http(
+        addr,
+        (method, path),
+        extra,
+        body,
+        Some(("stream-encryption-key", RIG_KEY_B64)),
+    )
+    .await
 }
 
 /// One page of a keyed/keyless read. Returns (status, headers, records).
@@ -238,57 +251,88 @@ pub(super) async fn preq(
     extra: &[(&str, &str)],
     body: &[u8],
 ) -> (u16, std::collections::HashMap<String, String>, Vec<u8>) {
-    use tokio::io::AsyncWriteExt;
-    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\ncontent-length: {}\r\n",
-        body.len()
+    send_http(addr, (method, path), extra, body, None).await
+}
+
+/// Create a JSON product stream with `PRISMA_KEY` and assert `201`.
+pub(super) async fn create_json_stream(addr: std::net::SocketAddr, name: &str) {
+    let (st, _, b) = preq(
+        addr,
+        "PUT",
+        &format!("/v1/streams/{name}"),
+        &[("prisma-encryption-key", PRISMA_KEY)],
+        br#"{"format":{"kind":"json"}}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        201,
+        "create {name}: {st} {}",
+        String::from_utf8_lossy(&b)
     );
-    for (k, v) in extra {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("\r\n");
-    s.write_all(req.as_bytes()).await.unwrap();
-    s.write_all(body).await.unwrap();
-    let buf = response_bytes(&mut s, method, path, answer_bound(path, body)).await;
-    let split = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("header terminator");
-    let head = String::from_utf8_lossy(&buf[..split]).to_string();
-    let mut lines = head.split("\r\n");
-    let status: u16 = lines
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let mut headers = std::collections::HashMap::new();
-    for l in lines {
-        if let Some((k, v)) = l.split_once(':') {
-            headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+}
+
+/// Append one record to product stream `name` with `PRISMA_KEY` and optional routing key; assert `200`.
+pub(super) async fn post_record(
+    addr: std::net::SocketAddr,
+    name: &str,
+    rkey: Option<&str>,
+    body: &[u8],
+) {
+    let path = format!("/v1/streams/{name}/records");
+    let (st, _, b) = match rkey {
+        Some(k) => {
+            preq(
+                addr,
+                "POST",
+                &path,
+                &[
+                    ("prisma-encryption-key", PRISMA_KEY),
+                    ("prisma-routing-key", k),
+                ],
+                body,
+            )
+            .await
         }
-    }
-    let mut raw_body = buf[split + 4..].to_vec();
-    if headers.get("transfer-encoding").map(|v| v == "chunked") == Some(true) {
-        let mut out = Vec::new();
-        let mut rest: &[u8] = &raw_body;
-        while let Some(le) = rest.windows(2).position(|w| w == b"\r\n") {
-            let n =
-                usize::from_str_radix(std::str::from_utf8(&rest[..le]).unwrap_or("0").trim(), 16)
-                    .unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            let start = le + 2;
-            out.extend_from_slice(&rest[start..start + n]);
-            rest = &rest[start + n + 2..];
+        None => {
+            preq(
+                addr,
+                "POST",
+                &path,
+                &[("prisma-encryption-key", PRISMA_KEY)],
+                body,
+            )
+            .await
         }
-        raw_body = out;
-    }
-    (status, headers, raw_body)
+    };
+    assert!(
+        st == 200 || st == 204,
+        "append {name}: {st} {}",
+        String::from_utf8_lossy(&b)
+    );
+}
+
+/// Create consumer `cname` on product stream `name` with `PRISMA_KEY` and assert `201`.
+pub(super) async fn create_consumer(
+    addr: std::net::SocketAddr,
+    name: &str,
+    cname: &str,
+    cfg: &[u8],
+) {
+    let (st, _, b) = preq(
+        addr,
+        "PUT",
+        &format!("/v1/streams/{name}/consumers/{cname}"),
+        &[("prisma-encryption-key", PRISMA_KEY)],
+        cfg,
+    )
+    .await;
+    assert_eq!(
+        st,
+        201,
+        "create consumer {name}/{cname}: {st} {}",
+        String::from_utf8_lossy(&b)
+    );
 }
 
 /// `GET path` with `extra` until an answer is not 200, and that answer: a

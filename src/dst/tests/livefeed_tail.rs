@@ -6,7 +6,7 @@ use super::fixture_livefeed::{
     hub_append_lf, hub_sse_collect, last_next_cursor, lf_connect, lf_record_and_status, seal_ok,
     split_and_await, wait_parked,
 };
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, preq};
 use super::fixture_storage::mem;
 
 /// Finding 10 coverage: a BINARY stream through LiveFeed carries
@@ -71,15 +71,7 @@ async fn livefeed_binary_base64_header_and_exact_bytes_out() {
 async fn livefeed_seal_transcript_exact_tail() {
     let store = mem();
     let (_state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lft",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lft").await;
     hub_append_lf(addr, "lft", r#"{"t":1}"#).await;
     let mut sck = lf_connect(addr, "lft", "?cursor=beginning").await;
     let (acc0, _) = hub_sse_collect(&mut sck, 8, |t| t.contains("upToDate")).await;
@@ -131,15 +123,7 @@ async fn livefeed_seal_transcript_exact_tail() {
 async fn livefeed_split_parked_subscriber_continues_in_place() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lfs",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lfs").await;
     hub_append_lf(addr, "lfs", r#"{"s":0}"#).await;
     let mut sck = lf_connect(addr, "lfs", "").await;
     let (acc0, _) = hub_sse_collect(&mut sck, 8, |t| t.contains("upToDate")).await;
@@ -190,15 +174,7 @@ async fn livefeed_seal_publication_race_converges_without_heartbeat() {
     let _serial = gap_lock().lock().await;
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lfsr",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lfsr").await;
     hub_append_lf(addr, "lfsr", r#"{"s":0}"#).await;
     let mut sck = lf_connect(addr, "lfsr", "").await;
     let (acc0, _) = hub_sse_collect(&mut sck, 8, |t| t.contains("upToDate")).await;
@@ -268,15 +244,7 @@ async fn livefeed_seal_publication_race_converges_without_heartbeat() {
 async fn livefeed_off_mode_subscription_ignores_staleness() {
     let store = mem();
     let (_state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lfoff",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lfoff").await;
     hub_append_lf(addr, "lfoff", r#"{"o":0}"#).await;
     let mut sck = lf_connect(addr, "lfoff", "").await;
     let (a, _) = hub_sse_collect(&mut sck, 8, |t| t.contains("upToDate")).await;
@@ -295,15 +263,7 @@ async fn livefeed_off_mode_subscription_ignores_staleness() {
 async fn livefeed_empty_seal_single_final_control() {
     let store = mem();
     let (_state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lfes",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lfes").await;
     let mut sck = lf_connect(addr, "lfes", "").await;
     let (a, _) = hub_sse_collect(&mut sck, 8, |t| t.contains("upToDate")).await;
     assert!(
@@ -332,15 +292,7 @@ async fn livefeed_empty_seal_single_final_control() {
 async fn livefeed_no_up_to_date_while_backlog_is_undriven() {
     let store = mem();
     let (_state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lfhb",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lfhb").await;
     let mut sck = lf_connect(addr, "lfhb", "").await;
     let (a, _) = hub_sse_collect(&mut sck, 8, |t| t.contains("upToDate")).await;
     assert!(a.contains("\"upToDate\":true"), "parks at the tail:\n{a}");
@@ -385,15 +337,7 @@ async fn livefeed_no_up_to_date_while_backlog_is_undriven() {
 async fn livefeed_late_attach_never_claims_stale_up_to_date() {
     let store = mem();
     let (_state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lfst",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lfst").await;
     hub_append_lf(addr, "lfst", r#"{"s":0}"#).await;
     let mut s1 = lf_connect(addr, "lfst", "").await;
     let (a1, _) = hub_sse_collect(&mut s1, 8, |t| t.contains("upToDate")).await;
@@ -444,15 +388,7 @@ async fn livefeed_oversized_record_solo_in_place_shared_resumes_durably() {
     let (state, addr) = http_rig(store).await;
     // Tiny feed ring: a 64-KiB record can never be retained.
     state.livefeed.set_ring_bytes(4096);
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lfbig2",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lfbig2").await;
     let big = format!(r#"{{"big":"{}"}}"#, "y".repeat(64 * 1024));
 
     // SINGLETON: over-ring record delivered in place, no disconnect.
@@ -512,15 +448,7 @@ async fn livefeed_oversized_record_solo_in_place_shared_resumes_durably() {
 async fn livefeed_budget_exhaustion_publishes_uncached_and_resumes() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lfcap",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lfcap").await;
     hub_append_lf(addr, "lfcap", r#"{"c":0}"#).await;
     let mut s1 = lf_connect(addr, "lfcap", "").await;
     let (a1, _) = hub_sse_collect(&mut s1, 8, |t| t.contains("upToDate")).await;

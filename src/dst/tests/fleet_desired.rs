@@ -1,5 +1,6 @@
 //! The count the fleet publishes from the cores its members report in use.
 use super::super::fixture_http::{HttpRigOptions, engine_shutdown, http_rig, http_rig_build};
+use super::super::fixture_requests::create_json_stream;
 use super::super::fixture_requests::{PRISMA_KEY, hreq, preq};
 use super::super::fixture_runtime::RigRuntime;
 use super::super::fixture_storage::mem;
@@ -411,15 +412,7 @@ async fn a_product_surface_request_counts_toward_the_fleets_load() {
     let (state, addr) = http_rig(mem()).await;
     let before = state.admission.fleet_ops();
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/load",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "load").await;
     for n in 0..3 {
         let body = format!("{{\"n\":{n}}}");
         let (st, _, _) = preq(

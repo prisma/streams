@@ -2,7 +2,7 @@
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, post_record, preq};
 use super::fixture_storage::mem;
 
 /// The product seal is fenced to the incarnation its KEY was validated
@@ -19,15 +19,7 @@ async fn a_product_seal_never_binds_to_a_recreated_incarnation() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/sealaba",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "sealaba").await;
 
     let before =
         crate::failpoints::parked(crate::failpoints::Fp::ProductSealBeforeClaim, "sealaba");
@@ -60,15 +52,7 @@ async fn a_product_seal_never_binds_to_a_recreated_incarnation() {
     // Replace the collection under the SAME key.
     let (st, _, _) = preq(addr, "DELETE", "/v1/streams/sealaba", &key, b"").await;
     assert!(st == 204 || st == 200, "delete: {st}");
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/sealaba",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201, "recreate");
+    create_json_stream(addr, "sealaba").await;
 
     crate::failpoints::release_product_seal_before_claim("sealaba");
     let (st, _, b) = sealer.await.unwrap();
@@ -173,25 +157,13 @@ async fn a_non_closing_duplicate_releases_its_own_intent() {
     clippy::disallowed_methods,
     reason = "seal final-record fixture; the request held after claim is released and joined before checking the replacement contents and writeability; running it inline cannot expose the claim-to-append gap"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "seal final-record scenario; the held request recreation and replacement read/write assertions form one incarnation proof; hiding phases behind one-use helpers would obscure the causal sequence"
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_product_final_never_writes_into_a_recreated_incarnation() {
     let _serial = gap_lock().lock().await;
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/finaba",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "finaba").await;
 
     // Park the sealer AFTER its claim, BEFORE its final append.
     let before =
@@ -233,15 +205,7 @@ async fn a_product_final_never_writes_into_a_recreated_incarnation() {
     // parked.
     let (st, _, _) = preq(addr, "DELETE", "/v1/streams/finaba", &key, b"").await;
     assert!(st == 204 || st == 200, "delete: {st}");
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/finaba",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201, "recreate");
+    create_json_stream(addr, "finaba").await;
 
     crate::failpoints::release_product_final_before_append("finaba");
     let (st, _, b) = sealer.await.unwrap();
@@ -304,26 +268,13 @@ async fn a_product_final_never_writes_into_a_recreated_incarnation() {
 /// it held the collection Sealing behind a promise that could never
 /// be delivered, renewable indefinitely by the very request that can
 /// never deliver it. Both surfaces, one policy.
-#[expect(
-    clippy::too_many_lines,
-    reason = "seal producer-epoch scenario; raw and product requests must both prove immediate release of permanently refused finals; adapter-specific assertions stay adjacent to their protocol inputs"
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_stale_epoch_final_releases_its_intent_on_both_surfaces() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
 
     // PRODUCT surface.
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/stale12p",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "stale12p").await;
     // Establish epoch 2.
     let (st, _, _) = preq(
         addr,
@@ -373,15 +324,7 @@ async fn a_stale_epoch_final_releases_its_intent_on_both_surfaces() {
     );
     assert!(!d.sealed);
     // Ordinary appends work IMMEDIATELY — no 15-second hostage window.
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        "/v1/streams/stale12p/records",
-        &key,
-        br#"{"n":2}"#,
-    )
-    .await;
-    assert_eq!(st, 200, "ordinary appends held hostage by a stale final");
+    post_record(addr, "stale12p", None, br#"{"n":2}"#).await;
 
     // RAW surface, same story.
     let ct = [("content-type", "application/json")];

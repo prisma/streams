@@ -3,7 +3,7 @@
 use super::fixture_auth::{rig_policy, rig_publish_policy};
 use super::fixture_cell::{CREATE, CellSpec, open_cell, project};
 use super::fixture_http::{HttpRigOptions, engine_shutdown, http_rig, http_rig_build};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, preq};
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::mem;
 use object_store::ObjectStore;
@@ -75,15 +75,7 @@ async fn hierarchical_names_do_not_shadow_subresources() {
 
     // A consumer may be called "records": the suffix that wins is the
     // one that leaves an addressable collection behind.
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/shop",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "shop").await;
     let (st, _, b) = preq(
         addr,
         "PUT",
@@ -343,16 +335,7 @@ async fn product_responses_carry_cors_not_just_preflights() {
 async fn internal_producer_identities_are_unreachable_from_the_wire() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/nsguard",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "nsguard").await;
     let reserved = format!("{}seal.whatever", crate::shard::INTERNAL_PRODUCER_PREFIX);
     // Raw route refuses it…
     let (st, _, b) = hreq(

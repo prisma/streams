@@ -2,7 +2,9 @@
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig, rig_in_seal_gap};
-use super::fixture_requests::{PRISMA_KEY, consumer_version, preq};
+use super::fixture_requests::{
+    PRISMA_KEY, consumer_version, create_consumer, create_json_stream, preq,
+};
 use super::fixture_storage::mem;
 
 /// consumer_version with an explicit encryption key (round-18 cross-
@@ -49,24 +51,8 @@ async fn a_saga_refresh_failure_is_retryable_not_stable() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc18a",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc18a/consumers/c1",
-        &key,
-        br#"{"visibilityTimeoutMs":30000}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc18a").await;
+    create_consumer(addr, "qc18a", "c1", br#"{"visibilityTimeoutMs":30000}"#).await;
     let ver = consumer_version(addr, "qc18a", "c1").await;
 
     crate::failpoints::park_consumer_saga_before_refresh("qc18a");
@@ -134,15 +120,7 @@ async fn a_saga_refresh_failure_is_retryable_not_stable() {
     )
     .await;
     assert_eq!(st, 204, "{}", String::from_utf8_lossy(&b));
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc18a/consumers/c1",
-        &key,
-        br#"{"visibilityTimeoutMs":30000}"#,
-    )
-    .await;
-    assert_eq!(st, 201, "recreation after the recovered deletion");
+    create_consumer(addr, "qc18a", "c1", br#"{"visibilityTimeoutMs":30000}"#).await;
     engine_shutdown(&state).await;
 }
 
@@ -160,24 +138,8 @@ async fn a_saga_vanished_collection_is_idempotent_success() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc18b",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc18b/consumers/c1",
-        &key,
-        br#"{"visibilityTimeoutMs":30000}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc18b").await;
+    create_consumer(addr, "qc18b", "c1", br#"{"visibilityTimeoutMs":30000}"#).await;
     let ver = consumer_version(addr, "qc18b", "c1").await;
 
     crate::failpoints::park_consumer_saga_before_refresh("qc18b");
@@ -280,15 +242,7 @@ async fn a_saga_never_finalizes_under_a_pending_transition() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert!(done, "the deletion never completed after the gap released");
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc18c/consumers/c1",
-        &key,
-        br#"{"visibilityTimeoutMs":30000}"#,
-    )
-    .await;
-    assert_eq!(st, 201, "recreation after the post-split deletion");
+    create_consumer(addr, "qc18c", "c1", br#"{"visibilityTimeoutMs":30000}"#).await;
     engine_shutdown(&state).await;
 }
 
@@ -396,24 +350,12 @@ async fn a_stale_delete_after_cross_key_recreation_is_untouched_204() {
 /// in-memory fence map is empty. The resumed generation-1 receive must
 /// still refuse, and must write no cursor, lease or ack row — the
 /// parent deletion may already have answered 204.
-#[expect(
-    clippy::too_many_lines,
-    reason = "consumer fence scenario; the in-flight pull, the fencing delete, the ownership move and the cleanup form one causal sequence; helper phases would hide which owner the fence survived"
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn consumer_fence_survives_ownership_move() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc19",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc19").await;
     for i in 0..2 {
         let (st, _, _) = preq(
             addr,
@@ -428,15 +370,13 @@ async fn consumer_fence_survives_ownership_move() {
         .await;
         assert_eq!(st, 200);
     }
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc19/consumers/c1",
-        &key,
+        "qc19",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
     let (st, _, _) = preq(
         addr,
         "POST",

@@ -1,7 +1,7 @@
 //! Billing maintenance.
 
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, hreq, post_record, preq};
 use super::fixture_storage::{mem, open_engine, skey};
 use crate::dst::{FaultPlan, FaultStore, Outcome, Workload};
 use std::sync::Arc;
@@ -45,18 +45,7 @@ async fn expiry_closes_the_storage_gauge() {
         .await;
         assert_eq!(st2, 201, "raw ttl create");
     }
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        "/v1/streams/exp1/records",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-routing-key", "k"),
-        ],
-        br#"{"n":1}"#,
-    )
-    .await;
-    assert_eq!(st, 200);
+    post_record(addr, "exp1", Some("k"), br#"{"n":1}"#).await;
     let desc = state
         .registry
         .get(&state.deployment.raw_adapter_sref("exp1"))

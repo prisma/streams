@@ -4,7 +4,7 @@ use super::fixture_auth::{FLEET_KID, sr_rig, sr2_workload_jwt};
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig, http_rig_named, http_rig_named_at};
 use super::fixture_livefeed::{hub_rig_stream, hub_sse_collect};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, post_record, preq};
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::mem;
 use std::sync::Arc;
@@ -24,15 +24,7 @@ use std::sync::Arc;
 async fn a_benign_descriptor_conflict_never_fails_a_seal() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/scx",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "scx").await;
 
     // The next descriptor put for this stream answers the exact error
     // shape a lost etag race produces. The claim CAS must absorb it.
@@ -501,24 +493,8 @@ async fn collection_seal_relays_segment_closes_to_the_foreign_owner() {
     let store = mem();
     let (state_a, _addr_a) = http_rig_named(store.clone(), "inst-a").await;
     let (state_b, addr_b) = http_rig_named_at(store, "inst-b", RigRuntime::incarnation(1)).await;
-    let (st, _, _) = preq(
-        _addr_a,
-        "PUT",
-        "/v1/streams/relay",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
-    let (st, _, _) = preq(
-        _addr_a,
-        "POST",
-        "/v1/streams/relay/records",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"n":1}"#,
-    )
-    .await;
-    assert_eq!(st, 200);
+    create_json_stream(_addr_a, "relay").await;
+    post_record(_addr_a, "relay", None, br#"{"n":1}"#).await;
 
     // A: the shard belongs to inst-b, reachable at addr_b.
     state_a.ownership.set_override("00", "inst-b");

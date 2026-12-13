@@ -4,7 +4,7 @@ use super::fixture_auth::sr_rig;
 use super::fixture_http::{
     engine_shutdown, http_rig, http_rig_at, http_rig_named, http_rig_named_at, http_rig_opts,
 };
-use super::fixture_requests::{PRISMA_KEY, preq};
+use super::fixture_requests::{PRISMA_KEY, post_record, preq};
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::{mem, skey};
 
@@ -258,18 +258,13 @@ async fn product_watch_wakes_on_matching_append() {
         .await
     });
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    let (st, _, _) = preq(
+    post_record(
         addr,
-        "POST",
-        "/v1/streams/wt/records",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-routing-key", "c42"),
-        ],
+        "wt",
+        Some("c42"),
         b"{\"customerId\":\"c42\",\"total\":9}",
     )
     .await;
-    assert_eq!(st, 200);
     let (st, _, b) = wait.await.unwrap();
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
@@ -277,18 +272,7 @@ async fn product_watch_wakes_on_matching_append() {
     let cursor = v["cursor"].as_str().unwrap().to_string();
 
     // A NON-matching append does not wake this key.
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        "/v1/streams/wt/records",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-routing-key", "other"),
-        ],
-        b"{\"customerId\":\"other\"}",
-    )
-    .await;
-    assert_eq!(st, 200);
+    post_record(addr, "wt", Some("other"), b"{\"customerId\":\"other\"}").await;
     let path =
         format!("/v1/streams/wt/watches/by-customer/keys/{khex}?cursor={cursor}&timeoutMs=300");
     let (st, _, b) = preq(

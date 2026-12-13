@@ -2,7 +2,7 @@
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, hreq, post_record, preq};
 use super::fixture_storage::mem;
 
 /// The raw route is the DEFAULT-key stream — including through a fork.
@@ -20,18 +20,7 @@ async fn raw_forks_show_only_the_default_key() {
     for i in 0..3 {
         for k in ["ka", "kb"] {
             let body = format!("{{\"k\":\"{k}\",\"n\":{i}}}");
-            let (st, _, _) = preq(
-                addr,
-                "POST",
-                "/v1/streams/forkiso/records",
-                &[
-                    ("prisma-encryption-key", PRISMA_KEY),
-                    ("prisma-routing-key", k),
-                ],
-                body.as_bytes(),
-            )
-            .await;
-            assert_eq!(st, 200);
+            post_record(addr, "forkiso", Some(k), body.as_bytes()).await;
         }
         let body = format!("[{{\"raw\":{}}}]", i + 1);
         let (st, _, _) = hreq(addr, "POST", "/v1/stream/forkiso", &ct, body.as_bytes()).await;

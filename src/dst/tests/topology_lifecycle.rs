@@ -3,7 +3,7 @@
 use super::fixture_auth::sr_rig;
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, post_record, preq};
 use super::fixture_storage::mem;
 
 /// Scaling decisions and TTL slides are incarnation-fenced like every
@@ -238,29 +238,16 @@ async fn merge_phase_b_declines_under_sealing() {
     let _l = gap_lock().lock().await;
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/sel019",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+
+    create_json_stream(addr, "sel019").await;
     for k in ["a", "b"] {
-        let (st, _, _) = preq(
+        post_record(
             addr,
-            "POST",
-            "/v1/streams/sel019/records",
-            &[
-                ("prisma-encryption-key", PRISMA_KEY),
-                ("prisma-routing-key", k),
-            ],
+            "sel019",
+            Some(k),
             format!("{{\"k\":\"{k}\"}}").as_bytes(),
         )
         .await;
-        assert_eq!(st, 200);
     }
     assert!(
         crate::scaler3::execute_split(

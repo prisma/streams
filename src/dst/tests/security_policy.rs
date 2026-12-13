@@ -2,7 +2,7 @@
 
 use super::fixture_auth::{FLEET_KID, sr_rig, sr2_workload_jwt};
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, preq};
 use super::fixture_storage::mem;
 
 /// SR-4 (Søren review): resurrection safety survives snapshot
@@ -396,15 +396,7 @@ async fn stored_references_bind_inside_the_referring_project() {
 
     // ---- DLQ-binding leg ----
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/dlq4d-main",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "dlq4d-main").await;
     // The target exists ONLY in the foreign project.
     state
         .registry
@@ -427,15 +419,7 @@ async fn stored_references_bind_inside_the_referring_project() {
     );
     // Creating the target in THIS project (same key) makes the exact
     // same config valid.
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/dlq4d-tgt",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "dlq4d-tgt").await;
     let (st, _, body) = preq(
         addr,
         "PUT",

@@ -2,7 +2,9 @@
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, consumer_version, preq};
+use super::fixture_requests::{
+    PRISMA_KEY, consumer_version, create_consumer, create_json_stream, post_record, preq,
+};
 use super::fixture_storage::mem;
 
 /// Stage 2a: consumer config lifecycle — idempotent create, conflict,
@@ -11,15 +13,7 @@ use super::fixture_storage::mem;
 async fn product_consumer_config_lifecycle() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/cc",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "cc").await;
     let cfg = br#"{"visibilityTimeoutMs":5000,"maxAttempts":3}"#;
     let (st, _, b) = preq(
         addr,
@@ -120,39 +114,12 @@ async fn product_consumer_config_lifecycle() {
 async fn product_consumer_per_key_fifo() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/cf",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "cf").await;
     for (k, n) in [("a", 0), ("a", 1), ("b", 0)] {
         let body = format!("{{\"k\":\"{k}\",\"n\":{n}}}");
-        let (st, _, _) = preq(
-            addr,
-            "POST",
-            "/v1/streams/cf/records",
-            &[
-                ("prisma-encryption-key", PRISMA_KEY),
-                ("prisma-routing-key", k),
-            ],
-            body.as_bytes(),
-        )
-        .await;
-        assert_eq!(st, 200);
+        post_record(addr, "cf", Some(k), body.as_bytes()).await;
     }
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/cf/consumers/w",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        b"{}",
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_consumer(addr, "cf", "w", b"{}").await;
     let mut msgs: Vec<serde_json::Value> = Vec::new();
     // One record, then a second pull: a run leases a key's records to one
     // pull only, so a/1 waits behind a/0 while b flows.
@@ -226,36 +193,9 @@ async fn product_consumer_per_key_fifo() {
 async fn product_consumer_expiry_and_stale_fencing() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/cv",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        "/v1/streams/cv/records",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-routing-key", "k"),
-        ],
-        b"{\"n\":0}",
-    )
-    .await;
-    assert_eq!(st, 200);
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/cv/consumers/w",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        b"{}",
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "cv").await;
+    post_record(addr, "cv", Some("k"), b"{\"n\":0}").await;
+    create_consumer(addr, "cv", "w", b"{}").await;
     let (st, _, b) = preq(
         addr,
         "POST",
@@ -332,27 +272,14 @@ async fn product_consumer_dlq_flow() {
         .await;
         assert_eq!(st, 201);
     }
-    let (st, _, _) = preq(
+    post_record(addr, "cd", Some("p"), b"{\"poison\":true}").await;
+    create_consumer(
         addr,
-        "POST",
-        "/v1/streams/cd/records",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-routing-key", "p"),
-        ],
-        b"{\"poison\":true}",
-    )
-    .await;
-    assert_eq!(st, 200);
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/cd/consumers/w",
-        &[("prisma-encryption-key", PRISMA_KEY)],
+        "cd",
+        "w",
         br#"{"maxAttempts":1,"deadLetterStream":"cd-dlq"}"#,
     )
     .await;
-    assert_eq!(st, 201);
     // Attempt 1, then let it expire.
     let (st, _, b) = preq(
         addr,
@@ -418,10 +345,6 @@ async fn product_consumer_dlq_flow() {
 /// backlog delivers (and settles) fully before any successor record,
 /// per-key order holds end to end, exactly once.
 #[expect(
-    clippy::too_many_lines,
-    reason = "lineage consumption scenario; consuming the sealed predecessor's backlog, splitting and continuing on the children form one causal sequence; helper phases would hide which lineage step delivered or settled out of order"
-)]
-#[expect(
     clippy::excessive_nesting,
     reason = "product_consumer_drains_lineage_across_split; the fixture nests the drained verdict inside the empty-page branch of its pull loop; flattening it would separate the verdict from the page that proves it"
 )]
@@ -430,39 +353,12 @@ async fn product_consumer_drains_lineage_across_split() {
     let _l = gap_lock().lock().await;
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/cl",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/cl/consumers/w",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        b"{}",
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "cl").await;
+    create_consumer(addr, "cl", "w", b"{}").await;
     for n in 0..3 {
         for k in ["ga", "gb"] {
             let body = format!("{{\"k\":\"{k}\",\"n\":{n}}}");
-            let (st, _, _) = preq(
-                addr,
-                "POST",
-                "/v1/streams/cl/records",
-                &[
-                    ("prisma-encryption-key", PRISMA_KEY),
-                    ("prisma-routing-key", k),
-                ],
-                body.as_bytes(),
-            )
-            .await;
-            assert_eq!(st, 200);
+            post_record(addr, "cl", Some(k), body.as_bytes()).await;
         }
     }
     assert!(
@@ -477,18 +373,7 @@ async fn product_consumer_drains_lineage_across_split() {
     for n in 3..6 {
         for k in ["ga", "gb"] {
             let body = format!("{{\"k\":\"{k}\",\"n\":{n}}}");
-            let (st, _, _) = preq(
-                addr,
-                "POST",
-                "/v1/streams/cl/records",
-                &[
-                    ("prisma-encryption-key", PRISMA_KEY),
-                    ("prisma-routing-key", k),
-                ],
-                body.as_bytes(),
-            )
-            .await;
-            assert_eq!(st, 200);
+            post_record(addr, "cl", Some(k), body.as_bytes()).await;
         }
     }
     // Pull + ack until drained; record delivery order per key.
@@ -695,8 +580,7 @@ async fn paged_queue(addr: std::net::SocketAddr) {
         let (st, _, b) = preq(addr, "POST", path, &headers, body.as_bytes()).await;
         assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
     }
-    let (st, _, _) = preq(addr, "PUT", "/v1/streams/cpg/consumers/w", &key, b"{}").await;
-    assert_eq!(st, 201);
+    create_consumer(addr, "cpg", "w", b"{}").await;
 }
 
 /// Ack everything pulled until the queue is empty; every message is a

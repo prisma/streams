@@ -2,7 +2,9 @@
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, consumer_version, preq};
+use super::fixture_requests::{
+    PRISMA_KEY, consumer_version, create_consumer, create_json_stream, post_record, preq,
+};
 use super::fixture_storage::mem;
 
 /// Round 16, the reviewer's first required scenario: a SPLIT
@@ -19,15 +21,7 @@ async fn a_split_consumers_deletion_fails_one_segment_then_retries_clean() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc16s",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc16s").await;
     // Find two routing keys that land on OPPOSITE halves of the
     // keyspace, then split at the midpoint so each key has its own
     // physical segment.
@@ -56,28 +50,15 @@ async fn a_split_consumers_deletion_fails_one_segment_then_retries_clean() {
         "split"
     );
     for k in [&lo_key, &hi_key] {
-        let (st, _, _) = preq(
-            addr,
-            "POST",
-            "/v1/streams/qc16s/records",
-            &[
-                ("prisma-encryption-key", PRISMA_KEY),
-                ("prisma-routing-key", k),
-            ],
-            br#"{"n":1}"#,
-        )
-        .await;
-        assert_eq!(st, 200);
+        post_record(addr, "qc16s", Some(k), br#"{"n":1}"#).await;
     }
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc16s/consumers/c1",
-        &key,
+        "qc16s",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
     // Lease on BOTH segments. One pull serves one segment (the same
     // per-segment pagination discipline as reads), so pull twice.
     let mut total = 0usize;
@@ -191,15 +172,13 @@ async fn a_split_consumers_deletion_fails_one_segment_then_retries_clean() {
         assert_eq!(rows, 0, "a segment kept rows after the completed saga");
     }
     // Recreation allocates a new generation and starts from scratch.
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc16s/consumers/c1",
-        &key,
+        "qc16s",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
     let mut got = 0usize;
     for _ in 0..2 {
         let (st, _, b) = preq(
@@ -240,15 +219,7 @@ async fn a_parked_pull_cannot_lease_after_its_generation_was_deleted() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc16p",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc16p").await;
     for i in 0..2 {
         let (st, _, _) = preq(
             addr,
@@ -263,15 +234,13 @@ async fn a_parked_pull_cannot_lease_after_its_generation_was_deleted() {
         .await;
         assert_eq!(st, 200);
     }
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc16p/consumers/c1",
-        &key,
+        "qc16p",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
 
     // Park the pull between its config load and its Receive enqueue.
     crate::failpoints::park_pull_before_receive("qc16p");
@@ -334,15 +303,13 @@ async fn a_parked_pull_cannot_lease_after_its_generation_was_deleted() {
     assert_eq!(rows, 0, "the parked pull's lease landed after deletion");
 
     // Recreation starts a clean generation.
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc16p/consumers/c1",
-        &key,
+        "qc16p",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
     let (st, _, b) = preq(
         addr,
         "POST",
@@ -369,15 +336,7 @@ async fn a_failed_config_scan_aborts_the_delete_untouched() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc15c",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc15c").await;
     for i in 0..2 {
         let (st, _, _) = preq(
             addr,
@@ -392,15 +351,13 @@ async fn a_failed_config_scan_aborts_the_delete_untouched() {
         .await;
         assert_eq!(st, 200);
     }
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc15c/consumers/c1",
-        &key,
+        "qc15c",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
     let (st, _, _) = preq(
         addr,
         "POST",
@@ -487,15 +444,7 @@ async fn same_group_config_puts_see_each_other() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc14b",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc14b").await;
     state
         .registry
         .invalidate(&state.deployment.raw_adapter_sref("qc14b"));

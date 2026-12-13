@@ -1,7 +1,9 @@
 //! Consumer atomicity.
 
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, consumer_version, preq};
+use super::fixture_requests::{
+    PRISMA_KEY, consumer_version, create_consumer, create_json_stream, preq,
+};
 use super::fixture_storage::mem;
 
 /// Queue consumer state joins the applied/durable discipline: a
@@ -13,15 +15,7 @@ async fn a_failed_queue_write_leaves_no_phantom_leases() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/q12",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "q12").await;
     for i in 0..3 {
         let (st, _, _) = preq(
             addr,
@@ -113,15 +107,7 @@ async fn a_failed_settle_leaves_no_phantom_acks() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/que004",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "que004").await;
     for i in 0..3 {
         let (st, _, _) = preq(
             addr,
@@ -136,15 +122,13 @@ async fn a_failed_settle_leaves_no_phantom_acks() {
         .await;
         assert_eq!(st, 200, "append {i}");
     }
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/que004/consumers/c1",
-        &key,
+        "que004",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
     let (st, _, b) = preq(
         addr,
         "POST",
@@ -230,15 +214,7 @@ async fn queue_config_delete_is_group_local() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc14",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc14").await;
     for i in 0..2 {
         let (st, _, _) = preq(
             addr,
@@ -253,15 +229,13 @@ async fn queue_config_delete_is_group_local() {
         .await;
         assert_eq!(st, 200);
     }
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc14/consumers/c1",
-        &key,
+        "qc14",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
     // Lease both records so the consumer has real state to lose.
     let (st, _, b) = preq(
         addr,
@@ -346,15 +320,13 @@ async fn queue_config_delete_is_group_local() {
         .unwrap();
     assert_eq!(rows, 0, "the completed saga left durable rows behind");
     // And recreation starts a NEW generation with a clean world.
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc14/consumers/c1",
-        &key,
+        "qc14",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201, "recreation after the saga");
     let (st, _, b) = preq(
         addr,
         "POST",
@@ -384,24 +356,11 @@ async fn queue_config_delete_is_group_local() {
     clippy::disallowed_methods,
     reason = "single-group receive/delete fixture; both queue operations are joined after the held commit is released; they must be staged concurrently to land in the same write group"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "same-group receive/delete scenario; staging both operations under one held commit and counting durable rows afterwards is one atomicity argument; splitting it would hide which group buried the lease"
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn receive_then_delete_in_one_group_leaves_no_stale_lease() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc15a",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc15a").await;
     for i in 0..2 {
         let (st, _, _) = preq(
             addr,
@@ -416,15 +375,13 @@ async fn receive_then_delete_in_one_group_leaves_no_stale_lease() {
         .await;
         assert_eq!(st, 200);
     }
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc15a/consumers/c1",
-        &key,
+        "qc15a",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
 
     state
         .registry
@@ -521,16 +478,7 @@ async fn receive_then_delete_in_one_group_leaves_no_stale_lease() {
 async fn settle_then_delete_in_one_group_leaves_no_stale_rows() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc15b",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc15b").await;
     for i in 0..2 {
         let (st, _, _) = preq(
             addr,
@@ -545,15 +493,13 @@ async fn settle_then_delete_in_one_group_leaves_no_stale_rows() {
         .await;
         assert_eq!(st, 200);
     }
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc15b/consumers/c1",
-        &key,
+        "qc15b",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
 
     state
         .registry
@@ -670,15 +616,7 @@ async fn a_receive_after_delete_in_the_same_group_is_refused() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc15d",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc15d").await;
     for i in 0..2 {
         let (st, _, _) = preq(
             addr,
@@ -693,15 +631,13 @@ async fn a_receive_after_delete_in_the_same_group_is_refused() {
         .await;
         assert_eq!(st, 200);
     }
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc15d/consumers/c1",
-        &key,
+        "qc15d",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
 
     state
         .registry
@@ -789,15 +725,13 @@ async fn a_receive_after_delete_in_the_same_group_is_refused() {
     )
     .await;
     assert_eq!(st, 204, "saga completes");
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc15d/consumers/c1",
-        &key,
+        "qc15d",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201, "recreation allocates a new generation");
     let (st, _, b) = preq(
         addr,
         "POST",

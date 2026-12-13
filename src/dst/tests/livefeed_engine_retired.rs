@@ -8,7 +8,7 @@ use super::fixture_livefeed::{
     hub_append_lf, hub_sse_collect, lf_connect, lf_record_and_status, split_and_await, sse_head,
     wait_parked,
 };
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{create_json_stream, hreq};
 use super::fixture_storage::mem;
 
 /// The same bounded teardown assertion the ownership scenarios use.
@@ -67,15 +67,7 @@ fn engine_retired_cutoffs() -> u64 {
 async fn livefeed_engine_retired_under_the_same_owner_cuts_a_parked_session() {
     let store = mem();
     let (state, addr) = http_rig_owner(store, "inst-b").await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/xret",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "xret").await;
     hub_append_lf(addr, "xret", r#"{"p":0}"#).await;
     let sref = state.deployment.raw_adapter_sref("xret");
     let desc = state.registry.get(&sref).await.unwrap().unwrap();
@@ -181,15 +173,7 @@ async fn livefeed_engine_retired_under_the_same_owner_cuts_a_parked_session() {
 async fn livefeed_engine_retired_under_the_same_owner_cuts_a_parked_lineage_session() {
     let store = mem();
     let (state, addr) = http_rig_owner(store, "inst-b").await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/xlret",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "xlret").await;
     hub_append_lf(addr, "xlret", r#"{"h":0}"#).await;
     split_and_await(&state, "xlret", 0).await;
     hub_append_lf(addr, "xlret", r#"{"h":1}"#).await;
@@ -247,15 +231,7 @@ async fn livefeed_engine_retired_under_the_same_owner_cuts_a_parked_lineage_sess
 async fn livefeed_engine_retired_before_a_drive_is_a_typed_read_cutoff() {
     let store = mem();
     let (state, addr) = http_rig_owner(store, "inst-b").await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/xrread",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "xrread").await;
     let sref = state.deployment.raw_adapter_sref("xrread");
     let desc = state.registry.get(&sref).await.unwrap().unwrap();
     let prefix = state

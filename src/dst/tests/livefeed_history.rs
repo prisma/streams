@@ -5,7 +5,7 @@ use super::fixture_livefeed::{
     hub_append_lf, hub_sse_collect, last_next_cursor, lf_connect, lf_record_and_status,
     read_billing_sum, seal_ok, split_and_await,
 };
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, preq};
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::{mem, skey};
 use std::sync::Arc;
@@ -88,15 +88,7 @@ async fn livefeed_remote_sealed_predecessor_streams_through_owner() {
     let (state_a, addr_a) = http_rig_owner(store.clone(), "inst-a").await;
     let (state_b, addr_b) = http_rig_owner_at(store, "inst-b", RigRuntime::incarnation(1)).await;
     // History on A, then a split (parent seg0 seals, the child opens).
-    let (st, _, _) = preq(
-        addr_a,
-        "PUT",
-        "/v1/streams/xown",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr_a, "xown").await;
     hub_append_lf(addr_a, "xown", r#"{"h":0}"#).await;
     hub_append_lf(addr_a, "xown", r#"{"h":1}"#).await;
     let sref = state_a.deployment.raw_adapter_sref("xown");
@@ -237,15 +229,7 @@ async fn livefeed_remote_sealed_predecessor_streams_through_owner() {
 async fn livefeed_rawkey_records_sse_survives_split() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lfrk",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lfrk").await;
     let append_ka = |i: u64| async move {
         let (st, _, _) = preq(
             addr,
@@ -302,15 +286,7 @@ async fn lf7_split_stream(
     pre: u64,
     post: u64,
 ) -> crate::registry::StreamDesc {
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        &format!("/v1/streams/{name}"),
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, name).await;
     for i in 0..pre {
         hub_append_lf(addr, name, &format!(r#"{{"i":{i}}}"#)).await;
     }
@@ -515,15 +491,7 @@ async fn livefeed_connect_already_split_sealed_stream() {
 async fn livefeed_connect_after_two_sequential_splits() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lf7t",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lf7t").await;
     hub_append_lf(addr, "lf7t", r#"{"i":0}"#).await;
     split_and_await(&state, "lf7t", 0).await;
     hub_append_lf(addr, "lf7t", r#"{"i":1}"#).await;
@@ -566,15 +534,7 @@ async fn livefeed_connect_after_two_sequential_splits() {
 async fn livefeed_merge_continuation_in_place() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lf7m",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lf7m").await;
     hub_append_lf(addr, "lf7m", r#"{"i":0}"#).await;
     let mut sck = lf_connect(addr, "lf7m", "").await;
     let (acc0, _) = hub_sse_collect(&mut sck, 8, |t| t.contains("upToDate")).await;
@@ -699,15 +659,7 @@ async fn livefeed_merge_continuation_in_place() {
 async fn livefeed_cursor_now_uses_the_reconciled_source() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lfnow",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lfnow").await;
     hub_append_lf(addr, "lfnow", r#"{"i":0}"#).await;
     let mut sub1 = lf_connect(addr, "lfnow", "").await;
     let (_, _) = hub_sse_collect(&mut sub1, 8, |t| t.contains("upToDate")).await;

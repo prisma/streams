@@ -1,7 +1,7 @@
 //! Product lifecycle.
 
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, preq};
 use super::fixture_storage::mem;
 
 /// Typed creation, idempotence, config conflict, metadata shape, and the
@@ -200,15 +200,7 @@ async fn product_clean_switch_rejections() {
 async fn product_seal_collection_wide() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/sealme",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "sealme").await;
     // Raw append on the default key (shared collection).
     let (st, _, _) = hreq(
         addr,
@@ -796,15 +788,7 @@ async fn an_append_key_that_is_not_header_text_is_refused_not_filed_under_the_de
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/nontext",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "nontext").await;
 
     // preq writes the value's UTF-8 bytes (0xC3 0xA9) onto the wire.
     let keyed = [

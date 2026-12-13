@@ -3,7 +3,7 @@
 use super::fixture_failpoints::{FailpointGuard, gap_lock};
 use super::fixture_http::{await_published, engine_shutdown, http_rig, rig_in_seal_gap};
 use super::fixture_requests::RIG_KEY_B64;
-use super::fixture_requests::{PRISMA_KEY, drain_no_closure, hreq, preq, read_page};
+use super::fixture_requests::{PRISMA_KEY, drain_no_closure, hreq, post_record, preq, read_page};
 use super::fixture_storage::{append_sized, mem, open_engine, skey, wait_all_sealed};
 use crate::dst::{FaultPlan, FaultStore};
 use object_store::ObjectStore;
@@ -475,10 +475,6 @@ async fn long_keyed_run_pages_with_progress() {
 /// keys and splits the collection underneath it. The required
 /// cross-surface test: product keys + split, raw default-key traffic,
 /// raw reads see exactly their own records with resumable cursors.
-#[expect(
-    clippy::too_many_lines,
-    reason = "default-key route scenario; the raw route stays one strict sequence across the product's splits; helper phases would hide which split reordered the raw view"
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn raw_route_is_the_default_key_view_across_splits() {
     let _l = gap_lock().lock().await;
@@ -496,18 +492,7 @@ async fn raw_route_is_the_default_key_view_across_splits() {
         assert!(st == 200 || st == 204);
         for k in ["ka", "kb"] {
             let body = format!("{{\"k\":\"{k}\",\"n\":{i}}}");
-            let (st, _, _) = preq(
-                addr,
-                "POST",
-                "/v1/streams/dualkey/records",
-                &[
-                    ("prisma-encryption-key", PRISMA_KEY),
-                    ("prisma-routing-key", k),
-                ],
-                body.as_bytes(),
-            )
-            .await;
-            assert_eq!(st, 200);
+            post_record(addr, "dualkey", Some(k), body.as_bytes()).await;
         }
     }
     // Before the split: the raw read sees ONLY its own records.
@@ -533,18 +518,7 @@ async fn raw_route_is_the_default_key_view_across_splits() {
         assert!(st == 200 || st == 204, "raw append after split: {st}");
         for k in ["ka", "kb"] {
             let body = format!("{{\"k\":\"{k}\",\"n\":{i}}}");
-            let (st, _, _) = preq(
-                addr,
-                "POST",
-                "/v1/streams/dualkey/records",
-                &[
-                    ("prisma-encryption-key", PRISMA_KEY),
-                    ("prisma-routing-key", k),
-                ],
-                body.as_bytes(),
-            )
-            .await;
-            assert_eq!(st, 200);
+            post_record(addr, "dualkey", Some(k), body.as_bytes()).await;
         }
     }
 

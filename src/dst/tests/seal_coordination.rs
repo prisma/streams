@@ -2,7 +2,7 @@
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{HttpRigOptions, engine_shutdown, http_rig, http_rig_build};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, post_record, preq};
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::mem;
 
@@ -19,15 +19,7 @@ use super::fixture_storage::mem;
 async fn product_seal_final_needs_no_caller_producer() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/sealnp",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "sealnp").await;
     let hdrs = vec![("prisma-encryption-key", PRISMA_KEY)];
     let body = br#"{"final":{"type":"done"},"routingKey":"c1"}"#;
     let (st, _, b) = preq(addr, "POST", "/v1/streams/sealnp:seal", &hdrs, body).await;
@@ -67,15 +59,7 @@ async fn a_plain_seal_cannot_finish_someone_elses_final() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/sealint",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "sealint").await;
     // A seal-with-final that published its intent and then died.
     state
         .registry
@@ -229,16 +213,8 @@ async fn topology_transitions_are_fenced_by_sealing() {
     let _l = gap_lock().lock().await;
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/fenced",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+
+    create_json_stream(addr, "fenced").await;
     state
         .registry
         .cas_update(&state.deployment.raw_adapter_sref("fenced"), |d| {
@@ -320,29 +296,15 @@ async fn a_parked_split_cannot_publish_under_a_sealed_collection() {
     let _l = gap_lock().lock().await;
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/parked",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "parked").await;
     for k in ["a", "b", "c", "d"] {
-        let (st, _, _) = preq(
+        post_record(
             addr,
-            "POST",
-            "/v1/streams/parked/records",
-            &[
-                ("prisma-encryption-key", PRISMA_KEY),
-                ("prisma-routing-key", k),
-            ],
+            "parked",
+            Some(k),
             format!("{{\"k\":\"{k}\"}}").as_bytes(),
         )
         .await;
-        assert_eq!(st, 200);
     }
 
     // Park every resume between the parent seal and the successor CAS,
@@ -485,15 +447,7 @@ async fn seal_requests_are_identified_and_validated_exactly() {
     let mk = |n: &str| {
         let n = n.to_string();
         async move {
-            let (st, _, _) = preq(
-                addr,
-                "PUT",
-                &format!("/v1/streams/{n}"),
-                &[("prisma-encryption-key", PRISMA_KEY)],
-                br#"{"format":{"kind":"json"}}"#,
-            )
-            .await;
-            assert_eq!(st, 201);
+            create_json_stream(addr, &n).await;
         }
     };
 

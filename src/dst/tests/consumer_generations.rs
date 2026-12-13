@@ -2,7 +2,9 @@
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, consumer_version, preq};
+use super::fixture_requests::{
+    PRISMA_KEY, consumer_version, create_consumer, create_json_stream, post_record, preq,
+};
 use super::fixture_storage::mem;
 
 // ---- round 17: deletion names an incarnation, never a name ------------
@@ -22,15 +24,7 @@ async fn a_stale_cleanup_replay_never_touches_a_recreated_generation() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc17a",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc17a").await;
     for i in 0..2 {
         let (st, _, _) = preq(
             addr,
@@ -45,15 +39,13 @@ async fn a_stale_cleanup_replay_never_touches_a_recreated_generation() {
         .await;
         assert_eq!(st, 200);
     }
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc17a/consumers/c1",
-        &key,
+        "qc17a",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
     let (st, _, _) = preq(
         addr,
         "POST",
@@ -80,15 +72,13 @@ async fn a_stale_cleanup_replay_never_touches_a_recreated_generation() {
     assert_eq!(st, 204, "{}", String::from_utf8_lossy(&b));
 
     // Recreation: generation 2, with its own live leases.
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc17a/consumers/c1",
-        &key,
+        "qc17a",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201, "recreation after the tombstone");
     let (st, _, b) = preq(
         addr,
         "POST",
@@ -200,15 +190,7 @@ async fn a_stale_delete_retry_cannot_delete_the_replacement_consumer() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc17b",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc17b").await;
     let (st, h, _) = preq(
         addr,
         "PUT",
@@ -358,10 +340,6 @@ async fn a_stale_delete_retry_cannot_delete_the_replacement_consumer() {
 /// consumer and leases; the resumed saga must observe the epoch change
 /// and answer 204 without touching the replacement.
 #[expect(
-    clippy::too_many_lines,
-    reason = "parked saga scenario; parking the deletion saga, recreating the stream underneath and checking the replacement form one causal sequence; helper phases would hide which incarnation the saga rebound to"
-)]
-#[expect(
     clippy::disallowed_methods,
     reason = "parked saga fixture; the deletion saga is released and joined before the replacement is examined; it must park before its descriptor refresh while the stream is recreated"
 )]
@@ -371,24 +349,8 @@ async fn a_parked_saga_never_touches_a_recreated_stream() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc17c",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc17c/consumers/c1",
-        &key,
-        br#"{"visibilityTimeoutMs":30000}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc17c").await;
+    create_consumer(addr, "qc17c", "c1", br#"{"visibilityTimeoutMs":30000}"#).await;
     let ver1 = consumer_version(addr, "qc17c", "c1").await;
 
     crate::failpoints::park_consumer_saga_before_refresh("qc17c");
@@ -420,36 +382,9 @@ async fn a_parked_saga_never_touches_a_recreated_stream() {
     // and leases.
     let (st, _, _) = preq(addr, "DELETE", "/v1/streams/qc17c", &key, b"").await;
     assert!(st == 200 || st == 202 || st == 204, "stream delete: {st}");
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc17c",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201, "recreation under the same name");
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        "/v1/streams/qc17c/records",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-routing-key", "k0"),
-        ],
-        br#"{"n":0}"#,
-    )
-    .await;
-    assert_eq!(st, 200);
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc17c/consumers/c1",
-        &key,
-        br#"{"visibilityTimeoutMs":30000}"#,
-    )
-    .await;
-    assert_eq!(st, 201, "replacement stream's consumer");
+    create_json_stream(addr, "qc17c").await;
+    post_record(addr, "qc17c", Some("k0"), br#"{"n":0}"#).await;
+    create_consumer(addr, "qc17c", "c1", br#"{"visibilityTimeoutMs":30000}"#).await;
     let (st, _, _) = preq(
         addr,
         "POST",
@@ -520,15 +455,7 @@ async fn a_bounded_cleanup_drains_residue_without_touching_the_live_generation()
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/qc17d",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "qc17d").await;
     for i in 0..8 {
         let (st, _, _) = preq(
             addr,
@@ -543,15 +470,13 @@ async fn a_bounded_cleanup_drains_residue_without_touching_the_live_generation()
         .await;
         assert_eq!(st, 200);
     }
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc17d/consumers/c1",
-        &key,
+        "qc17d",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
     // Live generation (1): leases on all eight keys, half acked (ack
     // markers accumulate for offsets settled out of order).
     let (st, _, b) = preq(
@@ -693,15 +618,13 @@ async fn a_bounded_cleanup_drains_residue_without_touching_the_live_generation()
         .await
         .unwrap();
     assert_eq!(rows, 0, "the completed deletion left rows");
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/qc17d/consumers/c1",
-        &key,
+        "qc17d",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201, "recreation after the drain");
     engine_shutdown(&state).await;
 }
 

@@ -2,7 +2,9 @@
 
 use super::fixture_billing::storage_over_month;
 use super::fixture_http::{engine_shutdown, http_rig, install_read_spool, install_rollup};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{
+    PRISMA_KEY, create_consumer, create_json_stream, hreq, post_record, preq,
+};
 use super::fixture_storage::mem;
 use std::sync::Arc;
 
@@ -80,31 +82,12 @@ async fn read_meter_covers_the_matrix_exactly() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/meter1",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "meter1").await;
     // Two records with EXACTLY known payload sizes.
     let p1 = br#"{"n":1,"pad":"aaaaaaaaaa"}"#; // 26 bytes
     let p2 = br#"{"n":22,"pad":"bbbbbb"}"#; // 23 bytes
     for (k, p) in [("k1", &p1[..]), ("k2", &p2[..])] {
-        let (st, _, _) = preq(
-            addr,
-            "POST",
-            "/v1/streams/meter1/records",
-            &[
-                ("prisma-encryption-key", PRISMA_KEY),
-                ("prisma-routing-key", k),
-            ],
-            p,
-        )
-        .await;
-        assert_eq!(st, 200);
+        post_record(addr, "meter1", Some(k), p).await;
     }
     let row = |state: &Arc<crate::http::AppState>, name: &str| -> crate::billing::RowDelta {
         state
@@ -157,15 +140,13 @@ async fn read_meter_covers_the_matrix_exactly() {
     assert_eq!(m2.read_records, 3);
 
     // Consumer pull delivers both payloads and counts ONE queue op.
-    let (st, _, _) = preq(
+    create_consumer(
         addr,
-        "PUT",
-        "/v1/streams/meter1/consumers/c1",
-        &key,
+        "meter1",
+        "c1",
         br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
     )
     .await;
-    assert_eq!(st, 201);
     let (st, _, b) = preq(
         addr,
         "POST",
@@ -438,10 +419,6 @@ async fn billing_meta_is_exact_durable_and_ackable() {
 /// Replaying the drain and the rollup page must change NOTHING
 /// (idempotence at both hops), and the dashboard answer is a point
 /// read with exact numbers.
-#[expect(
-    clippy::too_many_lines,
-    reason = "usage pipeline scenario; appends, rollup absorption, restart and the exactly-once totals form one causal sequence on one rig; splitting the phases would hide which boundary could double count"
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn usage_pipeline_end_to_end_exactly_once() {
     // Month-sensitive on the REAL clock: hold the read side so the
@@ -456,29 +433,10 @@ async fn usage_pipeline_end_to_end_exactly_once() {
     install_rollup(&state, rollup).await;
 
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/pipe1",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "pipe1").await;
     let p1 = br#"{"n":1,"pad":"aaaaaaaaaa"}"#; // 26 B
     for k in ["k1", "k2"] {
-        let (st, _, _) = preq(
-            addr,
-            "POST",
-            "/v1/streams/pipe1/records",
-            &[
-                ("prisma-encryption-key", PRISMA_KEY),
-                ("prisma-routing-key", k),
-            ],
-            p1,
-        )
-        .await;
-        assert_eq!(st, 200);
+        post_record(addr, "pipe1", Some(k), p1).await;
     }
     // One keyed read = 26 read bytes.
     let (st, _, _) = preq(
@@ -909,15 +867,7 @@ async fn read_batches_survive_crash_in_the_spool() {
             .await
             .unwrap();
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/spool1",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "spool1").await;
     let (st, _, _) = preq(
         addr,
         "GET",

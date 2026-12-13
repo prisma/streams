@@ -6,7 +6,7 @@ use super::fixture_livefeed::{
     StallSteps, hub_append_lf, hub_sse_collect, lf_connect, lf_connect_unforwarded,
     lf_record_and_status, seal_ok, split_and_await, wait_parked, watched_test,
 };
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, preq};
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::mem;
 
@@ -29,15 +29,7 @@ async fn livefeed_owner_movement_one_redirect_and_typed_cutoffs() {
     let (state_b, addr_b) =
         http_rig_owner_at(store.clone(), "inst-b", RigRuntime::incarnation(1)).await;
     let (state_c, addr_c) = http_rig_owner_at(store, "inst-c", RigRuntime::incarnation(2)).await;
-    let (st, _, _) = preq(
-        addr_a,
-        "PUT",
-        "/v1/streams/xmv",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr_a, "xmv").await;
     hub_append_lf(addr_a, "xmv", r#"{"h":0}"#).await;
     hub_append_lf(addr_a, "xmv", r#"{"h":1}"#).await;
     let sref = state_a.deployment.raw_adapter_sref("xmv");
@@ -187,15 +179,7 @@ async fn livefeed_owner_movement_one_redirect_and_typed_cutoffs() {
 async fn certification_seal_publish_delay_widens_the_gap() {
     let store = mem();
     let (state, addr) = http_rig_owner(store, "inst-b").await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/xdelay",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "xdelay").await;
     hub_append_lf(addr, "xdelay", r#"{"d":0}"#).await;
     state
         .cert_sealed_publish_delay_ms
@@ -241,15 +225,7 @@ async fn livefeed_pending_transition_connect_drives_resume() {
     let _release = FailpointGuard("xpend".to_string());
     let store = mem();
     let (state, addr) = http_rig_owner(store, "inst-b").await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/xpend",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "xpend").await;
     for i in 0..3 {
         hub_append_lf(addr, "xpend", &format!(r#"{{"q":{i}}}"#)).await;
     }
@@ -321,15 +297,7 @@ async fn livefeed_pending_transition_connect_drives_resume() {
 async fn livefeed_parked_live_session_is_cut_off_by_engine_close() {
     let store = mem();
     let (state_b, addr_b) = http_rig_owner(store, "inst-b").await;
-    let (st, _, _) = preq(
-        addr_b,
-        "PUT",
-        "/v1/streams/xpark",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr_b, "xpark").await;
     hub_append_lf(addr_b, "xpark", r#"{"p":0}"#).await;
     let wrong_before = crate::sse::auth::sse_stats::FEED_CUTOFF_WRONG_OWNER
         .load(std::sync::atomic::Ordering::Relaxed);
@@ -581,15 +549,7 @@ async fn livefeed_blackholed_peer_never_suppresses_heartbeats() {
     let (state_b, addr_b) = http_rig_owner_at(store, "inst-b", RigRuntime::incarnation(1)).await;
     // Fast keep-alives so the leg proves cadence in seconds.
     state_b.livefeed.set_heartbeat_ms(300);
-    let (st, _, _) = preq(
-        addr_a,
-        "PUT",
-        "/v1/streams/xbh",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr_a, "xbh").await;
     hub_append_lf(addr_a, "xbh", r#"{"h":0}"#).await;
     let sref = state_a.deployment.raw_adapter_sref("xbh");
     split_and_await(&state_a, "xbh", 0).await;
@@ -665,15 +625,7 @@ async fn livefeed_seal_retry_is_one_task_per_feed_at_fanout() {
     let _serial = gap_lock().lock().await;
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lfherd",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lfherd").await;
     hub_append_lf(addr, "lfherd", r#"{"s":0}"#).await;
     // The RetryLater window needs a SPLIT topology: a single-segment
     // close resolves as genuine closure without any retry.

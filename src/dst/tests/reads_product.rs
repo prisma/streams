@@ -2,7 +2,7 @@
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, post_record, preq};
 use super::fixture_storage::{mem, skey};
 
 /// Stage 6: product keyed reads — signed cursors bind stream + key,
@@ -16,42 +16,15 @@ use super::fixture_storage::{mem, skey};
 async fn product_read_pages_and_binds_cursors() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/reads",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "reads").await;
     // 5 fat records on c1 (pagination fodder), 3 small on the default key.
     let fat = format!("{{\"pad\":\"{}\"}}", "x".repeat(3000));
     for _ in 0..5 {
-        let (st, _, _) = preq(
-            addr,
-            "POST",
-            "/v1/streams/reads/records",
-            &[
-                ("prisma-encryption-key", PRISMA_KEY),
-                ("prisma-routing-key", "c1"),
-            ],
-            fat.as_bytes(),
-        )
-        .await;
-        assert_eq!(st, 200);
+        post_record(addr, "reads", Some("c1"), fat.as_bytes()).await;
     }
     for n in 0..3 {
         let body = format!("{{\"d\":{n}}}");
-        let (st, _, _) = preq(
-            addr,
-            "POST",
-            "/v1/streams/reads/records",
-            &[("prisma-encryption-key", PRISMA_KEY)],
-            body.as_bytes(),
-        )
-        .await;
-        assert_eq!(st, 200);
+        post_record(addr, "reads", None, body.as_bytes()).await;
     }
 
     // Full keyed read.
@@ -212,30 +185,11 @@ async fn product_read_follows_split_lineage() {
     let _l = gap_lock().lock().await;
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lin",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lin").await;
     for n in 0..5 {
         for k in ["ga", "gb"] {
             let body = format!("{{\"k\":\"{k}\",\"n\":{n}}}");
-            let (st, _, _) = preq(
-                addr,
-                "POST",
-                "/v1/streams/lin/records",
-                &[
-                    ("prisma-encryption-key", PRISMA_KEY),
-                    ("prisma-routing-key", k),
-                ],
-                body.as_bytes(),
-            )
-            .await;
-            assert_eq!(st, 200);
+            post_record(addr, "lin", Some(k), body.as_bytes()).await;
         }
     }
     assert!(
@@ -250,18 +204,7 @@ async fn product_read_follows_split_lineage() {
     for n in 5..10 {
         for k in ["ga", "gb"] {
             let body = format!("{{\"k\":\"{k}\",\"n\":{n}}}");
-            let (st, _, _) = preq(
-                addr,
-                "POST",
-                "/v1/streams/lin/records",
-                &[
-                    ("prisma-encryption-key", PRISMA_KEY),
-                    ("prisma-routing-key", k),
-                ],
-                body.as_bytes(),
-            )
-            .await;
-            assert_eq!(st, 200);
+            post_record(addr, "lin", Some(k), body.as_bytes()).await;
         }
     }
     let mut ns: Vec<i64> = Vec::new();
@@ -305,27 +248,8 @@ async fn product_read_follows_split_lineage() {
 async fn product_long_poll_times_out_and_wakes() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lp",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        "/v1/streams/lp/records",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-routing-key", "w"),
-        ],
-        b"{\"n\":0}",
-    )
-    .await;
-    assert_eq!(st, 200);
+    create_json_stream(addr, "lp").await;
+    post_record(addr, "lp", Some("w"), b"{\"n\":0}").await;
     let (st, h, _) = preq(
         addr,
         "GET",
@@ -364,18 +288,7 @@ async fn product_long_poll_times_out_and_wakes() {
         .await
     });
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        "/v1/streams/lp/records",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-routing-key", "w"),
-        ],
-        b"{\"n\":1}",
-    )
-    .await;
-    assert_eq!(st, 200);
+    post_record(addr, "lp", Some("w"), b"{\"n\":1}").await;
     let (st, h, b) = poll.await.unwrap();
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
     let recs: Vec<serde_json::Value> = serde_json::from_slice(&b).unwrap();
@@ -395,15 +308,7 @@ async fn product_long_poll_times_out_and_wakes() {
 async fn product_scan_is_snapshot_exact() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/scn",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "scn").await;
     for (k, n) in [("a", 0), ("a", 1), ("b", 0), ("", 0)] {
         let body = format!("{{\"k\":\"{k}\",\"n\":{n}}}");
         let mut hdrs = vec![("prisma-encryption-key", PRISMA_KEY)];
@@ -462,18 +367,7 @@ async fn product_scan_is_snapshot_exact() {
     // record appended MID-SCAN must not appear.
     let fat = format!("{{\"pad\":\"{}\"}}", "y".repeat(3000));
     for _ in 0..4 {
-        let (st, _, _) = preq(
-            addr,
-            "POST",
-            "/v1/streams/scn/records",
-            &[
-                ("prisma-encryption-key", PRISMA_KEY),
-                ("prisma-routing-key", "fat"),
-            ],
-            fat.as_bytes(),
-        )
-        .await;
-        assert_eq!(st, 200);
+        post_record(addr, "scn", Some("fat"), fat.as_bytes()).await;
     }
     let (st, h, b) = preq(
         addr,
@@ -490,18 +384,7 @@ async fn product_scan_is_snapshot_exact() {
     let mut cursor = h.get("prisma-next-scan-cursor").cloned();
     assert!(cursor.is_some(), "fat records must not fit one 4 KiB page");
     // Mid-scan append: outside the snapshot.
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        "/v1/streams/scn/records",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-routing-key", "late"),
-        ],
-        b"{\"late\":true}",
-    )
-    .await;
-    assert_eq!(st, 200);
+    post_record(addr, "scn", Some("late"), b"{\"late\":true}").await;
     for _ in 0..24 {
         let Some(c) = cursor.clone() else { break };
         let path = format!("/v1/streams/scn:scan?cursor={c}&maxBytes=4096");
@@ -593,15 +476,7 @@ async fn product_scan_is_snapshot_exact() {
 async fn product_scan_answers_each_cursor_verdict() {
     let (state, addr) = http_rig(mem()).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/scv",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "scv").await;
     let epoch = state
         .registry
         .get(&state.deployment.raw_adapter_sref("scv"))
@@ -675,30 +550,11 @@ async fn product_scan_traverses_split_lineage() {
     let _l = gap_lock().lock().await;
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/scnlin",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "scnlin").await;
     for n in 0..5 {
         for k in ["ga", "gb"] {
             let body = format!("{{\"k\":\"{k}\",\"n\":{n}}}");
-            let (st, _, _) = preq(
-                addr,
-                "POST",
-                "/v1/streams/scnlin/records",
-                &[
-                    ("prisma-encryption-key", PRISMA_KEY),
-                    ("prisma-routing-key", k),
-                ],
-                body.as_bytes(),
-            )
-            .await;
-            assert_eq!(st, 200);
+            post_record(addr, "scnlin", Some(k), body.as_bytes()).await;
         }
     }
     assert!(
@@ -713,18 +569,7 @@ async fn product_scan_traverses_split_lineage() {
     for n in 5..10 {
         for k in ["ga", "gb"] {
             let body = format!("{{\"k\":\"{k}\",\"n\":{n}}}");
-            let (st, _, _) = preq(
-                addr,
-                "POST",
-                "/v1/streams/scnlin/records",
-                &[
-                    ("prisma-encryption-key", PRISMA_KEY),
-                    ("prisma-routing-key", k),
-                ],
-                body.as_bytes(),
-            )
-            .await;
-            assert_eq!(st, 200);
+            post_record(addr, "scnlin", Some(k), body.as_bytes()).await;
         }
     }
     let mut seen: Vec<(String, i64)> = Vec::new();
@@ -779,18 +624,7 @@ async fn product_scan_bytes_stream() {
     )
     .await;
     assert_eq!(st, 201);
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        "/v1/streams/scb/records",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-routing-key", "bin"),
-        ],
-        b"\x00\x01\xffraw",
-    )
-    .await;
-    assert_eq!(st, 200);
+    post_record(addr, "scb", Some("bin"), b"\x00\x01\xffraw").await;
     let (st, h, b) = preq(
         addr,
         "GET",

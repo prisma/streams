@@ -2,7 +2,7 @@
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{HttpRigOptions, cold_sealer, http_rig, http_rig_build};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, preq};
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::{eventually, mem, noise_text, open_engine, skey};
 use crate::dst::{FaultPlan, FaultStore, Outcome, Workload};
@@ -832,15 +832,7 @@ async fn product_batch_over_record_capacity_is_413_without_retry_after() {
     )
     .await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        rig.addr,
-        "PUT",
-        "/v1/streams/cap-batch",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(rig.addr, "cap-batch").await;
     let (st, headers, body) = preq(
         rig.addr,
         "POST",

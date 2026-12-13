@@ -2,7 +2,7 @@
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, post_record, preq};
 use super::fixture_storage::mem;
 
 /// A seal intent installed OVER a pending split deadlocks the
@@ -25,28 +25,15 @@ async fn a_seal_never_installs_over_a_pending_transition() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/deadl",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "deadl").await;
     for k in ["a", "b"] {
-        let (st, _, _) = preq(
+        post_record(
             addr,
-            "POST",
-            "/v1/streams/deadl/records",
-            &[
-                ("prisma-encryption-key", PRISMA_KEY),
-                ("prisma-routing-key", k),
-            ],
+            "deadl",
+            Some(k),
             format!("{{\"k\":\"{k}\"}}").as_bytes(),
         )
         .await;
-        assert_eq!(st, 200);
     }
 
     // Park a split in phase B: pending is durable, the parent is sealed,
@@ -174,15 +161,7 @@ async fn an_impossible_final_never_publishes_an_intent() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/impossible",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "impossible").await;
     let untouched = |label: &'static str| {
         let state = state.clone();
         async move {
@@ -364,24 +343,12 @@ async fn a_raw_final_close_resumes_after_its_records_are_durable() {
 /// collection Sealing forever — so recovery is a TIMEOUT: past
 /// `SEAL_CLAIM_MS` another seal may take the claim over. Never a guess
 /// about whether a verdict was terminal.
-#[expect(
-    clippy::too_many_lines,
-    reason = "seal abandonment scenario; refusal retained intent expiry and takeover are one lifecycle sequence; one-use helpers would hide which operation still owns the final promise"
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn an_ordering_verdict_keeps_its_intent_until_the_claim_is_abandoned() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/refused",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "refused").await;
 
     // Complete, syntactically valid producer headers that the committer
     // rejects: a first sequence of 5 is a gap, and no retry can fix it.
@@ -868,15 +835,7 @@ async fn a_final_key_the_append_header_cannot_carry_is_refused_before_the_intent
     let store = mem();
     let (state, addr) = http_rig(store).await;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/sealcafe",
-        &key,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "sealcafe").await;
 
     let body = "{\"final\":{\"x\":1},\"routingKey\":\"caf\u{e9}\"}";
     let (st, _, b) = preq(

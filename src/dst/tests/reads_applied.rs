@@ -1,7 +1,7 @@
 //! Reads applied.
 
 use super::fixture_http::{engine_shutdown, http_rig, http_rig_at};
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, preq};
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::{append_sized, eventually, mem, open_engine, skey};
 use crate::dst::{FaultPlan, FaultStore, ObjClass, Outcome, StoreOp, Workload};
@@ -59,15 +59,7 @@ async fn copy_store(src: &Arc<dyn ObjectStore>, dst: &Arc<dyn ObjectStore>) {
 async fn a_applied_read_and_long_poll_serve_the_tail_before_durability() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/lat",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "lat").await;
     let (st, _, _) = preq(
         addr,
         "POST",
@@ -434,25 +426,13 @@ async fn a_lost_applied_suffix_rewinds_to_the_durable_frontier() {
     clippy::disallowed_methods,
     reason = "stale-cursor fixture; the provisional write is joined after dispatch is released; it must stay in flight while the applied cursor is minted beyond the durable frontier"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "crash-restart cursor scenario; minting the cursor beyond durability, losing the suffix and presenting the cursor to the restarted server is one causal sequence; helper phases would hide which frontier refused it"
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_stale_applied_cursor_is_refused_after_crash_restart() {
     let store = mem();
     // Phase 1: create + one durable record, quiesce, snapshot the store
     // — the crash-consistent image predates r2 entirely.
     let (state1, addr1) = http_rig(store.clone()).await;
-    let (st, _, _) = preq(
-        addr1,
-        "PUT",
-        "/v1/streams/sc",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr1, "sc").await;
     let (st, _, _) = preq(
         addr1,
         "POST",

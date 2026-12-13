@@ -5,7 +5,7 @@ use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig};
 use super::fixture_livefeed::{hub_sse_collect, lf_connect, lf_record_and_status};
 use super::fixture_requests::RIG_KEY_B64;
-use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, post_record, preq};
 use super::fixture_storage::{mem, skey};
 
 /// P0 (static audit): the v2 gather previously accumulated up to
@@ -169,10 +169,6 @@ async fn sse_follows_lineage_across_split() {
 /// Stage 6: product SSE control frames carry SIGNED key cursors with
 /// product field names — never a raw Stream-Next-Offset token.
 #[expect(
-    clippy::too_many_lines,
-    reason = "signed control scenario; the product control frames, their signed key cursors and the resumed subscription form one causal sequence; helper phases would hide which frame carried a raw cursor"
-)]
-#[expect(
     clippy::excessive_nesting,
     reason = "product_sse_controls_carry_signed_cursors; the fixture nests the line scan inside the chunk scan of each read; flattening it would separate the control frames from the chunk that carries them"
 )]
@@ -181,29 +177,10 @@ async fn product_sse_controls_carry_signed_cursors() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/psse",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, "psse").await;
     for n in 0..2 {
         let body = format!("{{\"n\":{n}}}");
-        let (st, _, _) = preq(
-            addr,
-            "POST",
-            "/v1/streams/psse/records",
-            &[
-                ("prisma-encryption-key", PRISMA_KEY),
-                ("prisma-routing-key", "s1"),
-            ],
-            body.as_bytes(),
-        )
-        .await;
-        assert_eq!(st, 200);
+        post_record(addr, "psse", Some("s1"), body.as_bytes()).await;
     }
     let mut sck = tokio::net::TcpStream::connect(addr).await.unwrap();
     let req = format!(

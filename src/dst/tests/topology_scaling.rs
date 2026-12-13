@@ -3,7 +3,7 @@
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig_full, http_rig_opts};
 use super::fixture_requests::RIG_KEY_B64;
-use super::fixture_requests::{PRISMA_KEY, drain_no_closure, hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, drain_no_closure, hreq, preq};
 use super::fixture_storage::mem;
 use crate::dst::{FaultPlan, FaultStore};
 use object_store::ObjectStore;
@@ -745,15 +745,7 @@ async fn keyed_collection(name: &str) -> (Arc<crate::http::AppState>, std::net::
         crate::shard::ShardConfig::default(),
     )
     .await;
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        &format!("/v1/streams/{name}"),
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
+    create_json_stream(addr, name).await;
     for key in ["ga", "gb"] {
         assert_eq!(keyed_append(addr, name, key, 0).await.0 / 100, 2);
     }

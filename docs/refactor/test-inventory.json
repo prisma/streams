@@ -26,7 +26,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "8999048d77210274714e92767088c58882e8d3495ecab1528c718d45627bbaa8",
+    "function_sha256": "b8cb64fac86e0794534e5a03fba3d529db17ed52af4696a826a835c03d79b6b1",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_applied.rs",
@@ -103,7 +103,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "eb44fbbfce9687fc346c4bf17de5ced912eda3d3bac352312a71ce26da355d44",
+    "function_sha256": "048a2eb159af40a693d64d9cb09cac3b4cc08a1b4497b4ff4afbb5d068312d37",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/seal_convergence.rs",
@@ -257,7 +257,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "8d0c80419b04f123e7c831d92a5de874673d951648bcc4e894887e02f0a9a9e4",
+    "function_sha256": "d3093189251c196e42f107b0c4222ddd8398509a6795fb14c038d0e14343ae40",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_generations.rs",
@@ -1361,7 +1361,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b4683c4ce0a1259e76eb34f5c605188420d868800acd89195ee9a5d6e1ec0353",
+    "function_sha256": "c1a1370890878e7181fc1fb3d2bc8016dadd5bad1d686b12cd59e952d8aa3963",
     "mechanisms": [],
     "configuration": [
       "// Retry (failpoint is one-shot): the cleanup completes."
@@ -1449,7 +1449,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "baba205b638311cd7cf71ec5652b808f3e6e2ec966f462bfb919f9dec8b50ded",
+    "function_sha256": "2acd5c22e9b71d70659cb7a3c875811c832b0e4d6e92b3070c90eb7a6748092c",
     "mechanisms": [],
     "configuration": [
       "\"the failpoint never fired\""
@@ -1464,7 +1464,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "51b468586716a2b5ea9e40dcaddb1b729fa2ed821ef6f43fddafa9feed5cc005",
+    "function_sha256": "03a8cbba7cad672dff95e22fba97afd411afd93b17ab11dae5cdec84d8e08bc7",
     "mechanisms": [],
     "configuration": [
       "\"the failpoint never fired\""
@@ -1630,7 +1630,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "e2bd7d5cd046e00c03e82a6c4c0c481b701bf36b8303aa8c80ab62a5d77303a6",
+    "function_sha256": "bbaea980a1b1aa425b05b337b1c2cf63436dad5f70afb69c6d0165af567ab1f3",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/seal_recovery.rs",
@@ -3484,7 +3484,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d8cc1ffce1a02b1a8b317161be8d0a819a36ca1777671caf24494e2a020130de",
+    "function_sha256": "0d43c1b8bf67554cbcc91b9e528e962dd400a30e8dd911a5e5bf5bc4b564844a",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::park_pull_before_receive(\"qc16p\");",
@@ -3513,7 +3513,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "8ecaee4cdd40c488b203345b92d49666e150603d0c07688fb1bffb68c4f0dcca",
+    "function_sha256": "c9b36e5497f903f687dae900917bc3c689ddd18edf952cce516091d68cdf3d54",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::park_consumer_saga_before_refresh(\"qc17c\");",
@@ -3529,7 +3529,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "8d8618088b4efc00de3915fda26abba0dbf8b1328d88fb1bcb086a1092254fff",
+    "function_sha256": "d4f83dbda85795811aa01b85413ba78e782c2a542d16345f1647a52e8e39b257",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::arm_scaler_before_publish(\"parked\");",
@@ -3661,7 +3661,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "3857c2974483398436c3b0ab823b5b1292244849f7a6a874419225eee979adb5",
+    "function_sha256": "06b548f931022d72d7e2d8979d2ec9616ac3c801cc6910a5473db553c61f87ca",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/seal_coordination.rs",
@@ -3786,7 +3786,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "77cd6a27e0dc5cbfdf6b855b5b4dc2fc668d22e2a2be4d48556c940113c48bca",
+    "function_sha256": "57c862ba9dbe61a9aa6a477ae41ef76167d54feb31963af98a27c264ef1519ca",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::parked(crate::failpoints::Fp::ProductFinalBeforeAppend, \"finaba\");",
@@ -3859,7 +3859,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "151b94b148fbf097a9ba84918b549044552830a85e6243a8d0436fa75df3a25b",
+    "function_sha256": "783905a2b370dbac520b0fcee9541d6bb514ff0d99c7d3ffa07763d18553e668",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::parked(crate::failpoints::Fp::ProductSealBeforeClaim, \"sealaba\");",
@@ -3877,7 +3877,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "ebc7cdb1f30d74e7d98c65fc8a95d6fcb07b6dbd25d9ac0d01d8b42c4aa16fcf",
+    "function_sha256": "3c2b89b3eb94040a2a862a592cf5d0e4e227c02ef010ab48cfd2e527bbd14a19",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_desired.rs",
@@ -4367,7 +4367,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7781407d60089568b9064771a2322d97173f324e6b86954921c555c1700f986f",
+    "function_sha256": "6a3052d68bd697cc850223415063e5a7e54e1f0d2869f2bbaaaa87d76e01a56e",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_atomicity.rs",
@@ -4953,7 +4953,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "58d3655add39c2dd97618160cb6d4e61a76e2142969796dc812cec13dc5315dc",
+    "function_sha256": "5ebe32a6bf7be89c7686212dc13f315cd3bf226e66bdb2c1d7076940e349352d",
     "mechanisms": [],
     "configuration": [
       "\"the failpoint never fired\""
@@ -5067,7 +5067,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "9f06d8a719beb24fcbd685eecb92453eb5242faadfec611320ff29494cf91a9d",
+    "function_sha256": "9ed71263ff100bcc00ebdf00ad7925caed2bfc6641b351186a5ee7c2cfcd7252",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_saga.rs",
@@ -5078,7 +5078,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7ea6b8f21bc14ead0fcc2efc7de1eaf2af3461844fbb0b9d0641342b4c279b61",
+    "function_sha256": "ec7bd1b8c1494df912c2ed1394a59ac1b53b01698eff50ef17fad2a041113a34",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::park_consumer_saga_before_refresh(\"qc18a\");",
@@ -5093,7 +5093,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "306930e10b5bed1005dc15908ec45d22dfe3e7aec6d626f63a8e1faf99522a02",
+    "function_sha256": "b7bf45e57384a3a640257e40a440bca03a8a369dd3ad7177d2278d2d988ff3c8",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::park_consumer_saga_before_refresh(\"qc18b\");",
@@ -5181,7 +5181,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "63280fb7e5da5d99ff5b3536a26ac5ad8de1a8926abd3c4749e3ae16ab88b340",
+    "function_sha256": "eef291a5371a23d3dd064f32ba54176c5e854f3a1e8b63560b67faf0cdc8e1e6",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::arm_scaler_before_publish(\"deadl\");",
@@ -5520,7 +5520,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "43b20ea2d699399216b0e5fe02f0e74007b514452dee88b3567f0a7685f8147f",
+    "function_sha256": "fb3d42ffb4f64355f32d63e34e2933d4b36a688d6ab2e2a2abb6fcc5989bea16",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_delete.rs",
@@ -5954,7 +5954,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7561265e34a1617d89fd84bf6397a0a2c3ae6fa4699b58704114a465606a3365",
+    "function_sha256": "188071f9369ea4b0c2fb6972e21020691bd66f2d3d85c6856b5a4a3c55035dad",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_applied.rs",
@@ -5965,7 +5965,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "3238cb8902c084127014ba8f174c58f8d054fe2f1e8e1c36a66a537a06a76a17",
+    "function_sha256": "5fefe1f04488b82c4c6325a4c713283853ad95c62b5024e55e00bcaabb85eb72",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_generations.rs",
@@ -5987,7 +5987,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "3b67c5aee2bc0d39e490a1b8790f9e3b3e5ecca6c2d628191cfe3639db2f4aa2",
+    "function_sha256": "2fa9b0cc1d3fb19a338002853a56b816153a4830ec9c599e8b7105d478bf6caf",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_generations.rs",
@@ -6000,7 +6000,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "95c14397107e0ca8841e62d8c68445f69ca562ff14bd5920f8d7ec638a4b90a3",
+    "function_sha256": "0218b68584625fce211d601f6374e7c8eede41aecc0a988f552ca7ec0484c3f5",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/seal_incarnation.rs",
@@ -7131,7 +7131,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "ae782fe8898ec55d5ff5a3aca117b18dfb12cc4e8f6e9dda235c8abb278f69ed",
+    "function_sha256": "de00fc9756396467e955de40d2122ba11c319532f1957ca64aa31b6b4c199dc6",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/product_lifecycle.rs",
@@ -7493,7 +7493,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "8736ef0b0ba1771b00781a4ee9995ed06ef8b5eac8628b81beb5af66c18cad12",
+    "function_sha256": "1e6c111de892327a5b3021986e067586154f55190c0b3439b8b260fad43f3ef8",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/seal_recovery.rs",
@@ -7614,7 +7614,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d2baf923114e3bae14067b5003f3b4318139c0c97ec1aeabe075bc9b5070dd2b",
+    "function_sha256": "caad06ce62583358cccb1852c5a7fb2b3c765a8a8fb2acbecb91a86d279e957d",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/seal_recovery.rs",
@@ -8020,7 +8020,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "937ec5512b4706be0c35fe7d5e73e4ac291f5f03cd7faf41d7937ad1b18dc4b7",
+    "function_sha256": "53a452c6db8e34022abcc38bbd957c57661704fc04794025bc6a84bc4519b0bf",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_ownership.rs",
@@ -8081,7 +8081,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "708f1163eb6e7435f1dcd4fd638b08ed5e6fd844913a9bcc5c5dfdb1e8acc323",
+    "function_sha256": "3e5c4bea2ea22d8362d1e9c87d8004840cdd0ec65c0cc697e451dbe5005b0937",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/seal_convergence.rs",
@@ -8180,7 +8180,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "56a5ceec562c3d903db66a1c4e8c4050b090c795231ecda2eb34b5fe75f50ba1",
+    "function_sha256": "012d5fbbdcea92ee78536b874c7f3037845e8f25600da3ba9c5ce5019c9d0373",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_saga.rs",
@@ -8959,7 +8959,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "0484b6f919dea5cc28b5dab087ee7b1f447dcdfed591f8fe2efcab8928a1011b",
+    "function_sha256": "489768befd93ddf3bd29cd3908e5e75a71e517d2ebe7cd38e369ad098d9ab1dd",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_maintenance.rs",
@@ -9243,7 +9243,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d1993560db2433cbc06c41fc57dcca8d822404ebabbb5a96798c46463a4e736c",
+    "function_sha256": "fb86f5c3b8ad5b27d7aa59a9683486b1e51798e15b40cf2ac8fb67292ee93cd4",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_routes.rs",
@@ -9359,7 +9359,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "071702af187defbf43fa97a9b26d08ef5b460880e4801c73f3a158b86c31c187",
+    "function_sha256": "a07404aaa42acbe4147f119e1c2eff514a582b7d6911f2a20493f0770ad9eca4",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_routes.rs",
@@ -9522,7 +9522,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "1e1dbf171d25285b0c2d151cbfc853b506ba8de3385ac6f0fc4eff36bd48edbe",
+    "function_sha256": "35b1ce564d06f93dbf1830e54e26a814d235273d45eac8e9536900c055e193ac",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_ownership.rs",
@@ -9533,7 +9533,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "76fe2dcb84073f71c632a82085b0e6ff73ef64c01cf8f9e13a6657d18e12c555",
+    "function_sha256": "1806d410cccd4fc88fce1878bab33ff52338970a7765240cbe4b6bd1dce71bf2",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_tail.rs",
@@ -9555,7 +9555,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "552305eb9a7f08290c072529f454e14bd8d1570b7e6e57e4d9236b1ef290d0d1",
+    "function_sha256": "4797ca56e581188aee755d9dc8099570b8b5e36b89832ad2d9c8abac0a320234",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_basics.rs",
@@ -9566,7 +9566,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "975808b7e66a4e4f930dc54d53d51fdf252dd674a488311b34518b56ddff0ef5",
+    "function_sha256": "17ebbfd21e0cb2d3e9a842db46b01b465a8b9e4db652bcf282bc62edc0b24d88",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_history.rs",
@@ -9632,7 +9632,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b7156fe4380bd6fda60f9b46296dbe506bcc87f0355f77b192b6ba79c086b89d",
+    "function_sha256": "e12472ebf11b928940fd4dae66cf455eaad03ba32a394f27d3c00defb82133c2",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::arm(crate::failpoints::Fp::SseFeedBeforeDrive, \"lfnow\");",
@@ -9658,7 +9658,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c01706164c67507e551a2e1eef9a6b910ebf44a7bfc5df966015069b757a620b",
+    "function_sha256": "1e3374b3fa37ed3d8a50c0b6180dbf86f8bcee29eaff58300272e9e1b0fda5da",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_swap.rs",
@@ -9669,7 +9669,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "0f7b04ab12ea16061001776cf7bb745dc078a2aabad59b5f88825c3ab2d3b477",
+    "function_sha256": "f279478bcf944c6ff41359a3951ff34f7d28cf2dae9de51d1ffdfffeb78250f1",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_tail.rs",
@@ -9680,7 +9680,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "8ad47e3fccc1728d9a49f5befda69a46d3f2d3f96626d0fd2c48ccf04b99778c",
+    "function_sha256": "c75c733abe2cccc884cc96f721bb0723d639e23bf1bdcd5936249f4c2e48af62",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::arm(crate::failpoints::Fp::SseFeedBeforeDrive, \"xrread\");",
@@ -9695,7 +9695,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "47cf690ca698e72145b8374927bd004626f5e564726ba8c81473267ea8ad5f4a",
+    "function_sha256": "f9693abed36a29ce8ceea765a485a2f29bdd82d4d2e743af58f3b95100beabf0",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_engine_retired.rs",
@@ -9706,7 +9706,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7265dbcd77d402771482bd371a79f99c0c79a48c7a6315e80e558a9acec1492a",
+    "function_sha256": "5fa4febfaaf2318f6d6c5c60db990841197b5b108799b455c134d8bfe1079d00",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_engine_retired.rs",
@@ -9739,7 +9739,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "0731c6ed6f9dd2c0286935876d61facc78db984138b2548bbe27b2a44769853a",
+    "function_sha256": "4b26979f11f0030418340e39f2bcad9275a115fe5bf1a9da83a7468fda6f1d13",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::arm(crate::failpoints::Fp::SseFeedBeforeDrive, \"fcx\");",
@@ -9754,7 +9754,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "8333744aec0afb86212e8649e5a039b3fb88963bfae4593dd0eb7a5e09230c06",
+    "function_sha256": "59474f8fda834139faa06a816b0692abcd2af992f5e107d99e1870bc6c0bbe07",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_basics.rs",
@@ -9767,7 +9767,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "afcc9edeb3418f56fcb78b56ba0258fb8cceb8c816f13fd3fa97f19fa409074c",
+    "function_sha256": "0eab22f7278b2adf4eee2c39e116209bfc8039afdcf1145f0621d5afeba7d0d0",
     "mechanisms": [],
     "configuration": [
       "// Subscriber 2 attaches \u2014 and PARKS inside the failpoint with its",
@@ -9783,7 +9783,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "5ca432761841128603cb41c0fb820643249878780417cdf73a6eec5b410dca24",
+    "function_sha256": "7bcafa4bc34f424a9a32abb246fe5bcdfcdf332f8d03ef150b626f6860aa04bb",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_basics.rs",
@@ -9794,7 +9794,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "62f585598b274d1697a97874f53be6b8790bd61846b3129fafcfbd9f096d19f8",
+    "function_sha256": "2cd743b41ca5df32188e395e75c7d3ccfe20567f042b1ddcfbc2fc59bed4ebb1",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_basics.rs",
@@ -9805,7 +9805,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "ee29707c94ea602bb851be8a621a523ae46add66f5fcddaca06e40cab6efb728",
+    "function_sha256": "3337c9621a8961ff0728fe50620e0bc388cc4fad8cd29a657ddffd668ff727de",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_swap.rs",
@@ -9818,7 +9818,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b21a6487b69479f6103994f93fe8b17e1d544fa21e672adf23f7efeaed793660",
+    "function_sha256": "2878ea7c2f1f26eebc59145d7ebf541d6635f270dd1f4dff4206f61f73e1170d",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::arm(crate::failpoints::Fp::SseFeedAfterSubscribe, \"lfst\");",
@@ -9844,7 +9844,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "673aff747df88d39469bb570559dda1092db5d6a07f3d99d2bd9c2ea5d8aaeea",
+    "function_sha256": "707dc287f18d31779b1c085e305ca1bfb9e37733e29191174c8a6f002aaaa32e",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_history.rs",
@@ -9857,7 +9857,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d453e07f3f640108d0e5060bf92359d5ff70f0a9567fdea9121d0d3a3a377806",
+    "function_sha256": "8143e49b1d57a7ea7b681f85a9dfaf0f9dd92fc20bc9a6afda4d650360fb9a09",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::arm(crate::failpoints::Fp::SseFeedBeforeDrive, \"lfhb\");",
@@ -9872,7 +9872,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d9af3fe226da3e8859a87d8cf4c1fffadb60e5a7fd9260d573467289eb71f59c",
+    "function_sha256": "2e7baf26df08235849e936a16456e35c78eab77773086311d6adbfda4f365d84",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_tail.rs",
@@ -9883,7 +9883,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "28587a55b6f65ab71e115e4f7d9c257465b79baf6a17b77cf877d17d481f819f",
+    "function_sha256": "ce5222542d286c5e447168d734be8dcf9d9051f063a1f31b545ebbd52180906a",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_tail.rs",
@@ -9894,7 +9894,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c35a16b80636d8861e6ba022940263e70ac5ad50cd4720f0e54f2ebe28955b18",
+    "function_sha256": "9238cef0a835f5ae73d9ecb5175a5d984ec4ad884e9a446c92d1a43a23a3a32f",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_ownership.rs",
@@ -9905,7 +9905,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c7dfca4883f744fcc9c3593a198b6b1e6fe534dfa02f45d285868b471b35262b",
+    "function_sha256": "465cc47b77a11a22f0190507ee495221e636e7b0ff896c79c3a6ef5b8cf2ff41",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_basics.rs",
@@ -9916,7 +9916,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "35628b29d2cd252fb98c09d797e37e4600b4bbece461e6b665c92220cb57ed75",
+    "function_sha256": "70ba4a9f8db5a9f93ac8e1d9511f20a5c6b989a3039f5003f9f191707d0c6db7",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_ownership.rs",
@@ -9927,7 +9927,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "8f893a4a2c57d043b078feb09943ffe89a069d65afc18eae93d6fbc82794fbbd",
+    "function_sha256": "e975c83d24ac6956bcc59acd022517e1133c21b430c98ba37c7b0c72410d36e2",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::arm_scaler_before_publish(\"xpend\");",
@@ -9998,7 +9998,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "e92b816997fdc79eb19af4e6345900a5c3b78094920bbae34178c4f1f54ead5d",
+    "function_sha256": "501eefce5e20e9dbd516c670f8b1b96b7fde8970a677e1ac1abd2206ca511ea9",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_history.rs",
@@ -10009,7 +10009,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "613d0acaeba251c4afcad4b6e8c432da61e8e2148ef3048801f30612e9fcd020",
+    "function_sha256": "81d32f44a53bbb3a86fc9809f0ab80779f7e56d235af34c60940418807921228",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_swap.rs",
@@ -10020,7 +10020,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b81632e4d007350aa2784b7a0aa34f3358a943f4102aa5d84e63220658d12f78",
+    "function_sha256": "d01c5948bcb98ad270cd570fa11757016ff0d933fb324239071abf903f9e497a",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_history.rs",
@@ -10053,7 +10053,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "6b53aa6580c9473b6cb0fe6cd50c62ac07a366218d9b509adbe577bd623b58a3",
+    "function_sha256": "54de86ed51580ade8abebfdfa8ff5625034811e84dbfb9f4ee047f7c4f6875c3",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::arm(crate::failpoints::Fp::SseFeedAfterSubscribe, \"lfw\");",
@@ -10068,7 +10068,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "58361448c2a7bb00473119b1b12fd3612ad16c35831fec21b9a180ebced044c2",
+    "function_sha256": "7bad4b9741fe1fe5e6649df7e8bd9d7abf1a56321836c8709413a210755d7117",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::stop_before_sealed_publish(\"lfsr\");",
@@ -10082,7 +10082,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7fc857308840e48637a2a5d1ebc6f34497c31570c3b4d49e255281be6ecc4dd7",
+    "function_sha256": "9f2b6641c911061b0cfc6f38b5088491fec41ae48701c3664824b93a0a6e0347",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::stop_before_sealed_publish(\"lfherd\");",
@@ -10096,7 +10096,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "19e4f8416c09956b4c1abf6a4956b8362fc55b149b2f1fdebcaf4f982ae395a2",
+    "function_sha256": "816106f070ffffa2d0ecca2c7ef4cb6d188a0d2d178a73af3a07c4fa5a3a3f6d",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_tail.rs",
@@ -10123,7 +10123,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "2f2a4fbe9b63dba6f339282b1d27c07617d9af4bb4e9c97bd0707f2e12395071",
+    "function_sha256": "8f7b1a5fdbf0dd72a1e0f3d7416583357a6d12b1c1b2ce0bb053f871e0c41776",
     "mechanisms": [],
     "configuration": [
       "// failpoint: the 40 appends below all land before any source read.",
@@ -10155,7 +10155,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "0aa4fec04a71d527fc3d4c042081d371ab57c4a601c3b8cb96bca56823b71017",
+    "function_sha256": "6b8b957b7b7efa15d082b347b7198491093dd4311edc667922cf1a9d74f67c7e",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_swap.rs",
@@ -10166,7 +10166,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7f5b6095a928dee70f52c0a463cf2282a969dddfb615580cfca740ea2d9b1704",
+    "function_sha256": "9b943d17c6b08a336a06311eadd134b2e6737eefad514289e8269195aa0fbf13",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::arm(crate::failpoints::Fp::SseFeedAfterSubscribe, \"lfc2\");",
@@ -10183,7 +10183,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c202df6e47bc48c1d51da7b2bf3562d292c6c006e7fd09736ab7574f68f54279",
+    "function_sha256": "2f15bdf14b692651c69b16d7c4e0a7e6584217f08665a9f19f7abf83a1f392f6",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::arm_scaler_before_publish(\"lfhp\");"
@@ -10196,7 +10196,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "f5fe73daf689fd8a873aa3de883f15dc8c715719dfccbfc0729c11c036cc0e09",
+    "function_sha256": "e12ab6de418970f4bc1eab193a46c6de05194377c93f0571950bdbe16f46d86a",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_tail.rs",
@@ -10209,7 +10209,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b865026af6dd42772fd3bca93f4d8739d2bbdc667575eabe820477fca6ac655d",
+    "function_sha256": "bce9cd066e2cdc3eb4cef9db66e9a309acc90537281d61c91aed7d3db2ba2df7",
     "mechanisms": [],
     "configuration": [
       "// both sessions to actually PARK at the drive failpoint first",
@@ -10225,7 +10225,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "e0e083979b4267caa1cf38ddd6bf33eac108f73b316e56ed23c821d45be831f0",
+    "function_sha256": "80473e25751d1a8f9092d0a60ec91fc6cf33699bab82867cc47b564692065640",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_swap.rs",
@@ -10238,7 +10238,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "f3a4819cf27cd845727398ee4045ae35fbad48f1051a905eebd051e5ad2752b9",
+    "function_sha256": "8642b4cee2fe33f71dae048144b98e1615c53e58edb751acbbfd26bb72855181",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_swap.rs",
@@ -10249,7 +10249,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "ba40f4313b39c9d518b14c2bd597f8cdfdc9e3930c8a71229202156838792e04",
+    "function_sha256": "b3bb56a4b6bc8f69275c65e372483f9686e6b4f3020247a3fd0fdf72eb9d74d2",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_swap.rs",
@@ -10260,7 +10260,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "3c19924568c4c27ba7639830834c6e62c1beec4bbd624bc6ea715f3c86ba890f",
+    "function_sha256": "7e675bf1130654f83299f620e942d30f36df3af27c281d2eab043f99293b7b62",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/livefeed_basics.rs",
@@ -10364,7 +10364,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "59b8110b225f91357e2e40c59efeb382ee38dce1800277d52052ef8a80b5a00c",
+    "function_sha256": "baac5e824d34e68e1960687c026df070af706a802a25e75800f579b9592cb6ed",
     "mechanisms": [],
     "configuration": [
       "let pbefore = crate::failpoints::parked(crate::failpoints::Fp::ScalerBeforePublish, \"sel019\");",
@@ -11261,7 +11261,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "421148ea739f9043d1007e0d19363d87e62aa46f9c4d0c2d0c15d25572cbb790",
+    "function_sha256": "40e48ad18dc4b3bf132847f7904bec24813b9a8c3dde896ceed38ac9176793aa",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/producer_protocol.rs",
@@ -11283,7 +11283,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "fe796212b4a7b754e4af8c1b6140733b00f6015cdcecfedd62d671bb7add466d",
+    "function_sha256": "a7fad3bb36c879de121ed1aa89701ff8d0e3bd59d6201edc09931d8499a4e14b",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/producer_protocol.rs",
@@ -11296,7 +11296,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7390bf568f270059f229993caee04c1aedff186c858d31ca7ff2bb87482c9485",
+    "function_sha256": "0ed3b0d9a9fedf84ed46005d05aed2e1f5dc5788bf4e34b85477eb9f3e46fcaa",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/admission_maintenance.rs",
@@ -11320,7 +11320,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7e87f633f97a38d91759f033fbcd744e16e120531ac41eedfc81236f72ed855e",
+    "function_sha256": "1df5c1ac3b1d1370716c7a95ad725c88531bb96ec330f8fe080a810f4d8a9836",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_product.rs",
@@ -11331,7 +11331,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "0af01780b8f4772223ebb2e2bd8f7915d8dc6ccafafd728ef381ce6eb184b278",
+    "function_sha256": "116683c799dbc211413ad76d2d97eba2732d07de33f4eaba4d2d3a030fdeff43",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_product.rs",
@@ -11344,7 +11344,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "71c7edeaed45c02a0273b6ddffe8be6e77c2d36e352adf90c957b7b20faa14f5",
+    "function_sha256": "972abc579d5595a9fd234fc4fdac40fcc1035dc478510971f2bf376c1a62cb4e",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_product.rs",
@@ -11357,7 +11357,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "3919e9cab29ceec99cc7c773f4ef6b8faa16b09f1a34d97dfac910e7a8940c11",
+    "function_sha256": "cc23a72c3d4062adfd8a5b029088fcdf642521bd5c22ac73550f3014260ca541",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_product.rs",
@@ -11371,7 +11371,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "018e9a03c8ad086c138859478d45e2500b179e73eab52b02a9111004655157fc",
+    "function_sha256": "2a0d9d8a991050fd6b9a2c6cb7d1225bcf5300e19ae31bd9417f4786dcadabc3",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_product.rs",
@@ -11397,7 +11397,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "ec0b6b5219cf6b77ff271b762be620c16609d84a57ac68b31b6cff1e7fea9839",
+    "function_sha256": "72cc5843e2684cba4e8418b8ba9820874ff55b5b20c6d47eeb5f472c32e58210",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_product.rs",
@@ -11408,7 +11408,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "5d979c7b7bdf081507d146027053d973a9022eec6676b01a89c9e6815e0802fb",
+    "function_sha256": "e701ae707ba21444d864d7cb7b1a063aa2fa97bd95e1afe9fcdc4e11afa6369f",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/producer_protocol.rs",
@@ -11419,7 +11419,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "43826a43b89940d8f517517c3e5039f71d19271426c9d587e18e2ea13ecf817b",
+    "function_sha256": "405222010f62db1e5a9cff7d423f3f28e3f4147a02228986aff6c5dc35221cd8",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/producer_protocol.rs",
@@ -11432,7 +11432,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "bff9df2ad4984c0bfc0e8741852981a226ac4e68ded7b9fb28c1719e3e2c3232",
+    "function_sha256": "a68c8d5ebfc3791d025dccaf05f979ee7d18a73e5ddab16fbb134843f2a87389",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_product.rs",
@@ -11443,7 +11443,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "75935344ddd0ef209a6b83de11d6bd739da56a20927491427767cc42cd438ed7",
+    "function_sha256": "732445476b31833be0e2064d35a716c1f0a0da34260f74d98dfd9af087086db1",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_product.rs",
@@ -11482,7 +11482,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "6ba157a521a26aab62eecdab38b04fa264044504e93e055cb63beb8a36f55632",
+    "function_sha256": "129a57ea25e68b8cbc5b7ce2a1d520e544d179d56f382dcf50c4d14531d60c47",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_product.rs",
@@ -11493,7 +11493,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "205b1fe84b5ce7f498580a1bd8dc2e394606ff08863af686b180fbab80cbc8ac",
+    "function_sha256": "f8d0014ac72f379ecbec650f14c4789aa479cd7326591c0fdc751844fe287702",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_product.rs",
@@ -11504,7 +11504,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "954e657d22a41aab43cb933fd20189a8633290f6f6a979473083fb9b118df70a",
+    "function_sha256": "4be9818507f2b54a92bb18d9a1590aa1021d41e1a36bf8188d4c9de2814ad4a0",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_product.rs",
@@ -11517,7 +11517,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "1cd4a1daa06b66fa262cf28414fa1af0be94631891a3db0697b194200096fc77",
+    "function_sha256": "1e3b1b3d55872e4b87cb83b172bfd5b5b29b9415ace322aa4f44ec22f916bc6c",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_product.rs",
@@ -11530,7 +11530,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "6d04b13982e828ea8c03bdab75b04c6f248ad864bc7f857638bd1c3c5e90f0d8",
+    "function_sha256": "154aae73a79752d685dde5614854e8ac07af0f3edf2f7462d2c9d8c9c4b6285f",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/product_lifecycle.rs",
@@ -11555,7 +11555,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "a4da84930fc319eb02669c26132d8ae70991370ae6795020cfcb3bc4cc6d4220",
+    "function_sha256": "017d46b5dc4e5f182939807f622fb60a655b0d6c6fcf789340d58f35d166f676",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/seal_coordination.rs",
@@ -11568,7 +11568,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b82673eaa05cdc35ff817f0f6c1fde3f8d6c1aa8f455030a3ab9eb074a5337d8",
+    "function_sha256": "7c86106b86ce1a866ff77dc213ecc0b74dedf6338f5cffbbebede7f2451aea9c",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/sse_delivery.rs",
@@ -11579,7 +11579,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "8a2107013370fa99fe13f049743a655b6dbb026acf7c703134ff033cf6b27aed",
+    "function_sha256": "1520b7d7d88435557efa0f43c89e8f194720be9b9e0c7a81f43cfe5c48f93287",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/watch_observation.rs",
@@ -11673,7 +11673,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "eda657c62a73d992f4bb49f8b622c0842801e1c18f53059a04c7e2f624fb699d",
+    "function_sha256": "2b4943061ad725a09f3ea2a2cdb91ecf867e5ffa9eb3bd14ef984d9a79c8f3de",
     "mechanisms": [],
     "configuration": [
       "\"the failpoint never fired\""
@@ -12270,7 +12270,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "a58edd5730d1a837f0152db029561ca269d3ff46d5cf9ad75cd67426458e214d",
+    "function_sha256": "7dcd8a3b2e790d8be26a973912519ee91100186346ce1537e0a7b881c456923d",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fork_lifecycle.rs",
@@ -12297,7 +12297,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c418aafb17134fb104792548822e55e65ac9d78b03eb45bd804dbf5ad5ade709",
+    "function_sha256": "5d07d6278a3af7db85ba3c0ba6b54a2204cdff5a3f14d9a3ba3727823ad58263",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_raw.rs",
@@ -12355,7 +12355,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d685677d16d224df49d8fae4e0ff1ca4a60b7e60bb836f99de7131e559c61da2",
+    "function_sha256": "4e1d04bc30874d2c14bac5eaee19881593972c1a8948293168d6a535fd915981",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_usage.rs",
@@ -12366,7 +12366,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "89fdb1091e9e505b192902b4a83064822069d0d5c516341b57e21e9b09538085",
+    "function_sha256": "a30cd189d1494c39224ae420f2d453b5be12f6d8c122e3faf179cfe31b748707",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_usage.rs",
@@ -12443,7 +12443,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "960197965f04903085fbd08ec6231e062d085721ba62ef17cd365c909d1e683f",
+    "function_sha256": "b5de2089ca004141f8d796399ca38f70eed1ef5ebf24a6abbd4e103296564457",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_atomicity.rs",
@@ -12784,7 +12784,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "993051261d460bf30ab0237ef42e82e8498769623dfd8e1e7d4996b7fb37d8e4",
+    "function_sha256": "45456db78ce30430fd7f9ff10146d205a504b9babbf5a218c7b6d09c2951c368",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_delete.rs",
@@ -13073,7 +13073,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c1bcd8d46a7159e3651abc36cddf2eb193b2c60d86b2233d110372ce67a2fae6",
+    "function_sha256": "bc0b101bdfcca54782b50e4698a043229548501e4be0671a52d6bf39982adbcf",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/seal_coordination.rs",
@@ -13112,7 +13112,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "20191f9b099c93198e91212c96516e036c2c722b17be9032fff665d4f719c1ca",
+    "function_sha256": "c4646979e36c1e822fc0e2f78a8d34a4af6c7819b7e33d6e3152588947e2b964",
     "mechanisms": [],
     "configuration": [
       ".expect(\"seed receive\")"
@@ -13342,7 +13342,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d92d4281c3c35ba04acdf74dc657b10e92dffd400c5620231e2eb6196cb4e7b3",
+    "function_sha256": "91a9084872e6d7a3f77bb26bdc43a7249fe078a905a37fd4064bcdab5c51162c",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/durability_fences.rs",
@@ -13439,7 +13439,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7206853d607e81afc2b8d1a001f52d7459015396784c2ab62f8772ad2e1e4b5a",
+    "function_sha256": "ce44c3d9c469c95ab51e6bd76296efb17ace0051df454b55094f4b569044bdeb",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_policy.rs",
@@ -14502,7 +14502,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "05e7587726a80a3e9e302982ea3ceced47e5c379714baf4d1d1d80ea5abc4403",
+    "function_sha256": "e81c1941e5dee85e4d7f2418a653ed9701b98c8603a73cd4691f11dba4dcf109",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/seal_coordination.rs",
@@ -14703,7 +14703,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "13c1a16f112ff0c3bf09500f41fdc1c4c0410f5098654d02b9fe82096eaf99a1",
+    "function_sha256": "5b096445c7999e5115eb181958e6e1d239fe3ecd7467243f1d244489f6f27ab3",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_usage.rs",
