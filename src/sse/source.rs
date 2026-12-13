@@ -771,8 +771,6 @@ impl FeedSourceRead for LineageSource {
 /// (no materialized map, or a <=1-segment map with nothing pending).
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::excessive_nesting,
     clippy::let_underscore_must_use,
     reason = "refresh_transition; the resume takes the state, descriptor, key, epoch, filter and signature the source built with, walks one bounded deadline across attempts whose waits nest inside the pending-transition branch, and a timed-out ticket wait simply re-reads; a request struct, a split, a flattened wait or a handled timeout would separate the attempts from the deadline they share"
 )]
@@ -785,104 +783,26 @@ pub(crate) async fn refresh_transition(
     current_sig: &[(u32, u64, Option<u64>)],
 ) -> anyhow::Result<SourceTransition> {
     let sref = desc.sref();
-    // ONE total deadline across all resume attempts (review round 6:
-    // a two-iteration loop with a fresh 10-s timeout per iteration
-    // could hold the driving session — and its heartbeat — for ~20 s).
-    // Absolute deadline form: a resume that COMPLETES at the edge still
-    // earns its descriptor re-read (review round 7); only a fresh
-    // resume attempt is gated on remaining budget.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     for _ in 0..2 {
-        // Fresh read, bypassing the descriptor cache: the swap decision
-        // must see the newest published topology.
         state.registry.invalidate(&sref);
         let Some(d) = state.registry.get(&sref).await? else {
-            // Deleted: no continuation exists for this feed.
             return Ok(SourceTransition::IncarnationChanged(
                 SourceCutoff::IncarnationChanged,
             ));
         };
         if d.stream_epoch != desc.stream_epoch {
-            // Delete/recreate: a DIFFERENT incarnation, never a swap.
             return Ok(SourceTransition::IncarnationChanged(
                 SourceCutoff::IncarnationChanged,
             ));
-        }
-        if d.sealed {
-            // A SEALED descriptor may still extend a COMPATIBLE lineage
-            // this feed has not drained (split + successor appends +
-            // seal before this refresh). Genuine closure means "no
-            // future data after the FULL lineage", so a compatible
-            // extension is installed and drained FIRST; closure is
-            // reported only when the feed head reaches the complete
-            // frontier (review round 5: terminal-before-drain data
-            // loss).
-            if let Some(map) = &d.segments
-                && map.pending.is_none()
-                && map.segments.len() > 1
-            {
-                match LineageSource::build(
-                    state.clone(),
-                    d.clone(),
-                    key.clone(),
-                    *epoch,
-                    rk_filter.clone(),
-                )
-                .await
-                {
-                    Ok(next) => {
-                        let new_sig = next.span_sig();
-                        if !sig_compatible(current_sig, &new_sig) {
-                            return Ok(SourceTransition::IncarnationChanged(
-                                SourceCutoff::IncompatibleTopology,
-                            ));
-                        }
-                        if new_sig.len() > current_sig.len() {
-                            return Ok(SourceTransition::NewSource(next));
-                        }
-                        // Same spans, everything drained: genuine close.
-                    }
-                    Err(LineageBuildError::Transient(e)) => {
-                        // Transient engine failure mid-drain: RETRY —
-                        // never a feed-wide incarnation cutoff.
-                        tracing::warn!(stream = %sref, error = %e, "sealed lineage drain deferred");
-                        return Ok(SourceTransition::RetryLater);
-                    }
-                    Err(LineageBuildError::WrongOwner { msg: e, .. }) => {
-                        tracing::warn!(
-                            stream = %sref,
-                            error = %e,
-                            "sealed lineage cannot be drained here; disconnecting to reroute"
-                        );
-                        return Ok(SourceTransition::IncarnationChanged(
-                            SourceCutoff::WrongOwner,
-                        ));
-                    }
-                    Err(LineageBuildError::IncompatibleTopology(e)) => {
-                        tracing::warn!(
-                            stream = %sref,
-                            error = %e,
-                            "sealed lineage is inconsistent; disconnecting"
-                        );
-                        return Ok(SourceTransition::IncarnationChanged(
-                            SourceCutoff::IncompatibleTopology,
-                        ));
-                    }
-                }
-            }
-            return Ok(SourceTransition::GenuineClose);
         }
         let Some(map) = &d.segments else {
             return Ok(SourceTransition::GenuineClose);
         };
         if map.pending.is_some() {
-            // Transition in flight: AWAIT the resumable completion
-            // under this permit (bounded by the ONE absolute
-            // deadline), then re-read IMMEDIATELY — regardless of
-            // resume's boolean (review round 5: an external actor may
-            // win the completion; the boolean is not evidence that the
-            // topology did not change). A COMPLETED resume always
-            // earns its re-read, even at the deadline edge (round 7).
+            if d.sealed {
+                return Ok(SourceTransition::GenuineClose);
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Ok(SourceTransition::RetryLater);
@@ -896,13 +816,12 @@ pub(crate) async fn refresh_transition(
         if map.segments.len() <= 1 {
             return Ok(SourceTransition::GenuineClose);
         }
+        let sealed = d.sealed;
         let next =
             match LineageSource::build(state.clone(), d, key.clone(), *epoch, rk_filter.clone())
                 .await
             {
                 Ok(n) => n,
-                // Durable wrong-owner: disconnect-and-reroute NOW
-                // (fleet posture).
                 Err(LineageBuildError::WrongOwner { msg: e, .. }) => {
                     tracing::warn!(
                         stream = %sref,
@@ -923,9 +842,6 @@ pub(crate) async fn refresh_transition(
                         SourceCutoff::IncompatibleTopology,
                     ));
                 }
-                // Transient (engine opening, anti-flap holdoff):
-                // RETRY — never a feed-wide incarnation cutoff
-                // (review round 5).
                 Err(LineageBuildError::Transient(e)) => {
                     tracing::warn!(stream = %sref, error = %e, "lineage build deferred");
                     return Ok(SourceTransition::RetryLater);
@@ -933,17 +849,18 @@ pub(crate) async fn refresh_transition(
             };
         let new_sig = next.span_sig();
         if !sig_compatible(current_sig, &new_sig) {
-            // The topology no longer contains this feed's cursor space —
-            // not a swap. Sessions disconnect without a terminal control.
             return Ok(SourceTransition::IncarnationChanged(
                 SourceCutoff::IncompatibleTopology,
             ));
         }
-        if new_sig.len() == current_sig.len() {
-            // Spurious wake on an unchanged map.
-            return Ok(SourceTransition::RetryLater);
+        if new_sig.len() > current_sig.len() {
+            return Ok(SourceTransition::NewSource(next));
         }
-        return Ok(SourceTransition::NewSource(next));
+        return Ok(if sealed {
+            SourceTransition::GenuineClose
+        } else {
+            SourceTransition::RetryLater
+        });
     }
     Ok(SourceTransition::RetryLater)
 }
