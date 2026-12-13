@@ -21,25 +21,3 @@
 # Adoption diagnostics, sha256-pinned in docs/quality/policy.json (1.7 MB).
 /docs/quality/legacy-diagnostics.json
 /docs/quality/legacy-diagnostics-linux.json
-
-# September 2026 hardening program: per-round implementation plans (4 MB),
-# raw evidence and the end-of-batch report. The directory's live files
-# (README.md, NEXT-WORK.md, edge-changes.md, effective-config-diff.md) stay
-# visible.
-/docs/reviews/2026-09-hardening/plans/
-/docs/reviews/2026-09-hardening/evidence/
-/docs/reviews/2026-09-hardening/report/
-
-# A July 2026 performance diff.
-/docs/reviews/*.patch
-
-# Published read-experiment measurements (3.8 MB), checked by
-# scripts/read-experiments/followup/verify_published.py.
-/docs/read-experiments/followup/*.json
-
-# The WP-00 restructuring work package, written against 685ea035 (192 KB).
-/codereview1.md
-
-# The August 2026 multitenancy conversion map (190 KB). Its line anchors decay
-# by design; scripts/multitenancy-audit.sh is the enforcement now.
-/docs/MULTITENANCY-MAP.md

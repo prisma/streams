@@ -34,7 +34,6 @@ Do not read these whole. Find the heading first, then read only that range
 | [edge-changes.md](reviews/2026-09-hardening/edge-changes.md) | ~1.8 MB, 6,313 lines | `rg -n '^### #57 ' docs/reviews/2026-09-hardening/edge-changes.md`. The index table comes first; newer records (`#61`–`#279`) are prepended chronologically above the older risk-grouped `#1`–`#60` section. |
 | [verification/manifest.json](../verification/manifest.json) | ~291 KB | `rg -n '"id": "KANI-047"' verification/manifest.json` |
 | [TLA+ group READMEs](../verification/tla/history/README.md) | 150 / 81 / 69 KB (history / durability / seal) | `rg -n '^### TLA-016' verification/tla/history/README.md` |
-| [Product-surface spec, consolidated](../handover/prisma_streams_surface_spec_prelaunch_hard_cutover/PRISMA_STREAMS_PRODUCT_SURFACE_SPEC.md) | 140 KB | Read the matching chapter file `00-`..`09-` in the same directory instead. |
 | [exception-audit-2026-09.md](quality/exception-audit-2026-09.md) | 95 KB | `rg -n '^## ' docs/quality/exception-audit-2026-09.md` (the owner decisions D1-D9 are under "Decisions for the owner") |
 | [WIRE-MATRIX.md](refactor/WIRE-MATRIX.md) | ~198 KB in 373 lines | `rg -n '^### 2\.7 ' docs/refactor/WIRE-MATRIX.md`, or search for the route |
 | [RUNBOOK.md](../RUNBOOK.md) | ~138 KB | `rg -n '^## ' RUNBOOK.md` |
@@ -44,7 +43,6 @@ Do not read these whole. Find the heading first, then read only that range
 
 **Architecture and contracts**
 - [SPEC.md](../SPEC.md): engine, storage, guarantees. [COMPUTE-SPEC.md](../COMPUTE-SPEC.md): the fleet, routing and storage tiers on Prisma Compute (cited by `src/fleet.rs`).
-- [Product-surface spec](../handover/prisma_streams_surface_spec_prelaunch_hard_cutover/README.md): the API authority (pre-launch hard cutover; chapters 00-09).
 - [ROUTING-V3.md](ROUTING-V3.md) (routing keys, segments, keyed reads), [SCALING.md](SCALING.md) (segment split/merge, host rebalancing), [LIVE-FEED.md](LIVE-FEED.md) (SSE subscription contract), [MAINTENANCE-BACKPRESSURE.md](MAINTENANCE-BACKPRESSURE.md) (the unsealed-backlog latch). Current storage is **`LAYOUT_VERSION = 8`**: layout 6's sealer, segment objects, seal directory and physical GC (`SPEC.md` §3.3-§3.6, `src/shard/seal.rs`, `src/shard/seal/gc.rs`, `src/spill/`), the container rename (edge #253), and layout 8's entity-tagged keyspaces (`src/keyspace.rs`) and shard identity row (`src/shard/open_index.rs`).
 - Application-owner contracts, cited from `src/` and the formal models: [append-transitions.md](append-transitions.md), [creation-transitions.md](creation-transitions.md), [seal-transitions.md](seal-transitions.md), [runtime-resources.md](runtime-resources.md), [crypto-frame-v4.md](crypto-frame-v4.md) (frame v4/v5 encryption, the wire format since layout 5), [crypto-page-v6.md](crypto-page-v6.md) (stored pages since layout 5, retained in layout 8: format, keys, checks and cryptographic acceptance).
 - [PROVIDER-CONTRACT.md](PROVIDER-CONTRACT.md): the object-store provider suite behind ASM-OBJSTORE-CAS.
@@ -94,7 +92,7 @@ Do not read these whole. Find the heading first, then read only that range
 **Testing**
 - [DST.md](DST.md): the simulation model, invariants and fault model, and how to run it. [src/dst/tests/README.md](../src/dst/tests/README.md) maps each contract to its DST module.
 - [dst/DST-EXPANSION-SPEC.md](dst/DST-EXPANSION-SPEC.md) is the normative DST spec. [dst/SCENARIO-CATALOG.md](dst/SCENARIO-CATALOG.md) is a gate input (see below).
-- Harness READMEs: [bench/soak](../bench/soak/README.md), [bench/costab](../bench/costab/README.md) with [COST-METHODOLOGY.md](COST-METHODOLOGY.md), [bench/livefeed-perf](../bench/livefeed-perf/README.md), [bench/sse-probes](../bench/sse-probes/README.md), [bench/docker/harness](../bench/docker/harness/README.md), [bench/lifecycle](../bench/lifecycle/README.md) (the Compute lifecycle checklist and its SIGTERM probe), [bench/edgeprobe](../bench/edgeprobe/README.md) (facts about the Compute edge in front of a single-server cell).
+- Harness READMEs: [bench/soak](../bench/soak/README.md), [bench/docker/harness](../bench/docker/harness/README.md), [bench/lifecycle](../bench/lifecycle/README.md) (the Compute lifecycle checklist and its SIGTERM probe).
 
 ## Gate inputs: edit only through their tools
 
@@ -124,37 +122,13 @@ The gates read these files. A hand edit either fails a gate or weakens it.
 
 ## Historical record
 
-These documents record what happened and must not be edited to match today.
-Each entry says what supersedes it, where something does.
+These documents are retained because live code or gates cite them; older campaign reports, review bulk and platform repros live in git history.
 
-**Root**
-- [DESIGN.md](../DESIGN.md): the July rewrite design (it still names slatedb 0.14). Superseded by SPEC.md.
-- [VERIFICATION.md](../VERIFICATION.md): July 2026 results from live Tigris tests (the SPEC §8 V-items, `src/bin/verify.rs`). This is not formal verification, which is [verification/](../verification/README.md).
-- [REPORT.md](../REPORT.md) and [EXPERIMENT-PILOT.md](../EXPERIMENT-PILOT.md): the pilot and hardening record from July, both self-labelled HISTORICAL. EXPERIMENT-PILOT is cited from `src/bootstrap.rs`, a formal input, so it stays in place.
-- [PER-KEY-ORDERING.md](../PER-KEY-ORDERING.md): the static per-key segment design, replaced by ROUTING-V3 (see its §0). It is cited from `src/offsets.rs`, a formal input, so it stays in place.
-- [AUTOSCALING-DESIGN.md](../AUTOSCALING-DESIGN.md) (a scaling-group proposal to Compute), [PLATFORM-EDGE-REPORT.md](../PLATFORM-EDGE-REPORT.md) (edge admission concurrency), [AWS-readyness.md](../AWS-readyness.md) (the slate-codex disposition), [BENCHMARKS.md](../BENCHMARKS.md) (the rewrite against the old Bun server). All are from July 2026.
-- [handover-plan.md](../handover-plan.md): the July product-surface handover. Superseded by [RELEASE-PRODUCT-SURFACE.md](RELEASE-PRODUCT-SURFACE.md) and the code.
-- `codereview1.md` *(hidden)*: the WP-00 restructuring work package, written against 685ea035 (192 KB). It was executed through `docs/refactor/`.
-
-**Field campaigns and reports in `docs/`**
-- Soaks: SOAK-REGIONS (the 2026-07-26 baseline), SOAK5/6/7/9-REPORT, SOAK-R25H-REPORT (the corrected six-region soak, 2026-08-11), and PUMP-AB-REPORT (the pump-versus-tick A/B on Tigris in eu-central-1, 2026-09-30: the field evidence for edge record #77).
-- Capacity and chaos: CAPACITY-R26 and CAPACITY-R27 (the OOM fix and its gate). CHAOS-CAMPAIGN is superseded in part by CHAOS-R23, CHAOS-R23's R23-1 by CHAOS-R24, and CHAOS-R24 by [MAINTENANCE-BACKPRESSURE.md](MAINTENANCE-BACKPRESSURE.md).
-- Cost: COST-AB1, COST-WIDE1, COST-WIDE2, COST-CAMPAIGN-1 and COST-CAMPAIGN-2. Their `ABSORB_CONCURRENCY` is a retired knob; the current controls are in [RUNBOOK §3.2](../RUNBOOK.md#32-engine-shard-log).
-- Fleet, performance and platform: FLEET-CAMPAIGN, PERF-LIVEFEED (round 12), PLATFORM-SIN-404-REPORT and its -VERIFICATION (fixed 2026-07-30), TIGRIS-404-COST, TIGRIS-REGION-CENSUS, and BUCKETS-SINGLE-REGION (its finding still holds: a bucket inherits its project's region).
-- Releases and verdicts: RELEASE-preview.9, RELEASE-rc.1, R30-RESPONSE and RELEASE-PRODUCT-SURFACE (the product-surface release gate). OBSERVABILITY-BILLING-STATUS is the implementation matrix as of 2026-08-09. ([READINESS.md](READINESS.md) is a live matrix updated through 2026-12; the 2026-09 hardening decisions and 2026-10 public-beta decisions are reflected there.)
-- `MULTITENANCY-MAP.md` *(hidden)*: the August conversion map (190 KB). Its line anchors have drifted; the audit script replaces it.
-
-**Review programs**
-- R-review remediation against a7e2070f (September 6): [review-resolution.md](review-resolution.md), the ledger of 24 findings, plus eleven `review-*-evidence.md` files beside it.
-- [review-followup/](review-followup/README.md): follow-up ledgers and contract notes R03-A to R24-A from September 6-7. The code is now authoritative.
-- [read-experiments/](read-experiments/results.md): experiments O1-O5, their ledgers and results, and `followup/`, whose `*.json` measurements are *(hidden)*. Only final-disposition.md is live. The reproduction harness is `scripts/read-experiments/followup/`, and its three `.rs` templates are sha256-pinned in `docs/quality/syntax-fragments.json`: never edit or move them.
-- [refactor/BASELINE.md](refactor/BASELINE.md) and [refactor/COMMIT-ORDER.md](refactor/COMMIT-ORDER.md): WP-00 deliverables. Their line references are stale.
-- [quality/adoption.md](quality/adoption.md), [dependencies.md](quality/dependencies.md) and [pr19-merge-review.md](quality/pr19-merge-review.md): the quality adoption and PR #19 records (2026-09-08/09). The standing holds they record still apply. `quality/verification.json` and `linux-adoption-receipt.json` are adoption-time receipts that no gate reads.
-- `reviews/2026-09-hardening/plans/` *(hidden)*: 77 implementation plans in `plans`..`plans20`. Each names the tree it was written against.
-- `reviews/2026-09-hardening/evidence/` *(hidden)*: the raw effective-config evidence, the failed capacity-leg gate log, the split investigation and the refused-chain probe.
-- `reviews/2026-09-hardening/report/` *(hidden)*: the end-of-batch report at 24c4c77a (ledger, decisions, remaining, process, external-review claims, report.html). `reviews/2026-07-27-perf-diff.patch` is also *(hidden)*.
-- [dst/STATUS.md](dst/STATUS.md) (2026-08-22) and [dst/IMPLEMENTATION-PLAN.md](dst/IMPLEMENTATION-PLAN.md) (2026-08-02): the DST expansion status and plan. [history/](history/README.md): removed designs such as the queue and state profiles.
-
-**Benchmarks and platform repros outside `docs/`**
-- `bench/`: WORKLOAD-CERT-PLAN (2026-08-19), aws-comparison-plan, sinmax-report, mt-tenants-report, tigris-observatory-report-1, tigris-message, fra-ab-baseline, docker/LADDER-LOG and `results-2026-07-22/`.
-- Platform tickets: [repro-edge-404/](../repro-edge-404/README.md) and [repro-no-restart/](../repro-no-restart/README.md) (both cited by RUNBOOK) and [bench/edge-repro/](../bench/edge-repro/README.md). `charts/` holds the figures for EXPERIMENT-PILOT and REPORT.
+- [DESIGN.md](../DESIGN.md): the July rewrite design (superseded by SPEC.md).
+- [EXPERIMENT-PILOT.md](../EXPERIMENT-PILOT.md): the July pilot record, cited from `src/bootstrap.rs`.
+- [PER-KEY-ORDERING.md](../PER-KEY-ORDERING.md): the static per-key segment design (replaced by ROUTING-V3), cited from `src/offsets.rs`.
+- [COST-WIDE1.md](COST-WIDE1.md), [COST-WIDE2.md](COST-WIDE2.md), [PERF-LIVEFEED.md](PERF-LIVEFEED.md), [SOAK-REGIONS.md](SOAK-REGIONS.md), [SOAK5-REPORT.md](SOAK5-REPORT.md), [TIGRIS-404-COST.md](TIGRIS-404-COST.md): cited from live code/profiles.
+- [refactor/BASELINE.md](refactor/BASELINE.md): WP-00 baseline reference (cited by `scripts/architecture-report.py`).
+- [quality/adoption.md](quality/adoption.md), [dependencies.md](quality/dependencies.md) and [pr19-merge-review.md](quality/pr19-merge-review.md): the quality adoption and PR #19 standing holds.
+- [history/](history/README.md): removed designs such as the queue and state profiles.
+- `bench/WORKLOAD-CERT-PLAN.md`: workload certification plan.

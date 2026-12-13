@@ -1,1 +1,0 @@
-Error: SWEEP_MAINT_RESIDENT=0 starves all cold-debt drain; set >= 1 or unset (default 2)
