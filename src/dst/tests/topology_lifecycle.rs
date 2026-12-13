@@ -702,9 +702,10 @@ async fn topology_split_and_merge_guards_and_counters() {
         crate::application::topology::execute_split_fenced(&topo, &sref, &epoch, 2, 3u64 << 62)
             .await
     );
-    // Sealed-left, sealed-right, and live non-adjacent merges are declined.
-    assert!(!crate::application::topology::execute_merge_fenced(&topo, &sref, &epoch, 0, 1).await);
-    assert!(!crate::application::topology::execute_merge_fenced(&topo, &sref, &epoch, 1, 0).await);
+    // Adjacent sealed/live pairs (seg 2 [mid, MAX) is sealed, seg 1 [0, mid)
+    // is live) and live non-adjacent merges must all be declined.
+    assert!(!crate::application::topology::execute_merge_fenced(&topo, &sref, &epoch, 2, 1).await);
+    assert!(!crate::application::topology::execute_merge_fenced(&topo, &sref, &epoch, 1, 2).await);
     assert!(!crate::application::topology::execute_merge_fenced(&topo, &sref, &epoch, 1, 4).await);
     // Reversed-order adjacent live segments (b.hi == a.lo) merge cleanly.
     assert!(crate::application::topology::execute_merge_fenced(&topo, &sref, &epoch, 3, 1).await);

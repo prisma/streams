@@ -579,6 +579,10 @@ async fn paged_queue(addr: std::net::SocketAddr) {
         let path = "/v1/streams/cpg/records:batch";
         let (st, _, b) = preq(addr, "POST", path, &headers, body.as_bytes()).await;
         assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+        assert!(
+            !b.is_empty(),
+            "batch append must return a JSON response body"
+        );
     }
     create_consumer(addr, "cpg", "w", b"{}").await;
 }
@@ -616,7 +620,9 @@ async fn a_consumer_settles_part_of_a_page_and_resumes_inside_it() {
     paged_queue(addr).await;
     let mut acked: Vec<(String, u64)> = Vec::new();
     while acked.iter().filter(|(k, _)| k == "a").count() < 5 {
-        for (k, n, attempts, token) in pull(addr, 5, 30_000).await {
+        let got = pull(addr, 5, 30_000).await;
+        assert!(!got.is_empty(), "expected at least 5 records on key a");
+        for (k, n, attempts, token) in got {
             assert_eq!(attempts, 1, "{k}/{n}");
             ack(addr, &token).await;
             acked.push((k, n));

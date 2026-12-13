@@ -774,7 +774,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "cde2345ef390846474ea0252d683550e48fcbca6a61a55679f19eb95c7cbe90a",
+    "function_sha256": "2f00138bf30f08c71373deb1141494a210f1235ced09221deb15106dae51f245",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_product.rs",
@@ -14535,7 +14535,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "900dc0dfd69a64345dc96244f32ae6a245d3b7f9ad6294320b6036daf1eebd01",
+    "function_sha256": "328cddfeceb46e41ee8a033ca97076855d178bf077b68e8711f286c9dd5702bc",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/topology_lifecycle.rs",
