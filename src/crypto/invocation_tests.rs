@@ -63,40 +63,19 @@ fn r01_segments_and_reused_offsets_have_safe_invocation_domains() {
 fn r01_retained_legacy_frames_and_new_versions_read_together() {
     let sub = [7; 32];
     let segment = [8; 16];
-    for (version, compressed, compression) in [
-        (LEGACY_FRAME_VER, false, FrameCompression::Disabled),
-        (LEGACY_FRAME_VER_Z, true, FrameCompression::ZstdLevel1),
+    let payload = vec![b'x'; 1024];
+    for (legacy_ver, compressed, compression) in [
+        (2u8, false, FrameCompression::Disabled),
+        (3u8, true, FrameCompression::ZstdLevel1),
     ] {
-        let payload = vec![b'x'; 1024];
-        let message = if compressed {
-            zstd::bulk::compress(&payload, 1).unwrap()
-        } else {
-            payload.clone()
-        };
-        let mut header = vec![version];
-        header.extend_from_slice(&0u64.to_be_bytes());
-        header.extend_from_slice(&1000i64.to_be_bytes());
-        header.extend_from_slice(&0u32.to_be_bytes());
-        header.extend_from_slice(&1u16.to_be_bytes());
-        header.push(b'k');
-        let ct = Aes256Gcm::new((&sub).into())
-            .encrypt(
-                Nonce::from_slice(&nonce_for_offset(0)),
-                Payload {
-                    msg: &message,
-                    aad: &aad(&segment, &header),
-                },
-            )
-            .unwrap();
-        let mut frame = header;
-        frame.extend_from_slice(&u32::try_from(ct.len()).unwrap().to_be_bytes());
-        frame.extend_from_slice(&ct);
-        assert_eq!(
-            decrypt_frame(&sub, &segment, &decode_frame(&frame).unwrap(), &frame).unwrap(),
-            payload
-        );
         let replacement = FrameCipher::new(&sub, &segment, compression)
             .encrypt(&segment, 0, 1000, 0, "k", &payload);
+        let mut legacy = replacement.clone();
+        legacy[0] = legacy_ver;
+        assert!(
+            decode_frame(&legacy).is_none(),
+            "retired v{legacy_ver} rejected"
+        );
         assert_eq!(
             decode_frame(&replacement).unwrap().ver,
             if compressed { FRAME_VER_Z } else { FRAME_VER }

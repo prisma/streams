@@ -1,8 +1,6 @@
-//! Record encryption envelope. New frames use AES-256-GCM-SIV (RFC 8452)
+//! Record encryption envelope. Frames use AES-256-GCM-SIV (RFC 8452)
 //! with a stored OS-random 96-bit nonce and a segment-separated HKDF key.
 //! The version, metadata, nonce and segment identity are authenticated.
-//! Retained v2/v3 AES-GCM frames remain readable using their original
-//! offset nonce and original subkey; writers never emit those versions.
 //!
 //! v4/v5:
 //!
@@ -16,16 +14,14 @@
 //! a fresh nonce, including after rollback or writer replacement.
 //! See docs/crypto-frame-v4.md for domains, bounds and rollout limits.
 
+use aes_gcm::Nonce;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
 use aes_gcm_siv::Aes256GcmSiv;
 use aes_gcm_siv::aead::{OsRng, rand_core::RngCore};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 
 pub(crate) const FRAME_VER: u8 = 4;
-const LEGACY_FRAME_VER: u8 = 2;
-pub(crate) const LEGACY_FRAME_VER_Z: u8 = 3;
 /// Frame whose plaintext is zstd-compressed (compress-then-encrypt).
 pub(crate) const FRAME_VER_Z: u8 = 5;
 pub(crate) const KEY_LEN: usize = 32;
@@ -376,12 +372,6 @@ pub(crate) fn derive_subkey(
     out
 }
 
-fn nonce_for_offset(offset: u64) -> [u8; 12] {
-    let mut n = [0u8; 12];
-    n[4..].copy_from_slice(&offset.to_be_bytes());
-    n
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct FrameHeader<R = String> {
     pub offset: u64,
@@ -561,12 +551,7 @@ pub(crate) struct DecodedFrame<'a> {
     reason = "decode_frame; the frame parser serves the keys CLI, cryptobench and tests since layout 5 stores pages and no service read parses a stored frame; expect(dead_code) would be unfulfilled in the test build and in the by-path bins that call it"
 )]
 pub(crate) fn decode_frame(buf: &[u8]) -> Option<DecodedFrame<'_>> {
-    if buf.len() < 27
-        || !matches!(
-            buf[0],
-            LEGACY_FRAME_VER | LEGACY_FRAME_VER_Z | FRAME_VER | FRAME_VER_Z
-        )
-    {
+    if buf.len() < 39 || !matches!(buf[0], FRAME_VER | FRAME_VER_Z) {
         return None;
     }
     let offset = u64::from_be_bytes(buf[1..9].try_into().ok()?);
@@ -575,7 +560,7 @@ pub(crate) fn decode_frame(buf: &[u8]) -> Option<DecodedFrame<'_>> {
     let rk_len = u16::from_be_bytes(buf[21..23].try_into().ok()?) as usize;
     let routing_end = 23 + rk_len;
     let routing_key = std::str::from_utf8(buf.get(23..routing_end)?).ok()?;
-    let header_len = routing_end + if buf[0] >= FRAME_VER { 12 } else { 0 };
+    let header_len = routing_end + 12;
     let ct_len = u32::from_be_bytes(buf.get(header_len..header_len + 4)?.try_into().ok()?) as usize;
     let ciphertext = buf.get(header_len + 4..header_len + 4 + ct_len)?;
     Some(DecodedFrame {

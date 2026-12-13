@@ -56,39 +56,6 @@ fn new_compressed_frame_round_trip() {
         &payload,
     );
     assert_eq!(decode_frame(&frame3).unwrap().ver, FRAME_VER);
-
-    // The decode/decrypt path also handles a hand-built v3 frame
-    // (wire-shape pin, independent of the writer policy).
-    let cipher = Aes256Gcm::new((&sub()).into());
-    let z = zstd::bulk::compress(&payload, 1).unwrap();
-    assert!(z.len() < payload.len());
-    let h = hdr(7);
-    let rk = h.routing_key.as_bytes();
-    let mut header = Vec::new();
-    header.push(LEGACY_FRAME_VER_Z);
-    header.extend_from_slice(&h.offset.to_be_bytes());
-    header.extend_from_slice(&h.ts_ms.to_be_bytes());
-    header.extend_from_slice(&h.key_version.to_be_bytes());
-    header.extend_from_slice(&u16::try_from(rk.len()).unwrap().to_be_bytes());
-    header.extend_from_slice(rk);
-    let nonce = nonce_for_offset(h.offset);
-    let ct = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: &z[..],
-                aad: &aad(&hash, &header),
-            },
-        )
-        .unwrap();
-    let mut frame = header;
-    frame.extend_from_slice(&u32::try_from(ct.len()).unwrap().to_be_bytes());
-    frame.extend_from_slice(&ct);
-
-    let dec = decode_frame(&frame).expect("v3 decodes");
-    assert_eq!(dec.ver, LEGACY_FRAME_VER_Z);
-    let pt = decrypt_frame(&sub(), &hash, &dec, &frame).expect("decrypts");
-    assert_eq!(pt, payload);
 }
 
 #[test]

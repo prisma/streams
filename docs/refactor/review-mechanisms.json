@@ -82,7 +82,7 @@
         {
           "file": "src/crypto/invocation_tests.rs",
           "name": "r01_retained_legacy_frames_and_new_versions_read_together",
-          "sha256": "cd3677ccfacabca72c4c86c3c38f490f2f7ae39534cdfc0e313cef2fcf87ad9d"
+          "sha256": "dcfdc582fcf9a7e432be06dbc4b47fb4e2e3deba7839dbe0820eb6a8f98ff2b3"
         },
         {
           "file": "src/crypto/invocation_tests.rs",

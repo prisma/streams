@@ -1,10 +1,8 @@
 use super::*;
-/// Immutable key/segment binding for the offline frame decoder (the keys CLI
-/// and cryptobench); lazy schedules decode legacy and current frames alike.
+/// Immutable key/segment binding for the offline frame decoder (the keys CLI).
 pub(crate) struct FrameDecryptor {
     subkey: [u8; KEY_LEN],
     segment: [u8; 16],
-    legacy: std::sync::OnceLock<Aes256Gcm>,
     current: std::sync::OnceLock<Aes256GcmSiv>,
 }
 impl FrameDecryptor {
@@ -12,7 +10,6 @@ impl FrameDecryptor {
         Self {
             subkey: *subkey,
             segment: *segment,
-            legacy: Default::default(),
             current: Default::default(),
         }
     }
@@ -31,26 +28,20 @@ impl FrameDecryptor {
             aad: &aad(&self.segment, &raw[..frame.header_len]),
         };
         let pt = match frame.ver {
-            LEGACY_FRAME_VER | LEGACY_FRAME_VER_Z => {
-                let cipher = self
-                    .legacy
-                    .get_or_init(|| Aes256Gcm::new((&self.subkey).into()));
-                let nonce = nonce_for_offset(frame.header.offset);
-                cipher.decrypt(Nonce::from_slice(&nonce), payload)
-            }
             FRAME_VER | FRAME_VER_Z => {
                 let cipher = self.current.get_or_init(|| {
                     Aes256GcmSiv::new((&segment_frame_key(&self.subkey, &self.segment)).into())
                 });
                 let nonce = raw
-                    .get(frame.header_len - 12..frame.header_len)
+                    .get(23 + frame.header.routing_key.len()..frame.header_len)
+                    .filter(|n| n.len() == 12)
                     .ok_or_else(|| "invalid frame nonce".to_string())?;
                 cipher.decrypt(Nonce::from_slice(nonce), payload)
             }
             _ => return Err("unsupported frame version".into()),
         }
         .map_err(|_| "decryption failed (wrong key or tampered record)".to_string())?;
-        if frame.ver == FRAME_VER_Z || frame.ver == LEGACY_FRAME_VER_Z {
+        if frame.ver == FRAME_VER_Z {
             // Version byte is AAD-bound, so reaching here means the frame was
             // genuinely written compressed.
             use std::io::Read;
