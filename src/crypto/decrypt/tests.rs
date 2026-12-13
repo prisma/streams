@@ -27,3 +27,16 @@ fn e03_one_decryptor_preserves_mixed_legacy_new_frames_and_decoded_bounds() {
     }
     assert!(decoder.current.get().is_some());
 }
+
+#[test]
+fn decode_frame_accepts_minimal_39_byte_frame_and_rejects_shorter() {
+    let mut min_frame = [0u8; 39];
+    min_frame[0] = FRAME_VER;
+    let decoded = decode_frame(&min_frame).expect("39-byte zero-rk zero-ct frame must decode");
+    assert_eq!(decoded.header_len, 35);
+    assert_eq!(decoded.header.routing_key, "");
+    assert!(decoded.ciphertext.is_empty());
+    assert_eq!(decoded.ver, FRAME_VER);
+    assert!(decode_frame(&min_frame[..38]).is_none());
+    assert!(decode_frame(&[]).is_none());
+}
