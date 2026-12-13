@@ -28,14 +28,21 @@ use tokio::time::Instant;
 
 use crate::dst::{FaultPlan, FaultProfile, FaultStore, ObjClass, Outcome, StoreOp, Workload};
 
-/// The binary's default `WAL_FLUSH_GAP_MS`: the one write tier.
+/// The binary's default `WAL_FLUSH_GAP_MS`: the sustained unfunded ceiling.
 const GAP: Duration = Duration::from_millis(100);
 /// The pump's herd-settle before every flush while the gather is on.
 const SETTLE: Duration = Duration::from_millis(1);
 /// What one WAL write costs in this rig (Tigris: about 40 ms).
 const WAL_PUT: Duration = Duration::from_millis(50);
-/// Appends sent back to back, each the moment the previous one is acked.
-const BACK_TO_BACK: u32 = 5;
+/// Unfunded interactive burst depth (matches `shard::pump::WAL_BURST_TOKENS`).
+const BURST: u32 = 8;
+/// Back-to-back 50 ms appends needed to drain both the initial 8-token burst
+/// and the tokens refilled while those WAL PUTs run (~8 / (1 - 0.54) ≈ 18).
+const BURST_DRAIN: u32 = 18;
+/// Sustained unfunded appends sent after exhausting the burst budget.
+const SUSTAINED: u32 = 4;
+/// Self-funding byte threshold (matches `shard::pump::WAL_SELF_FUND_BYTES`).
+const SELF_FUND_BYTES: usize = 128 * 1024;
 /// A busy shard's offered load: one append every this often, none waiting
 /// for another's acknowledgement.
 const OFFER_EVERY: Duration = Duration::from_millis(5);
@@ -151,54 +158,62 @@ impl Rig {
     }
 }
 
-/// An append on a shard whose last flush started more than a gap ago
-/// waits for the herd-settle and one WAL write, not for the gap. Appends
-/// sent back to back start their flushes gap + 1 ms apart, start to start:
-/// from the first send to the last of five more acknowledgements takes at
-/// least 6 x 1 + 5 x 100 + 50 = 556 ms, and less than the 806 ms the gap
-/// would need if it ran from the end of each WAL write. Every append is
-/// its own WAL object and its own pump flush.
+/// Interactive bursts (up to 8 tokens) flush immediately at WAL PUT RTT
+/// without paying the 100 ms gap; sustained unfunded writes past the burst
+/// remain strictly capped at one flush per `GAP` start-to-start; and a
+/// self-funding payload (`>= 128 KiB`) bypasses an empty bucket immediately
+/// at WAL PUT RTT.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn an_isolated_append_waits_for_one_wal_write_and_the_rest_of_the_gap() {
     let rig = Rig::open().await;
     // The engine's open leaves its maintenance row in the WAL buffer: one
-    // append makes it durable, then the shard rests for a gap.
+    // append makes it durable, then the shard rests a gap to top up its burst.
     rig.append("warm-up").await;
     tokio::time::sleep(GAP).await;
     let (wal_before, flushes_before) = rig.ledger();
 
-    let first_sent = Instant::now();
-    let idle = rig.append("idle").await;
-    let mut back_to_back = Vec::new();
-    for n in 0..BACK_TO_BACK {
-        back_to_back.push(rig.append(&format!("next-{n}")).await);
+    let burst_start = Instant::now();
+    let mut burst_waits = Vec::new();
+    for n in 0..BURST_DRAIN {
+        burst_waits.push(rig.append(&format!("burst-{n}")).await);
     }
-    let train = first_sent.elapsed();
-    tokio::time::sleep(GAP).await;
-    let rested = rig.append("rested").await;
+    let burst_elapsed = burst_start.elapsed();
+
+    let sustained_start = Instant::now();
+    let mut sustained_waits = Vec::new();
+    for n in 0..SUSTAINED {
+        sustained_waits.push(rig.append(&format!("sustained-{n}")).await);
+    }
+    let sustained_elapsed = sustained_start.elapsed();
+
+    // Bucket is now empty; a 128 KiB self-funding append must bypass the gap.
+    let big_payload = "x".repeat(SELF_FUND_BYTES);
+    let self_funded_wait = rig.append(&big_payload).await;
 
     eprintln!(
-        "write tier at the default gap, WAL write {WAL_PUT:?}: rested shard {idle:?}; \
-         back to back {back_to_back:?}; first send to last ack {train:?}; \
-         rested again {rested:?}"
+        "write tier at 100 ms gap, WAL write {WAL_PUT:?}: burst(first {BURST}) {:?} \
+         (drain {BURST_DRAIN} total {burst_elapsed:?}); sustained({SUSTAINED}) {sustained_waits:?} \
+         (total {sustained_elapsed:?}); self-funded 128 KiB {self_funded_wait:?}",
+        &burst_waits[..BURST as usize]
     );
-    for wait in [idle, rested] {
+    for (idx, wait) in burst_waits[..BURST as usize].iter().enumerate() {
         assert!(
-            wait >= SETTLE + WAL_PUT && wait < GAP,
-            "an append on a shard that rested a gap waits for the herd-settle and one \
-             WAL write, not for the gap: waited {wait:?}"
+            *wait >= SETTLE + WAL_PUT && *wait < GAP,
+            "burst append #{idx} must flush at WAL RTT without paying the gap: waited {wait:?}"
         );
     }
-    let train_flushes = BACK_TO_BACK + 1;
-    let start_to_start = train_flushes * SETTLE + BACK_TO_BACK * GAP + WAL_PUT;
-    let end_to_start = start_to_start + BACK_TO_BACK * WAL_PUT;
+    let sustained_floor = SUSTAINED * GAP - Duration::from_millis(20);
+    let sustained_ceil = SUSTAINED * (GAP + WAL_PUT) + Duration::from_millis(100);
     assert!(
-        train >= start_to_start && train < end_to_start,
-        "{train_flushes} appends back to back take at least {start_to_start:?} (flush \
-         starts gap + settle apart) and less than {end_to_start:?} (the gap counted from \
-         the end of each WAL write): took {train:?}"
+        sustained_elapsed >= sustained_floor && sustained_elapsed < sustained_ceil,
+        "{SUSTAINED} sustained unfunded appends after exhausting burst must stay capped at \
+         1/gap start-to-start ({sustained_floor:?}..{sustained_ceil:?}): took {sustained_elapsed:?}"
     );
-    let appends = u64::from(train_flushes) + 1;
+    assert!(
+        self_funded_wait >= SETTLE + WAL_PUT && self_funded_wait < GAP,
+        "128 KiB self-funding append must bypass empty token bucket: waited {self_funded_wait:?}"
+    );
+    let appends = u64::from(BURST_DRAIN + SUSTAINED) + 1;
     assert_eq!(
         rig.settled_ledger().await,
         (wal_before + appends, flushes_before + appends),

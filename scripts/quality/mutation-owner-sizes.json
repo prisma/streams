@@ -220,6 +220,7 @@
     "shard_layout": 22,
     "shard_lifecycle": 28,
     "shard_open_index": 148,
+    "shard_pump": 40,
     "shard_queue_gauges": 153,
     "shard_resident": 57,
     "shard_resident_peak": 7,

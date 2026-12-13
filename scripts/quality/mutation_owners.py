@@ -301,6 +301,11 @@ OWNERS = (
     owner('tail_ring', 'src/shard/tail_ring.rs', 'shard:: dst_tests::reads_ring::'),
     owner('tail_ring_tests', 'src/shard/tail_ring_tests.rs', 'shard:: dst_tests::reads_ring::'),
     owner('shard', 'src/shard.rs', 'shard::'),
+    owner('shard_pump', 'src/shard/pump.rs',
+          'shard::pump:: bootstrap::tests::write_tier:: '
+          'dst_tests::durability_gather::the_gather_window_waits_for_ack_dispatch '
+          'dst_tests::durability_gather::commits_during_a_flush_do_not_extend_its_barrier '
+          'dst_tests::durability_gather::a_busy_next_generation_skips_the_gather_window'),
     owner('billing_stored_meta', 'src/billing/stored_meta.rs', 'billing::stored_meta:: golden_tests::billing:: shard::billing_read_tests::'),
     owner('shard_rows', 'src/shard/rows.rs', 'shard:: golden_tests:: native_queue'),
     owner('shard_handle_load', 'src/shard/handle_load.rs', 'shard:: native_queue dst_tests::history_recovery::'),
