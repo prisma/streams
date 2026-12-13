@@ -19,25 +19,12 @@ impl CommitTransaction<'_> {
             local.queue.state = Some(shared);
             return Ok(());
         }
-        let mut fresh = QueueState {
-            consumers: HashMap::new(),
-            loaded: true,
-        };
-        for tag in *b"clx" {
-            self.load_queue_rows(&mut fresh, &hash, tag).await?;
-        }
+        let fresh = self.load_queue_snapshot(&hash).await?;
         local.queue.state = Some(fresh);
         Ok(())
     }
-    /// Every consumer row of one tag (`hash ‖ 'S' ‖ tag`, stream state).
-    async fn load_queue_rows(
-        &self,
-        fresh: &mut QueueState,
-        hash: &[u8; 16],
-        tag: u8,
-    ) -> Result<(), String> {
-        let prefix = [&crate::keyspace::stream_row(hash, 1)[..], &[tag]].concat();
-        Self::scan_queue_rows(self.engine, fresh, hash, &prefix, tag).await
+    async fn load_queue_snapshot(&self, hash: &[u8; 16]) -> Result<QueueState, String> {
+        Self::queue_snapshot(self.engine, hash).await
     }
     /// Every row under `prefix` of one tag, into `fresh`.
     async fn scan_queue_rows(

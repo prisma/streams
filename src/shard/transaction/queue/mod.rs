@@ -1,5 +1,6 @@
 use super::*;
 use crate::queue::*;
+use crate::shard::transaction::overlay::QueueOverlay;
 mod cleanup;
 mod config;
 mod load;
@@ -10,6 +11,35 @@ struct CleanupBudget {
     bytes: usize,
 }
 type QueueReply = oneshot::Sender<Result<QueueOut, String>>;
+impl QueueOverlay {
+    /// Bind or reset `consumer`'s loaded state to `cgen`, or refuse when a newer generation fenced it.
+    pub(super) fn bind_consumer(
+        &mut self,
+        consumer: &str,
+        cgen: u64,
+    ) -> Result<&mut ConsumerState, String> {
+        let Some(state) = self.state.as_mut() else {
+            return Err("queue_state_not_loaded".into());
+        };
+        let cs = state.consumers.entry(consumer.to_owned()).or_default();
+        match decide_consumer_generation(cs.cgen, cgen) {
+            ConsumerGeneration::Bind => cs.cgen = cgen,
+            ConsumerGeneration::Reset => {
+                *cs = ConsumerState {
+                    cgen,
+                    ..Default::default()
+                }
+            }
+            ConsumerGeneration::Continue => {}
+            ConsumerGeneration::Fenced { current } => {
+                return Err(format!(
+                    "consumer_generation_fenced: generation {cgen} superseded by {current}"
+                ));
+            }
+        }
+        Ok(cs)
+    }
+}
 impl CommitTransaction<'_> {
     #[expect(
         clippy::too_many_lines,

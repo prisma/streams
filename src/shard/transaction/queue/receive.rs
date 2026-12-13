@@ -1,14 +1,6 @@
 use super::*;
 impl CommitTransaction<'_> {
     #[expect(
-        clippy::too_many_lines,
-        reason = "CommitTransaction::receive; the receive walks the cursor once, deciding acked, in-flight, poisoned and blocked offsets in one pass; splitting it would separate the verdicts from the cursor they advance"
-    )]
-    #[expect(
-        clippy::expect_used,
-        reason = "CommitTransaction::receive; the queue state was loaded before dispatch; a second fallible read would add a branch no dispatched op reaches"
-    )]
-    #[expect(
         clippy::excessive_nesting,
         reason = "CommitTransaction::receive; the walk nests each offset's ack, lease and block verdicts inside the cursor loop; flattening them would separate the verdicts from the offset they skip"
     )]
@@ -33,33 +25,13 @@ impl CommitTransaction<'_> {
         };
         let now = now_ms();
         let out = {
-            let cs = local
-                .queue
-                .state
-                .as_mut()
-                .expect("loaded")
-                .consumers
-                .entry(consumer.clone())
-                .or_default();
-            match decide_consumer_generation(cs.cgen, cgen) {
-                ConsumerGeneration::Bind => cs.cgen = cgen,
-                ConsumerGeneration::Reset => {
-                    *cs = ConsumerState {
-                        cgen,
-                        ..Default::default()
-                    }
-                }
-                ConsumerGeneration::Continue => {}
-                ConsumerGeneration::Fenced { current } => {
-                    self.effects.queue_acks.push((
-                        resp,
-                        Err(format!(
-                            "consumer_generation_fenced: generation {cgen} superseded by {current}"
-                        )),
-                    ));
+            let cs = match local.queue.bind_consumer(&consumer, cgen) {
+                Ok(cs) => cs,
+                Err(error) => {
+                    self.effects.queue_acks.push((resp, Err(error)));
                     return;
                 }
-            }
+            };
             let mut leased = Vec::new();
             let mut poisoned: Vec<(u64, u32, u32, [u8; 16])> = Vec::new();
             let mut blocked: std::collections::HashSet<[u8; 16]> = cs

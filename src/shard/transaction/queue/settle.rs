@@ -1,14 +1,6 @@
 use super::*;
 impl CommitTransaction<'_> {
     #[expect(
-        clippy::too_many_lines,
-        reason = "CommitTransaction::settle; settlement applies acks, retries and extends against one loaded lease table; splitting it would separate the outcomes from the leases they settle"
-    )]
-    #[expect(
-        clippy::expect_used,
-        reason = "CommitTransaction::settle; the queue state was loaded before dispatch; a second fallible read would add a branch no dispatched op reaches"
-    )]
-    #[expect(
         clippy::excessive_nesting,
         reason = "CommitTransaction::settle; the settlement nests each token's generation check inside the ack, retry and extend loops; flattening them would separate the stale verdicts from the lease they protect"
     )]
@@ -32,33 +24,13 @@ impl CommitTransaction<'_> {
         };
         let now = now_ms();
         let out = {
-            let cs = local
-                .queue
-                .state
-                .as_mut()
-                .expect("loaded")
-                .consumers
-                .entry(consumer.clone())
-                .or_default();
-            match decide_consumer_generation(cs.cgen, cgen) {
-                ConsumerGeneration::Bind => cs.cgen = cgen,
-                ConsumerGeneration::Reset => {
-                    *cs = ConsumerState {
-                        cgen,
-                        ..Default::default()
-                    }
-                }
-                ConsumerGeneration::Continue => {}
-                ConsumerGeneration::Fenced { current } => {
-                    self.effects.queue_acks.push((
-                        resp,
-                        Err(format!(
-                            "consumer_generation_fenced: generation {cgen} superseded by {current}"
-                        )),
-                    ));
+            let cs = match local.queue.bind_consumer(&consumer, cgen) {
+                Ok(cs) => cs,
+                Err(error) => {
+                    self.effects.queue_acks.push((resp, Err(error)));
                     return;
                 }
-            }
+            };
             let (mut a, mut r, mut e2, mut dq, mut stale) =
                 (0usize, 0usize, 0usize, 0usize, 0usize);
             let mut poisoned: Vec<(u64, u32, u32, [u8; 16])> = Vec::new();

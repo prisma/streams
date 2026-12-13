@@ -140,27 +140,7 @@ pub(crate) async fn pull(
                     poisoned,
                 }) => (leased, backlog, poisoned),
                 Ok(_) => unreachable!("receive answers Received"),
-                Err(m) if m.starts_with("consumer_not_found") => {
-                    return Err(failure(
-                        FailureClass::Missing,
-                        "consumer_not_found",
-                        &m,
-                        None,
-                        false,
-                    ));
-                }
-                Err(m) if m.starts_with("consumer_generation_fenced") => {
-                    return Err(failure(
-                        FailureClass::Conflict,
-                        "consumer_deleted",
-                        &m,
-                        None,
-                        false,
-                    ));
-                }
-                Err(m) => {
-                    return Err(failure(FailureClass::Internal, "internal", &m, None, true));
-                }
+                Err(m) => return Err(queue_op_failure(&m)),
             };
             // Poison blocks only its own key: the leases this Receive granted
             // are delivered whether or not the handoff settled anything.
@@ -301,6 +281,17 @@ fn delivery_messages(
         });
     }
     Ok(messages)
+}
+
+/// Map a shard queue-op refusal string onto the consumer HTTP failure class.
+fn queue_op_failure(m: &str) -> ConsumerFailure {
+    if m.starts_with("consumer_not_found") {
+        failure(FailureClass::Missing, "consumer_not_found", m, None, false)
+    } else if m.starts_with("consumer_generation_fenced") {
+        failure(FailureClass::Conflict, "consumer_deleted", m, None, false)
+    } else {
+        failure(FailureClass::Internal, "internal", m, None, true)
+    }
 }
 
 /// The value a consumer surface serves for a stored payload: a JSON
@@ -547,27 +538,7 @@ pub(crate) async fn settle(
                 poisoned,
             }) => (acked, retried, extended, dlq, backlog, stale, poisoned),
             Ok(_) => unreachable!("settle answers Settled"),
-            Err(m) if m.starts_with("consumer_not_found") => {
-                return Err(failure(
-                    FailureClass::Missing,
-                    "consumer_not_found",
-                    &m,
-                    None,
-                    false,
-                ));
-            }
-            Err(m) if m.starts_with("consumer_generation_fenced") => {
-                return Err(failure(
-                    FailureClass::Conflict,
-                    "consumer_deleted",
-                    &m,
-                    None,
-                    false,
-                ));
-            }
-            Err(m) => {
-                return Err(failure(FailureClass::Internal, "internal", &m, None, true));
-            }
+            Err(m) => return Err(queue_op_failure(&m)),
         };
         acked += a;
         retried += r;
