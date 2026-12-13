@@ -6,9 +6,9 @@
       "covers_satisfied": 1,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "9aad59804905759b22808fb277e8814f46f29e9267c08fb84fa4e49875827f0c",
+      "log_sha256": "01cc706bae352844f1359dcc36175b54b146a671c2e8d33256b9e45e65451e65",
       "role": "baseline",
-      "seconds": 55.3,
+      "seconds": 41.6,
       "verdict": "pass"
     },
     {
@@ -17,9 +17,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "0b504c535b26bbe460060c70eb14b0bd0fb149f58531313bdbd0c54f92ce8410",
+      "log_sha256": "0e80888b51d7476d9e42a2924d21d57d8901a5b3a1ad236dc1a964dd526ebd21",
       "role": "baseline",
-      "seconds": 115.7,
+      "seconds": 37.6,
       "verdict": "pass"
     },
     {
@@ -30,7 +30,7 @@
       "failed_checks": [
         "\"a delta moves the backlog by exactly its bytes\""
       ],
-      "log_sha256": "3d80f5a207e599b7827a055b4b039aa45ec7bb5f028425ba138dcb1df489adcc",
+      "log_sha256": "e0ffb342f8ad4c93be51f42516c2460eed7962756224d2d418453054efa2c214",
       "mutated": {
         "src/shard/maintenance_row.rs": {
           "baseline": "7dc0dd913032aecc3bb304a83df685995b29ccec27b82c9f5baffb6f3eaff9a4",
@@ -38,7 +38,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 188.3,
+      "seconds": 36.4,
       "verdict": "fail"
     },
     {
@@ -49,7 +49,7 @@
       "failed_checks": [
         "attempt to subtract with overflow"
       ],
-      "log_sha256": "d3ee5f6fa461a6420fa0b22840441e6489abe5a1b46398e4697228a70fc0e145",
+      "log_sha256": "be6e19ae6a25253b1be3b0be1dd53535a84a199b971f7b66ccaf5942f62405a0",
       "mutated": {
         "src/shard/maintenance_row.rs": {
           "baseline": "7dc0dd913032aecc3bb304a83df685995b29ccec27b82c9f5baffb6f3eaff9a4",
@@ -57,7 +57,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 176.6,
+      "seconds": 39.0,
       "verdict": "fail"
     }
   ],
@@ -74,7 +74,7 @@
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
-      "src/shard.rs": "d95ecb85dd4db6794c7ac777287ff2bf8263c783c2bf51532b7e2ba53fde3d84",
+      "src/shard.rs": "7f082c68190fd70cd38fc6b14224faa2e9dedd38e77111f0dd8ca0fc8ba90efb",
       "src/shard/maintenance_row.rs": "7dc0dd913032aecc3bb304a83df685995b29ccec27b82c9f5baffb6f3eaff9a4",
       "src/shard/maintenance_row/proofs.rs": "24502e1b90a9d592361d52cfafa85a63cdc25b678cff50fd67eeff03e2729e47",
       "verification/kani/controls/KANI-047-retire-past-the-backlog.patch": "8e56f5205d28e1c762a6b6da06a847fc20978044e4cfcdbded9d2f6f39ab6a95",
@@ -192,10 +192,10 @@
       }
     }
   },
-  "inputs_sha256": "4b1b086e8b6e2ce9337537fea90f29bf3785b0d539275ca0dabe5415426d502a",
+  "inputs_sha256": "201c6f323693953f15dc80ab14e214b73bfc037d17afe59b0a6e725e6857294c",
   "run_on": {
     "dirty_tree": false,
-    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
+    "revision": "ca1ab5d592085e5a810f3b2ead8b31016f751aca"
   },
   "schema": 2,
   "tools": {
