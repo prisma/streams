@@ -12,6 +12,16 @@ fn env_parse<T: FromStr>(env: &dyn Environment, k: &str) -> Option<T> {
     env.get(k).and_then(|v| v.parse().ok())
 }
 
+fn env_set<T: FromStr>(env: &dyn Environment, k: &str, dst: &mut T) {
+    if let Some(v) = env_parse(env, k) {
+        *dst = v;
+    }
+}
+
+fn env_flag(env: &dyn Environment, k: &str) -> bool {
+    env.get(k).as_deref() == Some("1")
+}
+
 impl ServerConfig {
     /// Parse `environment` once over the knob defaults. Called exactly
     /// once per process, at the composition root.
@@ -35,50 +45,55 @@ impl ServerConfig {
     }
 
     fn overlay_storage(&mut self, env: &dyn Environment) {
-        if let Some(v) = env_parse(env, "POOL_IDLE_SECS") {
-            self.storage.pool_idle_secs = v;
-        }
-        self.storage.http2_only = env.get("STORE_HTTP2").as_deref() == Some("1");
-        if let Some(v) = env_parse(env, "STORE_BULK_INFLIGHT_MAX_BYTES") {
-            self.storage.bulk_inflight_max_bytes = v;
-        }
-        if let Some(v) = env_parse::<u64>(env, "COMPACT_MAX_SST_SIZE_BYTES") {
-            // One env name feeds both fields: the compactor's roll and
-            // the nominal GET weight of the bulk gate.
-            self.storage.bulk_nominal_get_bytes = v;
-        }
-        if let Some(v) = env_parse::<usize>(env, "COMPACT_MAX_SST_SIZE_BYTES") {
-            self.engine.compact_max_sst_size = v;
-        }
+        let s = &mut self.storage;
+        env_set(env, "POOL_IDLE_SECS", &mut s.pool_idle_secs);
+        s.http2_only = env_flag(env, "STORE_HTTP2");
+        env_set(
+            env,
+            "STORE_BULK_INFLIGHT_MAX_BYTES",
+            &mut s.bulk_inflight_max_bytes,
+        );
+        // One env name feeds both the compactor's roll and the bulk gate's nominal GET weight.
+        env_set(
+            env,
+            "COMPACT_MAX_SST_SIZE_BYTES",
+            &mut s.bulk_nominal_get_bytes,
+        );
+        env_set(
+            env,
+            "COMPACT_MAX_SST_SIZE_BYTES",
+            &mut self.engine.compact_max_sst_size,
+        );
     }
 
     fn overlay_engine(&mut self, env: &dyn Environment) {
-        // COMPACTOR_POLL_MS and COMPACTOR_MAX_CONCURRENT are clap-owned
-        // (with_knob_defaults).
-        if let Some(v) = env_parse(env, "COMPACT_MAX_SUBCOMPACTIONS") {
-            self.engine.compact_max_subcompactions = v;
-        }
-        if let Some(v) = env_parse(env, "COMPACT_MAX_FETCH_TASKS") {
-            self.engine.compact_max_fetch_tasks = v;
-        }
-        if let Some(v) = env_parse(env, "COMPACT_BYTES_TO_FETCH") {
-            self.engine.compact_bytes_to_fetch = v;
-        }
-        if let Some(v) = env_parse(env, "SLATEDB_RT_THREADS") {
-            self.engine.slatedb_rt_threads = v;
-        }
+        // COMPACTOR_POLL_MS and COMPACTOR_MAX_CONCURRENT are clap-owned (with_knob_defaults).
+        let e = &mut self.engine;
+        env_set(
+            env,
+            "COMPACT_MAX_SUBCOMPACTIONS",
+            &mut e.compact_max_subcompactions,
+        );
+        env_set(
+            env,
+            "COMPACT_MAX_FETCH_TASKS",
+            &mut e.compact_max_fetch_tasks,
+        );
+        env_set(env, "COMPACT_BYTES_TO_FETCH", &mut e.compact_bytes_to_fetch);
+        env_set(env, "SLATEDB_RT_THREADS", &mut e.slatedb_rt_threads);
     }
 
     fn overlay_shard_runtime(&mut self, env: &dyn Environment) {
+        let s = &mut self.shard;
         if let Some(v) = env_parse::<u64>(env, "SHARD_OPEN_DEADLINE_MS") {
-            self.shard.open_deadline = Duration::from_millis(v);
+            s.open_deadline = Duration::from_millis(v);
         }
-        if let Some(v) = env_parse(env, "SHARD_OPEN_WAIT_MS") {
-            self.shard.open_wait_ms = v;
-        }
-        if let Some(v) = env_parse(env, "UNREADY_EXIT_AFTER_SECS") {
-            self.shard.unready_exit_after_secs = v;
-        }
+        env_set(env, "SHARD_OPEN_WAIT_MS", &mut s.open_wait_ms);
+        env_set(
+            env,
+            "UNREADY_EXIT_AFTER_SECS",
+            &mut s.unready_exit_after_secs,
+        );
     }
 
     fn overlay_sse(&mut self, env: &dyn Environment) {
@@ -108,8 +123,8 @@ impl ServerConfig {
     }
 
     fn overlay_http(&mut self, env: &dyn Environment) {
-        self.http.debug_timing = env.get("STREAMS_DEBUG_TIMING").as_deref() == Some("1");
-        self.http.debug_exit = env.get("STREAMS_DEBUG_EXIT").as_deref() == Some("1");
+        self.http.debug_timing = env_flag(env, "STREAMS_DEBUG_TIMING");
+        self.http.debug_exit = env_flag(env, "STREAMS_DEBUG_EXIT");
         if let Some(v) = env.get("APP_BINARY_SHA256") {
             self.http.binary_sha256 = v;
         }
@@ -119,59 +134,41 @@ impl ServerConfig {
     }
 
     fn overlay_billing_telemetry_rollup(&mut self, env: &dyn Environment) {
-        // BILLING_MODE and ROLLUP are clap-owned: CliArgs::{billing_required, runs_rollup}.
-        // PATH_PREFIX likewise: CliArgs::path_prefix is its one reader.
-        if let Some(v) = env_parse(env, "OUTBOX_SWEEP_SECS") {
-            self.billing.outbox_sweep_secs = v;
-        }
-        if let Some(v) = env_parse(env, "TELEMETRY_DRAIN_SECS") {
-            self.billing.telemetry_drain_secs = v;
-        }
-        if let Some(v) = env_parse(env, "METRICS_INTERVAL_SECS") {
-            self.billing.metrics_interval_secs = v;
-        }
-        if let Some(v) = env_parse(env, "MONTH_CLOSE_GRACE_MS") {
-            self.billing.month_close_grace_ms = v;
-        }
-        if let Some(v) = env_parse(env, "TELEMETRY_CACHE_BYTES") {
-            self.billing.telemetry_cache_bytes = v;
-        }
-        if let Some(v) = env_parse(env, "SWEEP_DISCOVERY_MAX") {
-            self.billing.sweep_discovery_max = v;
-        }
-        if let Some(v) = env_parse::<usize>(env, "SWEEP_MAINT_RESIDENT") {
-            // Stored RAW: the binary refuses 0 at boot (0 would starve
-            // cold-debt drain); the billing adapter floors at the use
-            // site (`sweep_resident_budget`, max(1)).
-            self.billing.sweep_maint_resident = v;
-        }
-        if let Some(v) = env_parse::<usize>(env, "SWEEP_RESIDENT_QUANTUM") {
-            // Raw here too; floored at the use site (max(1)).
-            self.billing.sweep_resident_quantum = v;
-        }
-        if let Some(v) = env_parse(env, "ALERT_USAGE_OUTBOX_DIRTY") {
-            self.billing.alert_usage_outbox_dirty = v;
-        }
+        // BILLING_MODE, ROLLUP and PATH_PREFIX are clap-owned (CliArgs).
+        let b = &mut self.billing;
+        env_set(env, "OUTBOX_SWEEP_SECS", &mut b.outbox_sweep_secs);
+        env_set(env, "TELEMETRY_DRAIN_SECS", &mut b.telemetry_drain_secs);
+        env_set(env, "METRICS_INTERVAL_SECS", &mut b.metrics_interval_secs);
+        env_set(env, "MONTH_CLOSE_GRACE_MS", &mut b.month_close_grace_ms);
+        env_set(env, "TELEMETRY_CACHE_BYTES", &mut b.telemetry_cache_bytes);
+        env_set(env, "SWEEP_DISCOVERY_MAX", &mut b.sweep_discovery_max);
+        // Stored RAW (0 is refused at boot; billing adapter floors at max(1)).
+        env_set(env, "SWEEP_MAINT_RESIDENT", &mut b.sweep_maint_resident);
+        env_set(env, "SWEEP_RESIDENT_QUANTUM", &mut b.sweep_resident_quantum);
+        env_set(
+            env,
+            "ALERT_USAGE_OUTBOX_DIRTY",
+            &mut b.alert_usage_outbox_dirty,
+        );
     }
 
     fn overlay_fleet(&mut self, env: &dyn Environment) {
-        self.fleet.allow_http_peers = env.get("FLEET_ALLOW_HTTP_PEERS").as_deref() == Some("1");
-        self.fleet.peer_domains_raw = env.get("FLEET_PEER_DOMAINS");
-        if let Some(v) = env_parse(env, "REBALANCE_LAG_SECS") {
-            self.fleet.rebalance_lag_secs = v;
-        }
-        if let Some(v) = env_parse(env, "REBALANCE_MOVE_COOLDOWN_SECS") {
-            self.fleet.rebalance_move_cooldown_secs = v;
-        }
+        let f = &mut self.fleet;
+        f.allow_http_peers = env_flag(env, "FLEET_ALLOW_HTTP_PEERS");
+        f.peer_domains_raw = env.get("FLEET_PEER_DOMAINS");
+        env_set(env, "REBALANCE_LAG_SECS", &mut f.rebalance_lag_secs);
+        env_set(
+            env,
+            "REBALANCE_MOVE_COOLDOWN_SECS",
+            &mut f.rebalance_move_cooldown_secs,
+        );
         if let Some(v) = env.get("SELF_URL") {
-            self.fleet.self_url = v;
+            f.self_url = v;
         }
         if let Some(v) = env_parse::<u64>(env, "FLEET_MIN") {
-            self.fleet.fleet_min = v.max(1);
+            f.fleet_min = v.max(1);
         }
-        if let Some(v) = env_parse(env, "REBALANCE_RETURN_SECS") {
-            self.fleet.rebalance_return_secs = v;
-        }
+        env_set(env, "REBALANCE_RETURN_SECS", &mut f.rebalance_return_secs);
     }
 
     #[expect(
@@ -201,30 +198,25 @@ impl ServerConfig {
     }
 
     fn overlay_admission_usage_limits(&mut self, env: &dyn Environment) {
-        if let Some(v) = env_parse(env, "MAX_UNABSORBED_BYTES_PER_INSTANCE") {
-            self.admission.unabsorbed_bytes_instance = v;
-        }
-        if let Some(v) = env_parse(env, "MAX_UNABSORBED_BYTES_PER_SHARD") {
-            self.admission.unabsorbed_bytes_shard = v;
-        }
-        if let Some(v) = env_parse(env, "MAX_ABSORB_LAG_SECS") {
-            self.admission.absorb_lag_secs = v;
-        }
+        let a = &mut self.admission;
+        env_set(
+            env,
+            "MAX_UNABSORBED_BYTES_PER_INSTANCE",
+            &mut a.unabsorbed_bytes_instance,
+        );
+        env_set(
+            env,
+            "MAX_UNABSORBED_BYTES_PER_SHARD",
+            &mut a.unabsorbed_bytes_shard,
+        );
+        env_set(env, "MAX_ABSORB_LAG_SECS", &mut a.absorb_lag_secs);
         if let Some(v) = env_parse::<u64>(env, "MAINT_BACKPRESSURE_RELEASE_PCT") {
-            self.admission.maint_release_pct = v.min(100);
+            a.maint_release_pct = v.min(100);
         }
-        if let Some(v) = env_parse(env, "LIMIT_BYTES_PER_SEC") {
-            self.admission.limit_bytes_per_sec = v;
-        }
-        if let Some(v) = env_parse(env, "LIMIT_REQS_PER_SEC") {
-            self.admission.limit_reqs_per_sec = v;
-        }
-        if let Some(v) = env_parse(env, "LIMIT_RECS_PER_SEC") {
-            self.admission.limit_recs_per_sec = v;
-        }
-        if let Some(v) = env_parse(env, "LIMIT_BURST_SECS") {
-            self.admission.limit_burst_secs = v;
-        }
+        env_set(env, "LIMIT_BYTES_PER_SEC", &mut a.limit_bytes_per_sec);
+        env_set(env, "LIMIT_REQS_PER_SEC", &mut a.limit_reqs_per_sec);
+        env_set(env, "LIMIT_RECS_PER_SEC", &mut a.limit_recs_per_sec);
+        env_set(env, "LIMIT_BURST_SECS", &mut a.limit_burst_secs);
     }
 
     fn overlay_runtime_certification(&mut self, env: &dyn Environment) {
