@@ -63,10 +63,6 @@ impl TryFrom<&str> for ProductStreamName {
 }
 
 impl ProductStreamName {
-    pub(crate) fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-
     pub(crate) fn into_canonical(self) -> crate::tenant::CanonicalStreamName {
         self.0
     }

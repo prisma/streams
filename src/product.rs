@@ -67,37 +67,19 @@ pub(crate) use crate::application::names::ProductStreamName;
 
 /// Canonical stream-name validation (spec Stage 8 §4.1). The wildcard
 /// path arrives percent-decoded exactly once by the router; this
-/// validates the DECODED form. Thin wire adapter over
-/// [`ProductStreamName`] — the String return is the legacy shape; call
-/// sites migrate to the typed value as WP-03 proceeds.
+/// validates the DECODED form.
 #[allow(
     clippy::result_large_err,
     reason = "transport boundary returns Axum wire response directly; application errors stay compact"
 )]
 pub(crate) fn canonical_name(raw: &str) -> Result<String, Response> {
-    match ProductStreamName::try_from(raw) {
-        Ok(p) => Ok(p.as_str().to_string()),
-        Err(e) => Err(perr(
-            StatusCode::BAD_REQUEST,
-            "invalid_name",
-            e.message(),
-            None,
-            false,
-        )),
-    }
+    canonical_stream_name(raw).map(|c| c.as_str().to_string())
 }
 
 /// Typed variant of [`canonical_name`] for tenant-qualified call sites
 /// (Stage 4): same rules, same error responses, returns the checked
 /// identity type. No reconstruction, no expect (WP-03/PR 5): the value
 /// IS the one validation produced.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "canonical_stream_name; the typed conversion is the checked-identity entry the multi-tenant surface conversion is written against and its tests pin it; removing it until that caller lands would strip the validated path they exercise"
-    )
-)]
 #[allow(
     clippy::result_large_err,
     reason = "transport boundary returns Axum wire response directly; application errors stay compact"
@@ -114,6 +96,49 @@ pub(crate) fn canonical_stream_name(
             None,
             false,
         )),
+    }
+}
+
+/// Extract the required `Prisma-Encryption-Key` header or return `400 missing_key`.
+fn require_product_key(headers: &HeaderMap) -> Result<String, Box<Response>> {
+    product_key(headers).ok_or_else(|| {
+        Box::new(perr(
+            StatusCode::BAD_REQUEST,
+            "missing_key",
+            "Prisma-Encryption-Key required",
+            None,
+            false,
+        ))
+    })
+}
+
+/// Resolve a live, initialized stream descriptor or return the canonical HTTP
+/// refusal (`503 creating`, `404 not_found`, or registry read failure).
+async fn resolve_live_desc(
+    state: &AppState,
+    sref: &crate::tenant::TenantStreamRef,
+) -> Result<StreamDesc, Box<Response>> {
+    match state.registry.get(sref).await {
+        Ok(Some(d)) if crate::http::desc_alive(&d) => {
+            if crate::http::initializing(&d) {
+                return Err(Box::new(perr(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "creating",
+                    "stream is still being created; retry",
+                    None,
+                    true,
+                )));
+            }
+            Ok(d)
+        }
+        Ok(_) => Err(Box::new(perr(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "stream not found",
+            None,
+            false,
+        ))),
+        Err(e) => Err(Box::new(e.descriptor_read_answer())),
     }
 }
 
@@ -1307,14 +1332,9 @@ async fn product_create(
     body: Bytes,
     principal: Option<&crate::auth::RequestPrincipal>,
 ) -> Response {
-    let Some(key_b64) = product_key(&headers) else {
-        return perr(
-            StatusCode::BAD_REQUEST,
-            "missing_key",
-            "Prisma-Encryption-Key required",
-            None,
-            false,
-        );
+    let key_b64 = match require_product_key(&headers) {
+        Ok(k) => k,
+        Err(r) => return *r,
     };
     let key = match crate::crypto::StreamKey::from_b64(&key_b64) {
         Ok(k) => k,
@@ -1456,29 +1476,9 @@ async fn product_seal(
     // the name by then: a delete+recreate under the same key
     // between validation and claim had the request seal a
     // replacement nobody asked it to touch.
-    let validated = match state.registry.get(&tenant.stream_ref(&name)).await {
-        Ok(Some(d)) if crate::http::desc_alive(&d) => {
-            if crate::http::initializing(&d) {
-                return perr(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "creating",
-                    "stream is still being created; retry",
-                    None,
-                    true,
-                );
-            }
-            d
-        }
-        Ok(_) => {
-            return perr(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "stream not found",
-                None,
-                false,
-            );
-        }
-        Err(e) => return e.descriptor_read_answer(),
+    let validated = match resolve_live_desc(&state, &tenant.stream_ref(&name)).await {
+        Ok(d) => d,
+        Err(r) => return *r,
     };
     let validated_epoch = validated.stream_epoch.clone();
     if !body.is_empty() {
@@ -1492,14 +1492,9 @@ async fn product_seal(
             // — no key, wrong key, unusable routing key — leave the
             // collection permanently Sealing, owing a final record from
             // a caller who was refused.
-            let Some(key_b64) = product_key(&headers) else {
-                return perr(
-                    StatusCode::BAD_REQUEST,
-                    "missing_key",
-                    "Prisma-Encryption-Key required",
-                    None,
-                    false,
-                );
+            let key_b64 = match require_product_key(&headers) {
+                Ok(k) => k,
+                Err(r) => return *r,
             };
             if !matches!(
                 crate::http::check_key(Some(&key_b64), &validated),
@@ -1767,7 +1762,6 @@ async fn product_append(
 )]
 #[expect(
     clippy::fn_params_excessive_bools,
-    clippy::too_many_lines,
     reason = "product_append_inner; the append carries its sealing and close flags as the two independent facts the wire names and validates, admits and executes in one sequence; an enum or a split would restate the flags and separate the steps from the request they share"
 )]
 async fn product_append_inner(
@@ -1783,14 +1777,9 @@ async fn product_append_inner(
     seal_auth: Option<crate::application::lifecycle::SealAuthz>,
     principal: Option<&crate::auth::RequestPrincipal>,
 ) -> Response {
-    let Some(key_b64) = product_key(&headers) else {
-        return perr(
-            StatusCode::BAD_REQUEST,
-            "missing_key",
-            "Prisma-Encryption-Key required",
-            None,
-            false,
-        );
+    let key_b64 = match require_product_key(&headers) {
+        Ok(k) => k,
+        Err(r) => return *r,
     };
     // SR2-4 queued_append_bytes: the body is charged to the project
     // BEFORE the committer sees it and released when this handler's
@@ -1824,29 +1813,9 @@ async fn product_append_inner(
         }
     };
     let sref = tenant.stream_ref(&name);
-    let desc = match state.registry.get(&sref).await {
-        Ok(Some(d)) if crate::http::desc_alive(&d) => {
-            if crate::http::initializing(&d) {
-                return perr(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "creating",
-                    "stream is still being created; retry",
-                    None,
-                    true,
-                );
-            }
-            d
-        }
-        Ok(_) => {
-            return perr(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "stream not found",
-                None,
-                false,
-            );
-        }
-        Err(e) => return e.descriptor_read_answer(),
+    let desc = match resolve_live_desc(&state, &sref).await {
+        Ok(d) => d,
+        Err(r) => return *r,
     };
     if let Some(r) = refuse_if_sealed(&desc, seal_after) {
         return r;
@@ -2146,14 +2115,9 @@ async fn product_read(
     live: Option<&str>,
     principal: Option<&crate::auth::RequestPrincipal>,
 ) -> Response {
-    let Some(key_b64) = product_key(&headers) else {
-        return perr(
-            StatusCode::BAD_REQUEST,
-            "missing_key",
-            "Prisma-Encryption-Key required",
-            None,
-            false,
-        );
+    let key_b64 = match require_product_key(&headers) {
+        Ok(k) => k,
+        Err(r) => return *r,
     };
     // R24-D: strict on this route too. The first pass only made
     // malformed NUMERIC values fail; unknown keys and duplicated
@@ -2201,29 +2165,9 @@ async fn product_read(
             false,
         );
     }
-    let desc = match state.registry.get(&tenant.stream_ref(&name)).await {
-        Ok(Some(d)) if crate::http::desc_alive(&d) => {
-            if crate::http::initializing(&d) {
-                return perr(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "creating",
-                    "stream is still being created; retry",
-                    None,
-                    true,
-                );
-            }
-            d
-        }
-        Ok(_) => {
-            return perr(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "stream not found",
-                None,
-                false,
-            );
-        }
-        Err(e) => return e.descriptor_read_answer(),
+    let desc = match resolve_live_desc(&state, &tenant.stream_ref(&name)).await {
+        Ok(d) => d,
+        Err(r) => return *r,
     };
     if deliver == crate::shard::Deliver::Applied && desc.forked_from.is_some() {
         // The fork read path has its own serving machine; bounded scope
@@ -2528,6 +2472,23 @@ fn consumer_key(headers: &HeaderMap) -> Result<String, Response> {
         )
     })
 }
+async fn authorize_consumer(
+    service: &Arc<crate::application::consumer::ConsumerService>,
+    sref: &crate::tenant::TenantStreamRef,
+    cname: String,
+    headers: &HeaderMap,
+    auth: (
+        &crate::application::consumer::ConsumerAccess<'_>,
+        crate::tenant::Scope,
+    ),
+) -> Result<crate::application::consumer::AuthorizedStreamContext, Box<Response>> {
+    let key = require_product_key(headers)?;
+    service
+        .authorize(sref, cname, &key, auth.0, auth.1)
+        .await
+        .map_err(|e| Box::new(consumer_failure_response(e)))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "product_consumer_put; the product handler takes every extractor and authorization part the entry resolved; a request struct would exist only for this signature"
@@ -2541,23 +2502,18 @@ async fn product_consumer_put(
     body: Bytes,
     access: crate::application::consumer::ConsumerAccess<'_>,
 ) -> Response {
-    let key = match consumer_key(&headers) {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
     let service = state.consumer_service();
-    let context = match service
-        .authorize(
-            &tenant.stream_ref(&name),
-            cname.clone(),
-            &key,
-            &access,
-            crate::tenant::Scope::ConsumersConfigure,
-        )
-        .await
+    let context = match authorize_consumer(
+        &service,
+        &tenant.stream_ref(&name),
+        cname.clone(),
+        &headers,
+        (&access, crate::tenant::Scope::ConsumersConfigure),
+    )
+    .await
     {
         Ok(c) => c,
-        Err(e) => return consumer_failure_response(e),
+        Err(r) => return *r,
     };
     let doc = if body.is_empty() {
         crate::application::consumer::ConfigInput::default()
@@ -2593,23 +2549,18 @@ async fn product_consumer_get(
     headers: HeaderMap,
     access: crate::application::consumer::ConsumerAccess<'_>,
 ) -> Response {
-    let key = match consumer_key(&headers) {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
     let service = state.consumer_service();
-    let context = match service
-        .authorize(
-            &tenant.stream_ref(&name),
-            cname.clone(),
-            &key,
-            &access,
-            crate::tenant::Scope::MetadataRead,
-        )
-        .await
+    let context = match authorize_consumer(
+        &service,
+        &tenant.stream_ref(&name),
+        cname.clone(),
+        &headers,
+        (&access, crate::tenant::Scope::MetadataRead),
+    )
+    .await
     {
         Ok(c) => c,
-        Err(e) => return consumer_failure_response(e),
+        Err(r) => return *r,
     };
     match crate::application::consumer::get(context).await {
         Ok(out) => consumer_config_response(&cname, &out),
@@ -3141,23 +3092,18 @@ async fn product_consumer_settle(
     body: Bytes,
     access: crate::application::consumer::ConsumerAccess<'_>,
 ) -> Response {
-    let key = match consumer_key(&headers) {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
     let service = state.consumer_service();
-    let context = match service
-        .authorize(
-            &tenant.stream_ref(&name),
-            cname.clone(),
-            &key,
-            &access,
-            crate::tenant::Scope::ConsumersSettle,
-        )
-        .await
+    let context = match authorize_consumer(
+        &service,
+        &tenant.stream_ref(&name),
+        cname.clone(),
+        &headers,
+        (&access, crate::tenant::Scope::ConsumersSettle),
+    )
+    .await
     {
         Ok(c) => c,
-        Err(e) => return consumer_failure_response(e),
+        Err(r) => return *r,
     };
     let context = match service.active(context).await {
         Ok(c) => c,
