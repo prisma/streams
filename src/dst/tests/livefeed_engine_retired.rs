@@ -272,3 +272,80 @@ async fn livefeed_engine_retired_before_a_drive_is_a_typed_read_cutoff() {
     drop(sub);
     wait_for_feed_teardown(&state, 300).await;
 }
+
+/// Direct contract test for `sse::source::refresh_transition`:
+/// waiting on a pending split resolves to `NewSource` once the split
+/// grows the span signature, equal-length unsealed signatures answer
+/// `RetryLater`, incompatible signatures answer `IncompatibleTopology`,
+/// and a changed `stream_epoch` answers `IncarnationChanged`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn livefeed_engine_retired_refresh_transition_verdicts() {
+    use crate::sse::feed::{SourceCutoff, SourceTransition};
+    use crate::sse::source::refresh_transition;
+
+    let (state, addr) = http_rig_owner(mem(), "inst-b").await;
+    create_json_stream(addr, "xrt").await;
+    hub_append_lf(addr, "xrt", r#"{"p":0}"#).await;
+    let sref = state.deployment.raw_adapter_sref("xrt");
+    let desc = state.registry.get(&sref).await.unwrap().unwrap();
+    let key = crate::crypto::StreamKey([7u8; 32]);
+    let epoch = [0u8; 16];
+    let reads = state.read_service();
+
+    state
+        .registry
+        .cas_update(&sref, |d| {
+            let mut map = crate::segmap::SegmentMap::initial("", crate::shard::now_ms());
+            map.pending = Some(crate::segmap::PendingTransition {
+                kind: "split".into(),
+                segs: vec![0],
+                split_at: 1 << 63,
+                started_ms: crate::shard::now_ms(),
+                seal_gen: 1,
+            });
+            d.seal_gen_counter = 1;
+            d.segments = Some(map);
+            true
+        })
+        .await
+        .unwrap();
+
+    let SourceTransition::NewSource(next) =
+        refresh_transition(&reads, &desc, &key, &epoch, &None, &[(0, 0, None)])
+            .await
+            .unwrap()
+    else {
+        panic!("pending split must wait and return NewSource");
+    };
+    let grown_sig = next.span_sig();
+    assert_eq!(grown_sig.len(), 2, "split must grow span signature to 2");
+
+    let same = refresh_transition(&reads, &desc, &key, &epoch, &None, &grown_sig)
+        .await
+        .unwrap();
+    assert!(matches!(same, SourceTransition::RetryLater));
+
+    let bad_sig = refresh_transition(&reads, &desc, &key, &epoch, &None, &[(99, 0, None)])
+        .await
+        .unwrap();
+    assert!(matches!(
+        bad_sig,
+        SourceTransition::IncarnationChanged(SourceCutoff::IncompatibleTopology)
+    ));
+
+    state
+        .registry
+        .cas_update(&sref, |d| {
+            d.stream_epoch = "ffffffffffffffffffffffffffffffff".into();
+            true
+        })
+        .await
+        .unwrap();
+    let epoch_chg = refresh_transition(&reads, &desc, &key, &epoch, &None, &grown_sig)
+        .await
+        .unwrap();
+    assert!(matches!(
+        epoch_chg,
+        SourceTransition::IncarnationChanged(SourceCutoff::IncarnationChanged)
+    ));
+}

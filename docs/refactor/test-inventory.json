@@ -9691,6 +9691,17 @@
     "scenarios": []
   },
   {
+    "name": "livefeed_engine_retired_refresh_transition_verdicts",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "2c9db94e56b2921b46535a63fa96f7ab210b879625b6533dac009c1937c43007",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/livefeed_engine_retired.rs",
+    "scenarios": []
+  },
+  {
     "name": "livefeed_engine_retired_under_the_same_owner_cuts_a_parked_lineage_session",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
