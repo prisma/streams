@@ -55,8 +55,8 @@ fn dynamic_map_resolution_selects_the_live_cover() {
         seg_id: 2,
         lo: mid,
         hi: crate::segmap::KEYSPACE_END,
-        shard_prefix: "shard-07".into(),
-        route_hash: [0u8; 16],
+        shard_prefix: String::new(),
+        route_hash: [0x77; 16],
         created_ms: 2,
         predecessors: vec![0],
         successors: Vec::new(),
@@ -97,7 +97,7 @@ fn dynamic_map_resolution_selects_the_live_cover() {
 
     let r = d.resolve_segment(&hi_key);
     assert_eq!((r.seg_id, r.sealed), (2, false));
-    assert_eq!(r.shard_route, stream_hash("shard-07"));
+    assert_eq!(r.shard_route, [0x77; 16]);
 
     // Seal child 1 with no successor yet (mid-transition crash
     // shape): resolution surfaces sealed=true instead of failing.

@@ -94,16 +94,8 @@ impl AuthMode {
             "off" => Ok(AuthMode::Off),
             "shadow" => Ok(AuthMode::Shadow),
             "enforce" => {
-                // Review-round constraint: principals must not gate real
-                // traffic until storage identity is project-qualified,
-                // or a verified project_id would authorize against
-                // name-global data.
-                anyhow::ensure!(
-                    crate::registry::LAYOUT_VERSION >= 4,
-                    "STREAMS_AUTH_MODE=enforce requires the layout-4 \
-                     tenant-qualified registry (current layout {})",
-                    crate::registry::LAYOUT_VERSION
-                );
+                // Principals must not gate traffic unless storage identity is tenant-qualified.
+                const { assert!(crate::registry::LAYOUT_VERSION >= 4) };
                 Ok(AuthMode::Enforce)
             }
             other => anyhow::bail!("STREAMS_AUTH_MODE must be off|shadow|enforce, got {other:?}"),

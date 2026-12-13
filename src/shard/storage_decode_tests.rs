@@ -247,8 +247,7 @@ async fn r12_non_utf8_stream_seq_row_is_corruption_not_absence() {
         .unwrap();
 }
 
-/// Review item 55: the decoder accepts exactly the widths a commit ever
-/// wrote (16 and 24 legacy, 40 current) and refuses every other length.
+/// Producer rows require the exact 40-byte current width and refuse every other length.
 #[test]
 fn r12_producer_row_requires_exact_supported_width() {
     let mut row = stored_producer_row(7, 3, 11, [9; 16]);
@@ -259,12 +258,7 @@ fn r12_producer_row_requires_exact_supported_width() {
     );
     row.push(0);
     for len in 0..=row.len() {
-        let expected = match len {
-            16 => Some((7, 3, u64::MAX, [0; 16])),
-            24 => Some((7, 3, 11, [0; 16])),
-            40 => Some((7, 3, 11, [9; 16])),
-            _ => None,
-        };
+        let expected = (len == 40).then_some((7, 3, 11, [9; 16]));
         assert_eq!(decode_producer_row(&row[..len]).ok(), expected, "len={len}");
     }
 }
@@ -295,12 +289,7 @@ proptest::proptest! {
         let row = (epoch, seq, offset, hash);
         proptest::prop_assert_eq!(decode_producer_row(&encode_producer_row(row)).ok(), Some(row));
         let field = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
-        let expected = match raw.len() {
-            16 => Some((field(0), field(8), u64::MAX, [0; 16])),
-            24 => Some((field(0), field(8), field(16), [0; 16])),
-            40 => Some((field(0), field(8), field(16), raw[24..].try_into().unwrap())),
-            _ => None,
-        };
+        let expected = (raw.len() == 40).then(|| (field(0), field(8), field(16), raw[24..].try_into().unwrap()));
         proptest::prop_assert_eq!(decode_producer_row(&raw).ok(), expected);
     }
 

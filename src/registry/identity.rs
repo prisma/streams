@@ -61,17 +61,14 @@ impl Identity {
     }
 
     /// The physical shard route of one segment: its persisted route_hash
-    /// when assigned (split children get real, independent routes — review
-    /// blocker 1: a split must add capacity, not just lineage), the
-    /// shard-prefix hash for prefix-pinned segments, and the parent stream
-    /// route for the implicit/seg-0 case.
+    /// when assigned (split children get real, independent routes), or the
+    /// parent stream route for the implicit/seg-0 case. Pinned segments are
+    /// refused at descriptor load (`refuse_pinned_segments`).
     fn segment_route(&self, seg: &SegmentDesc) -> [u8; 16] {
         if seg.route_hash != [0u8; 16] {
             seg.route_hash
-        } else if seg.shard_prefix.is_empty() {
-            self.route.0
         } else {
-            crate::crypto::stream_hash(&seg.shard_prefix)
+            self.route.0
         }
     }
 

@@ -8,26 +8,19 @@
 /// request hash of its last accepted request.
 pub(super) type ProducerRow = (u64, u64, u64, [u8; 16]);
 
-/// Producer rows hold epoch and seq, then the commit offset (24 bytes) and
-/// the request hash (40 bytes). Rows committed before a field existed stay
-/// readable: `u64::MAX` marks an unknown offset and a zero hash matches any
-/// request. Every other width is corruption.
+/// Producer rows hold epoch, seq, commit offset, and the 16-byte request hash
+/// (40 bytes exact). Any other width is corruption.
 pub(super) fn decode_producer_row(raw: &[u8]) -> Result<ProducerRow, slatedb::Error> {
     let invalid = || slatedb::Error::data("invalid persisted producer row width".into());
-    let (epoch, rest) = raw.split_first_chunk::<8>().ok_or_else(invalid)?;
+    let buf: &[u8; 40] = raw.try_into().map_err(|_| invalid())?;
+    let (epoch, rest) = buf.split_first_chunk::<8>().ok_or_else(invalid)?;
     let (seq, rest) = rest.split_first_chunk::<8>().ok_or_else(invalid)?;
-    let (offset, hash) = match rest.split_first_chunk::<8>() {
-        Some((offset, hash)) => (u64::from_le_bytes(*offset), hash),
-        None => (u64::MAX, rest),
-    };
-    let hash: [u8; 16] = match hash {
-        [] => [0; 16],
-        hash => hash.try_into().map_err(|_| invalid())?,
-    };
+    let (offset, rest) = rest.split_first_chunk::<8>().ok_or_else(invalid)?;
+    let hash: [u8; 16] = rest.try_into().map_err(|_| invalid())?;
     Ok((
         u64::from_le_bytes(*epoch),
         u64::from_le_bytes(*seq),
-        offset,
+        u64::from_le_bytes(*offset),
         hash,
     ))
 }
