@@ -61,6 +61,11 @@ struct Call<'a> {
 
 type Answer = Result<Response, QueueFailure>;
 
+#[derive(Serialize)]
+struct ResultsOut<T> {
+    results: T,
+}
+
 pub(super) async fn dispatch(
     state: &Arc<AppState>,
     r: Request,
@@ -135,6 +140,46 @@ impl Call<'_> {
     fn name(&self) -> &str {
         self.sref.name().as_str()
     }
+    fn body_bytes(&self) -> u64 {
+        u64::try_from(self.body.len()).unwrap_or(u64::MAX)
+    }
+    fn charge_queued(
+        &self,
+        state: &AppState,
+        bytes: u64,
+    ) -> Result<Option<impl Drop>, Box<Response>> {
+        let Some(p) = self.principal else {
+            return Ok(None);
+        };
+        state
+            .quotas
+            .charge_queued(&p.project_id, &p.quotas, bytes)
+            .map_err(|r| {
+                Box::new(crate::audit::tag_project(
+                    super::super::quota_refusal_response(&r),
+                    &p.project_id,
+                ))
+            })
+    }
+    fn admit_append(&self, state: &AppState, bytes: u64, messages: u64) -> Option<Response> {
+        let p = self.principal?;
+        if messages == 0 {
+            return None;
+        }
+        state
+            .quotas
+            .admit_append(
+                &p.project_id,
+                &p.quotas,
+                bytes,
+                messages,
+                crate::shard::now_ms(),
+            )
+            .err()
+            .map(|r| {
+                crate::audit::tag_project(super::super::quota_refusal_response(&r), &p.project_id)
+            })
+    }
 }
 
 async fn queue(c: &Call<'_>, method: &Method) -> Answer {
@@ -196,22 +241,10 @@ async fn stats(c: &Call<'_>) -> Answer {
 }
 
 async fn send(state: &AppState, c: &Call<'_>, batch: bool) -> Answer {
-    let body_bytes = u64::try_from(c.body.len()).unwrap_or(u64::MAX);
-    let _queued_charge = if let Some(p) = c.principal {
-        match state
-            .quotas
-            .charge_queued(&p.project_id, &p.quotas, body_bytes)
-        {
-            Ok(g) => g,
-            Err(r) => {
-                return Ok(crate::audit::tag_project(
-                    super::super::quota_refusal_response(&r),
-                    &p.project_id,
-                ));
-            }
-        }
-    } else {
-        None
+    let body_bytes = c.body_bytes();
+    let _queued_charge = match c.charge_queued(state, body_bytes) {
+        Ok(g) => g,
+        Err(refusal) => return Ok(*refusal),
     };
     let t = c.target().await?;
     let key = QueueService::key(&t, c.key_header())?;
@@ -220,28 +253,12 @@ async fn send(state: &AppState, c: &Call<'_>, batch: bool) -> Answer {
     } else {
         vec![required::<SendInput>(&c.body)?]
     };
-    if let Some(p) = c.principal
-        && !inputs.is_empty()
-        && let Err(r) = state.quotas.admit_append(
-            &p.project_id,
-            &p.quotas,
-            body_bytes,
-            inputs.len() as u64,
-            crate::shard::now_ms(),
-        )
-    {
-        return Ok(crate::audit::tag_project(
-            super::super::quota_refusal_response(&r),
-            &p.project_id,
-        ));
+    if let Some(refusal) = c.admit_append(state, body_bytes, inputs.len() as u64) {
+        return Ok(refusal);
     }
     let sent = c.svc.send(&t, &key, inputs).await?;
     if batch {
-        #[derive(Serialize)]
-        struct BatchOut<T> {
-            results: T,
-        }
-        return Ok(json(StatusCode::CREATED, &BatchOut { results: sent }));
+        return Ok(json(StatusCode::CREATED, &ResultsOut { results: sent }));
     }
     let status = if sent.iter().any(|s| s.duplicate) {
         StatusCode::OK
@@ -281,10 +298,6 @@ async fn message(state: &AppState, c: &Call<'_>, id: &str) -> Answer {
 /// The `:verb` operations of the queue and of its default group.
 async fn verb_call(state: &AppState, c: &Call<'_>, verb: &str) -> Answer {
     #[derive(Serialize)]
-    struct ResultsOut<T> {
-        results: T,
-    }
-    #[derive(Serialize)]
     struct PausedOut {
         paused: bool,
     }
@@ -301,7 +314,7 @@ async fn verb_call(state: &AppState, c: &Call<'_>, verb: &str) -> Answer {
         }
         "redrive" => {
             let out = c.svc.redrive(&t, doc::<RedriveInput>(&c.body)?).await?;
-            Ok(json(StatusCode::OK, &value(&out)?))
+            Ok(json(StatusCode::OK, &out))
         }
         "discard" | "cancel" => {
             let input: IdsInput = doc(&c.body)?;
@@ -320,10 +333,6 @@ async fn verb_call(state: &AppState, c: &Call<'_>, verb: &str) -> Answer {
 /// `POST /v1/queues/{name}:ops`: run multiple queue operations in one atomic
 /// committer turn and one WAL durability barrier (edge change #289).
 async fn ops(state: &AppState, c: &Call<'_>) -> Answer {
-    #[derive(Serialize)]
-    struct OpsOut<T> {
-        results: T,
-    }
     let input: OpsInput = required(&c.body)?;
     let plan = summarize_ops(&input.ops);
     if plan.has_claim
@@ -331,21 +340,11 @@ async fn ops(state: &AppState, c: &Call<'_>) -> Answer {
     {
         return Ok(refusal);
     }
-    let body_bytes = u64::try_from(c.body.len()).unwrap_or(u64::MAX);
-    let _queued_charge = if plan.send_messages > 0
-        && let Some(p) = c.principal
-    {
-        match state
-            .quotas
-            .charge_queued(&p.project_id, &p.quotas, body_bytes)
-        {
+    let body_bytes = c.body_bytes();
+    let _queued_charge = if plan.send_messages > 0 {
+        match c.charge_queued(state, body_bytes) {
             Ok(g) => g,
-            Err(r) => {
-                return Ok(crate::audit::tag_project(
-                    super::super::quota_refusal_response(&r),
-                    &p.project_id,
-                ));
-            }
+            Err(refusal) => return Ok(*refusal),
         }
     } else {
         None
@@ -356,23 +355,11 @@ async fn ops(state: &AppState, c: &Call<'_>) -> Answer {
     } else {
         None
     };
-    if plan.send_messages > 0
-        && let Some(p) = c.principal
-        && let Err(r) = state.quotas.admit_append(
-            &p.project_id,
-            &p.quotas,
-            body_bytes,
-            plan.send_messages,
-            crate::shard::now_ms(),
-        )
-    {
-        return Ok(crate::audit::tag_project(
-            super::super::quota_refusal_response(&r),
-            &p.project_id,
-        ));
+    if let Some(refusal) = c.admit_append(state, body_bytes, plan.send_messages) {
+        return Ok(refusal);
     }
     let results = c.svc.ops(&t, key.as_ref(), input.ops).await?;
-    let out = OpsOut { results };
+    let out = ResultsOut { results };
     if plan.has_claim {
         json_read(state, c, &out)
     } else {
@@ -417,11 +404,7 @@ async fn republish(state: &AppState, c: &Call<'_>, t: &QueueTarget) -> Answer {
         .into_iter()
         .map(|(from, id)| json!({ "from": from, "id": id }))
         .collect();
-    Ok(json(StatusCode::OK, &json!({ "results": results })))
-}
-
-fn value<T: Serialize>(v: &T) -> Result<serde_json::Value, QueueFailure> {
-    serde_json::to_value(v).map_err(|e| fail(FailureClass::Internal, "internal", e.to_string()))
+    Ok(json(StatusCode::OK, &ResultsOut { results }))
 }
 
 /// The failed (`failed`) or pending view: `?limit=&cursor=`.
