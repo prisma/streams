@@ -29,16 +29,15 @@ for `cf_bill.py`.
 ## Prerequisites
 
 - A server binary that serves `/v1/queues` (the API contract of 2026-10-23).
-- The census-capable s3lite. `run-ab.sh` uses `target/release/s3lite` when
-  it exists; otherwise it falls back to `bench/costab/bin/s3lite-ab`, an
-  older build without the `live_bytes` census. With the old build, storage
-  is unmeasured and `collect.mjs` prints a warning.
+- The census-capable `s3lite` binary (`target/release/s3lite`, overridable
+  via `S3LITE_BIN`).
 - The stream key file outside the tree: `~/.streams-soak/costab-streamkey.txt`,
   as costab uses it, or `COSTAB_KEY_FILE`. The bearer token is generated per
   run into a private temporary directory, which is removed when the run
   exits. No secret is ever written to a command line or to the results.
-- `bench/costab/bin/awsbench-ab` for the baseline co-tenant (`BENCH_SHAPE=wide`
-  with as many active streams as streams and no scanner).
+- `bench/awsbench/target/release/awsbench` (overridable via `AWSBENCH_BIN`)
+  for the baseline co-tenant (`BENCH_SHAPE=wide` with as many active streams
+  as streams and no scanner).
 - An idle machine. Run one run at a time and no builds during a run
   (methodology invariant 4; AGENTS.md: one heavy leg per machine). Start a
   multi-hour run in the background.

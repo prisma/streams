@@ -65,11 +65,8 @@ BASELINE_INTERVAL_MS=${BASELINE_INTERVAL_MS:-500}
 BASELINE_BATCH=${BASELINE_BATCH:-10}
 BASELINE_RECORD_BYTES=${BASELINE_RECORD_BYTES:-1024}
 BASELINE_PREFIX=${BASELINE_PREFIX:-base-}
-if [ -z "${S3LITE_BIN:-}" ]; then
-  if [ -x "$ROOT/target/release/s3lite" ]; then S3LITE_BIN=$ROOT/target/release/s3lite
-  else S3LITE_BIN=$ROOT/bench/costab/bin/s3lite-ab; fi
-fi
-AWSBENCH_BIN=${AWSBENCH_BIN:-$ROOT/bench/costab/bin/awsbench-ab}
+S3LITE_BIN=${S3LITE_BIN:-$ROOT/target/release/s3lite}
+AWSBENCH_BIN=${AWSBENCH_BIN:-$ROOT/bench/awsbench/target/release/awsbench}
 S3LITE_LATENCY_MS=${S3LITE_LATENCY_MS:-25}
 S3_PORT=${S3_PORT:-9500}
 SRV_PORT=${SRV_PORT:-8090}
