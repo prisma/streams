@@ -245,6 +245,49 @@ pub(crate) async fn execute_split(
     execute_split_fenced(st, sref, &d.stream_epoch, seg_id, split_at).await
 }
 
+/// Phase A: persist a pending split or merge intent under `expect_epoch`, then
+/// resume the incarnation's pending transition (ours or a racing peer's).
+async fn install_intent(
+    st: &TopologyService,
+    sref: &crate::tenant::TenantStreamRef,
+    expect_epoch: &str,
+    build: impl Fn(
+        &crate::registry::PersistedDescriptor,
+        &crate::segmap::SegmentMap,
+    ) -> Option<crate::segmap::PendingTransition>,
+) -> bool {
+    let _installed =
+        st.registry
+            .mutate_incarnation(sref, expect_epoch, |current| {
+                if current.deleted {
+                    return Mutation::Decline(false);
+                }
+                let mut d = current.to_persisted();
+                // A sealing or sealed collection has a fixed topology: no transition may publish a
+                // new live child after a seal snapshots its live segments.
+                if d.sealed || d.sealing.is_some() {
+                    return Mutation::Decline(false);
+                }
+                let mut map = d.segments.take().unwrap_or_else(|| {
+                    crate::segmap::SegmentMap::initial("", crate::shard::now_ms())
+                });
+                if map.pending.is_some() {
+                    return Mutation::Decline(false);
+                }
+                let Some(mut pending) = build(&d, &map) else {
+                    return Mutation::Decline(false);
+                };
+                d.seal_gen_counter += 1;
+                pending.seal_gen = d.seal_gen_counter;
+                map.pending = Some(pending);
+                map.version += 1;
+                d.segments = Some(map);
+                Mutation::Write(d, true)
+            })
+            .await;
+    resume_incarnation(st, sref, Some(expect_epoch)).await
+}
+
 /// The fenced form: the split decision was computed from ONE
 /// incarnation's segment map, and a replacement created under the same
 /// name can coincidentally satisfy every structural guard (a fresh
@@ -258,81 +301,38 @@ pub(crate) async fn execute_split_fenced(
     seg_id: u32,
     split_at: u64,
 ) -> bool {
-    // Phase A: persist the intent (materializing the implicit map).
-    let ok = st
-        .registry
-        .mutate_incarnation(sref, expect_epoch, |current| {
-            if current.deleted {
-                return Mutation::Decline(false);
-            }
-            let mut d = current.to_persisted();
-            let changed = {
-                // Fork chains stay single-segment (audit P0): stitched fork
-                // reads resolve each ancestor through its ONE empty-key
-                // segment, so a post-fork split would make inherited data
-                // unreadable. Both a fork and a stream that HAS forks are
-                // pinned — enforced HERE, at the transition itself, so a
-                // direct scaler call cannot bypass it.
-                if d.forked_from.is_some() || !d.fork_children.is_empty() {
-                    return Mutation::Decline(false);
-                }
-                // A sealing or sealed collection has a fixed topology. A
-                // transition that started just before the seal could
-                // otherwise publish a successor AFTER the seal took its
-                // snapshot of live segments — a new writable child under a
-                // collection that already reports Sealed.
-                if d.sealed || d.sealing.is_some() {
-                    return Mutation::Decline(false);
-                }
-                let map = d.segments.get_or_insert_with(|| {
-                    crate::segmap::SegmentMap::initial("", crate::shard::now_ms())
-                });
-                if map.pending.is_some() {
-                    return Mutation::Decline(false); // an in-flight transition owns the map
-                }
-                let (segments, live) = (map.segments.len(), map.live().count());
-                if segments + live + 2 > SEGMENT_BUDGET {
-                    tracing::info!(
-                        project = sref.project_id().as_str(),
-                        stream = sref.name().as_str(),
-                        epoch = expect_epoch,
-                        seg_id,
-                        segments,
-                        live,
-                        "split declined: the segment map is at its budget"
-                    );
-                    return Mutation::Decline(false);
-                }
-                let Some(seg) = map.get(seg_id) else {
-                    return Mutation::Decline(false);
-                };
-                if !seg.is_live() || split_at <= seg.lo || split_at >= seg.hi {
-                    return Mutation::Decline(false);
-                }
-                map.pending = Some(crate::segmap::PendingTransition {
-                    kind: "split".into(),
-                    segs: vec![seg_id],
-                    split_at,
-                    started_ms: crate::shard::now_ms(),
-                    seal_gen: 0, // patched below: needs the counter
-                });
-                map.version += 1;
-                d.seal_gen_counter += 1;
-                let g = d.seal_gen_counter;
-                if let Some(p) = d.segments.as_mut().and_then(|m| m.pending.as_mut()) {
-                    p.seal_gen = g;
-                }
-                true
-            };
-            Mutation::Write(d, changed)
+    install_intent(st, sref, expect_epoch, |d, map| {
+        // Fork chains stay single-segment (audit P0): stitched fork reads resolve each ancestor
+        // through its ONE empty-key segment, so both a fork and a stream with forks stay pinned.
+        if d.forked_from.is_some() || !d.fork_children.is_empty() {
+            return None;
+        }
+        let (segments, live) = (map.segments.len(), map.live().count());
+        if segments + live + 2 > SEGMENT_BUDGET {
+            tracing::info!(
+                project = sref.project_id().as_str(),
+                stream = sref.name().as_str(),
+                epoch = expect_epoch,
+                seg_id,
+                segments,
+                live,
+                "split declined: the segment map is at its budget"
+            );
+            return None;
+        }
+        let seg = map.get(seg_id)?;
+        if !seg.is_live() || split_at <= seg.lo || split_at >= seg.hi {
+            return None;
+        }
+        Some(crate::segmap::PendingTransition {
+            kind: "split".into(),
+            segs: vec![seg_id],
+            split_at,
+            started_ms: crate::shard::now_ms(),
+            seal_gen: 0,
         })
-        .await
-        .map(|result| matches!(result, MutationResult::Applied(true)))
-        .unwrap_or(false);
-    if !ok {
-        return resume_incarnation(st, sref, Some(expect_epoch)).await; // maybe someone else's pending
-    }
-    resume_incarnation(st, sref, Some(expect_epoch)).await
+    })
+    .await
 }
 
 /// Execute (or resume) one MERGE of two adjacent live segments.
@@ -360,59 +360,21 @@ pub(crate) async fn execute_merge_fenced(
     a_id: u32,
     b_id: u32,
 ) -> bool {
-    let ok = st
-        .registry
-        .mutate_incarnation(sref, expect_epoch, |current| {
-            if current.deleted {
-                return Mutation::Decline(false);
-            }
-            let mut d = current.to_persisted();
-            let changed = {
-                // A sealing or sealed collection has a fixed topology. A
-                // transition that started just before the seal could
-                // otherwise publish a successor AFTER the seal took its
-                // snapshot of live segments — a new writable child under a
-                // collection that already reports Sealed.
-                if d.sealed || d.sealing.is_some() {
-                    return Mutation::Decline(false);
-                }
-                let map = d.segments.get_or_insert_with(|| {
-                    crate::segmap::SegmentMap::initial("", crate::shard::now_ms())
-                });
-                if map.pending.is_some() {
-                    return Mutation::Decline(false);
-                }
-                let (Some(a), Some(b)) = (map.get(a_id), map.get(b_id)) else {
-                    return Mutation::Decline(false);
-                };
-                let adjacent = a.hi == b.lo || b.hi == a.lo;
-                if !a.is_live() || !b.is_live() || !adjacent {
-                    return Mutation::Decline(false);
-                }
-                map.pending = Some(crate::segmap::PendingTransition {
-                    kind: "merge".into(),
-                    segs: vec![a_id, b_id],
-                    split_at: 0,
-                    started_ms: crate::shard::now_ms(),
-                    seal_gen: 0, // patched below: needs the counter
-                });
-                map.version += 1;
-                d.seal_gen_counter += 1;
-                let g = d.seal_gen_counter;
-                if let Some(p) = d.segments.as_mut().and_then(|m| m.pending.as_mut()) {
-                    p.seal_gen = g;
-                }
-                true
-            };
-            Mutation::Write(d, changed)
+    install_intent(st, sref, expect_epoch, |_d, map| {
+        let (a, b) = (map.get(a_id)?, map.get(b_id)?);
+        let adjacent = a.hi == b.lo || b.hi == a.lo;
+        if !a.is_live() || !b.is_live() || !adjacent {
+            return None;
+        }
+        Some(crate::segmap::PendingTransition {
+            kind: "merge".into(),
+            segs: vec![a_id, b_id],
+            split_at: 0,
+            started_ms: crate::shard::now_ms(),
+            seal_gen: 0,
         })
-        .await
-        .map(|result| matches!(result, MutationResult::Applied(true)))
-        .unwrap_or(false);
-    if !ok {
-        return resume_incarnation(st, sref, Some(expect_epoch)).await;
-    }
-    resume_incarnation(st, sref, Some(expect_epoch)).await
+    })
+    .await
 }
 
 /// Complete whatever transition the descriptor's `pending` records:
@@ -458,77 +420,34 @@ async fn resume_incarnation(
     let Some(frozen) = seal_segment_identity(st, &desc, seg_id, tg).await else {
         return false;
     };
-    // Deterministic failpoint for the seal-to-publication gap tests
-    // (#108 registry): parks per PARENT STREAM NAME, so parallel gap
-    // tests never wake on each other's transitions.
-    #[cfg(test)]
-    crate::failpoints::pause_scaler_before_publish(&desc.name).await;
-    // Phase B: publish successors + clear the intent, with REAL routes
-    // (review blocker 1: children on the parent's route add lineage but
-    // zero capacity). The low child inherits the parent's route — its
-    // predecessor data is already local; the high child gets a fresh
-    // deterministic route (stable across CAS retries: derived from the
-    // stream name and the child's seg id) that the ring spreads across
-    // shard prefixes and owners.
+    // Phase B: publish successors + clear the intent. The low child inherits
+    // the parent's route; the high child gets a fresh deterministic route that
+    // the ring spreads across shard prefixes and owners.
     let prefixes = st.shards.prefixes().to_vec();
-    // Phase B is fenced to the incarnation the pending transition was
-    // READ from: mid-resume, the whole collection can be deleted and
-    // recreated, and a name-scoped publication would stamp successors
-    // onto the replacement.
-    let published = st
-        .registry
-        .mutate_incarnation(&desc.sref(), &desc.stream_epoch, |current| {
-            if current.deleted {
-                return Mutation::Decline(false);
-            }
-            let mut d = current.to_persisted();
-            // Phase B is a SECOND durable step, so it re-checks the
-            // lifecycle. Fencing only phase A left this race: publish
-            // pending -> seal the parent -> pause -> the collection
-            // seals (snapshotting the segments it can see) -> phase B
-            // resumes and publishes live children UNDER a sealed
-            // collection. Once sealed, no topology operation may create
-            // another live segment.
-            if d.sealed || d.sealing.is_some() {
-                return Mutation::Decline(false);
-            }
-            let Some(low_route) = current.segment_route_by_id(seg_id) else {
-                return Mutation::Decline(false);
-            };
-            let stream = d.sref();
-            let Some(map) = d
-                .segments
-                .as_mut()
-                .filter(|m| m.pending.as_ref() == Some(&p))
-            else {
-                return Mutation::Decline(false); // someone else already completed it
-            };
-            // The high child's route must land on a DIFFERENT shard prefix
-            // than the parent whenever the topology has one — otherwise the
-            // "split" keeps both children behind the same serial committer
-            // and adds no capacity. Deterministic salting (same sequence on
-            // every CAS retry) walks candidate routes until the prefix
-            // differs; a single-shard topology takes the first (capacity
-            // comes when shards do).
+    publish_transition(
+        st,
+        PublishMeta {
+            desc: &desc,
+            pending: &p,
+            counter: &SEGMENT_SPLITS,
+            retired: &[seg_id],
+        },
+        |current, map, stream, epoch| {
+            let low_route = current.segment_route_by_id(seg_id)?;
             let Some(child_id) = map.next_seg_id.checked_add(1) else {
-                // A spent allocator has no id for the high child; the
-                // intent stays pending for the reason a refused split does.
                 tracing::error!(
                     seg_id,
                     stream = %desc.name,
                     "split stays pending: no segment id is left for its high child"
                 );
-                return Mutation::Decline(false);
+                return None;
             };
             let parent_prefix = crate::registry::shard_for_hash(&prefixes, &low_route);
-            let epoch = d.stream_epoch.clone();
-            let mint = child_hash(&stream, &epoch);
-            let high_route = high_child_route(&stream, child_id, &prefixes, &parent_prefix, &mint);
-            // The low child keeps the parent's route, so no salt moves it off the sentinel: the
-            // map refuses that split, as it refuses a merge child's.
+            let mint = child_hash(stream, epoch);
+            let high_route = high_child_route(stream, child_id, &prefixes, &parent_prefix, &mint);
             let children = [(map.next_seg_id, low_route), (child_id, high_route)];
             if mints_sentinel(&children, &mint) {
-                return Mutation::Decline(false);
+                return None;
             }
             if let Err(error) = map.split(
                 seg_id,
@@ -538,19 +457,69 @@ async fn resume_incarnation(
                 high_route,
                 crate::shard::now_ms(),
             ) {
-                // Never an idempotent completion: a published split cleared
-                // this intent in the same write, and the filter above found
-                // it. The parent is already closed, so clearing the intent
-                // would leave its range routed to a closed engine with
-                // nothing left to resume it. The decide closure re-runs after
-                // a write conflict; logging here stays once per resume only
-                // because Decline ends the mutation at once.
                 tracing::error!(
                     seg_id,
                     stream = %desc.name,
                     ?error,
                     "split stays pending: the segment map refused it"
                 );
+                return None;
+            }
+            Some(())
+        },
+    )
+    .await
+}
+
+struct PublishMeta<'a> {
+    desc: &'a StreamDesc,
+    pending: &'a crate::segmap::PendingTransition,
+    counter: &'a std::sync::atomic::AtomicU64,
+    retired: &'a [u32],
+}
+
+/// Phase B publication shared by split and merge: incarnation-fenced CAS that
+/// re-checks lifecycle (`deleted`, `sealed`/`sealing`) and exact pending match,
+/// applies the transition, clears `pending`, and retires parent sketches on
+/// publication.
+async fn publish_transition(
+    st: &TopologyService,
+    meta: PublishMeta<'_>,
+    apply: impl Fn(
+        &StreamDesc,
+        &mut crate::segmap::SegmentMap,
+        &crate::tenant::TenantStreamRef,
+        &str,
+    ) -> Option<()>,
+) -> bool {
+    let PublishMeta {
+        desc,
+        pending: p,
+        counter,
+        retired,
+    } = meta;
+    #[cfg(test)]
+    crate::failpoints::pause_scaler_before_publish(&desc.name).await;
+    let published = st
+        .registry
+        .mutate_incarnation(&desc.sref(), &desc.stream_epoch, |current| {
+            if current.deleted {
+                return Mutation::Decline(false);
+            }
+            let mut d = current.to_persisted();
+            if d.sealed || d.sealing.is_some() {
+                return Mutation::Decline(false);
+            }
+            let stream = d.sref();
+            let epoch = d.stream_epoch.clone();
+            let Some(map) = d
+                .segments
+                .as_mut()
+                .filter(|m| m.pending.as_ref() == Some(p))
+            else {
+                return Mutation::Decline(false);
+            };
+            if apply(current, map, &stream, &epoch).is_none() {
                 return Mutation::Decline(false);
             }
             map.pending = None;
@@ -560,10 +529,8 @@ async fn resume_incarnation(
         .map(|result| matches!(result, MutationResult::Applied(true)))
         .unwrap_or(false);
     if published {
-        SEGMENT_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Fresh sketches for the children start on first appends; the
-        // parent's sketch is retired.
-        st.scaler.retire_segments(&desc.sref(), &[seg_id]);
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        st.scaler.retire_segments(&desc.sref(), retired);
         st.registry.invalidate(&desc.sref());
         SEGMENT_MAP_REFRESHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -587,45 +554,20 @@ async fn resume_merge(
     let Some(fb) = seal_segment_identity(st, desc, b_id, tg).await else {
         return false;
     };
-    #[cfg(test)]
-    crate::failpoints::pause_scaler_before_publish(&desc.name).await;
-    let published = st
-        .registry
-        .mutate_incarnation(&desc.sref(), &desc.stream_epoch, |current| {
-            if current.deleted {
-                return Mutation::Decline(false);
-            }
-            let mut d = current.to_persisted();
-            // Phase B is a SECOND durable step, so it re-checks the
-            // lifecycle. Fencing only phase A left this race: publish
-            // pending -> seal the parent -> pause -> the collection
-            // seals (snapshotting the segments it can see) -> phase B
-            // resumes and publishes live children UNDER a sealed
-            // collection. Once sealed, no topology operation may create
-            // another live segment.
-            if d.sealed || d.sealing.is_some() {
-                return Mutation::Decline(false);
-            }
-            let Some(child_route) = current.segment_route_by_id(a_id) else {
-                return Mutation::Decline(false);
-            };
-            let stream = d.sref();
-            let Some(map) = d
-                .segments
-                .as_mut()
-                .filter(|m| m.pending.as_ref() == Some(&p))
-            else {
-                return Mutation::Decline(false); // someone else already completed it
-            };
-            if mints_sentinel(
-                &[(map.next_seg_id, child_route)],
-                child_hash(&stream, &d.stream_epoch),
-            ) {
-                return Mutation::Decline(false);
+    publish_transition(
+        st,
+        PublishMeta {
+            desc,
+            pending: &p,
+            counter: &SEGMENT_MERGES,
+            retired: &[a_id, b_id],
+        },
+        |current, map, stream, epoch| {
+            let child_route = current.segment_route_by_id(a_id)?;
+            if mints_sentinel(&[(map.next_seg_id, child_route)], child_hash(stream, epoch)) {
+                return None;
             }
             if let Err(error) = map.merge(a_id, b_id, fa, fb, child_route, crate::shard::now_ms()) {
-                // As for a split: never an idempotent completion, and both
-                // parents are already closed.
                 tracing::error!(
                     a_id,
                     b_id,
@@ -633,21 +575,12 @@ async fn resume_merge(
                     ?error,
                     "merge stays pending: the segment map refused it"
                 );
-                return Mutation::Decline(false);
+                return None;
             }
-            map.pending = None;
-            Mutation::Write(d, true)
-        })
-        .await
-        .map(|result| matches!(result, MutationResult::Applied(true)))
-        .unwrap_or(false);
-    if published {
-        SEGMENT_MERGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        st.scaler.retire_segments(&desc.sref(), &[a_id, b_id]);
-        st.registry.invalidate(&desc.sref());
-        SEGMENT_MAP_REFRESHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    published
+            Some(())
+        },
+    )
+    .await
 }
 
 /// The route of a split's high child `child_id`: the first salted candidate whose entity hash
