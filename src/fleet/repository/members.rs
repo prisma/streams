@@ -172,6 +172,46 @@ impl Members {
         }
     }
 
+    /// Seed this runtime's own freshly published heartbeat so the next tick
+    /// revalidates it with `If-None-Match` (`304`) instead of a billed `200`.
+    pub(super) fn seed_heartbeat(&self, path: ObjPath, body: Bytes, e_tag: Option<String>) {
+        if e_tag.is_none() {
+            return;
+        }
+        let is_own = self
+            .own
+            .lock()
+            .ok()
+            .is_some_and(|own| own.as_ref() == Some(&path));
+        if !is_own {
+            return;
+        }
+        if let Ok(mut heartbeats) = self.heartbeats.lock() {
+            heartbeats.copies.insert(path, Held { e_tag, body });
+        }
+    }
+
+    /// Seed a coordination document written by this runtime so the next tick
+    /// revalidates it with `If-None-Match` (`304`).
+    pub(super) fn seed_document(
+        &self,
+        doc: super::FleetDocument,
+        body: Bytes,
+        e_tag: Option<String>,
+    ) {
+        if e_tag.is_none() {
+            return;
+        }
+        let target = match doc {
+            super::FleetDocument::Desired => &self.desired,
+            super::FleetDocument::Drains => &self.drains,
+            super::FleetDocument::Overrides => return,
+        };
+        if let Ok(mut held) = target.lock() {
+            *held = Some(Held { e_tag, body });
+        }
+    }
+
     /// Every member heartbeat present, in path order.
     pub(super) async fn heartbeats(
         &self,

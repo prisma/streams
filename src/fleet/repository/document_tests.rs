@@ -31,10 +31,16 @@ impl ObjectStore for BodyFault {
     async fn get_opts(
         &self,
         path: &ObjPath,
-        opts: object_store::GetOptions,
+        mut opts: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        let mode = self.mode.load(Ordering::SeqCst);
+        if mode != 0 {
+            // Simulate a 200 body read carrying the injected stream fault even when the
+            // repository sends If-None-Match from the prior read.
+            opts.if_none_match = None;
+        }
         let mut got = self.inner.get_opts(path, opts).await?;
-        let chunk = match self.mode.load(Ordering::SeqCst) {
+        let chunk = match mode {
             1 => Err(object_store::Error::Generic {
                 store: "fleet-test",
                 source: "entered body failed".into(),
@@ -433,4 +439,343 @@ async fn the_drain_marker_is_created_once_and_names_each_announcement() {
     assert_eq!(stored().await, named, "a second create changes nothing");
     let storeless = FleetRepository::new(None);
     assert!(!storeless.announce_drain("streams-2", "boot-a").await);
+}
+
+#[derive(Debug, Default)]
+struct OpCounter {
+    inner: object_store::memory::InMemory,
+    lists: std::sync::atomic::AtomicUsize,
+    get_200: std::sync::atomic::AtomicUsize,
+    get_304: std::sync::atomic::AtomicUsize,
+    get_404: std::sync::atomic::AtomicUsize,
+    conditional_gets: std::sync::atomic::AtomicUsize,
+    paths_200: std::sync::Mutex<Vec<String>>,
+    paths_304: std::sync::Mutex<Vec<String>>,
+}
+
+impl OpCounter {
+    fn reset(&self) {
+        self.lists.store(0, Ordering::SeqCst);
+        self.get_200.store(0, Ordering::SeqCst);
+        self.get_304.store(0, Ordering::SeqCst);
+        self.get_404.store(0, Ordering::SeqCst);
+        self.conditional_gets.store(0, Ordering::SeqCst);
+        self.paths_200.lock().unwrap().clear();
+        self.paths_304.lock().unwrap().clear();
+    }
+
+    fn counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.lists.load(Ordering::SeqCst),
+            self.get_200.load(Ordering::SeqCst),
+            self.get_304.load(Ordering::SeqCst),
+            self.get_404.load(Ordering::SeqCst),
+        )
+    }
+}
+
+impl std::fmt::Display for OpCounter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "op-counter")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for OpCounter {
+    async fn put_opts(
+        &self,
+        path: &ObjPath,
+        body: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(path, body, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        path: &ObjPath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, opts).await
+    }
+    async fn get_opts(
+        &self,
+        path: &ObjPath,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if opts.if_none_match.is_some() {
+            self.conditional_gets.fetch_add(1, Ordering::SeqCst);
+        }
+        let res = self.inner.get_opts(path, opts).await;
+        match &res {
+            Ok(_) => {
+                self.get_200.fetch_add(1, Ordering::SeqCst);
+                self.paths_200.lock().unwrap().push(path.to_string());
+            }
+            Err(object_store::Error::NotModified { .. }) => {
+                self.get_304.fetch_add(1, Ordering::SeqCst);
+                self.paths_304.lock().unwrap().push(path.to_string());
+            }
+            Err(object_store::Error::NotFound { .. }) => {
+                self.get_404.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(_) => {}
+        }
+        res
+    }
+    fn delete_stream(
+        &self,
+        paths: futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+        self.inner.delete_stream(paths)
+    }
+    fn list(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &ObjPath,
+        to: &ObjPath,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+#[tokio::test(start_paused = true, crate = "crate::test_rt")]
+async fn operator_snapshot_reuses_fresh_tick_cache_without_store_ops() {
+    let counter = Arc::new(OpCounter::default());
+    let store: Arc<dyn ObjectStore> = counter.clone();
+    let repository = FleetRepository::new(Some(store.clone()));
+    for instance in ["streams-1", "streams-2"] {
+        let body = format!(
+            r#"{{"instance":"{instance}","ts_ms":1000,"rps":0.0,"owned_shards":[],"draining":false}}"#
+        );
+        store
+            .put(
+                &ObjPath::from(format!("fleet/{instance}.json")),
+                PutPayload::from(body),
+            )
+            .await
+            .unwrap();
+    }
+    let desired = r#"{"count":2,"epoch":1,"reason":"steady","computed_at_ms":1000}"#;
+    store
+        .put(&ObjPath::from(DESIRED_DOC), PutPayload::from(desired))
+        .await
+        .unwrap();
+    assert_eq!(repository.read_heartbeat_set().await.unwrap().len(), 2);
+    let (_, version) = repository.read_desired_state().await.unwrap();
+    counter.reset();
+
+    // Exact boundary at OPERATOR_CACHE_TTL still reuses cache.
+    tokio::time::advance(OPERATOR_CACHE_TTL).await;
+    let (beats, snap_desired) = repository.operator_snapshot().await;
+    assert_eq!(beats.as_ref().map(Vec::len), Some(2));
+    assert_eq!(
+        snap_desired.as_ref().and_then(|v| v["count"].as_u64()),
+        Some(2)
+    );
+    assert_eq!(
+        counter.counts(),
+        (0, 0, 0, 0),
+        "warm operator_snapshot must issue zero S3 ops"
+    );
+
+    // 1 ms past TTL falls back to S3 for both heartbeats and desired.
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let (beats, snap_desired) = repository.operator_snapshot().await;
+    assert_eq!(beats.as_ref().map(Vec::len), Some(2));
+    assert_eq!(
+        snap_desired.as_ref().and_then(|v| v["count"].as_u64()),
+        Some(2)
+    );
+    assert_eq!(
+        counter.counts(),
+        (1, 2, 1, 0),
+        "stale operator_snapshot must fall back to store (desired revalidates with 304)"
+    );
+
+    // Re-warm beats, then CAS-update desired and verify 0 ops.
+    assert_eq!(repository.read_heartbeat_set().await.unwrap().len(), 2);
+    let updated = br#"{"count":3,"epoch":2,"reason":"grow","computed_at_ms":2000}"#.to_vec();
+    assert!(
+        repository
+            .replaced_document(FleetDocument::Desired, updated, version)
+            .await
+            .is_some()
+    );
+    counter.reset();
+    let (_, snap_desired) = repository.operator_snapshot().await;
+    assert_eq!(
+        snap_desired.as_ref().and_then(|v| v["count"].as_u64()),
+        Some(3)
+    );
+    assert_eq!(
+        counter.counts(),
+        (0, 0, 0, 0),
+        "replaced_document must refresh operator desired cache"
+    );
+
+    store.delete(&ObjPath::from(DESIRED_DOC)).await.unwrap();
+    assert!(repository.read_desired_state().await.unwrap().0.is_none());
+    counter.reset();
+    let (beats, snap_desired) = repository.operator_snapshot().await;
+    assert_eq!(beats.as_ref().map(Vec::len), Some(2));
+    assert!(snap_desired.is_none());
+    assert_eq!(
+        counter.counts(),
+        (0, 0, 0, 0),
+        "known-absent desired doc must also avoid redundant GETs"
+    );
+}
+
+#[tokio::test(crate = "crate::test_rt")]
+async fn coordination_document_reads_revalidate_with_etag_and_seed_after_cas() {
+    let counter = Arc::new(OpCounter::default());
+    let store: Arc<dyn ObjectStore> = counter.clone();
+    let repository = FleetRepository::new(Some(store.clone()));
+    for (path, body) in [
+        (
+            DESIRED_DOC,
+            r#"{"count":2,"epoch":1,"reason":"seed","computed_at_ms":10}"#,
+        ),
+        (
+            OVERRIDES_DOC,
+            r#"{"entries":{"00":{"to":"streams-1","ms":1}}}"#,
+        ),
+        (URLS_DOC, r#"{"streams-1":"https://s1.invalid"}"#),
+        (DRAINS_DOC, r#"{"entries":[]}"#),
+    ] {
+        store
+            .put(&ObjPath::from(path), PutPayload::from(body))
+            .await
+            .unwrap();
+    }
+    counter.reset();
+
+    let (d1, v_d1) = repository.read_desired_state().await.unwrap();
+    let (o1, v_o1) = repository.read_overrides().await.unwrap();
+    let u1 = repository.read_published_urls().await.unwrap();
+    let (_, v_dr1) = repository
+        .read_doc(FleetDocument::Drains)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(counter.counts(), (0, 4, 0, 0));
+
+    counter.reset();
+    let (d2, v_d2) = repository.read_desired_state().await.unwrap();
+    let (o2, v_o2) = repository.read_overrides().await.unwrap();
+    let u2 = repository.read_published_urls().await.unwrap();
+    let (_, v_dr2) = repository
+        .read_doc(FleetDocument::Drains)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        counter.counts(),
+        (0, 0, 4, 0),
+        "unchanged docs must answer 304"
+    );
+    assert_eq!(d2.map(|d| d.count), d1.map(|d| d.count));
+    assert_eq!(v_d2, v_d1);
+    assert_eq!(o2.entries["00"].to, o1.entries["00"].to);
+    assert_eq!(v_o2, v_o1);
+    assert_eq!(u2, u1);
+    assert_eq!(v_dr2, v_dr1);
+
+    let next_body = br#"{"entries":{"00":{"to":"streams-2","ms":2}}}"#.to_vec();
+    let written = repository
+        .replaced_document(FleetDocument::Overrides, next_body, v_o2)
+        .await
+        .expect("CAS write commits");
+    counter.reset();
+    let (o3, v_o3) = repository.read_overrides().await.unwrap();
+    assert_eq!(o3.entries["00"].to, "streams-2");
+    assert_eq!(v_o3, Some(written));
+    assert_eq!(
+        counter.counts(),
+        (0, 0, 1, 0),
+        "read after own CAS write must revalidate with 304"
+    );
+
+    store.delete(&ObjPath::from(OVERRIDES_DOC)).await.unwrap();
+    counter.reset();
+    let (missing, v_none) = repository.read_overrides().await.unwrap();
+    assert!(missing.entries.is_empty());
+    assert!(v_none.is_none());
+    assert_eq!(counter.counts(), (0, 0, 0, 1));
+    // Evicted on 404: the next read sends an unconditional GET.
+    counter.reset();
+    assert!(repository.read_overrides().await.unwrap().1.is_none());
+    assert_eq!(counter.conditional_gets.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(crate = "crate::test_rt")]
+async fn publish_heartbeat_seeds_own_etag_so_next_tick_gets_304() {
+    let counter = Arc::new(OpCounter::default());
+    let store: Arc<dyn ObjectStore> = counter.clone();
+    let repository = FleetRepository::new(Some(store.clone()));
+    repository.join("streams-1");
+    let desired_v1 = br#"{"count":1,"epoch":1,"reason":"seed","computed_at_ms":10}"#.to_vec();
+    let desired_ver = repository
+        .replaced_document(FleetDocument::Desired, desired_v1, None)
+        .await
+        .expect("initial desired commits");
+    repository.create_drain_marker().await;
+    let hb1: Heartbeat = serde_json::from_str(
+        r#"{"instance":"streams-1","ts_ms":1000,"rps":0.0,"owned_shards":[],"draining":false,"boot_id":"b1","seq":1}"#,
+    )
+    .unwrap();
+    repository
+        .publish_heartbeat("streams-1", &hb1)
+        .await
+        .unwrap();
+    assert_eq!(repository.read_heartbeat_set().await.unwrap().len(), 1);
+
+    let hb2: Heartbeat = serde_json::from_str(
+        r#"{"instance":"streams-1","ts_ms":3000,"rps":1.5,"owned_shards":[],"draining":false,"boot_id":"b1","seq":2}"#,
+    )
+    .unwrap();
+    repository
+        .publish_heartbeat("streams-1", &hb2)
+        .await
+        .unwrap();
+    let desired_v2 = br#"{"count":1,"epoch":2,"reason":"refresh","computed_at_ms":20}"#.to_vec();
+    assert!(
+        repository
+            .replaced_document(FleetDocument::Desired, desired_v2, Some(desired_ver))
+            .await
+            .is_some()
+    );
+    assert!(repository.announce_drain("streams-2", "boot-2").await);
+    counter.reset();
+
+    let beats = repository.read_heartbeat_set().await.unwrap();
+    assert_eq!(beats.len(), 1);
+    assert_eq!(beats[0].seq, 2);
+    let paths_200 = counter.paths_200.lock().unwrap().clone();
+    let paths_304 = counter.paths_304.lock().unwrap().clone();
+    for expected_304 in ["fleet/streams-1.json", DESIRED_DOC, DRAINS_DOC] {
+        assert!(
+            !paths_200.iter().any(|p| p == expected_304),
+            "{expected_304} must not incur a billed 200 GET; got 200={paths_200:?}"
+        );
+        assert!(
+            paths_304.iter().any(|p| p == expected_304),
+            "{expected_304} must revalidate with 304; got 304={paths_304:?}"
+        );
+    }
 }

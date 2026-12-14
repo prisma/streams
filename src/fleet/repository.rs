@@ -7,14 +7,17 @@
 //! through it, so a runtime cannot end up reading one store while
 //! writing another: the store handle itself never leaves this module.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::{
-    ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion,
+    GetOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion,
     path::Path as ObjPath,
 };
+use tokio::time::Instant;
 
 use super::{Desired, Heartbeat, Overrides};
 
@@ -43,8 +46,50 @@ const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 )]
 pub(super) const MAX_MEMBERS: usize = crate::config::FleetConfig::MAX_MEMBERS as usize;
 pub(super) const DOCUMENT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// Operator `/status` reuses the tick's latest heartbeat and desired snapshots while fresh.
+const OPERATOR_CACHE_TTL: Duration = Duration::from_secs(10);
 /// CAS attempts a drain's announcement makes against concurrent ones.
 const ANNOUNCE_ATTEMPTS: u32 = 3;
+
+#[derive(Clone)]
+struct CachedDoc {
+    body: Bytes,
+    version: UpdateVersion,
+}
+
+#[derive(Clone)]
+struct CachedDesired {
+    body: Option<Bytes>,
+    refreshed_at: Instant,
+}
+
+#[derive(Clone)]
+struct CachedBeats {
+    beats: Arc<[Heartbeat]>,
+    refreshed_at: Instant,
+}
+
+#[derive(Default)]
+struct DocCache {
+    docs: HashMap<&'static str, CachedDoc>,
+    desired: Option<CachedDesired>,
+    beats: Option<CachedBeats>,
+}
+
+enum OperatorDesiredCache {
+    Miss,
+    Hit(Option<serde_json::Value>),
+}
+
+fn coordination_doc_key(path: &str) -> Option<&'static str> {
+    match path {
+        DESIRED_DOC => Some(DESIRED_DOC),
+        OVERRIDES_DOC => Some(OVERRIDES_DOC),
+        URLS_DOC => Some(URLS_DOC),
+        DRAINS_DOC => Some(DRAINS_DOC),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct FleetRepository {
@@ -57,6 +102,8 @@ pub(crate) struct FleetRepository {
     members: Arc<members::Members>,
     /// The leaves this runtime bore (Addendum 154 (a)).
     bearer: Arc<bearer::Bearer>,
+    /// ETag revalidation cache for coordination documents and operator desired snapshot.
+    docs: Arc<Mutex<DocCache>>,
 }
 
 impl FleetRepository {
@@ -66,6 +113,7 @@ impl FleetRepository {
             standing: Arc::default(),
             members: Arc::default(),
             bearer: Arc::default(),
+            docs: Arc::default(),
         }
     }
 
@@ -108,11 +156,15 @@ impl FleetRepository {
             return Ok(());
         };
         let path = ObjPath::from(format!("fleet/{instance}.json"));
-        let body = serde_json::to_vec(hb)?;
+        let body = Bytes::from(serde_json::to_vec(hb)?);
         anyhow::ensure!(body.len() <= 128 * 1024, "heartbeat exceeds byte budget");
-        tokio::time::timeout(DOCUMENT_DEADLINE, store.put(&path, PutPayload::from(body)))
-            .await
-            .map_err(|_| anyhow::anyhow!("heartbeat publication timed out"))??;
+        let written = tokio::time::timeout(
+            DOCUMENT_DEADLINE,
+            store.put(&path, PutPayload::from(body.clone())),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("heartbeat publication timed out"))??;
+        self.members.seed_heartbeat(path, body, written.e_tag);
         Ok(())
     }
 
@@ -153,6 +205,12 @@ impl FleetRepository {
                 .collect(),
         );
         self.standing.cache_beats(&beats);
+        if let Ok(mut cache) = self.docs.lock() {
+            cache.beats = Some(CachedBeats {
+                beats: Arc::from(beats.as_slice()),
+                refreshed_at: Instant::now(),
+            });
+        }
         Ok(beats)
     }
 
@@ -243,14 +301,19 @@ impl FleetRepository {
     pub(crate) async fn read_desired_state(
         &self,
     ) -> anyhow::Result<(Option<Desired>, Option<UpdateVersion>)> {
-        match self.read_typed::<Desired>(DESIRED_DOC).await? {
-            Some((doc, version)) => {
+        match self.read_bytes(DESIRED_DOC).await? {
+            Some((raw, version)) => {
+                let doc = serde_json::from_slice::<Desired>(&raw).map_err(|error| {
+                    anyhow::anyhow!("invalid fleet document {DESIRED_DOC}: {error}")
+                })?;
                 validate_desired(&doc)?;
                 self.standing.note_desired(Some(doc.computed_at_ms));
+                self.note_operator_desired(Some(raw));
                 Ok((Some(doc), Some(version)))
             }
             None => {
                 self.standing.note_desired(None);
+                self.note_operator_desired(None);
                 Ok((None, None))
             }
         }
@@ -315,23 +378,44 @@ impl FleetRepository {
             tracing::warn!(document = doc.path(), %error, "fleet write refused; prior authority retained");
             return None;
         }
+        let body = Bytes::from(body);
         // An uncertain PUT is retried from the next authoritative version;
         // callers never erase its durable pending events on timeout.
         let written = tokio::time::timeout(
             DOCUMENT_DEADLINE,
             store.put_opts(
                 &ObjPath::from(doc.path()),
-                PutPayload::from(body),
+                PutPayload::from(body.clone()),
                 PutOptions::from(mode),
             ),
         )
         .await
         .ok()?
         .ok()?;
-        Some(UpdateVersion {
+        let next_version = UpdateVersion {
             e_tag: written.e_tag,
             version: written.version,
-        })
+        };
+        if let Ok(mut cache) = self.docs.lock() {
+            if next_version.e_tag.is_some() {
+                cache.docs.insert(
+                    doc.path(),
+                    CachedDoc {
+                        body: body.clone(),
+                        version: next_version.clone(),
+                    },
+                );
+            }
+            if doc == FleetDocument::Desired {
+                cache.desired = Some(CachedDesired {
+                    body: Some(body.clone()),
+                    refreshed_at: Instant::now(),
+                });
+            }
+        }
+        self.members
+            .seed_document(doc, body, next_version.e_tag.clone());
+        Some(next_version)
     }
 
     /// Create the drain marker empty when it is absent, so the tick's
@@ -398,10 +482,24 @@ impl FleetRepository {
         let Some(store) = self.store.as_ref() else {
             return Ok(None);
         };
+        let doc_key = coordination_doc_key(path);
+        let cached = doc_key.and_then(|key| self.cached_doc(key));
+        let options = GetOptions {
+            if_none_match: cached.as_ref().and_then(|hit| hit.version.e_tag.clone()),
+            ..GetOptions::default()
+        };
         let read = async {
-            let got = match store.get(&ObjPath::from(path)).await {
+            let got = match store.get_opts(&ObjPath::from(path), options).await {
                 Ok(result) => result,
-                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(object_store::Error::NotModified { .. }) => {
+                    let hit = cached
+                        .ok_or_else(|| anyhow::anyhow!("fleet document {path} never read"))?;
+                    return Ok(Some((hit.body, hit.version)));
+                }
+                Err(object_store::Error::NotFound { .. }) => {
+                    self.remove_cached_doc(doc_key);
+                    return Ok(None);
+                }
                 Err(error) => return Err(error.into()),
             };
             anyhow::ensure!(
@@ -421,34 +519,97 @@ impl FleetRepository {
                 );
                 body.extend_from_slice(&chunk);
             }
-            Ok(Some((Bytes::from(body), version)))
+            let body = Bytes::from(body);
+            self.store_cached_doc(doc_key, body.clone(), version.clone());
+            Ok(Some((body, version)))
         };
         tokio::time::timeout(DOCUMENT_DEADLINE, read)
             .await
             .map_err(|_| anyhow::anyhow!("fleet document read timed out: {path}"))?
     }
 
+    fn cached_doc(&self, key: &'static str) -> Option<CachedDoc> {
+        self.docs.lock().ok()?.docs.get(key).cloned()
+    }
+
+    fn remove_cached_doc(&self, doc_key: Option<&'static str>) {
+        if let Some(key) = doc_key
+            && let Ok(mut cache) = self.docs.lock()
+        {
+            cache.docs.remove(key);
+        }
+    }
+
+    fn store_cached_doc(&self, doc_key: Option<&'static str>, body: Bytes, version: UpdateVersion) {
+        if let Some(key) = doc_key
+            && version.e_tag.is_some()
+            && let Ok(mut cache) = self.docs.lock()
+        {
+            cache.docs.insert(key, CachedDoc { body, version });
+        }
+    }
+
+    fn note_operator_desired(&self, body: Option<Bytes>) {
+        if let Ok(mut cache) = self.docs.lock() {
+            cache.desired = Some(CachedDesired {
+                body,
+                refreshed_at: Instant::now(),
+            });
+        }
+    }
+
+    fn cached_operator_beats(&self) -> Option<Arc<[Heartbeat]>> {
+        let cached = self.docs.lock().ok()?.beats.clone()?;
+        (cached.refreshed_at.elapsed() <= OPERATOR_CACHE_TTL).then_some(cached.beats)
+    }
+
+    fn cached_operator_desired(&self) -> OperatorDesiredCache {
+        let Some(desired) = self.docs.lock().ok().and_then(|c| c.desired.clone()) else {
+            return OperatorDesiredCache::Miss;
+        };
+        if desired.refreshed_at.elapsed() > OPERATOR_CACHE_TTL {
+            return OperatorDesiredCache::Miss;
+        }
+        match desired.body {
+            Some(raw) => OperatorDesiredCache::Hit(serde_json::from_slice(&raw).ok()),
+            None => OperatorDesiredCache::Hit(None),
+        }
+    }
+
     /// What the operator surface shows about the cell: the live
-    /// heartbeat set and the desired-count document.
+    /// heartbeat set and the desired-count document. Reuses the fleet
+    /// tick's fresh snapshots when available, falling back to a store
+    /// read when cold or stale.
     pub(crate) async fn operator_snapshot(
         &self,
     ) -> (Option<Vec<serde_json::Value>>, Option<serde_json::Value>) {
         if !self.enabled() {
             return (None, None);
         }
-        let heartbeats = self.peek_heartbeat_set().await.ok().map(|items| {
-            items
-                .into_iter()
-                .filter_map(|hb| serde_json::to_value(hb).ok())
-                .collect()
-        });
-        let desired = self
-            .read_typed::<serde_json::Value>(DESIRED_DOC)
-            .await
-            .inspect_err(|error| tracing::warn!(%error, "fleet operator document unavailable"))
-            .ok()
-            .flatten()
-            .map(|(doc, _)| doc);
+        let heartbeats = match self.cached_operator_beats() {
+            Some(items) => Some(
+                items
+                    .iter()
+                    .filter_map(|hb| serde_json::to_value(hb).ok())
+                    .collect(),
+            ),
+            None => self.peek_heartbeat_set().await.ok().map(|items| {
+                items
+                    .into_iter()
+                    .filter_map(|hb| serde_json::to_value(hb).ok())
+                    .collect()
+            }),
+        };
+        let desired = match self.cached_operator_desired() {
+            OperatorDesiredCache::Hit(cached) => cached,
+            OperatorDesiredCache::Miss => self
+                .read_typed::<serde_json::Value>(DESIRED_DOC)
+                .await
+                .inspect_err(|error| tracing::warn!(%error, "fleet operator document unavailable"))
+                .ok()
+                .flatten()
+                .map(|(doc, _)| doc),
+        };
         (heartbeats, desired)
     }
 
