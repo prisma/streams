@@ -12556,6 +12556,17 @@
     "scenarios": []
   },
   {
+    "name": "reserved_streams_append_usage_retries_transient_relay_503_and_409",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "8221c3c69bc18d3a287655f0392f968c214313445f8a69330d5a80806de40a5f",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_drain_bounds.rs",
+    "scenarios": []
+  },
+  {
     "name": "reserved_system_streams_are_recognized",
     "attributes": [
       "#[test]"

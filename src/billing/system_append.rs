@@ -10,11 +10,17 @@
 
 use super::is_reserved_stream;
 use crate::application::append::{AppendCode, AppendFailure, AppendOutcome, AppendResult};
-use crate::application::creation::{CreateCommand, CreationError};
+use crate::application::creation::{CreateCommand, CreationError, CreationFailure};
 use crate::http::AppState;
 use axum::http::{HeaderMap, HeaderValue};
 use bytes::Bytes;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Bounded retry budget for idempotent `_usage` ledger appends across
+/// transient ownership moves or shard open/split windows.
+const USAGE_MAX_ATTEMPTS: u32 = 3;
+const USAGE_RETRY_BASE_MS: u64 = 100;
 
 /// Why a local system append did not land. Typed so a caller can
 /// follow an ownership bounce and otherwise report code and message.
@@ -115,7 +121,10 @@ pub(crate) async fn append_local(
 /// Append to a reserved system stream from ANY fleet member: local
 /// first; on an ownership refusal the body relays ONCE to the owner's
 /// fleet-internal telemetry endpoint, authenticated with the fleet
-/// credential and carrying the system key.
+/// credential and carrying the system key. For `_usage` (whose envelopes
+/// carry deterministic event IDs), transient ownership/shard transitions
+/// retry up to `USAGE_MAX_ATTEMPTS` with identical bytes after
+/// invalidating the cached descriptor.
 // mt-lint: allow(name-param-shared-core): system ledger under the system project; names are crate constants (_usage, _ops_*), never customer input
 pub(crate) async fn system_append(
     state: &Arc<AppState>,
@@ -127,15 +136,100 @@ pub(crate) async fn system_append(
     let body = Bytes::from(body);
     // mt-lint: allow(stream-ref-construction): system ledger under the system project; names are crate constants
     let sref = crate::tenant::system_project().stream_ref(stream);
-    let failure = match append_local(state, sref, key, body.clone()).await {
-        Ok(_) => return Ok(()),
+    let max_attempts = if stream == super::USAGE_STREAM {
+        USAGE_MAX_ATTEMPTS
+    } else {
+        1
+    };
+    for attempt in 1..=max_attempts {
+        match try_once(state, &sref, key, &body).await {
+            AttemptOutcome::Done => return Ok(()),
+            AttemptOutcome::Failed { message, transient } => {
+                if !transient || attempt == max_attempts {
+                    return Err(message);
+                }
+            }
+        }
+        state.registry.invalidate(&sref);
+        tokio::time::sleep(usage_retry_delay(attempt)).await;
+    }
+    Err(format!("system append {stream}: exhausted retries"))
+}
+
+enum AttemptOutcome {
+    Done,
+    Failed { message: String, transient: bool },
+}
+
+async fn try_once(
+    state: &Arc<AppState>,
+    sref: &crate::tenant::TenantStreamRef,
+    key: &str,
+    body: &Bytes,
+) -> AttemptOutcome {
+    let failure = match append_local(state, sref.clone(), key, body.clone()).await {
+        Ok(_) => return AttemptOutcome::Done,
         Err(failure) => failure,
     };
+    let stream = sref.name().as_str();
     // Ownership bounce: relay once to the owner.
     match failure.owner().and_then(|owner| state.peer.url_for(owner)) {
-        Some(base) => relay(state, &base, stream, key, body).await,
-        None => Err(format!("system append {stream}: {failure}")),
+        Some(base) => match relay(state, &base, stream, key, body.clone()).await {
+            Ok(()) => AttemptOutcome::Done,
+            Err(err) => AttemptOutcome::Failed {
+                message: err.message,
+                transient: err.transient,
+            },
+        },
+        None => AttemptOutcome::Failed {
+            message: format!("system append {stream}: {failure}"),
+            transient: is_transient_local(&failure),
+        },
     }
+}
+
+struct RelayError {
+    message: String,
+    transient: bool,
+}
+
+fn is_transient_local(failure: &LocalFailure) -> bool {
+    match failure {
+        LocalFailure::Key(_) => false,
+        LocalFailure::Append(err) => matches!(
+            err.code,
+            AppendCode::NotOwner
+                | AppendCode::ShardMoving
+                | AppendCode::ShardSplitting
+                | AppendCode::ShardOpen
+                | AppendCode::SegmentTransition
+                | AppendCode::Creating
+                | AppendCode::Overloaded
+                | AppendCode::MaintenanceBackpressure
+                | AppendCode::ShardL0Backpressure
+                | AppendCode::EngineBackpressure
+        ),
+        LocalFailure::Create(err) => matches!(
+            err.kind,
+            CreationFailure::Opening
+                | CreationFailure::Conflict
+                | CreationFailure::Unavailable
+                | CreationFailure::Overloaded
+        ),
+    }
+}
+
+fn is_transient_relay_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::CONFLICT
+            | reqwest::StatusCode::TOO_MANY_REQUESTS
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+    )
+}
+
+fn usage_retry_delay(attempt: u32) -> Duration {
+    Duration::from_millis(USAGE_RETRY_BASE_MS.saturating_mul(u64::from(attempt)))
 }
 
 /// One relay hop: the owner's fleet-internal telemetry endpoint.
@@ -146,7 +240,7 @@ async fn relay(
     stream: &str,
     key: &str,
     body: Bytes,
-) -> Result<(), String> {
+) -> Result<(), RelayError> {
     let mk = |bearer: Option<&str>| {
         let mut req = crate::http::peer_client()
             .post(format!(
@@ -164,7 +258,101 @@ async fn relay(
     };
     match state.peer.send(mk).await {
         Ok(resp) if resp.status().is_success() => Ok(()),
-        Ok(resp) => Err(format!("telemetry relay {stream}: {}", resp.status())),
-        Err(e) => Err(format!("telemetry relay {stream}: {e}")),
+        Ok(resp) => Err(RelayError {
+            transient: is_transient_relay_status(resp.status()),
+            message: format!("telemetry relay {stream}: {}", resp.status()),
+        }),
+        Err(e) => Err(RelayError {
+            transient: true,
+            message: format!("telemetry relay {stream}: {e}"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod reserved_streams_append_tests {
+    use super::{
+        AppendCode, AppendFailure, CreationError, CreationFailure, LocalFailure,
+        is_transient_local, is_transient_relay_status, usage_retry_delay,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn usage_retry_classification_and_backoff_stay_bounded() {
+        assert_eq!(usage_retry_delay(1), Duration::from_millis(100));
+        assert_eq!(usage_retry_delay(2), Duration::from_millis(200));
+
+        for status in [
+            reqwest::StatusCode::CONFLICT,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(is_transient_relay_status(status), "{status}");
+        }
+        for status in [
+            reqwest::StatusCode::BAD_REQUEST,
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::FORBIDDEN,
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert!(!is_transient_relay_status(status), "{status}");
+        }
+
+        assert!(!is_transient_local(&LocalFailure::Key("bad".into())));
+        let mk_append = |code| {
+            LocalFailure::Append(AppendFailure::new(
+                crate::application::append::FailureClass::Unavailable,
+                code,
+                "",
+            ))
+        };
+        for code in [
+            AppendCode::NotOwner,
+            AppendCode::ShardMoving,
+            AppendCode::ShardSplitting,
+            AppendCode::ShardOpen,
+            AppendCode::SegmentTransition,
+            AppendCode::Creating,
+            AppendCode::Overloaded,
+            AppendCode::MaintenanceBackpressure,
+            AppendCode::ShardL0Backpressure,
+            AppendCode::EngineBackpressure,
+        ] {
+            assert!(is_transient_local(&mk_append(code)), "{code:?}");
+        }
+        for code in [
+            AppendCode::WrongKey,
+            AppendCode::InvalidJson,
+            AppendCode::StreamClosed,
+            AppendCode::BodyTooLarge,
+        ] {
+            assert!(!is_transient_local(&mk_append(code)), "{code:?}");
+        }
+        let mk_create = |kind| {
+            LocalFailure::Create(CreationError {
+                kind,
+                code: "test",
+                message: String::new(),
+                owner: None,
+                retry_after: None,
+            })
+        };
+        for kind in [
+            CreationFailure::Opening,
+            CreationFailure::Conflict,
+            CreationFailure::Unavailable,
+            CreationFailure::Overloaded,
+        ] {
+            assert!(is_transient_local(&mk_create(kind)), "{kind:?}");
+        }
+        for kind in [
+            CreationFailure::Invalid,
+            CreationFailure::WrongKey,
+            CreationFailure::Storage,
+            CreationFailure::TooLarge,
+        ] {
+            assert!(!is_transient_local(&mk_create(kind)), "{kind:?}");
+        }
     }
 }

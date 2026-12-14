@@ -335,7 +335,7 @@ fn telemetry_settings_pins_storage_and_compactor_bounds() {
         assert_eq!(dir.and_then(|d| d.interval), ten_min);
     }
     let co = settings.compactor_options.expect("telemetry compactor");
-    assert_eq!(co.poll_interval, std::time::Duration::from_secs(5));
+    assert_eq!(co.poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(
         co.max_concurrent_compactions,
         compactor.max_concurrent_compactions

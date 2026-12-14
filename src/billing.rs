@@ -1387,7 +1387,7 @@ pub(crate) fn telemetry_settings(
     // (compactor polls read the manifest, and telemetry is billed to
     // stay cheap).
     let mut co = compactor.clone();
-    co.poll_interval = std::time::Duration::from_secs(5);
+    co.poll_interval = std::time::Duration::from_secs(60);
     slatedb::config::Settings {
         wal_enabled: false,
         flush_interval: Some(std::time::Duration::from_millis(200)),

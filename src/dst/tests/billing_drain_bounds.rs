@@ -610,3 +610,114 @@ async fn system_read_relays_through_the_ledger_owner_and_reports_relay_errors() 
     b.shutdown().await;
     a.shutdown().await;
 }
+
+fn parse_content_length(hdr: &str) -> Option<usize> {
+    hdr.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<usize>().ok())
+            .flatten()
+    })
+}
+
+async fn serve_relay_statuses(
+    listener: &tokio::net::TcpListener,
+    statuses: &[&str],
+) -> Vec<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut bodies = Vec::new();
+    for status in statuses {
+        let Ok(Ok((mut sock, _))) =
+            tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
+        else {
+            break;
+        };
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let (mut content_len, mut header_end) = (None, None);
+        loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none()
+                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let hdr = std::str::from_utf8(&raw[..pos]).unwrap();
+                content_len = parse_content_length(hdr);
+            }
+            if let Some(end) = header_end
+                && raw.len() >= end + content_len.unwrap_or(0)
+            {
+                bodies.push(raw[end..end + content_len.unwrap_or(0)].to_vec());
+                break;
+            }
+        }
+        let resp = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    }
+    bodies
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn reserved_streams_append_usage_retries_transient_relay_503_and_409() {
+    let rig = http_rig_owner_whole(mem(), "inst-b", RigRuntime::first()).await;
+    let active = vec!["inst-a".to_string(), "inst-b".to_string()];
+    let on_a: std::collections::HashMap<String, String> = two_bit()
+        .into_iter()
+        .map(|p| (p, "inst-a".to_string()))
+        .collect();
+    rig.state.ownership.set_view(active, on_a);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+    rig.state
+        .peer
+        .set_peer("inst-a", &format!("http://{peer_addr}"));
+    let key = rig.state.billing.usage_key().expect("usage key");
+    let payload = br#"[{"event":"retry-ok","id":"ev-1"}]"#.to_vec();
+
+    let (bodies, res) = futures_util::future::join(
+        serve_relay_statuses(
+            &listener,
+            &["503 Service Unavailable", "409 Conflict", "204 No Content"],
+        ),
+        crate::billing::system_append(
+            &rig.state,
+            crate::billing::USAGE_STREAM,
+            &key,
+            payload.clone(),
+        ),
+    )
+    .await;
+    assert!(res.is_ok(), "_usage relay must retry 503/409: {res:?}");
+    assert_eq!(bodies.len(), 3);
+    assert!(
+        bodies.iter().all(|b| b == &payload),
+        "all retries must send identical bytes"
+    );
+
+    let (bad_bodies, bad_res) = futures_util::future::join(
+        serve_relay_statuses(&listener, &["400 Bad Request"]),
+        crate::billing::system_append(
+            &rig.state,
+            crate::billing::USAGE_STREAM,
+            &key,
+            payload.clone(),
+        ),
+    )
+    .await;
+    assert_eq!(bad_bodies.len(), 1);
+    assert!(bad_res.unwrap_err().contains("400"));
+
+    let (ops_bodies, ops_res) = futures_util::future::join(
+        serve_relay_statuses(&listener, &["503 Service Unavailable"]),
+        crate::billing::system_append(&rig.state, "_ops_events", &key, payload),
+    )
+    .await;
+    assert_eq!(ops_bodies.len(), 1);
+    assert!(ops_res.unwrap_err().contains("503"));
+
+    rig.shutdown().await;
+}
