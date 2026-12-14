@@ -233,7 +233,7 @@ fn solo_ask_instance_latches_sustained_minority_leaves_across_join() {
 
 /// **The solo latch is strictly bounded**: it clears when the leaf's load falls below the solo
 /// line, when its beat goes stale, when `born_ms` changes, or once its TTL expires
-/// (`split_sustain_ms.max(cooldown + override_cooldown)`).
+/// (`split_sustain_ms.max(cooldown_ms * 3)`).
 #[test]
 fn solo_latch_clears_on_load_drop_recreation_or_ttl_expiry() {
     let at = Limits {
@@ -306,7 +306,7 @@ fn solo_latch_clears_on_load_drop_recreation_or_ttl_expiry() {
         );
     }
 
-    // 5. TTL boundary when split_sustain_ms (600s) > cooldown + override_cooldown (120s).
+    // 5. TTL boundary when split_sustain_ms (600s) > 3 * cooldown_ms (180s).
     let prod = limits();
     for (offset, splits) in [(600_000, true), (600_001, false)] {
         let mut policy = Policy::default();
@@ -322,4 +322,66 @@ fn solo_latch_clears_on_load_drop_recreation_or_ttl_expiry() {
             "prod offset {offset}"
         );
     }
+}
+
+/// **Neither a non-`AskInstance` hold at `live == 1` nor an `AskInstance` at `live >= 2` arms the
+/// solo latch**: only an actual `AskInstance` from a one-member cell latches minority leaves.
+#[test]
+fn solo_latch_arms_only_on_live_one_ask_instance() {
+    let at = Limits {
+        split_sustain_ms: 20_000,
+        cooldown_ms: 60_000,
+        override_cooldown_ms: 60_000,
+        ..limits()
+    };
+    let tick_at = |policy: &mut Policy, view: &mut View, now_ms: i64| {
+        view.now_ms = now_ms;
+        for l in &mut view.leaves {
+            l.beat_ms = Some(now_ms);
+        }
+        policy.decide(view, &at)
+    };
+
+    // 1. At live == 1, a sustained leaf held by Cooldown (not AskInstance) must not latch.
+    let mut policy = Policy::default();
+    let mut solo = six_leaf_cell(510, 1);
+    assert_eq!(
+        tick_at(&mut policy, &mut solo, T0),
+        Decision::Hold(Hold::Steady)
+    );
+    solo.last_op_end_ms = Some(T0 + 10_000);
+    assert_eq!(
+        tick_at(&mut policy, &mut solo, T0 + 20_000),
+        Decision::Hold(Hold::Cooldown)
+    );
+    let mut joined = six_leaf_cell(510, 2);
+    assert_eq!(
+        tick_at(&mut policy, &mut joined, T0 + 80_000),
+        Decision::Hold(Hold::Steady),
+        "Hold(Cooldown) at live == 1 must not arm solo latch"
+    );
+
+    // 2. At live == 2, AskInstance (all members full) at 75% must not latch when load drops to 55%.
+    let mut policy = Policy::default();
+    let mut full = six_leaf_cell(750, 2);
+    for inst in &mut full.instances {
+        inst.resident_shards = at.shards_per_instance_max;
+    }
+    assert_eq!(
+        tick_at(&mut policy, &mut full, T0),
+        Decision::Hold(Hold::Steady)
+    );
+    assert_eq!(
+        tick_at(&mut policy, &mut full, T0 + 20_000),
+        Decision::AskInstance {
+            resident: at.shards_per_instance_max,
+            max: at.shards_per_instance_max,
+        }
+    );
+    let mut eased = six_leaf_cell(550, 2);
+    assert_eq!(
+        tick_at(&mut policy, &mut eased, T0 + 30_000),
+        Decision::Hold(Hold::Steady),
+        "AskInstance at live == 2 must not arm solo latch"
+    );
 }

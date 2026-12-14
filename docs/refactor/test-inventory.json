@@ -14878,7 +14878,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "f32f9b888a244d86e0a192921248968bc09854b3bf74879382bdf901ff9345b5",
+    "function_sha256": "cb5aaeeb8bfeaad540e0b3018e001c4774718df892e4f193360df50209b558a9",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/idle_release.rs",

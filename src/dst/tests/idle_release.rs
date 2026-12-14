@@ -528,6 +528,10 @@ async fn warm_trim_and_release_trim_retained_descriptors() {
         state.registry.retained_bytes(),
         budget / 2
     );
+    assert!(
+        state.registry.retained_bytes() > 0,
+        "warm_trim must keep up to budget / 2 rather than emptying the tier"
+    );
     assert_eq!(state.runtime.shared_cache.releases(), 0);
 
     // At 95% (475 MB), pressure release clears retained descriptors completely.

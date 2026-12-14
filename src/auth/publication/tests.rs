@@ -476,7 +476,7 @@ fn snapshot_content_digest_uses_binary_encoding_and_covers_every_field() {
     g.status = CredentialStatus::Revoked;
     g_variants.push(g);
     let mut g = g_base.clone();
-    g.scopes = ScopeSet::parse("streams:read").0;
+    g.scopes = ScopeSet::parse("streams.records.read streams.records.append").0;
     g_variants.push(g);
     let mut g = g_base.clone();
     let pref = crate::tenant::CanonicalPrefix::normalize("logs").unwrap();

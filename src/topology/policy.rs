@@ -280,7 +280,7 @@ impl Policy {
                     Candidate::Merge(_, leaf) => (*leaf, None),
                 };
                 let decision = act(view, at, split);
-                if matches!(decision, Decision::AskInstance { .. }) && !solo_ready.is_empty() {
+                if view.live == 1 && matches!(decision, Decision::AskInstance { .. }) {
                     self.solo_latch.record(view.now_ms, at, solo_ready);
                 }
                 self.arriving = arrival_line(&decision, leaf, held_arriving.as_deref());
@@ -464,14 +464,10 @@ impl Policy {
                 return Some(step.map(|c| (c, Vec::new())));
             }
         }
-        let solo_ready = if view.live == 1 && at.fleet_max > 1 {
-            ready
-                .iter()
-                .map(|(leaf, _)| (leaf.prefix.clone(), leaf.born_ms))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let solo_ready = ready
+            .iter()
+            .map(|(leaf, _)| (leaf.prefix.clone(), leaf.born_ms))
+            .collect();
         let fleet_axis = if marked.contains(&first.prefix.as_str()) {
             d
         } else {
