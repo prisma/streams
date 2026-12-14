@@ -490,7 +490,7 @@ async fn forward(
     };
     let open_wait = Duration::from_millis(state.config.shard.open_wait_ms);
     let bound = answer_bound(&held.uri, open_wait);
-    let read = matches!(held.method, Method::GET | Method::HEAD);
+    let replayable = is_replayable_forward(&held.method, &held.uri, &body);
     let target = held
         .uri
         .path_and_query()
@@ -524,21 +524,43 @@ async fn forward(
         }
         Ok(Err(error)) => {
             tracing::warn!(%owner, "forward to the stream's owner failed: {error}");
-            unanswered(read, refused)
+            unanswered(replayable, refused)
         }
         Err(_) => {
             tracing::warn!(%owner, "the stream's owner did not answer a forward within {bound:?}");
-            unanswered(read, refused)
+            unanswered(replayable, refused)
         }
     }
 }
 
+/// Whether an unanswered forward is safe to replay via its original `409`:
+/// reads (`GET`, `HEAD`) have no side effect, and idempotent creates
+/// (`PUT /v1/streams/{name}`, `PUT /v1/queues/{name}`, or empty-body
+/// `PUT /v1/stream/{name}`) answer `200 OK` if the first attempt committed
+/// (edge change #292).
+fn is_replayable_forward(method: &Method, uri: &Uri, body: &ReplayBody) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return true;
+    }
+    if *method != Method::PUT {
+        return false;
+    }
+    let single = |prefix: &str| {
+        uri.path()
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+    };
+    single("/v1/streams/")
+        || single("/v1/queues/")
+        || (single("/v1/stream/") && matches!(body, ReplayBody::Empty))
+}
+
 /// The answer to a forward the owner did not answer after it was sent: a
-/// read (`GET`, `HEAD`) has no side effect, so its `409` is safe to replay;
-/// anything else the owner may have applied, so the client is told to
-/// retry, never to replay it as new.
-fn unanswered(read: bool, refused: Response) -> Response {
-    if read { refused } else { failed() }
+/// read (`GET`, `HEAD`) or idempotent create (`PUT` stream/queue) is safe to
+/// replay via its original `409`; anything else the owner may have applied,
+/// so the client is told to retry, never to replay it as new.
+fn unanswered(replayable: bool, refused: Response) -> Response {
+    if replayable { refused } else { failed() }
 }
 
 /// A forward that failed after it was sent: the owner may have applied it,
@@ -918,5 +940,38 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn replayable_forwards_cover_reads_and_idempotent_creates_only() {
+        use axum::http::{Method, Uri};
+        let empty = || super::ReplayBody::Empty;
+        let nonempty = || super::ReplayBody::Single(axum::body::Bytes::from_static(b"{}"));
+        let check = |method: Method, uri: &str, body: super::ReplayBody, want: bool| {
+            let parsed: Uri = uri.parse().unwrap();
+            assert_eq!(
+                super::is_replayable_forward(&method, &parsed, &body),
+                want,
+                "{method} {uri}"
+            );
+        };
+        check(Method::GET, "/v1/stream/s", empty(), true);
+        check(Method::HEAD, "/v1/streams/s", empty(), true);
+        check(Method::PUT, "/v1/streams/s", nonempty(), true);
+        check(Method::PUT, "/v1/queues/q", nonempty(), true);
+        check(Method::PUT, "/v1/stream/s", empty(), true);
+        check(Method::PUT, "/v1/stream/s", nonempty(), false);
+        check(Method::PUT, "/v1/streams/", empty(), false);
+        check(Method::PUT, "/v1/queues/", empty(), false);
+        check(Method::PUT, "/v1/stream/", empty(), false);
+        check(Method::PUT, "/v1/streams/s/consumers/c", nonempty(), false);
+        check(
+            Method::PUT,
+            "/v1/queues/q/groups/default/wakeup",
+            empty(),
+            false,
+        );
+        check(Method::POST, "/v1/streams/s/records", nonempty(), false);
+        check(Method::DELETE, "/v1/streams/s", empty(), false);
     }
 }

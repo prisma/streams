@@ -1822,7 +1822,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "ef6414e3b809944eb32c5f16d2da84b75fd73a627bf073256746752d4bf5bf1e",
+    "function_sha256": "8061e0800a20aa3f7d85e62257468da7232f29abace284d67dcdf37e67e333b3",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/forward_to_owner.rs",

@@ -4267,6 +4267,18 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-11 ("3. Combined claim+ack Wire Verb -> let's do this. Is there a more generic way to do it, such that you can do a request with multiple operations... Use your judgement and implement it in the best way possible.").
 - **Check against commit:** written with the change.
 
+### #292 (this record's commit) — Idempotent `PUT` stream and queue creates keep replayable `409` on unanswered forwards
+
+- **Program item:** PR #211 scaling-run finding P2.2 (owner-approved 2026-12-14).
+- **Surface:** product & raw (`PUT /v1/streams/{name}`, `PUT /v1/queues/{name}`, empty-body `PUT /v1/stream/{name}`).
+- **Endpoint:** `src/http/forward.rs` (`is_replayable_forward`, `unanswered`).
+- **Condition:** a non-owner forwards an idempotent create to the stream/queue owner and the owner drops the connection or fails to begin answering within `answer_bound`.
+- **Before:** only `GET` and `HEAD` kept the original replayable `409` (`Streams-Replay-To`); all `PUT` creates returned non-retryable `503 forward_failed` (`Retry-After: 1`, no `retryable` flag), causing clients and the SDK to abort creates during transient peer cutovers.
+- **After:** idempotent creates (`PUT /v1/streams/{name}`, `PUT /v1/queues/{name}`, and empty-body `PUT /v1/stream/{name}`) keep the original replayable `409` (`Streams-Replay-To`), matching `GET`/`HEAD`. Non-empty raw `PUT /v1/stream/{name}`, sub-resource `PUT`s (e.g. consumer config, wakeup), and all `POST`/`DELETE` requests continue to return `503 forward_failed`.
+- **Retry semantics:** clients/SDK retry the `409 not_stream_owner` cleanly; if the first attempt committed on the owner, the replayed `PUT` answers `200 OK` idempotently.
+- **Status:** RATIFIED by owner approval (2026-12-14).
+- **Check against commit:** written with the change.
+
 ### #291 (this record's commit) — Debt-aware Pass-2 LRU eviction in `QuotaRegistry::track` before `503 container_tracker_capacity`
 
 - **Program item:** PR #211 scaling-run finding P3 (owner-approved 2026-12-14).

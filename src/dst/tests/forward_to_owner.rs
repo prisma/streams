@@ -446,22 +446,27 @@ async fn a_forwarded_read_the_owner_drops_keeps_its_409() {
     p.a.peer.set_peer("inst-b", &url);
 
     let target = "/v1/stream/fwd11?offset=-1&live=long-poll&timeout=1s";
-    let ((status, headers, body), ()) =
-        futures_util::future::join(hreq(p.addr_a, "GET", target, &[], b""), async {
-            drop(accept_unanswered(&owner).await)
-        })
-        .await;
-    assert_eq!(
-        (
-            status,
-            headers.get("streams-replay-to").map(String::as_str),
-            headers.get("streams-forwarded-to"),
-        ),
-        (409, Some("inst-b"), None),
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
-    assert!(String::from_utf8_lossy(&body).contains("not_ring_owner"));
+    for (method, path, hdrs) in [
+        ("GET", target, &[][..]),
+        ("PUT", "/v1/stream/fwd11-put", &[CT][..]),
+    ] {
+        let ((status, headers, body), ()) =
+            futures_util::future::join(hreq(p.addr_a, method, path, hdrs, b""), async {
+                drop(accept_unanswered(&owner).await)
+            })
+            .await;
+        assert_eq!(
+            (
+                status,
+                headers.get("streams-replay-to").map(String::as_str),
+                headers.get("streams-forwarded-to")
+            ),
+            (409, Some("inst-b"), None),
+            "{method} {path}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(String::from_utf8_lossy(&body).contains("not_ring_owner"));
+    }
     engine_shutdown(&p.b).await;
 }
 
