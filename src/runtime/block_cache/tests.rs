@@ -564,3 +564,10 @@ async fn data_block_churn_never_evicts_cached_indexes_or_filters() {
     );
     db.close().await.unwrap();
 }
+
+#[test]
+fn split_options_reserves_quarter_for_meta_and_three_quarters_for_data() {
+    let (data, meta) = super::split_options(options(1_000));
+    assert_eq!(meta.max_capacity, 250);
+    assert_eq!(data.max_capacity, 750);
+}

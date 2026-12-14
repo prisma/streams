@@ -11184,6 +11184,17 @@
     "scenarios": []
   },
   {
+    "name": "prewarm_dirty_registry_warms_dirty_descriptors_into_cache",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "465b43b995b1b492bcfc37b41cc477e71181992094c5f67f326d7ac238226578",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_readiness.rs",
+    "scenarios": []
+  },
+  {
     "name": "producer_lanes_scoped_per_routing_key",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"

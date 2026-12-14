@@ -36,7 +36,7 @@ mod system_append;
 pub(crate) use system_append::{LocalFailure, append_local, system_append};
 mod sweep_custody;
 pub(crate) use sweep_custody::SweepCustody;
-mod telemetry_loop;
+pub(crate) mod telemetry_loop;
 pub(crate) use telemetry_loop::spawn_telemetry;
 pub(crate) mod replaced;
 mod storage_clock;

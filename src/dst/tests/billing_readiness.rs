@@ -348,3 +348,43 @@ async fn readiness_waits_for_every_auth_feed_under_shadow() {
     assert_eq!(health(rig.addr).await, (200, "ok".to_string()));
     engine_shutdown(&rig.state).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn prewarm_dirty_registry_warms_dirty_descriptors_into_cache() {
+    let rig = http_rig_build(mem(), RigRuntime::first(), HttpRigOptions::default()).await;
+    let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    for name in ["pw-a", "pw-b"] {
+        let (s, _, _) = hreq(
+            rig.addr,
+            "PUT",
+            &format!("/v1/stream/{name}"),
+            &[
+                ("content-type", "text/plain"),
+                ("stream-encryption-key", key),
+            ],
+            b"",
+        )
+        .await;
+        assert_eq!(s, 201);
+        let (s, _, _) = hreq(
+            rig.addr,
+            "POST",
+            &format!("/v1/stream/{name}"),
+            &[
+                ("content-type", "text/plain"),
+                ("stream-encryption-key", key),
+            ],
+            b"hello",
+        )
+        .await;
+        assert_eq!(s, 204);
+        // mt-lint: allow(raw-adapter-sref): test-only invalidation of rig's own created stream
+        let sref = rig.state.deployment.raw_adapter_sref(name);
+        rig.state.registry.invalidate(&sref);
+    }
+    assert_eq!(
+        crate::billing::telemetry_loop::prewarm_dirty_registry(&rig.state).await,
+        2
+    );
+    engine_shutdown(&rig.state).await;
+}

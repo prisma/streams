@@ -327,7 +327,7 @@ impl Retained {
             self.by_route.clear();
             self.bytes = 0;
         } else {
-            while self.bytes > target_bytes && !self.by_route.is_empty() {
+            while self.bytes > target_bytes {
                 self.shed();
             }
         }

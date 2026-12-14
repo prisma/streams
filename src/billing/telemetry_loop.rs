@@ -188,7 +188,7 @@ pub(crate) async fn prewarm_dirty_registry(state: &Arc<crate::http::AppState>) -
             if is_reserved_stream(&meta.stream_name) {
                 continue;
             }
-            let Some(row_ref) = dirty_row_ref(state, &meta) else {
+            let Some(row_ref) = dirty_row_ref(&state.deployment, &meta) else {
                 continue;
             };
             if seen.insert(row_ref.clone()) {
@@ -200,12 +200,12 @@ pub(crate) async fn prewarm_dirty_registry(state: &Arc<crate::http::AppState>) -
 }
 
 fn dirty_row_ref(
-    state: &Arc<crate::http::AppState>,
+    deployment: &crate::deployment::DeploymentIdentity,
     meta: &super::SegmentBillingMetaV1,
 ) -> Option<crate::tenant::TenantStreamRef> {
     if meta.project_id.is_empty() {
         // mt-lint: allow(raw-adapter-sref): pre-Stage-7 rows carry no project and are deployment-owned
-        Some(state.deployment.raw_adapter_sref(&meta.stream_name))
+        Some(deployment.raw_adapter_sref(&meta.stream_name))
     } else {
         let project = crate::tenant::ProjectId::new(&meta.project_id).ok()?;
         // mt-lint: allow(stream-ref-construction): rebuilt from the row's own persisted project for cache pre-warm
@@ -683,5 +683,31 @@ mod emission_tests {
             assert!(registry.get(sref).await.unwrap().is_some());
         }
         assert_eq!(slow.gets.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn dirty_row_ref_maps_project_and_deployment_rows() {
+        let deployment = crate::deployment::DeploymentIdentity::new(
+            crate::tenant::ProjectId::new("dep-p").unwrap(),
+            crate::tenant::CellId::new("c1").unwrap(),
+            "eu-central-1".into(),
+        );
+        let dep_meta = super::super::SegmentBillingMetaV1 {
+            stream_name: "dep-stream".into(),
+            project_id: String::new(),
+            ..Default::default()
+        };
+        let dep_ref = super::dirty_row_ref(&deployment, &dep_meta).unwrap();
+        assert_eq!(dep_ref.project_id().as_str(), "dep-p");
+        assert_eq!(dep_ref.name().as_str(), "dep-stream");
+
+        let proj_meta = super::super::SegmentBillingMetaV1 {
+            stream_name: "proj-stream".into(),
+            project_id: "p1".into(),
+            ..Default::default()
+        };
+        let proj_ref = super::dirty_row_ref(&deployment, &proj_meta).unwrap();
+        assert_eq!(proj_ref.project_id().as_str(), "p1");
+        assert_eq!(proj_ref.name().as_str(), "proj-stream");
     }
 }

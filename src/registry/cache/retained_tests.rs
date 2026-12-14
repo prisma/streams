@@ -464,3 +464,32 @@ fn hex_fingerprints_and_etags_round_trip_every_byte_value() {
         assert_eq!(tag, etag);
     }
 }
+
+#[test]
+fn trim_and_shrink_sheds_to_target_prunes_interned_and_shrinks_capacity() {
+    let mut tier = super::retained::Retained::new(64 * one());
+    for name in names("tr", 32) {
+        tier.keep(&ts(&name), &held(&name));
+    }
+    let full_bytes = tier.bytes();
+    assert_eq!(tier.trim_and_shrink(full_bytes), 0, "at target sheds 0");
+    assert_eq!(tier.len(), 32);
+
+    let (cap_before, interned_before) = tier.table_capacity();
+    assert!(interned_before >= 1);
+
+    let target = 8 * one();
+    let freed = tier.trim_and_shrink(target);
+    assert_eq!(freed, full_bytes - tier.bytes());
+    assert!(tier.bytes() <= target);
+    assert!(tier.len() <= 8 && tier.len() > 0);
+    let (cap_mid, _) = tier.table_capacity();
+    assert!(cap_mid <= cap_before);
+
+    let remaining = tier.bytes();
+    assert_eq!(tier.trim_and_shrink(0), remaining);
+    assert_eq!((tier.len(), tier.bytes()), (0, 0));
+    let (cap_zero, interned_zero) = tier.table_capacity();
+    assert_eq!(cap_zero, 0);
+    assert_eq!(interned_zero, 0);
+}
