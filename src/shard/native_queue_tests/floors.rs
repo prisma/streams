@@ -345,8 +345,8 @@ async fn floors_fall_with_every_put_and_rise_with_the_scans_that_find_the_heads(
         .unwrap();
     assert_eq!(
         state(&db).await.floors.leases,
-        c + LEASE,
-        "a delete leaves the floor low"
+        i64::MAX,
+        "acking the last lease resets the empty lease floor immediately"
     );
     set_clock(&e, &db, c + 1).await;
     assert_eq!(swept(&e).await.0, Some(c + RETENTION), "offset 1 untaken");
@@ -354,7 +354,7 @@ async fn floors_fall_with_every_put_and_rise_with_the_scans_that_find_the_heads(
     assert_eq!(
         (f.leases, f.avail),
         (i64::MAX, i64::MAX),
-        "the sweep raised the lease floor past the acked lease"
+        "empty lease and avail floors stay at i64::MAX"
     );
     let retry = SettleKind::Retry {
         delay_ms: Some(HOUR_MS),
@@ -426,4 +426,50 @@ async fn default_lease_claim_uses_queue_config_in_one_op() {
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].lease_deadline, c + 45_000);
     assert_eq!(roster(&db).await, Some(c + 45_000));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn acking_last_lease_resets_floor_and_skips_empty_family_scans() {
+    let (e, db, c) = clocked("nq-empty-floor-reset", QueueConfig::default()).await;
+    op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
+    let d1 = claim(&e, 1).await;
+    set_clock(&e, &db, c + 1_000).await;
+    let d2 = claim(&e, 1).await;
+    assert_eq!(state(&db).await.leased, 2);
+    assert_eq!(state(&db).await.floors.leases, c + LEASE);
+
+    // Acking 1 of 2 leases keeps the floor low while leased > 0.
+    op(
+        &e,
+        settle(vec![(d1[0].offset, d1[0].lease_gen, SettleKind::Ack)]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state(&db).await.leased, 1);
+    assert_eq!(state(&db).await.floors.leases, c + LEASE);
+
+    // Acking the final lease resets floors.leases to i64::MAX immediately
+    // and the next sweep executes zero index scans on empty families.
+    op(
+        &e,
+        settle(vec![(d2[0].offset, d2[0].lease_gen, SettleKind::Ack)]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state(&db).await.leased, 0);
+    assert_eq!(
+        state(&db).await.floors.leases,
+        i64::MAX,
+        "acking the last lease must reset floors.leases to i64::MAX"
+    );
+
+    let held = crate::shard::test_support::hold_native_index_reads("nq-empty-floor-reset");
+    held.release();
+    set_clock(&e, &db, c + LEASE + 1_000).await;
+    swept(&e).await;
+    assert_eq!(
+        held.total(),
+        0,
+        "sweep on queue with all 5 families empty must execute 0 index scans"
+    );
 }
