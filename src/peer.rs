@@ -117,7 +117,7 @@ impl PeerClient {
             .get_or_init(|| {
                 reqwest::Client::builder()
                     .http1_only()
-                    .pool_idle_timeout(Duration::from_secs(30))
+                    .pool_idle_timeout(Duration::from_secs(4))
                     .tcp_nodelay(true)
                     .connect_timeout(FORWARD_CONNECT)
                     .build()
@@ -478,5 +478,35 @@ mod tests {
     #[test]
     fn process_peer_transport_reuses_one_initialized_pool() {
         assert!(std::ptr::eq(client(), client()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+    async fn forward_client_closes_idle_connections_within_four_seconds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = PeerClient::new(None, None);
+        let fwd = peer.forward_client().expect("forward client builds");
+
+        let server = async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            let closed = tokio::time::timeout(Duration::from_secs(6), sock.read(&mut buf)).await;
+            matches!(closed, Ok(Ok(0)))
+        };
+        let request = async {
+            let resp = fwd.get(format!("http://{addr}/")).send().await.unwrap();
+            assert_eq!(resp.status(), 200);
+        };
+        let (closed_in_time, ()) = futures_util::future::join(server, request).await;
+        assert!(
+            closed_in_time,
+            "forward_client must close idle keep-alive sockets within 4 s (before 5 s server timeout)"
+        );
     }
 }
