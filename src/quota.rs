@@ -79,6 +79,7 @@ pub(crate) struct ProjectAdmission {
     ops: Arc<crate::ops::OpsService>,
     /// Last admission attempt (ms) — the idle-eviction clock.
     last_seen_ms: std::sync::atomic::AtomicI64,
+    init_rates: tracker::InitialRates,
     bucket: Mutex<Bucket>,
     /// §17.2 volume backstops: append payload bytes and records.
     append_bytes: Mutex<Bucket>,
@@ -569,6 +570,7 @@ impl QuotaRegistry {
         Arc::new(ProjectAdmission {
             ops: self.ops.clone(),
             last_seen_ms: std::sync::atomic::AtomicI64::new(now_ms),
+            init_rates: tracker::InitialRates::from_quotas(quotas),
             bucket: Mutex::new(Bucket::floored(
                 quotas.requests_per_sec,
                 REQUEST_BURST_FLOOR,

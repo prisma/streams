@@ -4267,6 +4267,18 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-11 ("3. Combined claim+ack Wire Verb -> let's do this. Is there a more generic way to do it, such that you can do a request with multiple operations... Use your judgement and implement it in the best way possible.").
 - **Check against commit:** written with the change.
 
+### #291 (this record's commit) — Debt-aware Pass-2 LRU eviction in `QuotaRegistry::track` before `503 container_tracker_capacity`
+
+- **Program item:** PR #211 scaling-run finding P3 (owner-approved 2026-12-14).
+- **Surface:** product (all authenticated enforce-mode routes on first-seen containers).
+- **Endpoint:** `src/quota/tracker.rs` (`QuotaRegistry::track`), `src/quota.rs` (`ProjectAdmission`).
+- **Condition:** a first-seen container arrives when `QuotaRegistry` holds `CONTAINER_TRACKER_MAX` (default `32,768`) entries and Pass 1 (`IDLE_EVICT_MS = 300 s`) leaves occupancy above `75%` of the cap.
+- **Before:** Pass 1 only evicted entries past `IDLE_EVICT_MS`; any burst of >`32,768` distinct low-rate containers within 5 minutes failed newcomers with `503 container_tracker_capacity` even when older entries had no live work, no memory latch, and full rate buckets.
+- **After:** Pass 2 batch-evicts the oldest `max(cap / 4, 1)` entries by `last_seen_ms` that have `Arc::strong_count == 1`, `!counters.active()`, `memory_latch == 0`, and no rate-limit debt (`>= 80%` refilled burst across all five token buckets and non-negative debt when unrated; poisoned buckets fail closed). `503 container_tracker_capacity` is returned only when `cap` containers are simultaneously pinned by live resources/pressure or active rate debt.
+- **Retry semantics:** unchanged (`503 container_tracker_capacity` remains retryable when saturated by pinned/indebted containers).
+- **Status:** RATIFIED by owner approval (2026-12-14).
+- **Check against commit:** written with the change.
+
 ### #290 (this record's commit) — Consumer pull and settle-handoff read coverage lowered from 4 MiB to 2 MiB
 
 - **Program item:** Cost-efficiency campaign (owner-delegated Carbon ruling 4a, 2026-12-12).

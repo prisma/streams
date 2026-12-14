@@ -57,17 +57,23 @@ fn cert_rotation_over_ten_thousand_tenants_never_hits_tracker_capacity() {
 fn tracker_capacity_churn_evicts_idle_never_active() {
     let r = QuotaRegistry::default();
     let quotas = q(0, 2);
+    let rated = q(10, 2);
     let t0: i64 = 1_000_000;
     let name = |i: usize| pid(&format!("churn_{i}"));
-    // Pin churn_0 with BOTH its concurrency slots held live.
+    // Pin churn_0 with BOTH its concurrency slots held live, and saturate
+    // the remaining slots with rate-indebted entries (< 80% burst) so Pass-2
+    // LRU cannot evict them while indebted (edge change #291).
     let _g0 = r.admit(&name(0), &quotas, t0).expect("pin 1");
     let _g1 = r.admit(&name(0), &quotas, t0).expect("pin 2");
     for i in 1..MAX_TRACKED_PROJECTS {
-        r.admit(&name(i), &quotas, t0).expect("fill");
+        let id = name(i);
+        for _ in 0..11 {
+            r.admit(&id, &rated, t0).expect("fill");
+        }
     }
-    // At capacity with every entry recent: typed refusal —
+    // At capacity with every entry pinned or rate-indebted: typed refusal —
     // track-or-refuse, never merge into a stranger's buckets.
-    match r.admit(&name(MAX_TRACKED_PROJECTS), &quotas, t0 + 1_000) {
+    match r.admit(&name(MAX_TRACKED_PROJECTS), &quotas, t0 + 10) {
         Err(QuotaRefusal::TrackerCapacity) => {}
         Ok(_) => panic!("expected TrackerCapacity, got admission"),
         Err(e) => panic!("expected TrackerCapacity, got {e:?}"),
@@ -289,17 +295,23 @@ fn refused_batch_charges_nothing_atomic_debit() {
 #[test]
 fn tracker_evicts_idle_projects_never_active_ones() {
     let r = QuotaRegistry::default();
-    // Fill the tracker at t=0; keep p0 ACTIVE via a held guard.
+    // Fill the tracker at t=0: keep p0 ACTIVE via a held guard and pin the
+    // remaining slots with rate-indebted flooders (< 80% burst) so Pass-2 LRU
+    // cannot evict them before IDLE_EVICT_MS (edge change #291).
     let g0 = r.admit(&pid("p0"), &q(0, 0), 0).unwrap();
+    let rated = q(10, 0);
     for i in 1..MAX_TRACKED_PROJECTS {
-        let _ = r.admit(&pid(&format!("p{i}")), &q(0, 0), 0).unwrap();
+        let id = pid(&format!("p{i}"));
+        for _ in 0..11 {
+            drop(r.admit(&id, &rated, 0).unwrap());
+        }
     }
-    // Before the idle horizon: full tracker refuses the newcomer.
+    // Before the idle horizon: full tracker of active + indebted entries refuses the newcomer.
     assert!(matches!(
-        r.admit(&pid("p_new"), &q(0, 0), IDLE_EVICT_MS - 1),
+        r.admit(&pid("p_new"), &q(0, 0), 10),
         Err(QuotaRefusal::TrackerCapacity)
     ));
-    // Past the horizon: idle entries evict, the newcomer fits...
+    // Past the horizon: Pass-1 evicts idle entries, the newcomer fits...
     assert!(r.admit(&pid("p_new"), &q(0, 0), IDLE_EVICT_MS + 1).is_ok());
     // ...and ONLY the project with INFLIGHT work survived the
     // sweep beside the newcomer (p_new's own guard dropped at the
@@ -313,15 +325,17 @@ fn tracker_evicts_idle_projects_never_active_ones() {
 #[test]
 fn tracker_bound_refuses_new_projects_only() {
     let r = QuotaRegistry::default();
-    for i in 0..MAX_TRACKED_PROJECTS {
-        assert!(r.admit(&pid(&format!("p{i}")), &q(0, 0), 1_000).is_ok());
-    }
+    // Hold live guards across the full tracker so every slot is pinned.
+    let held: Vec<_> = (0..MAX_TRACKED_PROJECTS)
+        .map(|i| r.admit(&pid(&format!("p{i}")), &q(0, 0), 1_000).unwrap())
+        .collect();
     assert!(matches!(
         r.admit(&pid("p_new"), &q(0, 0), 1_000),
         Err(QuotaRefusal::TrackerCapacity)
     ));
     // Already-tracked projects are untouched by tracker pressure.
     assert!(r.admit(&pid("p0"), &q(0, 0), 1_000).is_ok());
+    drop(held);
 }
 
 /// External review §9: admit looked its entry up under the tracker lock
