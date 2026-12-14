@@ -24,9 +24,28 @@
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
-use slatedb::db_cache::{CacheFetch, CacheLoader, CachedEntry, CachedKey, DbCache};
+use slatedb::db_cache::{CacheFetch, CacheLoader, CachedEntry, CachedKey, DbCache, SplitCache};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Share of each cache's capacity reserved exclusively for SST metadata
+/// (indexes, Bloom filters and stats) so data-block churn cannot evict them.
+const META_CAPACITY_DENOMINATOR: u64 = 4;
+
+fn split_options(options: FoyerCacheOptions) -> (FoyerCacheOptions, FoyerCacheOptions) {
+    let meta = (options.max_capacity / META_CAPACITY_DENOMINATOR).max(1);
+    let data = options.max_capacity.saturating_sub(meta).max(1);
+    (
+        FoyerCacheOptions {
+            max_capacity: data,
+            ..options
+        },
+        FoyerCacheOptions {
+            max_capacity: meta,
+            ..options
+        },
+    )
+}
 
 /// `loader`, with the entry it loads clamped before the cache keeps it. A
 /// load error passes through unchanged.
@@ -44,16 +63,22 @@ pub(crate) struct BlockCache {
     releases: AtomicU64,
 }
 
-/// One generation: the foyer cache and the bytes inserted into it.
+/// One generation: a `SplitCache` separating data blocks (75%) from SST
+/// metadata (indexes, Bloom filters, stats; 25%) and the bytes inserted.
 struct Generation {
-    cache: FoyerCache,
+    cache: SplitCache,
     inserted: AtomicU64,
 }
 
 impl Generation {
     fn new(options: FoyerCacheOptions) -> Self {
+        let (data_opts, meta_opts) = split_options(options);
+        let cache = SplitCache::new()
+            .with_block_cache(Some(Arc::new(FoyerCache::new_with_opts(data_opts))))
+            .with_meta_cache(Some(Arc::new(FoyerCache::new_with_opts(meta_opts))))
+            .build();
         Self {
-            cache: FoyerCache::new_with_opts(options),
+            cache,
             inserted: AtomicU64::new(0),
         }
     }

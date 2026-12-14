@@ -421,8 +421,8 @@ impl DbCache for Captured {
     }
 }
 
-/// A data block, index or filter a flush cached.
-async fn a_cached_entry() -> CachedEntry {
+/// Data blocks, index and filter entries captured from one flush.
+async fn cached_entries() -> Vec<CachedEntry> {
     let captured = Arc::new(Captured {
         inner: BlockCache::new(options(4 << 20)),
         entries: std::sync::Mutex::new(Vec::new()),
@@ -430,27 +430,74 @@ async fn a_cached_entry() -> CachedEntry {
     let db = open(Arc::new(InMemory::new()), captured.clone()).await;
     write_flushed(&db, 0..8).await;
     db.close().await.unwrap();
-    let entries = captured.entries.lock().unwrap();
-    entries.first().expect("the flush cached its table").clone()
+    let entries = captured.entries.lock().unwrap().clone();
+    assert!(!entries.is_empty(), "the flush cached its table");
+    entries
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn every_lookup_answers_from_the_generation_in_force() {
-    let entry = a_cached_entry().await;
+    let entries = cached_entries().await;
     let cache = BlockCache::new(options(4 << 20));
-    let key: CachedKey = (slatedb::manifest::SsTableId::new(Default::default()), 0).into();
-    cache.insert(key.clone(), entry.clone()).await;
-    assert_eq!(cache.inserted_bytes(), entry.size() as u64);
-    assert!(cache.get_block(&key).await.unwrap().is_some());
-    assert!(cache.get_index(&key).await.unwrap().is_some());
-    assert!(cache.get_filter(&key).await.unwrap().is_some());
-    assert!(cache.get_stats(&key).await.unwrap().is_some());
+    let sst = slatedb::manifest::SsTableId::new(Default::default());
+    let mut expected_bytes = 0u64;
+    let mut keys = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let key: CachedKey = (sst, idx as u64).into();
+        expected_bytes += entry.size() as u64;
+        cache.insert(key.clone(), entry.clone()).await;
+        keys.push(key);
+    }
+    assert_eq!(cache.inserted_bytes(), expected_bytes);
+    let mut block_key = None;
+    let mut meta_key = None;
+    for key in &keys {
+        if cache.get_block(key).await.unwrap().is_some() {
+            block_key = Some(key.clone());
+        }
+        if cache.get_index(key).await.unwrap().is_some()
+            && cache.get_filter(key).await.unwrap().is_some()
+            && cache.get_stats(key).await.unwrap().is_some()
+        {
+            meta_key = Some(key.clone());
+        }
+    }
+    let block_key = block_key.expect("at least one data block cached");
+    let meta_key = meta_key.expect("at least one metadata entry cached");
 
-    cache.remove(&key).await;
-    assert!(cache.get_block(&key).await.unwrap().is_none(), "removed");
-    cache.insert(key.clone(), entry).await;
+    cache.remove(&block_key).await;
+    cache.remove(&meta_key).await;
+    assert!(
+        cache.get_block(&block_key).await.unwrap().is_none(),
+        "removed block"
+    );
+    assert!(
+        cache.get_index(&meta_key).await.unwrap().is_none(),
+        "removed meta"
+    );
+
+    for (key, entry) in keys.iter().zip(entries.into_iter()) {
+        cache.insert(key.clone(), entry).await;
+    }
     cache.release();
-    assert!(cache.get_block(&key).await.unwrap().is_none(), "released");
+    assert!(
+        cache.get_block(&block_key).await.unwrap().is_none(),
+        "released block"
+    );
+    assert!(
+        cache.get_index(&meta_key).await.unwrap().is_none(),
+        "released meta"
+    );
+}
+
+#[test]
+fn split_options_reserves_one_quarter_for_metadata_and_preserves_total_capacity() {
+    let (data, meta) = super::split_options(options(64 << 10));
+    assert_eq!(meta.max_capacity, 16 << 10);
+    assert_eq!(data.max_capacity, 48 << 10);
+    assert_eq!(data.max_capacity + meta.max_capacity, 64 << 10);
+    assert_eq!(data.shards, 1);
+    assert_eq!(meta.shards, 1);
 }
 
 /// The bytes a caller asks for bound the cache, not foyer's default; the
@@ -480,4 +527,40 @@ fn a_scope_is_its_names_and_two_names_differ() {
         .map(super::scope_of)
         .collect();
     assert_eq!(scopes.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn data_block_churn_never_evicts_cached_indexes_or_filters() {
+    let store = table_gets();
+    let cache = Arc::new(BlockCache::new(options(64 << 10)));
+    let db = slatedb::Db::builder("block-cache", store.clone())
+        .with_settings(Settings {
+            compactor_options: None,
+            min_filter_keys: 1,
+            ..Default::default()
+        })
+        .with_db_cache(cache, super::scope_of("block-cache"))
+        .build()
+        .await
+        .unwrap();
+    // Flush an initial table and warm its index + bloom filter in the cache.
+    write_flushed(&db, 0..8).await;
+    assert!(db.get(b"key-000003-absent").await.unwrap().is_none());
+    // Flood the cache with 256 KiB of data blocks read repeatedly so data blocks
+    // fill and rotate the data cache (4x total cache capacity).
+    write_flushed(&db, 100..356).await;
+    for _ in 0..2 {
+        for i in (100..356).step_by(4) {
+            read(&db, i).await;
+        }
+    }
+    let before = store.count();
+    // Inside sst-0's [key-000000, key-000007] key range so SlateDB must consult its bloom filter.
+    assert!(db.get(b"key-000003-absent").await.unwrap().is_none());
+    assert_eq!(
+        store.count(),
+        before,
+        "negative lookup inside sst-0's range must hit cached bloom filter without table GETs"
+    );
+    db.close().await.unwrap();
 }
