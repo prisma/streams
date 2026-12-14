@@ -177,6 +177,22 @@ impl fmt::Debug for RuntimeCaps {
     }
 }
 
+/// Non-rollup instances (`ROLLUP=0`) only open their single-writer read spool
+/// against `telemetry.cache`; capping their telemetry cache avoids reserving
+/// the 48 MiB rollup working-set budget on every `streams-2..N` instance.
+const NON_ROLLUP_TELEMETRY_CACHE_CAP: usize = 4 * 1024 * 1024;
+
+fn effective_telemetry_cache_bytes(config: &crate::config::ServerConfig) -> usize {
+    if config.cli.runs_rollup() {
+        config.billing.telemetry_cache_bytes
+    } else {
+        config
+            .billing
+            .telemetry_cache_bytes
+            .min(NON_ROLLUP_TELEMETRY_CACHE_CAP)
+    }
+}
+
 impl RuntimeCaps {
     pub(crate) fn with_config(mut self, config: &crate::config::ServerConfig) -> Self {
         self.usage = Arc::new(crate::usage::UsageService::new(
@@ -189,9 +205,9 @@ impl RuntimeCaps {
             &config.admission,
             self.clock.clone(),
         ));
-        self.telemetry = Arc::new(TelemetryResources::new(
-            config.billing.telemetry_cache_bytes,
-        ));
+        self.telemetry = Arc::new(TelemetryResources::new(effective_telemetry_cache_bytes(
+            config,
+        )));
         self.shared_cache = Arc::new(BlockCache::with_capacity(config.cli.shared_cache_bytes));
         self
     }
@@ -589,5 +605,34 @@ mod tests {
         let e1 = caps.epoch();
         let e2 = caps.epoch();
         assert_ne!(e1, e2, "successive epochs advance the stream");
+    }
+
+    #[test]
+    fn non_rollup_runtime_caps_telemetry_cache_to_four_mib() {
+        let mut cfg = crate::config::ServerConfig::load(
+            crate::config::CliArgs::deterministic(),
+            &crate::config::MapEnvironment::empty(),
+        );
+        cfg.billing.telemetry_cache_bytes = 48 * 1024 * 1024;
+        cfg.cli.rollup = "0".into();
+        let non_rollup = RuntimeCaps::production("streams-2").with_config(&cfg);
+        assert_eq!(
+            non_rollup.telemetry.capacity_bytes(),
+            4 * 1024 * 1024,
+            "ROLLUP=0 instance must cap telemetry cache at 4 MiB"
+        );
+
+        cfg.billing.telemetry_cache_bytes = 2 * 1024 * 1024;
+        let small = RuntimeCaps::production("streams-2").with_config(&cfg);
+        assert_eq!(small.telemetry.capacity_bytes(), 2 * 1024 * 1024);
+
+        cfg.billing.telemetry_cache_bytes = 48 * 1024 * 1024;
+        cfg.cli.rollup = "1".into();
+        let rollup = RuntimeCaps::production("streams-1").with_config(&cfg);
+        assert_eq!(
+            rollup.telemetry.capacity_bytes(),
+            48 * 1024 * 1024,
+            "ROLLUP=1 instance keeps full configured telemetry cache"
+        );
     }
 }
