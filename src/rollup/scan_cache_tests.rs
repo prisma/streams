@@ -165,6 +165,32 @@ async fn the_ops_raw_sweep_deletes_only_points_past_retention_and_counts_them() 
     rollup.db.close().await.unwrap();
 }
 
+async fn open_fast_compacting_rollup(
+    store: Arc<TableGets>,
+    cache: Arc<BlockCache>,
+) -> (slatedb::Db, Arc<crate::spill::metrics::ShardLogMetrics>) {
+    let cfg = config();
+    let mut settings =
+        crate::billing::telemetry_settings(&cfg.billing, &cfg.engine.compactor_options());
+    if let Some(co) = settings.compactor_options.as_mut() {
+        co.poll_interval = std::time::Duration::from_millis(100);
+    }
+    let metrics = crate::spill::metrics::for_log(super::ROLLUP_PATH);
+    let recorder = metrics.recorder();
+    let db = slatedb::Db::builder(super::ROLLUP_PATH, store)
+        .with_settings(settings)
+        .with_block_cache_policy(super::rollup_cache_policy())
+        .with_db_cache(
+            cache,
+            crate::runtime::block_cache::scope_of(super::ROLLUP_PATH),
+        )
+        .with_metrics_recorder(recorder)
+        .build()
+        .await
+        .unwrap();
+    (db, metrics)
+}
+
 /// Hot point-read rollup prefixes stay admitted to the shared telemetry cache
 /// across compaction, while write-once `ops/raw/` blocks stay excluded so
 /// 7-day archive compaction never evicts hot billing or spool blocks.
@@ -172,9 +198,7 @@ async fn the_ops_raw_sweep_deletes_only_points_past_retention_and_counts_them() 
 async fn rollup_cache_policy_admits_compacted_hot_prefixes_and_excludes_ops_raw() {
     let store = Arc::new(TableGets::default());
     let cache = Arc::new(BlockCache::with_capacity(16 << 20));
-    let rollup = super::UsageRollup::open_with_cache(store.clone(), "", &config(), cache.clone())
-        .await
-        .unwrap();
+    let (db, metrics) = open_fast_compacting_rollup(store.clone(), cache.clone()).await;
     let hot_keys: [&[u8]; 9] = [
         b"container/2026-10/p1",
         b"meta/usage-cursor",
@@ -194,26 +218,18 @@ async fn rollup_cache_policy_admits_compacted_hot_prefixes_and_excludes_ops_raw(
     // never shares a key span with an adjacent hot prefix.
     for round in 0..4i64 {
         for key in hot_keys {
-            rollup
-                .db
-                .put(key, format!("v{round}").as_bytes())
-                .await
-                .unwrap();
+            db.put(key, format!("v{round}").as_bytes()).await.unwrap();
         }
         for i in 0..40i64 {
             let key = super::k_ops_raw("i", round * 100 + i);
-            rollup.db.put(&key, &[b'r'; 512]).await.unwrap();
+            db.put(&key, &[b'r'; 512]).await.unwrap();
         }
-        rollup.db.flush_with_options(flush.clone()).await.unwrap();
+        db.flush_with_options(flush.clone()).await.unwrap();
     }
     // Wait for the coordinator to commit the compacted sorted run to the manifest.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        if rollup
-            .metrics
-            .gauge("slatedb.compactor.last_compaction_timestamp_sec")
-            > 0
-        {
+        if metrics.gauge("slatedb.compactor.last_compaction_timestamp_sec") > 0 {
             break;
         }
         assert!(
@@ -224,7 +240,7 @@ async fn rollup_cache_policy_admits_compacted_hot_prefixes_and_excludes_ops_raw(
     }
     // Reopen on the same shared cache so the reader immediately loads the
     // compacted manifest (telemetry_settings uses a 300 s manifest poll).
-    rollup.db.close().await.unwrap();
+    db.close().await.unwrap();
     let reopened = super::UsageRollup::open_with_cache(store.clone(), "", &config(), cache.clone())
         .await
         .unwrap();
