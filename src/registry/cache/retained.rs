@@ -307,16 +307,39 @@ impl Retained {
     }
 
     /// Hold at most `budget` bytes from now on, shedding the least recently
-    /// kept entries while over it. Each shed takes at least one entry, so
-    /// as many sheds as entries empty the tier: the loop is bounded.
+    /// kept entries while over it and shrinking the backing tables.
     pub(super) fn set_budget(&mut self, budget: usize) {
         self.budget = budget;
-        for _ in 0..self.by_route.len() {
-            if self.bytes <= self.budget {
-                break;
+        let _ = self.trim_and_shrink(budget);
+    }
+
+    pub(super) fn budget(&self) -> usize {
+        self.budget
+    }
+
+    /// Shed least-recently-kept entries down to `target_bytes` without
+    /// changing the configured budget, prune unreferenced interned strings,
+    /// and shrink the backing hash tables so mimalloc can reclaim pages.
+    /// Returns the number of charged bytes freed.
+    pub(super) fn trim_and_shrink(&mut self, target_bytes: usize) -> usize {
+        let before = self.bytes;
+        if target_bytes == 0 {
+            self.by_route.clear();
+            self.bytes = 0;
+        } else {
+            while self.bytes > target_bytes && !self.by_route.is_empty() {
+                self.shed();
             }
-            self.shed();
         }
+        self.interned.retain(|s| Arc::strong_count(s) > 1);
+        self.by_route.shrink_to_fit();
+        self.interned.shrink_to_fit();
+        before.saturating_sub(self.bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn table_capacity(&self) -> (usize, usize) {
+        (self.by_route.capacity(), self.interned.len())
     }
 
     /// Drop what is retained for `sref` (a write, or a hot slot taking the

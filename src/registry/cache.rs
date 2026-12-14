@@ -589,6 +589,17 @@ impl Registry {
         self.cache.slots().retained.set_budget(bytes);
     }
 
+    /// The retained tier's configured byte budget.
+    pub(crate) fn retain_budget(&self) -> usize {
+        self.cache.slots().retained.budget()
+    }
+
+    /// Shed least-recently-kept retained entries down to `target_bytes` and
+    /// shrink the retained tables so allocator pages can be reclaimed.
+    pub(crate) fn trim_retained(&self, target_bytes: usize) -> usize {
+        self.cache.slots().retained.trim_and_shrink(target_bytes)
+    }
+
     /// Purges every descriptor slot untouched for a TTL and gives back the
     /// table they held (the idle and pressure releases): the slots purged.
     pub(crate) fn sweep_cache(&self) -> usize {

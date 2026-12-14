@@ -308,6 +308,7 @@ async fn a_lower_retain_budget_sheds_the_least_recently_kept() {
     assert!(reg.retained_bytes() > 0, "the gauge reads the tier");
     assert_eq!(reg.retained_bytes(), reg.retained_for_tests().1);
     reg.set_retain_budget(50 * super::retained::entry_size());
+    assert_eq!(reg.retain_budget(), 50 * super::retained::entry_size());
     let held = reg.retained_for_tests();
     assert!(held.0 > 0 && held.0 <= 50, "entries {held:?}");
     let before = store.reads();
@@ -324,6 +325,14 @@ async fn a_lower_retain_budget_sheds_the_least_recently_kept() {
         (1, 0, 0),
         "the oldest was shed"
     );
+
+    // trim_retained(0) frees all remaining entries, prunes interned strings, and shrinks capacity.
+    let remaining = reg.retained_bytes();
+    assert!(remaining > 0);
+    let freed = reg.trim_retained(0);
+    assert_eq!(freed, remaining);
+    assert_eq!(reg.retained_bytes(), 0);
+    assert_eq!(reg.cache.slots().retained.table_capacity(), (0, 0));
 }
 
 /// An entry is charged exactly: the entry, its 16-byte key and one control

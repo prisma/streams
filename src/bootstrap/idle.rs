@@ -324,12 +324,14 @@ fn at_warm_trim_line(rss_mb: u64, line_mb: u64) -> bool {
 /// does not hold closed-shard pages.
 async fn warm_trim(registry: &Registry, quotas: &QuotaRegistry, open_shards: usize) {
     let descriptors = registry.sweep_cache();
+    let retained_freed = registry.trim_retained(registry.retain_budget() / 2);
     let quota_trackers = quotas.sweep_idle(crate::shard::now_ms());
     super::allocator::request_collect();
     super::allocator::collect_if_requested();
     super::allocator::collect_on_every_worker(super::slatedb_runtime().handle()).await;
     tracing::info!(
         descriptor_slots = descriptors,
+        retained_freed,
         quota_trackers,
         open_shards,
         "warm-trimmed expired descriptors and collected allocator pages"
@@ -372,6 +374,7 @@ fn release(runtime: &RuntimeCaps, registry: &Registry, why: &'static str) {
     let shared = runtime.shared_cache.release();
     let telemetry = runtime.telemetry.cache.release();
     let descriptors = registry.sweep_cache();
+    let retained_freed = registry.trim_retained(0);
     // The byte counts are what writes inserted into each released generation
     // since the release before it (evicted entries included), not what it
     // held: foyer does not expose its usage.
@@ -380,6 +383,7 @@ fn release(runtime: &RuntimeCaps, registry: &Registry, why: &'static str) {
         shared_inserted_bytes = shared,
         telemetry_inserted_bytes = telemetry,
         descriptor_slots = descriptors,
+        retained_freed,
         why,
         "released the block caches"
     );

@@ -407,8 +407,8 @@ async fn a_warm_trim_sweeps_expired_descriptors_and_collects_without_dropping_bl
     );
     let seen = crate::bootstrap::idle::storage_worker_rounds_for_tests().await;
     assert!(
-        seen.iter().all(|last| *last >= round_after),
-        "every storage worker collected for round {round_after}: {seen:?}"
+        seen.iter().all(|last| *last > round_before),
+        "every storage worker collected past round {round_before}: {seen:?}"
     );
 
     // Below the warm-trim line again, a shard close triggers a warm trim once
@@ -491,5 +491,51 @@ async fn idle_loop_sweeps_expired_quota_trackers() {
         state.quotas.stats().0
     );
     assert_eq!(state.quotas.stats().0, 1, "fresh tracker kept");
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn warm_trim_and_release_trim_retained_descriptors() {
+    let rig = http_rig_build(mem(), RigRuntime::first(), idle_rig_options()).await;
+    let (state, addr, clock) = (rig.state.clone(), rig.addr, rig.clock.clone());
+    let ct = [("content-type", "application/json")];
+    for i in 0..80 {
+        let name = format!("ret-{i}");
+        let path = format!("/v1/stream/{name}");
+        let (status, _, _) = hreq(addr, "PUT", &path, &ct, b"").await;
+        assert!(status == 200 || status == 201, "create {name}: {status}");
+        let sref = state.deployment.raw_adapter_sref(&name);
+        state.registry.expire_cache_for_tests(&sref);
+    }
+    state.registry.sweep_cache();
+    let full_bytes = state.registry.retained_bytes();
+    assert!(full_bytes > 0, "80 descriptors retained");
+
+    state.admission.set_rss_shed_mb(500);
+    state.admission.record_rss_mb(374);
+    crate::bootstrap::idle::start(&state, &rig.tasks);
+    tokio::time::sleep(SPACING).await;
+    // Set budget just above current retained bytes after idle::start applies config budget.
+    let budget = full_bytes + 128;
+    state.registry.set_retain_budget(budget);
+    assert_eq!(state.registry.retained_bytes(), full_bytes);
+
+    // At 75% (375 MB), warm_trim halves retained descriptors without dropping block caches.
+    state.admission.record_rss_mb(375);
+    assert!(
+        tick_until(&clock, 5, || state.registry.retained_bytes() <= budget / 2).await,
+        "warm_trim must halve retained descriptors (still {} > {})",
+        state.registry.retained_bytes(),
+        budget / 2
+    );
+    assert_eq!(state.runtime.shared_cache.releases(), 0);
+
+    // At 95% (475 MB), pressure release clears retained descriptors completely.
+    state.admission.record_rss_mb(475);
+    assert!(
+        tick_until(&clock, 5, || state.registry.retained_bytes() == 0).await,
+        "pressure release must clear retained descriptors (still {})",
+        state.registry.retained_bytes()
+    );
     rig.shutdown().await;
 }

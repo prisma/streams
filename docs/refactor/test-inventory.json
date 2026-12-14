@@ -6583,7 +6583,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "e9b526a9634a3e88317db13731a034079e4ef49bd9cd686620507f6f313dc47c",
+    "function_sha256": "25bb9c69aa55efd6d656f9824becb6679eefb1d9ae5d48c4e74dfdbfe9fa49cd",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/idle_release.rs",
@@ -14860,6 +14860,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/parked_waits.rs",
+    "scenarios": []
+  },
+  {
+    "name": "warm_trim_and_release_trim_retained_descriptors",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "f32f9b888a244d86e0a192921248968bc09854b3bf74879382bdf901ff9345b5",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/idle_release.rs",
     "scenarios": []
   },
   {
