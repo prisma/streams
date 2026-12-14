@@ -129,9 +129,9 @@ pub(crate) const SOLO_SPLIT_LINE_PCT: u64 = 50;
 pub(crate) const PEER_FIRST_GRACE_MS: i64 = 10_000;
 
 /// The deepest prefix there is: a 24-bit leaf never splits.
-const MAX_DEPTH: usize = 24;
+pub(crate) const MAX_DEPTH: usize = 24;
 /// The most leaves a cell has: a split that would make more is refused.
-const MAX_LEAVES: usize = 64;
+pub(crate) const MAX_LEAVES: usize = 64;
 
 /// What made a split ready: the 70% line (or the fleet axis), or the 90% line. Rev 4's other
 /// emergency, predicted exhaustion before an instance can join, waits for stage 2's evidence.
@@ -234,6 +234,8 @@ pub(crate) struct Policy {
     arriving: Option<String>,
     /// The leaf and decision of the last `topology split trigger` line: one per change of either.
     triggered: Option<(String, String)>,
+    /// Minority leaves that already completed a solo-line sustain and emitted `AskInstance`.
+    solo_latch: latch::SoloLatch,
 }
 
 /// What a tick would start, before the gates.
@@ -271,13 +273,16 @@ impl Policy {
         self.partner = None;
         self.merging = None;
         let held = match self.split_candidate(view, at) {
-            Some(Ok(split)) => {
+            Some(Ok((split, solo_ready))) => {
                 self.split = true;
                 let (leaf, plan) = match &split {
                     Candidate::Split(leaf, plan) => (*leaf, Some(*plan)),
                     Candidate::Merge(_, leaf) => (*leaf, None),
                 };
                 let decision = act(view, at, split);
+                if matches!(decision, Decision::AskInstance { .. }) && !solo_ready.is_empty() {
+                    self.solo_latch.record(view.now_ms, at, solo_ready);
+                }
                 self.arriving = arrival_line(&decision, leaf, held_arriving.as_deref());
                 if let Some(plan) = plan {
                     self.note_trigger(view, at, (leaf, plan), &decision);
@@ -382,6 +387,7 @@ impl Policy {
                 (true, Some(_)) => {}
             }
         }
+        self.solo_latch.prune(view, at);
         if let Some(doubling) = &mut self.doubling {
             let gone: Vec<String> = doubling
                 .remaining
@@ -405,14 +411,14 @@ impl Policy {
         &mut self,
         view: &'a View,
         at: &Limits,
-    ) -> Option<Result<Candidate<'a>, Hold>> {
+    ) -> Option<Result<(Candidate<'a>, latch::LatchedLeaves), Hold>> {
         if let Some(doubling) = &mut self.doubling {
             doubling
                 .remaining
                 .retain(|prefix| !held_at_max(view, at, prefix));
         }
         if let Some(step) = self.doubling_step(view, at) {
-            return Some(step);
+            return Some(step.map(|c| (c, Vec::new())));
         }
         let d = if elapsed(self.fleet, at.split_sustain_ms, view.now_ms) {
             view.split_demand
@@ -426,7 +432,8 @@ impl Policy {
             let sustain = self.leaves.get(&leaf.prefix).copied().unwrap_or_default();
             let emergency = elapsed(sustain.emergency, at.emergency_sustain_ms, view.now_ms);
             let normal = elapsed(sustain.over, at.split_sustain_ms, view.now_ms)
-                || marked.contains(&leaf.prefix.as_str());
+                || marked.contains(&leaf.prefix.as_str())
+                || self.solo_latch.contains(&leaf.prefix);
             if !emergency && !normal {
                 continue;
             }
@@ -454,21 +461,32 @@ impl Policy {
                 fleet_axis: d,
             };
             if let Some(step) = self.start_doubling(view, at, plan) {
-                return Some(step);
+                return Some(step.map(|c| (c, Vec::new())));
             }
         }
+        let solo_ready = if view.live == 1 && at.fleet_max > 1 {
+            ready
+                .iter()
+                .map(|(leaf, _)| (leaf.prefix.clone(), leaf.born_ms))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let fleet_axis = if marked.contains(&first.prefix.as_str()) {
             d
         } else {
             0
         };
-        Some(Ok(Candidate::Split(
-            first,
-            Plan {
-                kind,
-                doubling: false,
-                fleet_axis,
-            },
+        Some(Ok((
+            Candidate::Split(
+                first,
+                Plan {
+                    kind,
+                    doubling: false,
+                    fleet_axis,
+                },
+            ),
+            solo_ready,
         )))
     }
 
@@ -937,6 +955,7 @@ fn deepest_first(leaves: &[Leaf]) -> Vec<String> {
     prefixes
 }
 
+mod latch;
 mod reason;
 
 #[cfg(test)]

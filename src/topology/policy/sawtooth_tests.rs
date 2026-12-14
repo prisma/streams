@@ -97,3 +97,229 @@ fn the_peaks_between_beats_complete_the_sustain_and_split_the_leaf() {
         }
     );
 }
+
+/// A 6-leaf cell with two depth-2 leaves (`10`, `11`) at `pct` per mille of 8,192 resident
+/// handles while the four depth-3 leaves sit at 25% (`2,048`).
+fn six_leaf_cell(pct: u64, live: u32) -> View {
+    let leaf = |prefix: &str, used: u64| Leaf {
+        prefix: prefix.to_owned(),
+        born_ms: 0,
+        owner: "a".to_owned(),
+        beat_ms: None,
+        load: BTreeMap::from([(
+            Axis::Streams,
+            Usage {
+                used,
+                safe: 8_192,
+                top_entity: 0,
+            },
+        )]),
+        arrived_ms: None,
+    };
+    let mut view = cell(vec![
+        leaf("000", 2_048),
+        leaf("001", 2_048),
+        leaf("010", 2_048),
+        leaf("011", 2_048),
+        leaf("10", 8_192 * pct / 1_000),
+        leaf("11", 8_192 * pct / 1_000),
+    ]);
+    view.live = live;
+    if live == 1 {
+        view.instances.truncate(1);
+    }
+    view
+}
+
+/// **A solo-sustained minority split completes after `streams-2` joins**: at `live == 1`, leaves
+/// `10` and `11` (2 of 6, so no doubling) at 51% sustain past `SOLO_SPLIT_LINE_PCT` (50%) and
+/// emit `AskInstance`. When `streams-2` boots (`live == 2`), `split_line` jumps to 70%, yet the
+/// latched leaves hold `FleetSettling` while the new count settles and then split `10` and `11`
+/// instead of wiping `sustain.over` and entering a permanent `1 <-> 2` sawtooth.
+#[test]
+fn solo_ask_instance_latches_sustained_minority_leaves_across_join() {
+    let at = Limits {
+        split_sustain_ms: 20_000,
+        cooldown_ms: 60_000,
+        override_cooldown_ms: 60_000,
+        ..limits()
+    };
+    let mut policy = Policy::default();
+    let step = |policy: &mut Policy, view: &mut View, now_ms: i64| {
+        view.now_ms = now_ms;
+        for leaf in &mut view.leaves {
+            leaf.beat_ms = Some(now_ms);
+        }
+        policy.decide(view, &at)
+    };
+    let mut solo = six_leaf_cell(510, 1);
+    assert_eq!(
+        step(&mut policy, &mut solo, T0),
+        Decision::Hold(Hold::Steady)
+    );
+    assert_eq!(
+        step(&mut policy, &mut solo, T0 + 20_000),
+        Decision::AskInstance {
+            resident: 3,
+            max: 7,
+        }
+    );
+    // Second member joins: desired_computed_ms is fresh, live rises 1 -> 2.
+    let mut joined = six_leaf_cell(510, 2);
+    joined.desired_computed_ms = Some(T0 + 25_000);
+    assert_eq!(
+        step(&mut policy, &mut joined, T0 + 30_000),
+        Decision::Hold(Hold::FleetSettling),
+        "latched solo split must stay a split candidate during FleetSettling"
+    );
+    assert!(policy.decided_split());
+    // FleetSettling clears at T0 + 85_000: leaf `10` splits first.
+    assert_eq!(
+        step(&mut policy, &mut joined, T0 + 85_000),
+        Decision::Split {
+            prefix: "10".to_owned(),
+            kind: SplitKind::Normal,
+            doubling: false,
+            fleet_axis: 0,
+        }
+    );
+    // `10` has now split into `100` and `101`; `11` remains latched across Cooldown and splits next.
+    joined.leaves.retain(|leaf| leaf.prefix != "10");
+    joined.leaves.push(Leaf {
+        prefix: "100".to_owned(),
+        born_ms: T0 + 90_000,
+        owner: "a".to_owned(),
+        beat_ms: None,
+        load: BTreeMap::from([(
+            Axis::Streams,
+            Usage {
+                used: 2_080,
+                safe: 8_192,
+                top_entity: 0,
+            },
+        )]),
+        arrived_ms: None,
+    });
+    joined.leaves.push(Leaf {
+        prefix: "101".to_owned(),
+        born_ms: T0 + 90_000,
+        owner: "b".to_owned(),
+        beat_ms: None,
+        load: BTreeMap::from([(
+            Axis::Streams,
+            Usage {
+                used: 2_080,
+                safe: 8_192,
+                top_entity: 0,
+            },
+        )]),
+        arrived_ms: None,
+    });
+    joined.last_op_end_ms = Some(T0 + 90_000);
+    assert_eq!(
+        step(&mut policy, &mut joined, T0 + 100_000),
+        Decision::Hold(Hold::Cooldown)
+    );
+    assert_eq!(
+        step(&mut policy, &mut joined, T0 + 150_000),
+        Decision::Split {
+            prefix: "11".to_owned(),
+            kind: SplitKind::Normal,
+            doubling: false,
+            fleet_axis: 0,
+        }
+    );
+}
+
+/// **The solo latch is strictly bounded**: it clears when the leaf's load falls below the solo
+/// line, when its beat goes stale, when `born_ms` changes, or once its TTL expires
+/// (`split_sustain_ms.max(cooldown + override_cooldown)`).
+#[test]
+fn solo_latch_clears_on_load_drop_recreation_or_ttl_expiry() {
+    let at = Limits {
+        split_sustain_ms: 20_000,
+        cooldown_ms: 40_000,
+        override_cooldown_ms: 50_000,
+        ..limits()
+    };
+    let arm = |policy: &mut Policy, lim: &Limits| {
+        let mut solo = six_leaf_cell(510, 1);
+        solo.now_ms = T0;
+        for l in &mut solo.leaves {
+            l.beat_ms = Some(T0);
+        }
+        assert_eq!(policy.decide(&solo, lim), Decision::Hold(Hold::Steady));
+        solo.now_ms = T0 + lim.split_sustain_ms;
+        for l in &mut solo.leaves {
+            l.beat_ms = Some(solo.now_ms);
+        }
+        assert!(matches!(
+            policy.decide(&solo, lim),
+            Decision::AskInstance { .. }
+        ));
+    };
+
+    // 1. Load drops below 50%: latch clears immediately.
+    let mut policy = Policy::default();
+    arm(&mut policy, &at);
+    let mut quiet = six_leaf_cell(490, 2);
+    quiet.now_ms = T0 + 30_000;
+    for l in &mut quiet.leaves {
+        l.beat_ms = Some(quiet.now_ms);
+    }
+    assert_eq!(policy.decide(&quiet, &at), Decision::Hold(Hold::Steady));
+
+    // 2. Stale beat on latched leaves (age 30_001 > beat_stale_ms 30_000): latch clears.
+    let mut policy = Policy::default();
+    arm(&mut policy, &at);
+    let mut stale = six_leaf_cell(510, 2);
+    stale.now_ms = T0 + 50_001;
+    for l in &mut stale.leaves {
+        l.beat_ms = Some(T0 + 20_000);
+    }
+    assert_eq!(policy.decide(&stale, &at), Decision::Hold(Hold::Steady));
+
+    // 3. Leaf recreated with new born_ms: latch clears.
+    let mut policy = Policy::default();
+    arm(&mut policy, &at);
+    let mut reborn = six_leaf_cell(510, 2);
+    reborn.now_ms = T0 + 30_000;
+    for l in &mut reborn.leaves {
+        l.born_ms = T0 + 25_000;
+        l.beat_ms = Some(reborn.now_ms);
+    }
+    assert_eq!(policy.decide(&reborn, &at), Decision::Hold(Hold::Steady));
+
+    // 4. TTL boundary when 3 * cooldown_ms (120s) > split_sustain_ms (20s).
+    for (offset, splits) in [(120_000, true), (120_001, false)] {
+        let mut policy = Policy::default();
+        arm(&mut policy, &at);
+        let mut view = six_leaf_cell(510, 2);
+        view.now_ms = T0 + 20_000 + offset;
+        for l in &mut view.leaves {
+            l.beat_ms = Some(view.now_ms);
+        }
+        assert_eq!(
+            matches!(policy.decide(&view, &at), Decision::Split { .. }),
+            splits,
+            "offset {offset}"
+        );
+    }
+
+    // 5. TTL boundary when split_sustain_ms (600s) > cooldown + override_cooldown (120s).
+    let prod = limits();
+    for (offset, splits) in [(600_000, true), (600_001, false)] {
+        let mut policy = Policy::default();
+        arm(&mut policy, &prod);
+        let mut view = six_leaf_cell(510, 2);
+        view.now_ms = T0 + prod.split_sustain_ms + offset;
+        for l in &mut view.leaves {
+            l.beat_ms = Some(view.now_ms);
+        }
+        assert_eq!(
+            matches!(policy.decide(&view, &prod), Decision::Split { .. }),
+            splits,
+            "prod offset {offset}"
+        );
+    }
+}

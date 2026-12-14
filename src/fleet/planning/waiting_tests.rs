@@ -101,3 +101,103 @@ fn a_split_waiting_for_the_fleet_to_settle_keeps_the_count_and_asks_for_nothing(
     assert_eq!(plan("instance_full", 1), (2, 2, 0));
     assert_eq!(plan("instance_full", 3), (2, 2, 0));
 }
+
+fn plan_shard_load(shard_loads: &str, decision: &str, shards: u64) -> (u64, u64, u64) {
+    let mut loads = Loads {
+        shards,
+        ..Loads::default()
+    };
+    let beat = format!(
+        r#"{{"instance":"streams-1","ts_ms":1,"rps":0.0,"owned_shards":["0"],"draining":false,"topology_decision":"{decision}","shard_loads":[{shard_loads}]}}"#
+    );
+    loads.fold(&serde_json::from_str(&beat).unwrap());
+    n(&Demand::default().plan(&loads, &thresholds(), Instant::now()))
+}
+
+/// A splittable leaf at or above the 70% normal split line holds scale-in while its split sustain
+/// runs (`SCALE_IN_SECS < SHARD_SPLIT_SUSTAIN_SECS`), without asking for extra instances.
+/// Unsplittable leaves (`hold=hot_entity`, `hold=max_depth`, `hold=topology_at_max`, depth >= 24,
+/// or cell at `MAX_LEAVES = 64`) and leaves below 70% never block scale-in.
+#[test]
+fn a_splittable_leaf_sustaining_over_the_split_line_holds_scale_in_only() {
+    let at_max = thresholds().max;
+    let cases = [
+        (
+            r#"{"prefix":"0","resident_streams":5735,"handle_max_resident":8192}"#,
+            "hold=steady",
+            2,
+            at_max,
+        ),
+        (
+            r#"{"prefix":"0","resident_streams":5734,"handle_max_resident":8192}"#,
+            "hold=steady",
+            2,
+            1,
+        ),
+        (
+            r#"{"prefix":"0","committer_busy_pct":70}"#,
+            "hold=steady",
+            2,
+            at_max,
+        ),
+        (
+            r#"{"prefix":"0","committer_busy_pct":69}"#,
+            "hold=steady",
+            2,
+            1,
+        ),
+        (
+            r#"{"prefix":"0","resident_streams":9000,"handle_max_resident":0}"#,
+            "hold=steady",
+            2,
+            1,
+        ),
+        (
+            r#"{"prefix":"0","resident_streams":7000,"handle_max_resident":8192}"#,
+            "hold=hot_entity",
+            2,
+            1,
+        ),
+        (
+            r#"{"prefix":"0","resident_streams":7000,"handle_max_resident":8192}"#,
+            "hold=max_depth",
+            2,
+            1,
+        ),
+        (
+            r#"{"prefix":"0","resident_streams":7000,"handle_max_resident":8192}"#,
+            "hold=topology_at_max",
+            2,
+            1,
+        ),
+        (
+            r#"{"prefix":"0","resident_streams":7000,"handle_max_resident":8192}"#,
+            "hold=steady",
+            64,
+            1,
+        ),
+        (
+            r#"{"prefix":"0","resident_streams":7000,"handle_max_resident":8192}"#,
+            "hold=steady",
+            63,
+            at_max,
+        ),
+    ];
+    for (loads, decision, shards, expected_shrink) in cases {
+        assert_eq!(
+            plan_shard_load(loads, decision, shards),
+            (1, expected_shrink, 0),
+            "{loads} {decision} {shards}"
+        );
+    }
+    for (depth, expected_shrink) in [(24, 1), (23, at_max)] {
+        let p = "0".repeat(depth);
+        let load =
+            format!(r#"{{"prefix":"{p}","resident_streams":7000,"handle_max_resident":8192}}"#);
+        assert_eq!(
+            plan_shard_load(&load, "hold=steady", 2),
+            (1, expected_shrink, 0),
+            "depth {depth}"
+        );
+    }
+}

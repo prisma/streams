@@ -219,6 +219,10 @@ pub(super) struct Loads {
     /// A member reports a live topology intent (S4-DESIGN §10.1), or a split ready on it that
     /// waits for the fleet to settle (`fleet_settling`, #261 amendment): no shrink.
     pub(super) topology_busy: bool,
+    /// A member reports a splittable leaf at or above the normal split line: hold scale-in while
+    /// its split sustain runs so `SCALE_IN_SECS < SHARD_SPLIT_SUSTAIN_SECS` cannot tear down an
+    /// instance mid-sustain.
+    pub(super) split_sustaining: bool,
     /// The most ring-resident shards of a member whose split waits for an instance (its
     /// topology policy's `instance_full`, S5 and Q4); `None` while no split waits.
     pub(super) instance_full: Option<u32>,
@@ -245,6 +249,7 @@ impl Loads {
         self.cached_streams = self.cached_streams.saturating_add(beat.cached_streams);
         self.tracked_projects = self.tracked_projects.saturating_add(beat.tracked_projects);
         self.topology_busy |= beat.topology_intent.is_some();
+        self.split_sustaining |= shard_split_sustaining(beat);
         match beat.split_refused.as_deref() {
             Some(crate::topology::policy_loop::INSTANCE_FULL) => {
                 self.instance_full = self.instance_full.max(Some(beat.shards_resident));
@@ -259,6 +264,31 @@ impl Loads {
             self.loaded_cores += beat.cpu_pct / 100.0;
         }
     }
+}
+
+/// The normal split line (`SHARD_SPLIT_LINE_PCT` default) for holding scale-in during a leaf's
+/// split sustain.
+const SPLIT_HOLD_LINE_PCT: u64 = 70;
+
+/// Whether `beat` reports an owned, splittable leaf at or above the normal split line. Never
+/// holds when the policy already refused the member as unsplittable or when a leaf is at
+/// `MAX_DEPTH`.
+fn shard_split_sustaining(beat: &super::Heartbeat) -> bool {
+    if matches!(
+        beat.topology_decision.as_str(),
+        "hold=hot_entity" | "hold=max_depth" | "hold=topology_at_max"
+    ) {
+        return false;
+    }
+    beat.shard_loads.iter().any(|shard| {
+        if shard.prefix.len() >= crate::topology::policy::MAX_DEPTH {
+            return false;
+        }
+        let streams_over = shard.handle_max_resident > 0
+            && u128::from(shard.resident_streams) * 100
+                >= u128::from(SPLIT_HOLD_LINE_PCT) * u128::from(shard.handle_max_resident);
+        streams_over || shard.committer_busy_pct >= SPLIT_HOLD_LINE_PCT
+    })
 }
 
 /// The members' split reservations, as the fleet tick's candidacies carry them (S4-DESIGN §4.4).
@@ -431,7 +461,9 @@ impl Demand {
         // clamp by that one shard (S4 §10.1 rule 4 otherwise stands).
         let waiting = need_instance.min(shards.saturating_add(1));
         let need = wanted.min(shards).max(waiting).clamp(1, at.max);
-        let shrink = if edge_hot || loads.topology_busy {
+        let split_hold =
+            loads.split_sustaining && loads.shards < crate::topology::policy::MAX_LEAVES as u64;
+        let shrink = if edge_hot || loads.topology_busy || split_hold {
             at.max // sentinel: never below the current count, so no shrink
         } else {
             ceil_count(loads.cores_used / at.scale_in_util)
