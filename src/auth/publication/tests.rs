@@ -418,3 +418,78 @@ fn live_entries_do_not_duplicate_into_high_water_and_grants_share_policy_project
     let hw = service.high_water.lock().unwrap();
     assert_eq!((hw.projects.len(), hw.credentials.len()), (0, 0));
 }
+
+#[test]
+fn snapshot_content_digest_uses_binary_encoding_and_covers_every_field() {
+    let p_base = policy(1);
+    let snap_base = policy_snap(vec![p_base.clone()], 1);
+    let d_base = snap_base.content_digest();
+    // Order-independent and distinct from the old Debug-formatted digest.
+    let mut old_debug = sha2::Sha256::new();
+    use sha2::Digest;
+    old_debug.update(1u64.to_le_bytes());
+    old_debug.update(format!("{p_base:?}").as_bytes());
+    old_debug.update([0u8]);
+    let old_bytes: [u8; 32] = old_debug.finalize().into();
+    assert_ne!(
+        d_base, old_bytes,
+        "content_digest must hash binary fields directly rather than Debug strings"
+    );
+
+    let mut variants = Vec::new();
+    let mut p = p_base.clone();
+    p.cell_id = Arc::from("other-cell");
+    variants.push(p);
+    let mut p = p_base.clone();
+    p.project_policy_version += 1;
+    variants.push(p);
+    let mut p = p_base.clone();
+    p.ownership_version += 1;
+    variants.push(p);
+    let mut p = p_base.clone();
+    p.kind = ContainerKind::Queues;
+    variants.push(p);
+    let mut p = p_base.clone();
+    p.status = ProjectStatus::Suspended;
+    variants.push(p);
+    let mut p = p_base.clone();
+    p.quotas.requests_per_sec = 42;
+    variants.push(p);
+    let mut p = p_base;
+    p.quotas.byte_weight = 3;
+    variants.push(p);
+    for changed in variants {
+        assert_ne!(
+            policy_snap(vec![changed], 1).content_digest(),
+            d_base,
+            "every ProjectPolicy / ProjectQuotas field must affect content_digest"
+        );
+    }
+
+    let g_base = grant(1);
+    let g_digest = grant_snap(vec![g_base.clone()], 1).content_digest();
+    let mut g_variants = Vec::new();
+    let mut g = g_base.clone();
+    g.grant_version += 1;
+    g_variants.push(g);
+    let mut g = g_base.clone();
+    g.status = CredentialStatus::Revoked;
+    g_variants.push(g);
+    let mut g = g_base.clone();
+    g.scopes = ScopeSet::parse("streams:read").0;
+    g_variants.push(g);
+    let mut g = g_base.clone();
+    let pref = crate::tenant::CanonicalPrefix::normalize("logs").unwrap();
+    g.grant = StreamGrant::Prefixes(Arc::from([pref]));
+    g_variants.push(g);
+    let mut g = g_base;
+    g.expires_at = Some(12345);
+    g_variants.push(g);
+    for changed in g_variants {
+        assert_ne!(
+            grant_snap(vec![changed], 1).content_digest(),
+            g_digest,
+            "every CredentialGrant field must affect content_digest"
+        );
+    }
+}
