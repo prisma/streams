@@ -21,11 +21,42 @@ impl ShardEngine {
     /// from one snapshot: a seal that commits between two plain reads would
     /// pair the tail from before it with the pending row from after it.
     pub(super) async fn load_tail(&self, hash: &[u8; 16]) -> Result<LoadedTail, slatedb::Error> {
+        self.load_tail_ordered(hash, false).await
+    }
+
+    /// Cold-load a native queue handle, probing `queue_tail_key` before
+    /// `tail_key` so queue opens avoid a guaranteed negative lookup across
+    /// stream-segment SSTs.
+    pub(crate) async fn queue_stream_handle(
+        &self,
+        hash: [u8; 16],
+    ) -> Result<Arc<StreamHandle>, slatedb::Error> {
+        if let Some(h) = self.resident_handle(&hash) {
+            return Ok(h);
+        }
+        let handle = self.new_handle(hash, self.load_tail_ordered(&hash, true).await?);
+        let mut map = self
+            .streams
+            .lock()
+            .map_err(|_| slatedb::Error::internal("shard streams lock poisoned".to_owned()))?;
+        Ok(map.entry(hash).or_insert(handle).clone())
+    }
+
+    async fn load_tail_ordered(
+        &self,
+        hash: &[u8; 16],
+        prefer_queue: bool,
+    ) -> Result<LoadedTail, slatedb::Error> {
         if self.gc_state().purged(hash) {
             return Err(purged());
         }
         let snapshot = self.db.snapshot()?;
-        for (key, native_queue) in [(tail_key(hash), false), (queue_tail_key(hash), true)] {
+        let probes = if prefer_queue {
+            [(queue_tail_key(hash), true), (tail_key(hash), false)]
+        } else {
+            [(tail_key(hash), false), (queue_tail_key(hash), true)]
+        };
+        for (key, native_queue) in probes {
             let Some(raw) = snapshot.get(key).await? else {
                 continue;
             };

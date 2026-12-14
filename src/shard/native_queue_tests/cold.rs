@@ -503,3 +503,65 @@ async fn a_sweep_reads_ahead_the_lane_only_once_its_expiry_is_due() {
     );
     assert!(answers.iter().all(|a| matches!(a, Ok(NqOut::Swept { .. }))));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn cold_native_queue_loads_queue_tail_key_before_stream_tail_key() {
+    let (e, db) = engine("nq-cold-tail-order").await;
+    let h = hash(0);
+    assert!(e.resident_handle(&h).is_none());
+    // Seed a cold queue state row and distinct queue-segment vs stream-segment
+    // tails solely to prove probe order: a cold native-queue load must hit
+    // queue_tail_key first and never probe tail_key when queue_tail_key exists.
+    db.put(keys::state(&h), StateRow::default().encode())
+        .await
+        .unwrap();
+    let queue_tail = crate::shard::TailFields {
+        next: 7,
+        absorbed: 7,
+        ..crate::shard::TailFields::default()
+    };
+    db.put(
+        crate::shard::queue_tail_key(&h),
+        crate::shard::test_support::encode_tail_for_tests(&queue_tail),
+    )
+    .await
+    .unwrap();
+    let decoy = crate::shard::TailFields {
+        next: 99,
+        absorbed: 99,
+        ..crate::shard::TailFields::default()
+    };
+    db.put(
+        crate::shard::tail_key(&h),
+        crate::shard::test_support::encode_tail_for_tests(&decoy),
+    )
+    .await
+    .unwrap();
+
+    let _ = on(&e, h, NqOp::Get).await;
+    let loaded = e.resident_handle(&h).expect("handle reloaded");
+    assert_eq!(
+        loaded.state.lock().unwrap().durable.next,
+        7,
+        "cold native queue load must probe queue_tail_key before tail_key"
+    );
+    let again = e.queue_stream_handle(h).await.unwrap();
+    assert!(Arc::ptr_eq(&loaded, &again), "resident hit reuses handle");
+
+    // Plain stream_handle still probes tail_key before queue_tail_key.
+    let h2 = hash(1);
+    db.put(
+        crate::shard::queue_tail_key(&h2),
+        crate::shard::test_support::encode_tail_for_tests(&queue_tail),
+    )
+    .await
+    .unwrap();
+    db.put(
+        crate::shard::tail_key(&h2),
+        crate::shard::test_support::encode_tail_for_tests(&decoy),
+    )
+    .await
+    .unwrap();
+    let stream_loaded = e.stream_handle(h2).await.unwrap();
+    assert_eq!(stream_loaded.state.lock().unwrap().durable.next, 99);
+}

@@ -113,8 +113,11 @@ impl CommitTransaction<'_> {
                     None => None,
                 }
             };
-            let (handle, seeded) =
-                futures_util::future::join(engine.stream_handle(hash), native).await;
+            let (handle, seeded) = futures_util::future::join(
+                load_handle(engine, hash, cold.native.is_some()),
+                native,
+            )
+            .await;
             if let (Ok(handle), Some(seeded)) = (&handle, seeded) {
                 handle.hot(|hot| hot.seed_native_if_absent(seeded));
             }
@@ -130,5 +133,17 @@ impl CommitTransaction<'_> {
         } else {
             None
         }
+    }
+}
+
+async fn load_handle(
+    engine: &ShardEngine,
+    hash: [u8; 16],
+    prefer_queue: bool,
+) -> Result<Arc<StreamHandle>, slatedb::Error> {
+    if prefer_queue {
+        engine.queue_stream_handle(hash).await
+    } else {
+        engine.stream_handle(hash).await
     }
 }
