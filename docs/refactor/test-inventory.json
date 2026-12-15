@@ -3107,6 +3107,17 @@
     "scenarios": []
   },
   {
+    "name": "a_mid_tick_override_refresh_syncs_missing_peer_urls",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "48fed5cf5d5449d4e4a3c95580c9913203c3d4e41202ff6446360020caec13e3",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_handoff_reads.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_mixed_cell_under_pressure_sheds_its_flooder_and_starves_no_class",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -10410,6 +10421,17 @@
     "scenarios": [
       "TOP-011"
     ]
+  },
+  {
+    "name": "mid_tick_refresh_skips_peer_url_sync_when_all_members_known",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "6b3e68b0f519cf713d486ed5289b48fa15c93eb497fcc04024d549a2a16ce6c9",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_handoff_reads.rs",
+    "scenarios": []
   },
   {
     "name": "mixed_append_absorb_group_refreshes_the_progress_clock",

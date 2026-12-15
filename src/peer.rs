@@ -135,6 +135,20 @@ impl PeerClient {
         *self.inner.peer_urls.write().unwrap() = peers;
     }
 
+    /// Merge newly discovered trusted peer URLs without overwriting existing
+    /// entries (mid-tick override refresh when a joiner appears before the next
+    /// 2 s fleet tick).
+    pub(crate) fn merge_peers(&self, additions: HashMap<String, String>) {
+        if additions.is_empty() {
+            return;
+        }
+        if let Ok(mut table) = self.inner.peer_urls.write() {
+            for (instance, url) in additions {
+                table.entry(instance).or_insert(url);
+            }
+        }
+    }
+
     /// One peer, as a rig wires two instances together.
     #[cfg(test)]
     pub(crate) fn set_peer(&self, instance: &str, url: &str) {

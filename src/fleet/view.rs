@@ -135,12 +135,63 @@ async fn published_here(state: &AppState) -> Option<String> {
         .map(|(prefix, entry)| (prefix.clone(), entry.to.clone()))
         .collect();
     let ring = state.fleet.standing().ring_of(&overrides);
-    state
-        .ownership
-        .set_view(ring.unwrap_or_else(|| state.ownership.ring_active()), map);
+    let active = ring.unwrap_or_else(|| state.ownership.ring_active());
+    state.ownership.set_view(active.clone(), map);
     let tag = tag_of(version.as_ref());
     state.fleet.standing().tags().set(tag.clone());
+    sync_missing_peer_urls(state, &active, &overrides).await;
     Some(tag)
+}
+
+/// When a mid-tick override refresh learns a peer not yet in `state.peer`
+/// (e.g. a newly landed joiner before the next 2 s fleet tick), pull trusted
+/// URLs from fresh heartbeats and `fleet/urls.json` (published URLs beat
+/// heartbeat URLs, matching `fleet::start`) so forwarding engages immediately.
+async fn sync_missing_peer_urls(state: &AppState, active: &[String], overrides: &Overrides) {
+    let me = state.config.cli.instance_name.as_str();
+    let any_missing = active
+        .iter()
+        .chain(
+            overrides
+                .members
+                .iter()
+                .flatten()
+                .map(|member| &member.name),
+        )
+        .chain(overrides.entries.values().map(|entry| &entry.to))
+        .any(|name| name.as_str() != me && !state.peer.has_peer(name));
+    if !any_missing {
+        return;
+    }
+    let mut discovered = HashMap::new();
+    if let Ok(beats) = state.fleet.peek_heartbeat_set().await {
+        discovered = fresh_heartbeat_urls(beats, crate::shard::now_ms(), &state.config.fleet);
+    }
+    if let Ok(Some(published)) = state.fleet.read_published_urls().await {
+        discovered.extend(super::planning::trusted_urls(
+            published,
+            &state.config.fleet,
+        ));
+    }
+    state.peer.merge_peers(discovered);
+}
+
+/// Trusted base URLs from fresh, non-draining heartbeats at `now_ms`.
+pub(crate) fn fresh_heartbeat_urls(
+    beats: Vec<super::Heartbeat>,
+    now_ms: i64,
+    policy: &crate::config::FleetConfig,
+) -> HashMap<String, String> {
+    let mut urls = HashMap::new();
+    for beat in beats {
+        if now_ms - beat.ts_ms < 10_000
+            && !beat.draining
+            && super::valid_peer_url(&beat.url, policy)
+        {
+            urls.insert(beat.instance, beat.url);
+        }
+    }
+    urls
 }
 
 /// A document version as the forward header carries it: its ETag, else its version, else empty.

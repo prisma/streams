@@ -420,3 +420,203 @@ async fn a_re_resolved_read_ends_its_page_at_a_segment_another_instance_owns() {
     );
     super::fleet_handoff_cases::stop(rig).await;
 }
+
+/// **A mid-tick override refresh syncs newly joined peers' URLs** (P2.2 internal fix): when
+/// `fleet::view::refreshed` learns a ring member not yet in `state.peer`, it pulls trusted URLs
+/// from `fleet/urls.json` (and fresh non-draining heartbeats as fallback) so server-side
+/// forwarding engages immediately instead of leaking `409 not_ring_owner` until the next 2 s tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_mid_tick_override_refresh_syncs_missing_peer_urls() {
+    use crate::fleet::{FleetDocument, Member, Overrides};
+    use object_store::ObjectStoreExt;
+
+    let fleet_store = super::fixture_storage::mem();
+    let options = super::fixture_http::HttpRigOptions {
+        fleet_store: Some(fleet_store.clone()),
+        instance: Some("streams-1".to_string()),
+        prefixes: vec!["0".to_string(), "1".to_string()],
+        ..Default::default()
+    };
+    let rig = super::fixture_http::http_rig_build(
+        super::fixture_storage::mem(),
+        super::fixture_runtime::RigRuntime::first(),
+        options,
+    )
+    .await;
+    let state = &rig.state;
+    // Start with only streams-1 known in the ring and an existing URL for streams-1.
+    state
+        .ownership
+        .set_view(vec!["streams-1".to_string()], Default::default());
+    state.peer.set_peer("streams-1", "http://127.0.0.1:9001");
+    assert_eq!(state.peer.url_for("streams-2"), None);
+    assert_eq!(state.peer.url_for("streams-3"), None);
+
+    // Publish fleet/urls.json with streams-2 (and a stale/conflicting streams-1 URL that must not
+    // overwrite the existing entry), plus heartbeats for streams-3 (fresh), streams-4 (draining),
+    // and streams-5 (stale).
+    let urls_body = br#"{"streams-1":"http://127.0.0.1:9999","streams-2":"http://127.0.0.1:9002"}"#;
+    fleet_store
+        .put(
+            &object_store::path::Path::from("fleet/urls.json"),
+            bytes::Bytes::from_static(urls_body).into(),
+        )
+        .await
+        .unwrap();
+    let now = crate::shard::now_ms();
+    let put_hb = |inst: &str, ts_ms: i64, draining: bool, url: &str| {
+        let store = fleet_store.clone();
+        let path = object_store::path::Path::from(format!("fleet/heartbeats/{inst}.json"));
+        let body = format!(
+            r#"{{"instance":"{inst}","ts_ms":{ts_ms},"rps":0.0,"owned_shards":[],"draining":{draining},"url":"{url}"}}"#
+        );
+        async move {
+            store
+                .put(&path, bytes::Bytes::from(body).into())
+                .await
+                .unwrap();
+        }
+    };
+    put_hb("streams-2", now, false, "http://127.0.0.1:9022").await;
+    put_hb("streams-3", now - 2_000, false, "http://127.0.0.1:9003").await;
+    put_hb("streams-4", now, true, "http://127.0.0.1:9004").await;
+    put_hb("streams-5", now - 20_000, false, "http://127.0.0.1:9005").await;
+    put_hb("streams-6", now, false, "not-a-valid-url").await;
+
+    let mut overrides = Overrides::default();
+    overrides.members = Some(
+        [
+            "streams-1",
+            "streams-2",
+            "streams-3",
+            "streams-4",
+            "streams-5",
+            "streams-6",
+        ]
+        .into_iter()
+        .map(|name| Member {
+            name: name.to_string(),
+            boot_id: None,
+        })
+        .collect(),
+    );
+    let body = serde_json::to_vec(&overrides).unwrap();
+    assert!(
+        state
+            .fleet
+            .replace_document(FleetDocument::Overrides, body, None)
+            .await
+    );
+
+    assert!(crate::fleet::view::refreshed(state).await.is_some());
+    assert_eq!(
+        state.peer.url_for("streams-2").as_deref(),
+        Some("http://127.0.0.1:9002"),
+        "published URL for newly joined peer must beat heartbeat URL on mid-tick override refresh"
+    );
+    assert_eq!(
+        state.peer.url_for("streams-3").as_deref(),
+        Some("http://127.0.0.1:9003"),
+        "fresh non-draining heartbeat URL must fill remaining missing peers"
+    );
+    assert_eq!(
+        state.peer.url_for("streams-1").as_deref(),
+        Some("http://127.0.0.1:9001"),
+        "existing peer URL must stay intact"
+    );
+    assert_eq!(
+        state.peer.url_for("streams-4"),
+        None,
+        "draining peer ignored"
+    );
+    assert_eq!(state.peer.url_for("streams-5"), None, "stale peer ignored");
+    assert_eq!(
+        state.peer.url_for("streams-6"),
+        None,
+        "malformed peer URL ignored"
+    );
+    super::fixture_http::engine_shutdown(state).await;
+}
+
+/// Pin exact 10 s heartbeat freshness boundary and the zero-IO fast path when every member is
+/// already known in `state.peer`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn mid_tick_refresh_skips_peer_url_sync_when_all_members_known() {
+    use crate::fleet::{FleetDocument, Member, Overrides};
+    use object_store::ObjectStoreExt;
+
+    let fleet_store = super::fixture_storage::mem();
+    let options = super::fixture_http::HttpRigOptions {
+        fleet_store: Some(fleet_store.clone()),
+        instance: Some("streams-1".to_string()),
+        prefixes: vec!["0".to_string(), "1".to_string()],
+        ..Default::default()
+    };
+    let rig = super::fixture_http::http_rig_build(
+        super::fixture_storage::mem(),
+        super::fixture_runtime::RigRuntime::first(),
+        options,
+    )
+    .await;
+    let state = &rig.state;
+    let mk_hb = |inst: &str, ts_ms: i64| -> crate::fleet::Heartbeat {
+        serde_json::from_str(&format!(
+            r#"{{"instance":"{inst}","ts_ms":{ts_ms},"rps":0.0,"owned_shards":[],"draining":false,"url":"http://127.0.0.1:9100"}}"#
+        ))
+        .unwrap()
+    };
+    let urls = crate::fleet::view::fresh_heartbeat_urls(
+        vec![
+            mk_hb("fresh", 100_000 - 9_999),
+            mk_hb("edge", 100_000 - 10_000),
+        ],
+        100_000,
+        &state.config.fleet,
+    );
+    assert_eq!(
+        urls.get("fresh").map(String::as_str),
+        Some("http://127.0.0.1:9100")
+    );
+    assert_eq!(urls.get("edge"), None);
+
+    state.ownership.set_view(
+        vec!["streams-1".to_string(), "streams-2".to_string()],
+        Default::default(),
+    );
+    state.peer.set_peer("streams-1", "http://127.0.0.1:9001");
+    state.peer.set_peer("streams-2", "http://127.0.0.1:9002");
+    fleet_store
+        .put(
+            &object_store::path::Path::from("fleet/urls.json"),
+            bytes::Bytes::from_static(br#"{"streams-9":"http://127.0.0.1:9009"}"#).into(),
+        )
+        .await
+        .unwrap();
+    let mut known_only = Overrides::default();
+    known_only.members = Some(
+        ["streams-1", "streams-2"]
+            .into_iter()
+            .map(|name| Member {
+                name: name.to_string(),
+                boot_id: None,
+            })
+            .collect(),
+    );
+    assert!(
+        state
+            .fleet
+            .replace_document(
+                FleetDocument::Overrides,
+                serde_json::to_vec(&known_only).unwrap(),
+                None,
+            )
+            .await
+    );
+    assert!(crate::fleet::view::refreshed(state).await.is_some());
+    assert_eq!(
+        state.peer.url_for("streams-9"),
+        None,
+        "fast path must skip reading fleet/urls.json when all members are already known"
+    );
+    super::fixture_http::engine_shutdown(state).await;
+}
