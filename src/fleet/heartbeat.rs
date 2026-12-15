@@ -213,6 +213,10 @@ pub(crate) struct Heartbeat {
     /// otherwise, and from an earlier version.
     #[serde(default)]
     pub reserved_shards: u32,
+    /// The shard split sustain window (seconds) configured on this member:
+    /// bounds the activity-gated post-split cold-child scale-in hold.
+    #[serde(default)]
+    pub split_sustain_secs: u64,
     /// Each owned shard's load: the topology policy's split and merge lines (S5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shard_loads: Vec<shard_load::ShardLoad>,
@@ -561,6 +565,7 @@ impl Sampler {
             viewed: left_out(state),
             topology_intent: None,
             reserved_shards: 0,
+            split_sustain_secs: state.config.cli.shard_split_sustain_secs,
             shard_loads,
         }
     }

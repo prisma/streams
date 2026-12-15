@@ -132,6 +132,18 @@ fn a_splittable_leaf_sustaining_over_the_split_line_holds_scale_in_only() {
             r#"{"prefix":"0","resident_streams":5734,"handle_max_resident":8192}"#,
             "hold=steady",
             2,
+            2,
+        ),
+        (
+            r#"{"prefix":"0","resident_streams":4095,"handle_max_resident":8192}"#,
+            "hold=steady",
+            2,
+            1,
+        ),
+        (
+            r#"{"prefix":"0","resident_streams":4096,"handle_max_resident":8192}"#,
+            "hold=steady",
+            1,
             1,
         ),
         (
@@ -142,6 +154,12 @@ fn a_splittable_leaf_sustaining_over_the_split_line_holds_scale_in_only() {
         ),
         (
             r#"{"prefix":"0","committer_busy_pct":69}"#,
+            "hold=steady",
+            2,
+            2,
+        ),
+        (
+            r#"{"prefix":"0","committer_busy_pct":49}"#,
             "hold=steady",
             2,
             1,
@@ -182,6 +200,18 @@ fn a_splittable_leaf_sustaining_over_the_split_line_holds_scale_in_only() {
             63,
             at_max,
         ),
+        (
+            r#"{"prefix":"0","resident_streams":5000,"handle_max_resident":8192}"#,
+            "hold=steady",
+            64,
+            1,
+        ),
+        (
+            r#"{"prefix":"0","resident_streams":5000,"handle_max_resident":8192}"#,
+            "hold=steady",
+            63,
+            2,
+        ),
     ];
     for (loads, decision, shards, expected_shrink) in cases {
         assert_eq!(
@@ -200,4 +230,84 @@ fn a_splittable_leaf_sustaining_over_the_split_line_holds_scale_in_only() {
             "depth {depth}"
         );
     }
+}
+
+/// After a split lands, active warming children hold scale-in for one `split_sustain_secs`
+/// window (preventing `SCALE_IN_SECS=300` from tearing down cold children mid-warmup), while
+/// idle cells pay zero delay; once children cross the 50% solo split line, `shrink` floors at 2
+/// so `2 -> 1` cannot re-enter the 50%..70% solo sawtooth.
+#[test]
+fn post_split_warmup_and_solo_floor_prevent_two_to_one_sawtooth() {
+    use std::time::Duration;
+    let at = thresholds();
+    let t0 = Instant::now();
+    let mut demand = Demand::default();
+    let fold_beat = |shards: u64, rps: f64, resident: u64, child_resident: u64| -> Loads {
+        let mut loads = Loads {
+            shards,
+            ..Loads::default()
+        };
+        let beat = format!(
+            r#"{{"instance":"streams-1","ts_ms":1,"rps":{rps},"owned_shards":["0"],"draining":false,"resident_streams":{resident},"split_sustain_secs":600,"topology_decision":"hold=steady","shard_loads":[{{"prefix":"0","resident_streams":{child_resident},"handle_max_resident":8192}}]}}"#
+        );
+        loads.fold(&serde_json::from_str(&beat).unwrap());
+        loads
+    };
+    // Initial 1-shard beat establishes baseline without arming post-split warmup.
+    let before = fold_beat(1, 20.0, 4_000, 4_000);
+    assert_eq!(n(&demand.plan(&before, &at, t0)), (1, 1, 0));
+
+    // Split 1 -> 2 lands at t0 + 10s (until = t0 + 610s): active stream (rps == 5.0) holds.
+    let cold_stream = fold_beat(2, 5.0, 272, 136);
+    assert_eq!(
+        n(&demand.plan(&cold_stream, &at, t0 + Duration::from_secs(10))),
+        (1, at.max, 0),
+        "active stream traffic must hold scale-in during post-split warmup"
+    );
+    // Queue traffic (rps == 0) warming resident handles also holds scale-in during warmup.
+    let warming_queue = fold_beat(2, 0.0, 1_200, 600);
+    assert_eq!(
+        n(&demand.plan(&warming_queue, &at, t0 + Duration::from_secs(300))),
+        (1, at.max, 0),
+        "growing resident handles (queues) must hold scale-in during post-split warmup"
+    );
+    // Genuine idle cell (rps = 4.9 < 5.0 and resident handles not growing) drops hold immediately.
+    let idle_queue = fold_beat(2, 4.9, 1_200, 600);
+    assert_eq!(
+        n(&demand.plan(&idle_queue, &at, t0 + Duration::from_secs(310))),
+        (1, 1, 0),
+        "idle cell must pay zero extra scale-in delay"
+    );
+    // Exact boundary: t0 + 609s still holds while active; t0 + 610s expires cleanly.
+    let still_warm = fold_beat(2, 5.0, 1_200, 600);
+    assert_eq!(
+        n(&demand.plan(&still_warm, &at, t0 + Duration::from_secs(609))),
+        (1, at.max, 0),
+        "one second before warmup expiry still holds"
+    );
+    // After warmup expires at +610 s: at 4096 (>= 50% solo line) shrink floors at 2; at 4095 -> 1.
+    let at_solo = fold_beat(2, 5.0, 8_192, 4_096);
+    assert_eq!(
+        n(&demand.plan(&at_solo, &at, t0 + Duration::from_secs(610))),
+        (1, 2, 0),
+        "leaf at >= 50% solo split line must floor shrink at 2"
+    );
+    let below_solo = fold_beat(2, 5.0, 8_190, 4_095);
+    assert_eq!(
+        n(&demand.plan(&below_solo, &at, t0 + Duration::from_secs(620))),
+        (1, 1, 0),
+        "leaf below 50% solo split line may shrink to 1 after warmup expires"
+    );
+    // Merge 2 -> 1 must not re-arm warmup; split with split_sustain_secs == 0 must not hold.
+    let merged = fold_beat(1, 20.0, 1_000, 1_000);
+    assert_eq!(
+        n(&demand.plan(&merged, &at, t0 + Duration::from_secs(630))),
+        (1, 1, 0)
+    );
+    let mut zero_sustain = fold_beat(2, 20.0, 272, 136);
+    zero_sustain.split_sustain_secs = 0;
+    assert_eq!(
+        n(&demand.plan(&zero_sustain, &at, t0 + Duration::from_secs(640))),
+        (1, 1, 0)
+    );
 }

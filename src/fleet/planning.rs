@@ -232,6 +232,15 @@ pub(super) struct Loads {
     /// its split sustain runs so `SCALE_IN_SECS < SHARD_SPLIT_SUSTAIN_SECS` cannot tear down an
     /// instance mid-sustain.
     pub(super) split_sustaining: bool,
+    /// A member reports a splittable leaf at or above the 50% solo split line: floor `shrink` at
+    /// 2 so a `2 -> 1` scale-in never drops straight into a 50% solo re-ask.
+    pub(super) solo_split_sustaining: bool,
+    /// Sum of resident stream/queue handles reported across live members (detects warming
+    /// newborn children even when `rps` omits native-queue traffic).
+    pub(super) resident_streams: u64,
+    /// Configured `SHARD_SPLIT_SUSTAIN_SECS` reported by live members, bounding the activity-
+    /// gated post-split cold-child warm-up hold.
+    pub(super) split_sustain_secs: u64,
     /// The most ring-resident shards of a member whose split waits for an instance (its
     /// topology policy's `instance_full`, S5 and Q4); `None` while no split waits.
     pub(super) instance_full: Option<u32>,
@@ -259,7 +268,10 @@ impl Loads {
         self.cached_streams = self.cached_streams.saturating_add(beat.cached_streams);
         self.tracked_projects = self.tracked_projects.saturating_add(beat.tracked_projects);
         self.topology_busy |= beat.topology_intent.is_some();
-        self.split_sustaining |= shard_split_sustaining(beat);
+        self.split_sustaining |= shard_split_sustaining(beat, SPLIT_HOLD_LINE_PCT);
+        self.solo_split_sustaining |= shard_split_sustaining(beat, SOLO_SPLIT_HOLD_LINE_PCT);
+        self.resident_streams = self.resident_streams.saturating_add(beat.resident_streams);
+        self.split_sustain_secs = self.split_sustain_secs.max(beat.split_sustain_secs);
         match beat.split_refused.as_deref() {
             Some(crate::topology::policy_loop::INSTANCE_FULL) => {
                 self.instance_full = self.instance_full.max(Some(beat.shards_resident));
@@ -277,13 +289,13 @@ impl Loads {
 }
 
 /// The normal split line (`SHARD_SPLIT_LINE_PCT` default) for holding scale-in during a leaf's
-/// split sustain.
+/// split sustain, and the solo split line (`SOLO_SPLIT_LINE_PCT`) that floors `shrink` at 2.
 const SPLIT_HOLD_LINE_PCT: u64 = 70;
+const SOLO_SPLIT_HOLD_LINE_PCT: u64 = 50;
 
-/// Whether `beat` reports an owned, splittable leaf at or above the normal split line. Never
-/// holds when the policy already refused the member as unsplittable or when a leaf is at
-/// `MAX_DEPTH`.
-fn shard_split_sustaining(beat: &super::Heartbeat) -> bool {
+/// Whether `beat` reports an owned, splittable leaf at or above `line_pct`. Never holds when the
+/// policy already refused the member as unsplittable or when a leaf is at `MAX_DEPTH`.
+fn shard_split_sustaining(beat: &super::Heartbeat, line_pct: u64) -> bool {
     if matches!(
         beat.topology_decision.as_str(),
         "hold=hot_entity" | "hold=max_depth" | "hold=topology_at_max"
@@ -296,8 +308,8 @@ fn shard_split_sustaining(beat: &super::Heartbeat) -> bool {
         }
         let streams_over = shard.handle_max_resident > 0
             && u128::from(shard.resident_streams) * 100
-                >= u128::from(SPLIT_HOLD_LINE_PCT) * u128::from(shard.handle_max_resident);
-        streams_over || shard.committer_busy_pct >= SPLIT_HOLD_LINE_PCT
+                >= u128::from(line_pct) * u128::from(shard.handle_max_resident);
+        streams_over || shard.committer_busy_pct >= line_pct
     })
 }
 
@@ -363,15 +375,34 @@ pub(super) struct Need {
 }
 
 /// The desired-count planner's state across passes: when the sustained
-/// dimensions began to breach.
+/// dimensions began to breach, plus post-split cold-child warm-up tracking.
 #[derive(Debug, Default)]
 pub(super) struct Demand {
     latency_since: Option<std::time::Instant>,
     hot_since: Option<std::time::Instant>,
     load_hot_since: Option<std::time::Instant>,
+    last_shards: Option<u64>,
+    last_residents: u64,
+    post_split_warm_until: Option<std::time::Instant>,
 }
 
 impl Demand {
+    /// Holds scale-in for one `split_sustain_secs` window after a split lands while
+    /// traffic (or warming resident handles) remains active, preventing `SCALE_IN_SECS`
+    /// from tearing down cold newborn children mid-warm-up while adding zero delay to
+    /// idle cells.
+    fn post_split_warming(&mut self, loads: &Loads, now: std::time::Instant) -> bool {
+        let split_landed = self.last_shards.is_some_and(|prev| loads.shards > prev);
+        let residents_grew = loads.resident_streams > self.last_residents;
+        self.last_shards = Some(loads.shards);
+        self.last_residents = loads.resident_streams;
+        if split_landed {
+            self.post_split_warm_until = Some(now + Duration::from_secs(loads.split_sustain_secs));
+        }
+        let active = loads.rps >= 5.0 || residents_grew;
+        self.post_split_warm_until
+            .is_some_and(|until| now < until && active)
+    }
     /// Sustained hot demand: `(need_hot, need_split_hot)`. `rss_hot` counts
     /// only multi-shard members (`max_movable_rss_mb`) and feeds `need_hot`
     /// without requesting splits (`need_split_hot`; #243 Amendment A2).
@@ -473,9 +504,18 @@ impl Demand {
         let need = wanted.min(shards).max(waiting).clamp(1, at.max);
         let split_hold =
             loads.split_sustaining && loads.shards < crate::topology::policy::MAX_LEAVES as u64;
-        let shrink = if edge_hot || loads.topology_busy || split_hold {
+        let warm_hold = self.post_split_warming(loads, now);
+        let shrink = if edge_hot || loads.topology_busy || split_hold || warm_hold {
             at.max // sentinel: never below the current count, so no shrink
         } else {
+            let solo_floor = if loads.solo_split_sustaining
+                && loads.shards >= 2
+                && loads.shards < crate::topology::policy::MAX_LEAVES as u64
+            {
+                2
+            } else {
+                1
+            };
             ceil_count(loads.cores_used / at.scale_in_util)
                 .max(slots(at.scale_in_util))
                 .max(need_latency)
@@ -483,6 +523,7 @@ impl Demand {
                 .max(occupancy(loads, at, at.scale_in_util))
                 .min(shards)
                 .max(waiting)
+                .max(solo_floor)
                 .clamp(1, at.max)
         };
         // The split demand counts load (#243 as amended A1/A2): CPU only from loaded members,
