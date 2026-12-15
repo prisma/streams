@@ -134,8 +134,22 @@ async fn a_live_intents_source_is_never_the_lag_moves_shard() {
         .unwrap();
     let route = crate::topology::ops::route_of(&leaf);
     let adoption = crate::shard_directory::Adoption::Internal;
-    state.shards.resolve(&route, adoption).await.unwrap();
-    assert_eq!(state.lag_victim("", 0), Some(leaf.clone()), "its one shard");
+    let engine = state.shards.resolve(&route, adoption).await.unwrap();
+    // An unstalled, unwedged shard is not a lag victim; once it stalls, it is
+    // until a live intent names it as a source.
+    assert_eq!(state.lag_victim("", 0), None, "healthy shard has no stall");
+    let stalled_since = crate::shard::now_ms() - 120_000;
+    engine.publish_maintenance(crate::shard::ShardMaintenance {
+        version: 2,
+        unabsorbed_frame_bytes: 1,
+        backlog_started_ms: stalled_since,
+        last_progress_ms: stalled_since,
+    });
+    assert_eq!(
+        state.lag_victim("", 0),
+        Some(leaf.clone()),
+        "its one stalled shard"
+    );
     state
         .fleet
         .standing()

@@ -2540,7 +2540,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "bcf70ec7e91eadf4099f493631ebc4d11498204b7dab04bf5adf287fb6201991",
+    "function_sha256": "097db223b21bd1f02ae728f59b8b8b39257705c68077ea5f6dd3778b62f3a97a",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_topology.rs",
