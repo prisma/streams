@@ -599,7 +599,8 @@ impl AppState {
             engines.map(|(prefix, engine)| (prefix, engine.wedge_ms())),
             &sources,
         );
-        let lag = effective_lag_secs(self.shards.stall_max_secs(), wedge_max_ms);
+        let stall = movable_stall_max_secs(&self.shards.shard_stalls(), &sources);
+        let lag = effective_lag_secs(stall, wedge_max_ms);
         (wedge_prefix, wedge_max_ms, lag)
     }
 
@@ -616,9 +617,22 @@ impl AppState {
     }
 }
 
+/// The largest maintenance stall among shards not named in `sources` (live intent sources or
+/// shielded merge halves), so an unmovable shard's stall cannot trigger a lag move of a healthy
+/// peer.
+fn movable_stall_max_secs(stalls: &[(String, u64)], sources: &[String]) -> u64 {
+    stalls
+        .iter()
+        .filter(|(prefix, _)| !sources.iter().any(|source| source == prefix))
+        .map(|(_, secs)| *secs)
+        .max()
+        .unwrap_or(0)
+}
+
 /// `AppState::lag_victim` over its reads: the most stalled of the `held` shards (`stalls` by
-/// prefix) that no live intent names among its `sources`, else the wedged shard `(prefix, ms)`
-/// when it is wedged, named and no source either.
+/// prefix, strictly positive) that no live intent names among its `sources`, else the wedged
+/// shard `(prefix, ms)` when it is wedged, named and no source either. When a movable wedged
+/// shard's wedge seconds exceed the worst movable stall, the wedged shard wins.
 fn lag_victim_of(
     stalls: &[(String, u64)],
     held: Vec<String>,
@@ -627,10 +641,23 @@ fn lag_victim_of(
 ) -> Option<String> {
     let movable = |prefix: &str| !sources.iter().any(|source| source == prefix);
     let served: Vec<String> = held.into_iter().filter(|p| movable(p)).collect();
-    super::pick_victim_shard(stalls, &served).or_else(|| {
-        let wedged = wedge_max_ms > 0 && !wedge_prefix.is_empty() && movable(wedge_prefix);
-        wedged.then(|| wedge_prefix.to_owned())
-    })
+    let stalled: Vec<(String, u64)> = stalls
+        .iter()
+        .filter(|(_, secs)| *secs > 0)
+        .cloned()
+        .collect();
+    let best_stall = stalled
+        .iter()
+        .filter(|(p, _)| served.iter().any(|s| s == p))
+        .map(|(_, secs)| *secs)
+        .max()
+        .unwrap_or(0);
+    let wedged = wedge_max_ms > 0 && !wedge_prefix.is_empty() && movable(wedge_prefix);
+    let wedge_secs = u64::try_from(wedge_max_ms / 1000).unwrap_or(0);
+    if wedged && wedge_secs > best_stall {
+        return Some(wedge_prefix.to_owned());
+    }
+    super::pick_victim_shard(&stalled, &served).or_else(|| wedged.then(|| wedge_prefix.to_owned()))
 }
 
 /// `AppState::fleet_pressure`'s pick: the most wedged shard of `wedges` that no live intent names
@@ -696,8 +723,8 @@ fn tenths(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACK_WINDOW_MS, Sampler, effective_lag_secs, ewma, lag_victim_of, megabytes, recent_p50_ms,
-        tenths, wedge_of, worst_wedge,
+        ACK_WINDOW_MS, Sampler, effective_lag_secs, ewma, lag_victim_of, megabytes,
+        movable_stall_max_secs, recent_p50_ms, tenths, wedge_of, worst_wedge,
     };
     use std::time::{Duration, Instant};
 
@@ -725,6 +752,61 @@ mod tests {
         assert_eq!(
             lag_victim_of(&stalls, Vec::new(), &names(&["w"]), ("w", 1)),
             None
+        );
+    }
+
+    #[test]
+    fn zero_stall_shards_are_never_picked_as_lag_victims_over_a_wedge_or_unmovable_source() {
+        let names = |list: &[&str]| list.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        // Healthy zero-stall shards must not shadow a wedged shard.
+        let zero_stalls = vec![("a".to_owned(), 0), ("b".to_owned(), 0)];
+        assert_eq!(
+            lag_victim_of(&zero_stalls, names(&["a", "b"]), &[], ("a", 65_000)),
+            Some("a".to_owned())
+        );
+        // An unmovable stalled source with a healthy peer must yield no victim or pressure.
+        let src_stalled = vec![("src".to_owned(), 90), ("healthy".to_owned(), 0)];
+        assert_eq!(movable_stall_max_secs(&src_stalled, &names(&["src"])), 0);
+        assert_eq!(movable_stall_max_secs(&src_stalled, &[]), 90);
+        assert_eq!(
+            lag_victim_of(
+                &src_stalled,
+                names(&["src", "healthy"]),
+                &names(&["src"]),
+                ("", 0),
+            ),
+            None
+        );
+        // A higher wedge beats a smaller movable stall; equal stall keeps the stalled shard.
+        let minor_stall = vec![("a".to_owned(), 5), ("b".to_owned(), 0)];
+        assert_eq!(
+            lag_victim_of(&minor_stall, names(&["a", "b"]), &[], ("b", 65_000)),
+            Some("b".to_owned())
+        );
+        assert_eq!(
+            lag_victim_of(&minor_stall, names(&["a", "b"]), &[], ("b", 5_000)),
+            Some("a".to_owned())
+        );
+        // Unmovable source stall does not block a movable wedge, and an unmovable wedge
+        // never preempts a movable stalled shard.
+        let mixed = vec![("src".to_owned(), 90), ("a".to_owned(), 5)];
+        assert_eq!(
+            lag_victim_of(
+                &mixed,
+                names(&["src", "a"]),
+                &names(&["src"]),
+                ("w", 65_000)
+            ),
+            Some("w".to_owned())
+        );
+        assert_eq!(
+            lag_victim_of(
+                &mixed,
+                names(&["src", "a"]),
+                &names(&["src"]),
+                ("src", 65_000)
+            ),
+            Some("a".to_owned())
         );
     }
 
