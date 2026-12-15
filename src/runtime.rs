@@ -193,6 +193,22 @@ fn effective_telemetry_cache_bytes(config: &crate::config::ServerConfig) -> usiz
     }
 }
 
+/// Non-movable telemetry block-cache budget held only by a rollup instance
+/// (`ROLLUP=1`) above the non-rollup cap: stays on the rollup node even if
+/// shards move elsewhere, so fleet RSS scale-out subtracts it from movable RSS.
+pub(crate) fn non_movable_telemetry_cache_excess_bytes(
+    config: &crate::config::ServerConfig,
+) -> usize {
+    if config.cli.runs_rollup() {
+        config
+            .billing
+            .telemetry_cache_bytes
+            .saturating_sub(NON_ROLLUP_TELEMETRY_CACHE_CAP)
+    } else {
+        0
+    }
+}
+
 impl RuntimeCaps {
     pub(crate) fn with_config(mut self, config: &crate::config::ServerConfig) -> Self {
         self.usage = Arc::new(crate::usage::UsageService::new(
@@ -621,18 +637,30 @@ mod tests {
             4 * 1024 * 1024,
             "ROLLUP=0 instance must cap telemetry cache at 4 MiB"
         );
+        assert_eq!(
+            super::non_movable_telemetry_cache_excess_bytes(&cfg),
+            0,
+            "ROLLUP=0 instance carries no non-movable rollup excess"
+        );
 
         cfg.billing.telemetry_cache_bytes = 2 * 1024 * 1024;
         let small = RuntimeCaps::production("streams-2").with_config(&cfg);
         assert_eq!(small.telemetry.capacity_bytes(), 2 * 1024 * 1024);
 
-        cfg.billing.telemetry_cache_bytes = 48 * 1024 * 1024;
         cfg.cli.rollup = "1".into();
+        assert_eq!(super::non_movable_telemetry_cache_excess_bytes(&cfg), 0);
+
+        cfg.billing.telemetry_cache_bytes = 48 * 1024 * 1024;
         let rollup = RuntimeCaps::production("streams-1").with_config(&cfg);
         assert_eq!(
             rollup.telemetry.capacity_bytes(),
             48 * 1024 * 1024,
             "ROLLUP=1 instance keeps full configured telemetry cache"
+        );
+        assert_eq!(
+            super::non_movable_telemetry_cache_excess_bytes(&cfg),
+            44 * 1024 * 1024,
+            "ROLLUP=1 instance reports 44 MiB non-movable rollup cache excess"
         );
     }
 }

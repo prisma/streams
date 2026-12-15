@@ -253,7 +253,8 @@ impl Loads {
         self.max_refusal_beats = self.max_refusal_beats.max(beat.refusal_beats);
         self.max_rss_mb = self.max_rss_mb.max(beat.rss_mb);
         if beat.owned_shards.len() >= 2 || beat.shards_resident >= 2 {
-            self.max_movable_rss_mb = self.max_movable_rss_mb.max(beat.rss_mb);
+            let movable_rss_mb = (beat.rss_mb - beat.non_movable_rss_mb).max(0.0);
+            self.max_movable_rss_mb = self.max_movable_rss_mb.max(movable_rss_mb);
         }
         self.cached_streams = self.cached_streams.saturating_add(beat.cached_streams);
         self.tracked_projects = self.tracked_projects.saturating_add(beat.tracked_projects);

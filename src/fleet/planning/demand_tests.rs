@@ -476,3 +476,44 @@ fn scale_in_reads_the_peaks_and_a_quiet_cell_still_shrinks() {
     assert_eq!(plan(20), (1, 2, 0));
     assert_eq!(plan(75), (3, 5, 0));
 }
+
+/// Non-movable rollup telemetry cache excess (`non_movable_rss_mb`) is excluded from
+/// `max_movable_rss_mb` so `streams-1` (`ROLLUP=1`) holding the 48 MiB telemetry cache does not
+/// drive `19<->23` scale oscillation at 403-417 MB, while raw `max_rss_mb` stays accurate and
+/// real shard growth (`>= 444 MB`) still triggers `rss_hot` before the 475 MB release line.
+#[test]
+fn rollup_non_movable_rss_is_excluded_from_movable_rss_hot() {
+    let beat = |rss_mb: f64, non_movable_rss_mb: f64| -> crate::fleet::Heartbeat {
+        serde_json::from_str(&format!(
+            r#"{{"instance":"streams-1","ts_ms":0,"rps":10.0,"owned_shards":["00","01"],"draining":false,"rss_mb":{rss_mb},"non_movable_rss_mb":{non_movable_rss_mb}}}"#
+        ))
+        .unwrap()
+    };
+    let mut loads = quiet(64);
+    loads.fold(&beat(417.0, 44.0));
+    loads.live = 4;
+    assert_eq!(loads.max_rss_mb, 417.0, "raw max_rss_mb stays accurate");
+    assert_eq!(
+        loads.max_movable_rss_mb, 373.0,
+        "non-movable rollup cache excess must be subtracted from movable RSS"
+    );
+    assert_eq!(
+        sustained(&loads).1,
+        (2, 3, 0),
+        "417 MB with 44 MB non-movable cache must not trigger rss_hot"
+    );
+
+    let mut hot = quiet(64);
+    hot.fold(&beat(444.0, 44.0));
+    hot.live = 4;
+    assert_eq!(hot.max_movable_rss_mb, 400.0);
+    assert_eq!(
+        sustained(&hot).1,
+        (5, 5, 0),
+        "444 MB with 44 MB non-movable cache reaches 400 MB movable and scales out"
+    );
+
+    let mut small = Loads::default();
+    small.fold(&beat(20.0, 44.0));
+    assert_eq!(small.max_movable_rss_mb, 0.0, "never negative");
+}

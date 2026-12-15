@@ -76,6 +76,11 @@ pub(crate) struct Heartbeat {
     /// block-cache epidemic); scaling and alarms need to see it.
     #[serde(default)]
     pub rss_mb: f64,
+    /// Non-movable rollup telemetry cache excess (MB) held only on `ROLLUP=1`:
+    /// subtracted from `max_movable_rss_mb` so the rollup cache alone does not
+    /// trigger fleet scale-out while raw `rss_mb` and shedding remain exact.
+    #[serde(default)]
+    pub non_movable_rss_mb: f64,
     /// O14a: WAL PUT latency at the object_store client over the last 15 s
     /// (ms) — the durable-commit path's raw store cost, same window as
     /// ack_p50_ms so excursions correlate sample-for-sample.
@@ -525,6 +530,9 @@ impl Sampler {
             inflight,
             inflight_peak,
             rss_mb: megabytes(rss_bytes()),
+            non_movable_rss_mb: megabytes(
+                crate::runtime::non_movable_telemetry_cache_excess_bytes(&state.config) as u64,
+            ),
             wal_put_p50_ms,
             wal_put_p99_ms,
             out_inflight,
