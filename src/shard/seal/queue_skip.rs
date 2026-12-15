@@ -66,21 +66,28 @@ impl ShardEngine {
             return Ok(from);
         }
         let limit = upto.min(state.frontier);
-        let Some(last) = limit.checked_sub(1).filter(|&l| l >= from) else {
+        let Some(_) = limit.checked_sub(1).filter(|&l| l >= from) else {
             return Ok(from);
         };
-        let Some(delivery_cap) = self.first_delivery_in(hash, from, last + 1).await? else {
+        let delivery_cap = if state.leased == 0 && state.retrying == 0 && state.failed == 0 {
+            limit
+        } else {
+            let Some(cap) = self.first_delivery_in(hash, from, limit).await? else {
+                return Ok(from);
+            };
+            cap
+        };
+        let sbit_limit = limit.min(delivery_cap);
+        let Some(last) = sbit_limit.checked_sub(1).filter(|&l| l >= from) else {
             return Ok(from);
         };
-        let Some(last) = limit
-            .min(delivery_cap)
-            .checked_sub(1)
-            .filter(|&l| l >= from)
-        else {
-            return Ok(from);
-        };
-        let Some(sbit_cap) = self.first_sbit_in(hash, from, last).await? else {
-            return Ok(from);
+        let sbit_cap = if state.scheduled == 0 {
+            sbit_limit
+        } else {
+            let Some(cap) = self.first_sbit_in(hash, from, last).await? else {
+                return Ok(from);
+            };
+            cap
         };
         Ok(sbit_cap)
     }
@@ -297,20 +304,30 @@ mod tests {
         db.put(keys::state(&h), state.encode()).await.unwrap();
         flush_wal(&db).await;
         assert_eq!(engine.resolved_queue_prefix(&h, 0, 1).await.unwrap(), 1);
-        // Delivery at offset 1 in [0, 2) caps skip-seal at 1 (not 2).
+        // Delivery at offset 1 in [0, 2) caps skip-seal at 1 (not 2) whenever any
+        // delivery counter (leased, retrying, or failed) is non-zero.
         state.frontier = 2;
-        db.put(keys::state(&h), state.encode()).await.unwrap();
         db.put(keys::by_offset(&h, keys::DELIVERY, 1), b"x")
             .await
             .unwrap();
-        flush_wal(&db).await;
-        assert_eq!(engine.resolved_queue_prefix(&h, 0, 2).await.unwrap(), 1);
+        for (leased, retrying, failed) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            state.leased = leased;
+            state.retrying = retrying;
+            state.failed = failed;
+            db.put(keys::state(&h), state.encode()).await.unwrap();
+            flush_wal(&db).await;
+            assert_eq!(engine.resolved_queue_prefix(&h, 0, 2).await.unwrap(), 1);
+        }
+        state.leased = 0;
+        state.retrying = 0;
+        state.failed = 0;
         db.delete(keys::by_offset(&h, keys::DELIVERY, 1))
             .await
             .unwrap();
 
         // High-offset SPAN = 4096 range row (index == 1) checks.
         state.frontier = 2 * SPAN;
+        state.scheduled = 1;
         db.put(keys::state(&h), state.encode()).await.unwrap();
         let mut range = RangeRow::default();
         range.sbits.set(2 * SPAN - 1); // bit 4095 in index 1 (offset 8191)
@@ -366,10 +383,12 @@ mod tests {
             cfg: QueueConfig::default(),
             container: [0x11; 16],
             frontier: 2 * SPAN,
+            leased: 1,
+            scheduled: 1,
             ..StateRow::default()
         };
         db.put(keys::state(&h), state.encode()).await.unwrap();
-        // Corrupt RANGE row fails closed to `from`.
+        // Corrupt RANGE row fails closed to `from` when scheduled > 0.
         db.put(keys::by_offset(&h, keys::RANGE, 1), b"bad")
             .await
             .unwrap();
@@ -391,6 +410,39 @@ mod tests {
         db.put(keys::state(&h), b"bad").await.unwrap();
         flush_wal(&db).await;
         assert_eq!(engine.resolved_queue_prefix(&h, 0, 2).await.unwrap(), 0);
+        engine.begin_close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+    async fn resolved_queue_prefix_skips_delivery_and_range_reads_when_counters_zero() {
+        let (engine, db, _store) = engine_with_fault("queue-skip-zero-counters").await;
+        let h = [0x65u8; 16];
+        // Zero open deliveries and zero scheduled messages: durable StateRow proves
+        // neither DELIVERY scans nor RANGE gets are needed in [0, frontier).
+        // Plant corrupt DELIVERY and RANGE rows that would fail closed to 0 if read.
+        let state = StateRow {
+            cfg: QueueConfig::default(),
+            container: [0x11; 16],
+            frontier: 4,
+            leased: 0,
+            retrying: 0,
+            failed: 0,
+            scheduled: 0,
+            ..StateRow::default()
+        };
+        db.put(keys::state(&h), state.encode()).await.unwrap();
+        let mut bad_deliv = keys::family(&h, keys::DELIVERY).to_vec();
+        bad_deliv.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        db.put(bad_deliv, b"x").await.unwrap();
+        db.put(keys::by_offset(&h, keys::RANGE, 0), b"bad")
+            .await
+            .unwrap();
+        flush_wal(&db).await;
+        assert_eq!(
+            engine.resolved_queue_prefix(&h, 0, 4).await.unwrap(),
+            4,
+            "zero delivery/scheduled counters must skip DELIVERY scan and RANGE lookup"
+        );
         engine.begin_close();
     }
 

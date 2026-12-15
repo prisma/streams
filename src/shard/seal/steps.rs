@@ -338,23 +338,38 @@ impl ShardEngine {
 
     /// Compute each window's first uploaded offset (`from <= sealed_from <= upto`):
     /// resolved native-queue prefixes `[from, sealed_from)` skip segment-object
-    /// upload while still advancing `absorbed` to `upto`.
+    /// upload while still advancing `absorbed` to `upto`. Runs probes with bounded
+    /// concurrency while preserving window order and fail-closed error propagation.
     async fn skip_resolved_queue_prefixes(
         &self,
         windows: &[Window],
     ) -> Result<Vec<u64>, SealError> {
-        let mut out = Vec::with_capacity(windows.len());
-        for w in windows {
-            let start = if w.handle.native_queue.load(Ordering::Relaxed) {
-                self.resolved_queue_prefix(&w.handle.hash, w.from, w.upto)
-                    .await
-                    .map_err(SealError::Store)?
-            } else {
-                w.from
-            };
-            out.push(start);
-        }
-        Ok(out)
+        use futures_util::stream::{self, StreamExt, TryStreamExt};
+        const QUEUE_SKIP_CONCURRENCY: usize = 16;
+        let probes: Vec<_> = windows
+            .iter()
+            .map(|w| {
+                (
+                    w.handle.hash,
+                    w.from,
+                    w.upto,
+                    w.handle.native_queue.load(Ordering::Relaxed),
+                )
+            })
+            .collect();
+        stream::iter(probes)
+            .map(|(hash, from, upto, is_queue)| async move {
+                if is_queue {
+                    self.resolved_queue_prefix(&hash, from, upto)
+                        .await
+                        .map_err(SealError::Store)
+                } else {
+                    Ok(from)
+                }
+            })
+            .buffered(QUEUE_SKIP_CONCURRENCY)
+            .try_collect()
+            .await
     }
 
     /// Steps 3-5 when at least one chunk needs uploading to object storage.
