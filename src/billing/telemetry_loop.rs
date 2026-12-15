@@ -149,7 +149,12 @@ async fn drain_usage_rounds(
     let _ = run_usage_catchup(
         || cancel.is_cancelled(),
         || async {
-            let _ = tokio::time::timeout(PREWARM_DEADLINE, prewarm_dirty_registry(state)).await;
+            if tokio::time::timeout(PREWARM_DEADLINE, prewarm_dirty_registry(state))
+                .await
+                .is_err()
+            {
+                tracing::debug!("usage drain prewarm hit deadline; continuing");
+            }
             match drain_once(state).await {
                 Ok(emitted) => {
                     state

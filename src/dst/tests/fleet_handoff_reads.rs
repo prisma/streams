@@ -422,12 +422,22 @@ async fn a_re_resolved_read_ends_its_page_at_a_segment_another_instance_owns() {
 }
 
 /// **A mid-tick override refresh syncs newly joined peers' URLs** (P2.2 internal fix): when
+fn override_members(names: &[&str]) -> Vec<crate::fleet::Member> {
+    names
+        .iter()
+        .map(|name| crate::fleet::Member {
+            name: (*name).to_string(),
+            boot_id: None,
+        })
+        .collect()
+}
+
 /// `fleet::view::refreshed` learns a ring member not yet in `state.peer`, it pulls trusted URLs
 /// from `fleet/urls.json` (and fresh non-draining heartbeats as fallback) so server-side
 /// forwarding engages immediately instead of leaking `409 not_ring_owner` until the next 2 s tick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_mid_tick_override_refresh_syncs_missing_peer_urls() {
-    use crate::fleet::{FleetDocument, Member, Overrides};
+    use crate::fleet::{FleetDocument, Overrides};
     use object_store::ObjectStoreExt;
 
     let fleet_store = super::fixture_storage::mem();
@@ -483,23 +493,17 @@ async fn a_mid_tick_override_refresh_syncs_missing_peer_urls() {
     put_hb("streams-5", now - 20_000, false, "http://127.0.0.1:9005").await;
     put_hb("streams-6", now, false, "not-a-valid-url").await;
 
-    let mut overrides = Overrides::default();
-    overrides.members = Some(
-        [
+    let overrides = Overrides {
+        members: Some(override_members(&[
             "streams-1",
             "streams-2",
             "streams-3",
             "streams-4",
             "streams-5",
             "streams-6",
-        ]
-        .into_iter()
-        .map(|name| Member {
-            name: name.to_string(),
-            boot_id: None,
-        })
-        .collect(),
-    );
+        ])),
+        ..Default::default()
+    };
     let body = serde_json::to_vec(&overrides).unwrap();
     assert!(
         state
@@ -542,7 +546,7 @@ async fn a_mid_tick_override_refresh_syncs_missing_peer_urls() {
 /// already known in `state.peer`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn mid_tick_refresh_skips_peer_url_sync_when_all_members_known() {
-    use crate::fleet::{FleetDocument, Member, Overrides};
+    use crate::fleet::{FleetDocument, Overrides};
     use object_store::ObjectStoreExt;
 
     let fleet_store = super::fixture_storage::mem();
@@ -583,7 +587,8 @@ async fn mid_tick_refresh_skips_peer_url_sync_when_all_members_known() {
         vec!["streams-1".to_string(), "streams-2".to_string()],
         Default::default(),
     );
-    state.peer.set_peer("streams-1", "http://127.0.0.1:9001");
+    // Keep `me` ("streams-1") absent from `state.peer` as in production so the
+    // fast-path check proves `name != me` is skipped without triggering a fetch.
     state.peer.set_peer("streams-2", "http://127.0.0.1:9002");
     fleet_store
         .put(
@@ -592,16 +597,10 @@ async fn mid_tick_refresh_skips_peer_url_sync_when_all_members_known() {
         )
         .await
         .unwrap();
-    let mut known_only = Overrides::default();
-    known_only.members = Some(
-        ["streams-1", "streams-2"]
-            .into_iter()
-            .map(|name| Member {
-                name: name.to_string(),
-                boot_id: None,
-            })
-            .collect(),
-    );
+    let known_only = Overrides {
+        members: Some(override_members(&["streams-1", "streams-2"])),
+        ..Default::default()
+    };
     assert!(
         state
             .fleet

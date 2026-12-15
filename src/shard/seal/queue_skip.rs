@@ -443,6 +443,26 @@ mod tests {
             4,
             "zero delivery/scheduled counters must skip DELIVERY scan and RANGE lookup"
         );
+        // Any single nonzero counter must take the conservative scan/lookup path
+        // (hitting the planted corrupt DELIVERY or RANGE row and failing closed to 0).
+        for (leased, retrying, failed, scheduled) in
+            [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)]
+        {
+            let nonzero = StateRow {
+                leased,
+                retrying,
+                failed,
+                scheduled,
+                ..state.clone()
+            };
+            db.put(keys::state(&h), nonzero.encode()).await.unwrap();
+            flush_wal(&db).await;
+            assert_eq!(
+                engine.resolved_queue_prefix(&h, 0, 4).await.unwrap(),
+                0,
+                "nonzero ({leased},{retrying},{failed},{scheduled}) must not skip scan/lookup"
+            );
+        }
         engine.begin_close();
     }
 

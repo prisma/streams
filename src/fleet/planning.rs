@@ -508,14 +508,7 @@ impl Demand {
         let shrink = if edge_hot || loads.topology_busy || split_hold || warm_hold {
             at.max // sentinel: never below the current count, so no shrink
         } else {
-            let solo_floor = if loads.solo_split_sustaining
-                && loads.shards >= 2
-                && loads.shards < crate::topology::policy::MAX_LEAVES as u64
-            {
-                2
-            } else {
-                1
-            };
+            let solo_floor = solo_shrink_floor(loads);
             ceil_count(loads.cores_used / at.scale_in_util)
                 .max(slots(at.scale_in_util))
                 .max(need_latency)
@@ -565,6 +558,17 @@ impl Demand {
             split_demand,
             reason,
         }
+    }
+}
+
+fn solo_shrink_floor(loads: &Loads) -> u64 {
+    if loads.solo_split_sustaining
+        && loads.shards >= 2
+        && loads.shards < crate::topology::policy::MAX_LEAVES as u64
+    {
+        2
+    } else {
+        1
     }
 }
 

@@ -3111,7 +3111,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "48fed5cf5d5449d4e4a3c95580c9913203c3d4e41202ff6446360020caec13e3",
+    "function_sha256": "b5de4e52514c2f5b5359d9b890f2916d3ad4a3b8257f407922f30f4f66ab3549",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_handoff_reads.rs",
@@ -10427,7 +10427,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "6b3e68b0f519cf713d486ed5289b48fa15c93eb497fcc04024d549a2a16ce6c9",
+    "function_sha256": "0f04c67b6dd9bf544aece54fc9807994d6c027e225e0832c6989e8ef05550221",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_handoff_reads.rs",

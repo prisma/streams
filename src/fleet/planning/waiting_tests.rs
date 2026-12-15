@@ -200,24 +200,35 @@ fn a_splittable_leaf_sustaining_over_the_split_line_holds_scale_in_only() {
             63,
             at_max,
         ),
-        (
-            r#"{"prefix":"0","resident_streams":5000,"handle_max_resident":8192}"#,
-            "hold=steady",
-            64,
-            1,
-        ),
-        (
-            r#"{"prefix":"0","resident_streams":5000,"handle_max_resident":8192}"#,
-            "hold=steady",
-            63,
-            2,
-        ),
     ];
     for (loads, decision, shards, expected_shrink) in cases {
         assert_eq!(
             plan_shard_load(loads, decision, shards),
             (1, expected_shrink, 0),
             "{loads} {decision} {shards}"
+        );
+    }
+}
+
+#[test]
+fn solo_split_floor_and_max_depth_bounds_stay_exact() {
+    let at_max = thresholds().max;
+    for (loads, shards, expected_shrink) in [
+        (
+            r#"{"prefix":"0","resident_streams":5000,"handle_max_resident":8192}"#,
+            64,
+            1,
+        ),
+        (
+            r#"{"prefix":"0","resident_streams":5000,"handle_max_resident":8192}"#,
+            63,
+            2,
+        ),
+    ] {
+        assert_eq!(
+            plan_shard_load(loads, "hold=steady", shards),
+            (1, expected_shrink, 0),
+            "{loads} {shards}"
         );
     }
     for (depth, expected_shrink) in [(24, 1), (23, at_max)] {
