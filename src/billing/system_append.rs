@@ -18,9 +18,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Bounded retry budget for idempotent `_usage` ledger appends across
-/// transient ownership moves or shard open/split windows.
-const USAGE_MAX_ATTEMPTS: u32 = 3;
-const USAGE_RETRY_BASE_MS: u64 = 100;
+/// transient ownership moves, peer URL discovery, or shard open/split windows
+/// (250 + 500 + 750 + 1000 = 2.5 s total across 5 attempts).
+const USAGE_MAX_ATTEMPTS: u32 = 5;
+const USAGE_RETRY_BASE_MS: u64 = 250;
 
 /// Why a local system append did not land. Typed so a caller can
 /// follow an ownership bounce and otherwise report code and message.
@@ -150,6 +151,7 @@ pub(crate) async fn system_append(
                 }
             }
         }
+        let _ = crate::fleet::view::refreshed(state).await;
         state.registry.invalidate(&sref);
         tokio::time::sleep(usage_retry_delay(attempt)).await;
     }
@@ -205,6 +207,9 @@ fn is_transient_local(failure: &LocalFailure) -> bool {
                 | AppendCode::SegmentTransition
                 | AppendCode::Creating
                 | AppendCode::Overloaded
+                | AppendCode::StreamOverloaded
+                | AppendCode::RateLimited(_)
+                | AppendCode::AppendTimeout
                 | AppendCode::MaintenanceBackpressure
                 | AppendCode::ShardL0Backpressure
                 | AppendCode::EngineBackpressure
@@ -279,8 +284,9 @@ mod reserved_streams_append_tests {
 
     #[test]
     fn usage_retry_classification_and_backoff_stay_bounded() {
-        assert_eq!(usage_retry_delay(1), Duration::from_millis(100));
-        assert_eq!(usage_retry_delay(2), Duration::from_millis(200));
+        assert_eq!(usage_retry_delay(1), Duration::from_millis(250));
+        assert_eq!(usage_retry_delay(2), Duration::from_millis(500));
+        assert_eq!(usage_retry_delay(4), Duration::from_millis(1_000));
 
         for status in [
             reqwest::StatusCode::CONFLICT,
@@ -315,6 +321,9 @@ mod reserved_streams_append_tests {
             AppendCode::SegmentTransition,
             AppendCode::Creating,
             AppendCode::Overloaded,
+            AppendCode::StreamOverloaded,
+            AppendCode::RateLimited("rate_limited"),
+            AppendCode::AppendTimeout,
             AppendCode::MaintenanceBackpressure,
             AppendCode::ShardL0Backpressure,
             AppendCode::EngineBackpressure,

@@ -12,9 +12,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Concurrent registry descriptor fetches ahead of `drain_once`, turning
-/// up to 256 serial S3 GETs on cold cache into bounded parallel pre-warm.
+/// Concurrent billing metadata and registry descriptor fetches ahead of
+/// `drain_once`, bounded by a best-effort deadline so cold 1M metadata reads
+/// cannot stall drain ticks.
 const PREWARM_CONCURRENCY: usize = 16;
+const PREWARM_DEADLINE: Duration = Duration::from_secs(5);
 /// Run bounded immediate catch-up rounds when a drain tick emits near the
 /// 1000-envelope round ceiling so burst backlogs clear without stalling.
 const CATCHUP_THRESHOLD: usize = 500;
@@ -147,7 +149,7 @@ async fn drain_usage_rounds(
     let _ = run_usage_catchup(
         || cancel.is_cancelled(),
         || async {
-            let _ = prewarm_dirty_registry(state).await;
+            let _ = tokio::time::timeout(PREWARM_DEADLINE, prewarm_dirty_registry(state)).await;
             match drain_once(state).await {
                 Ok(emitted) => {
                     state
@@ -181,10 +183,15 @@ pub(crate) async fn prewarm_dirty_registry(state: &Arc<crate::http::AppState>) -
         else {
             continue;
         };
-        for (hash, _) in dirty {
-            let Ok(Some(meta)) = engine.load_billing_meta(hash).await else {
-                continue;
-            };
+        let metas: Vec<_> = futures_util::stream::iter(dirty)
+            .map(|(hash, _)| {
+                let engine = engine.clone();
+                async move { engine.load_billing_meta(hash).await.ok().flatten() }
+            })
+            .buffer_unordered(PREWARM_CONCURRENCY)
+            .collect()
+            .await;
+        for meta in metas.into_iter().flatten() {
             if is_reserved_stream(&meta.stream_name) {
                 continue;
             }

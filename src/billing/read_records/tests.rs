@@ -157,7 +157,7 @@ fn a_round_admits_batches_up_to_its_budget_and_always_one() {
 }
 
 #[test]
-fn a_round_takes_read_batches_up_to_four_mebibytes() {
+fn a_round_takes_read_batches_up_to_round_budget() {
     let reads = ReadEmission {
         cell: "cell",
         ceiling: 0,
@@ -167,7 +167,7 @@ fn a_round_takes_read_batches_up_to_four_mebibytes() {
     let (mut envelopes, mut body) = (Vec::new(), 0);
     // One offer more than fit, at most: a round that never refuses fails
     // the count below instead of admitting forever.
-    let fit = (4 << 20) / size;
+    let fit = (512 << 10) / size;
     let mut offers = 0;
     while offers <= fit && reads.admit(&rb, &mut envelopes, &mut body, READ_ROUND_BYTES) {
         offers += 1;

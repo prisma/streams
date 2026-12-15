@@ -71,7 +71,71 @@ pub(super) async fn internal_telemetry_append(
         Err(crate::billing::LocalFailure::Key(m)) => {
             err_resp(StatusCode::BAD_REQUEST, "invalid_key", &m)
         }
-        Err(crate::billing::LocalFailure::Append(e)) => render_append(Err(e)),
-        Err(crate::billing::LocalFailure::Create(e)) => creation_error_response(e),
+        Err(crate::billing::LocalFailure::Append(e)) => {
+            let tag = state.fleet.standing().tags().tag();
+            attach_overrides_version(&tag, render_append(Err(e)))
+        }
+        Err(crate::billing::LocalFailure::Create(e)) => {
+            let tag = state.fleet.standing().tags().tag();
+            attach_overrides_version(&tag, creation_error_response(e))
+        }
+    }
+}
+
+/// Tag `409` ownership refusals carrying `Streams-Replay-To` with this
+/// instance's overrides version so `PeerClient::learn` refreshes stale
+/// ownership on the sender before its next retry.
+fn attach_overrides_version(tag: &str, mut resp: Response) -> Response {
+    if resp.status() == StatusCode::CONFLICT
+        && resp.headers().contains_key("streams-replay-to")
+        && let Ok(value) = axum::http::HeaderValue::from_str(tag)
+    {
+        resp.headers_mut()
+            .insert(crate::peer::OVERRIDES_VERSION, value);
+    }
+    resp
+}
+
+#[cfg(test)]
+mod reserved_streams_append_tests {
+    use super::attach_overrides_version;
+    use axum::http::{HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+
+    #[test]
+    fn attach_overrides_version_tags_only_replayable_conflict() {
+        let mut conflict = StatusCode::CONFLICT.into_response();
+        conflict
+            .headers_mut()
+            .insert("streams-replay-to", HeaderValue::from_static("streams-2"));
+        let tagged = attach_overrides_version("etag-42", conflict);
+        assert_eq!(
+            tagged
+                .headers()
+                .get(crate::peer::OVERRIDES_VERSION)
+                .and_then(|v| v.to_str().ok()),
+            Some("etag-42")
+        );
+
+        let plain_conflict =
+            attach_overrides_version("etag-42", StatusCode::CONFLICT.into_response());
+        assert!(
+            plain_conflict
+                .headers()
+                .get(crate::peer::OVERRIDES_VERSION)
+                .is_none()
+        );
+
+        let mut unavail = StatusCode::SERVICE_UNAVAILABLE.into_response();
+        unavail
+            .headers_mut()
+            .insert("streams-replay-to", HeaderValue::from_static("streams-2"));
+        let untagged = attach_overrides_version("etag-42", unavail);
+        assert!(
+            untagged
+                .headers()
+                .get(crate::peer::OVERRIDES_VERSION)
+                .is_none()
+        );
     }
 }

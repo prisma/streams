@@ -15,9 +15,9 @@ use super::{BillingIdentity, ReadBatch, ReadRow, UsageEnvelope, UsagePayload};
 pub(crate) const READ_BATCH_ROW_BYTES: usize = 64 << 10;
 
 /// The most encoded read-batch bytes one drain round appends, at least one
-/// batch: with the round's 1 MB of segment rows, a body far under the
-/// smallest request-body limit a profile sets (8 MiB, shared-cell).
-pub(super) const READ_ROUND_BYTES: usize = 4 << 20;
+/// batch: bounded to 512 KiB so concurrent fleet drainers do not burst
+/// multi-megabyte appends onto `_usage` or starve dirty segment snapshots.
+pub(super) const READ_ROUND_BYTES: usize = 512 << 10;
 
 /// The encoded size of a read row whose identity strings are empty and whose
 /// five counters are all `u64::MAX`, plus the comma that separates it from

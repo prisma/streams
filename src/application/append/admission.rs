@@ -2,6 +2,10 @@ use super::{AppendCode, AppendFailure, FailureClass, fail};
 use crate::registry::StreamDesc;
 use std::sync::Arc;
 
+fn skips_stream_rate_limit(desc: &StreamDesc, close_only: bool, valid_content: bool) -> bool {
+    close_only || !valid_content || crate::billing::is_reserved_stream(&desc.name)
+}
+
 #[expect(
     clippy::fn_params_excessive_bools,
     clippy::too_many_arguments,
@@ -16,7 +20,7 @@ pub(super) fn admit_usage(
     record_count: usize,
 ) -> Result<Arc<crate::usage::Counters>, AppendFailure> {
     let name_hash = desc.route_hash().0;
-    let counters = if !close_only && valid_content {
+    let counters = if !skips_stream_rate_limit(desc, close_only, valid_content) {
         match usage.admit_append(&name_hash, stored_bytes as u64, record_count as u64) {
             Err(hit) => {
                 // Every refusal here is transient: parse_content has already
@@ -47,4 +51,39 @@ pub(super) fn admit_usage(
     };
 
     Ok(counters)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::admit_usage;
+    use crate::config::AdmissionConfig;
+    use crate::runtime::SystemClock;
+    use crate::usage::UsageService;
+    use std::sync::Arc;
+
+    #[test]
+    fn reserved_streams_bypass_per_stream_rate_limit_while_customer_streams_enforce_it() {
+        let mut cfg = AdmissionConfig::default();
+        cfg.limit_bytes_per_sec = 1_000.0;
+        let usage = UsageService::new(&cfg, Arc::new(SystemClock::default()));
+
+        let reserved = crate::sse::feed::tests::test_desc("_usage");
+        for i in 0..4 {
+            assert!(
+                admit_usage(&usage, &reserved, false, true, 1_000, 1).is_ok(),
+                "reserved _usage append #{i} must bypass per-stream token bucket"
+            );
+        }
+
+        let customer = crate::sse::feed::tests::test_desc("customer-stream");
+        assert!(admit_usage(&usage, &customer, false, true, 1_000, 1).is_ok());
+        assert!(admit_usage(&usage, &customer, false, true, 1_000, 1).is_ok());
+        assert!(
+            admit_usage(&usage, &customer, false, true, 1_000, 1).is_err(),
+            "customer stream must still enforce per-stream token bucket"
+        );
+        // Close-only and invalid-content customer requests still skip admission.
+        assert!(admit_usage(&usage, &customer, true, true, 1_000, 1).is_ok());
+        assert!(admit_usage(&usage, &customer, false, false, 1_000, 1).is_ok());
+    }
 }
