@@ -13670,6 +13670,17 @@
     "scenarios": []
   },
   {
+    "name": "system_read_bounds_each_rollup_page_to_256_kib",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "ddd4788140583868c3dd0240f7fb25697be2ceaf4815263b6ac01b1bec7c7875",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_drain_bounds.rs",
+    "scenarios": []
+  },
+  {
     "name": "system_read_relays_through_the_ledger_owner_and_reports_relay_errors",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

@@ -721,3 +721,46 @@ async fn reserved_streams_append_usage_retries_transient_relay_503_and_409() {
 
     rig.shutdown().await;
 }
+
+/// `system_read` bounds each rollup page to 256 KiB so a caught-behind `rollup_step` on a 1M
+/// stream cell commits frequent bounded transactions instead of staging 8 MiB / 34,000-row
+/// pages in one serial sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn system_read_bounds_each_rollup_page_to_256_kib() {
+    let rig = http_rig_owner_whole(mem(), "inst-a", RigRuntime::first()).await;
+    let key = rig.state.billing.usage_key().expect("usage key");
+    let pad = "a".repeat(90_000);
+    let rec = format!(r#"[{{"p":"{pad}"}}]"#).into_bytes();
+    for _ in 0..5 {
+        crate::billing::system_append(&rig.state, crate::billing::USAGE_STREAM, &key, rec.clone())
+            .await
+            .unwrap();
+    }
+    let (page1, next1) =
+        crate::billing::system_read(&rig.state, crate::billing::USAGE_STREAM, &key, None)
+            .await
+            .unwrap()
+            .expect("first page");
+    let parsed1: Vec<serde_json::Value> = serde_json::from_slice(&page1).unwrap();
+    assert_eq!(
+        parsed1.len(),
+        2,
+        "256 KiB page budget must admit 2 x 90 KiB records, not all 5 (got {})",
+        parsed1.len()
+    );
+    let (page2, next2) =
+        crate::billing::system_read(&rig.state, crate::billing::USAGE_STREAM, &key, Some(next1))
+            .await
+            .unwrap()
+            .expect("second page");
+    let parsed2: Vec<serde_json::Value> = serde_json::from_slice(&page2).unwrap();
+    assert_eq!(parsed2.len(), 2);
+    let (page3, _) =
+        crate::billing::system_read(&rig.state, crate::billing::USAGE_STREAM, &key, Some(next2))
+            .await
+            .unwrap()
+            .expect("third page");
+    let parsed3: Vec<serde_json::Value> = serde_json::from_slice(&page3).unwrap();
+    assert_eq!(parsed3.len(), 1);
+    rig.shutdown().await;
+}

@@ -14,8 +14,16 @@ use crate::billing::{
     UsagePayload,
 };
 use crate::quota::stored::StoredFigure;
+use bytes::Bytes;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
+use serde::de::DeserializeOwned;
 use slatedb::{Db, WriteBatch};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Bounded point-read prefetch concurrency for one rollup page: turns hundreds
+/// of serial WAN S3 GETs on cold 1M rollup tables into parallel prefetches
+/// without mutating commit order or write sets.
+const PREFETCH_CONCURRENCY: usize = 32;
 
 /// The only entry point: an application failure cannot reach the consuming commit.
 /// Answers the stored figures the page moved (`stored_index`).
@@ -25,6 +33,7 @@ pub(super) async fn apply(
     next_cursor: &str,
 ) -> anyhow::Result<Vec<StoredFigure>> {
     let mut page = Page::new(db);
+    page.prefetch(envelopes).await?;
     for envelope in envelopes {
         page.apply(envelope).await?;
     }
@@ -33,6 +42,7 @@ pub(super) async fn apply(
 
 struct Page<'a> {
     db: &'a Db,
+    prefetched: HashMap<Vec<u8>, Option<Bytes>>,
     // mt-lint: allow(name-keyed-map): source boot identifiers fence ledger batches across projects; these are not stream names
     sources: HashMap<String, u64>,
     months: HashMap<Vec<u8>, MonthRow>,
@@ -47,6 +57,7 @@ impl<'a> Page<'a> {
     fn new(db: &'a Db) -> Self {
         Self {
             db,
+            prefetched: HashMap::new(),
             sources: HashMap::new(),
             months: HashMap::new(),
             segs: HashMap::new(),
@@ -54,6 +65,36 @@ impl<'a> Page<'a> {
             stored: stored_index::Pending::default(),
             writes: WriteBatch::new(),
             now: crate::shard::now_ms(),
+        }
+    }
+
+    async fn prefetch(&mut self, envelopes: &[UsageEnvelope]) -> anyhow::Result<()> {
+        let keys = collect_prefetch_keys(envelopes);
+        let db = self.db;
+        let fetched: Vec<(Vec<u8>, Option<Bytes>)> = stream::iter(keys)
+            .map(|key| async move {
+                let raw = read_bytes(db, &key).await?;
+                Ok::<_, anyhow::Error>((key, raw))
+            })
+            .buffer_unordered(PREFETCH_CONCURRENCY)
+            .try_collect()
+            .await?;
+        self.prefetched.extend(fetched);
+        Ok(())
+    }
+
+    async fn load_bytes(&self, key: &[u8]) -> anyhow::Result<Option<Bytes>> {
+        match self.prefetched.get(key) {
+            Some(raw) => Ok(raw.clone()),
+            None => read_bytes(self.db, key).await,
+        }
+    }
+
+    async fn load_json<T: Default + DeserializeOwned>(&self, key: &[u8]) -> anyhow::Result<T> {
+        match self.prefetched.get(key) {
+            Some(Some(raw)) => decode_json(raw),
+            Some(None) => Ok(T::default()),
+            None => get_json(self.db, key).await,
         }
     }
 
@@ -79,7 +120,7 @@ impl<'a> Page<'a> {
         let key = k_month(&c.month, &c.identity.container_id, &c.identity.stream_id);
         let mut row: MonthRow = match self.months.get(&key) {
             Some(row) => row.clone(),
-            None => get_json(self.db, &key).await?,
+            None => self.load_json(&key).await?,
         };
         // Envelope provenance fills only missing fields; explicit corrections retain theirs.
         let mut c = c.clone();
@@ -154,7 +195,7 @@ impl<'a> Page<'a> {
         ] {
             let mut a: AggRow = match self.aggregates.get(&key) {
                 Some(r) => r.clone(),
-                None => get_json(self.db, &key).await?,
+                None => self.load_json(&key).await?,
             };
             a.corr.absorb(&c);
             if is_name && !a.incarnations.contains(&c.identity.stream_id) {
@@ -180,7 +221,8 @@ impl<'a> Page<'a> {
         let boot = rb.source.boot.clone();
         let floor = match self.sources.get(&boot) {
             Some(v) => *v,
-            None => read_bytes(self.db, &k_source(&boot))
+            None => self
+                .load_bytes(&k_source(&boot))
                 .await?
                 .map(|v| crate::shard::decode_cursor(&v))
                 .transpose()?
@@ -251,7 +293,7 @@ impl<'a> Page<'a> {
         let mkey = k_month(month, &row.identity.container_id, &row.identity.stream_id);
         let mut mr: MonthRow = match self.months.get(&mkey) {
             Some(r) => r.clone(),
-            None => get_json(self.db, &mkey).await?,
+            None => self.load_json(&mkey).await?,
         };
         if mr.finalized_at_ms.is_some() {
             // Late reads after finalization: explicit correction
@@ -300,7 +342,7 @@ impl<'a> Page<'a> {
         ] {
             let mut a: AggRow = match self.aggregates.get(&key) {
                 Some(r) => r.clone(),
-                None => get_json(self.db, &key).await?,
+                None => self.load_json(&key).await?,
             };
             a.read_payload_bytes += row.read_payload_bytes;
             a.read_records += row.read_records;
@@ -320,12 +362,12 @@ impl<'a> Page<'a> {
         let skey = k_segment(&id.container_id, &id.stream_id, snap.segment_id);
         let st: SegmentState = match self.segs.get(&skey) {
             Some(r) => r.clone(),
-            None => get_json(self.db, &skey).await?,
+            None => self.load_json(&skey).await?,
         };
         let mkey = k_month(&snap.month, &id.container_id, &id.stream_id);
         let mut mr: MonthRow = match self.months.get(&mkey) {
             Some(r) => r.clone(),
-            None => get_json(self.db, &mkey).await?,
+            None => self.load_json(&mkey).await?,
         };
         let finalized = mr.finalized_at_ms.is_some();
         let sm = mr.segments.entry(snap.segment_id).or_default();
@@ -381,7 +423,7 @@ impl<'a> Page<'a> {
         ] {
             let mut a: AggRow = match self.aggregates.get(&key) {
                 Some(r) => r.clone(),
-                None => get_json(self.db, &key).await?,
+                None => self.load_json(&key).await?,
             };
             a.ingest_bytes += d_bytes;
             a.ingest_records += d_recs;
@@ -473,7 +515,7 @@ impl<'a> Page<'a> {
         let key = k_month(&month, &id.container_id, &id.stream_id);
         let mut row: MonthRow = match self.months.get(&key) {
             Some(r) => r.clone(),
-            None => get_json(self.db, &key).await?,
+            None => self.load_json(&key).await?,
         };
         let (next_year, next) = next_month(year, number);
         let gauge = carried.owned_frame_bytes_current;
@@ -526,7 +568,7 @@ impl<'a> Page<'a> {
         ] {
             let mut a: AggRow = match self.aggregates.get(&key) {
                 Some(r) => r.clone(),
-                None => get_json(self.db, &key).await?,
+                None => self.load_json(&key).await?,
             };
             lower_storage(&mut a, amount)?;
             self.aggregates.insert(key, a);
@@ -688,6 +730,45 @@ fn late_storage_delta(settled: bool, new_ms: u128, old_ms: u128) -> anyhow::Resu
     } else {
         i128::try_from(new_ms.saturating_sub(old_ms)).map_err(wide)
     }
+}
+
+fn insert_identity_keys(keys: &mut HashSet<Vec<u8>>, month: &str, id: &BillingIdentity) {
+    keys.insert(k_month(month, &id.container_id, &id.stream_id));
+    keys.insert(k_name(month, &id.container_id, &id.stream_name));
+    keys.insert(k_container(month, &id.container_id));
+}
+
+fn insert_read_batch_keys(keys: &mut HashSet<Vec<u8>>, rb: &ReadBatch) {
+    keys.insert(k_source(&rb.source.boot));
+    let Ok(spans) = month_spans(rb.from_ms, rb.to_ms) else {
+        return;
+    };
+    for (month, _) in &spans {
+        for row in &rb.rows {
+            insert_identity_keys(keys, month, &row.identity);
+        }
+    }
+}
+
+/// Collect the unique storage keys referenced by `envelopes` so `Page::prefetch`
+/// can load them concurrently before sequential application.
+fn collect_prefetch_keys(envelopes: &[UsageEnvelope]) -> Vec<Vec<u8>> {
+    let mut keys = HashSet::new();
+    for env in envelopes {
+        match &env.payload {
+            UsagePayload::ReadBatch(rb) => insert_read_batch_keys(&mut keys, rb),
+            UsagePayload::SegmentSnapshot(snap) => {
+                let id = &snap.identity;
+                keys.insert(k_segment(&id.container_id, &id.stream_id, snap.segment_id));
+                insert_identity_keys(&mut keys, &snap.month, id);
+            }
+            UsagePayload::UsageCorrection(c) => {
+                insert_identity_keys(&mut keys, &c.month, &c.identity);
+            }
+            UsagePayload::StreamLifecycle(_) => {}
+        }
+    }
+    keys.into_iter().collect()
 }
 
 #[cfg(test)]

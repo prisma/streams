@@ -16,14 +16,18 @@
 //! never backfilled: its rows are reported at install, and its fix is a
 //! new rollup namespace, as `ROLLUP_PATH`'s own history did.
 
-use super::{UsageRollup, decode_json, get_json};
+use super::{UsageRollup, decode_json, read_bytes};
 use crate::billing::SegmentSnapshot;
 use crate::quota::stored::{StoredFigure, StoredTable};
 use crate::tenant::ProjectId;
+use bytes::Bytes;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use slatedb::{Db, WriteBatch};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+
+const STORED_PREFETCH_CONCURRENCY: usize = 32;
 
 fn k_stored_seg(project: &str, stream_id: &str, segment: u32) -> Vec<u8> {
     format!("stored-seg/{project}/{stream_id}/{segment}").into_bytes()
@@ -114,9 +118,17 @@ impl Pending {
         db: &Db,
         writes: &mut WriteBatch,
     ) -> anyhow::Result<Vec<StoredFigure>> {
+        let mut fetch_keys: HashSet<Vec<u8>> = self.segments.keys().cloned().collect();
+        for (project, _) in self.segments.values() {
+            fetch_keys.insert(k_stored(project.as_str()));
+        }
+        let prefetched = prefetch_rows(db, fetch_keys.into_iter().collect()).await?;
         let mut projects: HashMap<ProjectId, (StoredRow, StoredRow)> = HashMap::new();
         for (key, (project, rows)) in self.segments {
-            let held: SegmentRow = get_json(db, &key).await?;
+            let held: SegmentRow = match prefetched.get(&key).and_then(Option::as_deref) {
+                Some(raw) => decode_json(raw)?,
+                None => SegmentRow::default(),
+            };
             let steps = advancing(held, rows);
             let Some(latest) = steps.last().copied() else {
                 continue;
@@ -124,7 +136,11 @@ impl Pending {
             let figures = match projects.entry(project) {
                 Entry::Occupied(slot) => &mut slot.into_mut().1,
                 Entry::Vacant(slot) => {
-                    let read: StoredRow = get_json(db, &k_stored(slot.key().as_str())).await?;
+                    let pkey = k_stored(slot.key().as_str());
+                    let read: StoredRow = match prefetched.get(&pkey).and_then(Option::as_deref) {
+                        Some(raw) => decode_json(raw)?,
+                        None => StoredRow::default(),
+                    };
                     &mut slot.insert((read, read)).1
                 }
             };
@@ -149,6 +165,21 @@ impl Pending {
         }
         Ok(changed)
     }
+}
+
+async fn prefetch_rows(
+    db: &Db,
+    keys: Vec<Vec<u8>>,
+) -> anyhow::Result<HashMap<Vec<u8>, Option<Bytes>>> {
+    let fetched: Vec<(Vec<u8>, Option<Bytes>)> = stream::iter(keys)
+        .map(|key| async move {
+            let raw = read_bytes(db, &key).await?;
+            Ok::<_, anyhow::Error>((key, raw))
+        })
+        .buffer_unordered(STORED_PREFETCH_CONCURRENCY)
+        .try_collect()
+        .await?;
+    Ok(fetched.into_iter().collect())
 }
 
 /// The snapshots of `rows` that advance a segment the index held at

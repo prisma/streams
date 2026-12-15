@@ -165,3 +165,99 @@ async fn a_later_envelope_failure_discards_all_earlier_staged_rows() {
     );
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn page_prefetch_loads_unique_keys_for_read_snapshot_and_correction_envelopes() {
+    use crate::billing::{SegmentSnapshot, UsageCorrection};
+    use crate::rollup::k_segment;
+
+    let db = Arc::new(
+        Db::builder(
+            "page-prefetch",
+            Arc::new(object_store::memory::InMemory::new()),
+        )
+        .build()
+        .await
+        .unwrap(),
+    );
+    let snap = UsageEnvelope {
+        v: 1,
+        event_id: "snap/1".into(),
+        event_time_ms: 0,
+        emitted_ms: 0,
+        cell: "c".into(),
+        payload: UsagePayload::SegmentSnapshot(SegmentSnapshot {
+            identity: BillingIdentity {
+                container_id: "p2".into(),
+                stream_id: "s2".into(),
+                stream_name: "sn".into(),
+            },
+            segment_id: 7,
+            month: "2026-08".into(),
+            month_final: false,
+            usage_version: 1,
+            ingest_payload_bytes_month: 10,
+            ingest_records_month: 1,
+            storage_byte_ms_month: "0".into(),
+            owned_frame_bytes_current: 10,
+            storage_accounted_through_ms: 1_000,
+            retained_by_forks: false,
+        }),
+    };
+    let corr = UsageEnvelope {
+        v: 1,
+        event_id: "corr/1".into(),
+        event_time_ms: 0,
+        emitted_ms: 0,
+        cell: "c".into(),
+        payload: UsagePayload::UsageCorrection(UsageCorrection {
+            identity: BillingIdentity {
+                container_id: "p3".into(),
+                stream_id: "s3".into(),
+                stream_name: "cn".into(),
+            },
+            month: "2026-09".into(),
+            reason: "adj".into(),
+            correction_id: "c1".into(),
+            correction_version: 1,
+            source_event_id: "e1".into(),
+            created_at_ms: 0,
+            ingest_payload_bytes_delta: 0,
+            ingest_records_delta: 0,
+            read_payload_bytes_delta: 0,
+            read_records_delta: 0,
+            read_operations_delta: 0,
+            queue_operations_delta: 0,
+            append_requests_delta: 0,
+            storage_byte_ms_delta: "0".into(),
+        }),
+    };
+    db.put(&k_source("boot"), b"42").await.unwrap();
+    let envelopes = [batch(0, "first"), snap, corr];
+    let mut page = super::Page::new(&db);
+    page.prefetch(&envelopes).await.unwrap();
+    for expected in [
+        k_source("boot"),
+        k_month("2026-07", "p", "first"),
+        k_name("2026-07", "p", "orders"),
+        k_container("2026-07", "p"),
+        k_segment("p2", "s2", 7),
+        k_month("2026-08", "p2", "s2"),
+        k_name("2026-08", "p2", "sn"),
+        k_container("2026-08", "p2"),
+        k_month("2026-09", "p3", "s3"),
+        k_name("2026-09", "p3", "cn"),
+        k_container("2026-09", "p3"),
+    ] {
+        assert!(
+            page.prefetched.contains_key(&expected),
+            "missing prefetched key {:?}",
+            String::from_utf8_lossy(&expected)
+        );
+    }
+    assert_eq!(
+        page.load_bytes(&k_source("boot")).await.unwrap().as_deref(),
+        Some(b"42".as_slice())
+    );
+    db.close().await.unwrap();
+}

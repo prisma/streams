@@ -1839,11 +1839,9 @@ pub(crate) async fn tombstone_walk(state: &std::sync::Arc<crate::http::AppState>
 // Fleet-safe system-stream client (round-21 blocker 5)
 // ---------------------------------------------------------------------
 
-/// Read a page of a reserved system stream from ANY fleet member:
+/// Read a bounded 256 KiB page of a reserved system stream from ANY fleet member:
 /// `read_inner` reads locally or takes the incarnation-bound peer read hop
-/// (`allow_remote: true`, `internal: true`, so neither side meters the
-/// server's own reads). Returns (json body, next cursor); a 2xx page
-/// without `stream-next-offset` is an error, never a "" cursor.
+/// (`allow_remote: true`, `internal: true`, unmetered). Returns (json body, next cursor).
 // mt-lint: allow(name-param-shared-core): system ledger under the system project; names are crate constants, never customer input
 pub(crate) async fn system_read(
     state: &std::sync::Arc<crate::http::AppState>,
@@ -1860,6 +1858,7 @@ pub(crate) async fn system_read(
     let params = crate::http::ReadParams {
         offset,
         internal: true,
+        max_bytes: Some(256 << 10),
         ..Default::default()
     };
     let resp = crate::http::read_inner(
