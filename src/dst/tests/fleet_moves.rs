@@ -115,3 +115,66 @@ async fn a_return_home_reports_its_document_only_when_its_cas_commits() {
     );
     engine_shutdown(state).await;
 }
+
+/// **A lag move obeys the fleet-wide override cooldown and yields to a waiting split** (P0
+/// queue one 1M livelock fix): staggered local cooldowns across instances must not keep
+/// writing fresh overrides inside `rebalance_move_cooldown_secs`, and when any fresh peer
+/// reports `split_refused = "fleet_settling"`, discretionary lag moves yield for an extra
+/// split-opportunity grace window so S4 can run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_lag_plan_holds_for_fleet_override_cooldown_and_waiting_splits() {
+    let rig = member().await;
+    let state = &rig.state;
+    let now = crate::shard::now_ms();
+    let peer_load = std::collections::HashMap::from([("streams-2".to_string(), (10.0, 0u64))]);
+    let mk_beat = |instance: &str, split_refused: Option<&str>| -> crate::fleet::Heartbeat {
+        let refused = split_refused
+            .map(|r| format!(r#","split_refused":"{r}""#))
+            .unwrap_or_default();
+        serde_json::from_str(&format!(
+            r#"{{"instance":"{instance}","ts_ms":{now},"rps":0.0,"owned_shards":[],"draining":false{refused}}}"#
+        ))
+        .unwrap()
+    };
+    let calm = vec![mk_beat("streams-1", None), mk_beat("streams-2", None)];
+    let waiting = vec![
+        mk_beat("streams-1", None),
+        mk_beat("streams-2", Some("fleet_settling")),
+    ];
+
+    // No recent override: lag move plans normally.
+    assert_eq!(
+        state.test_lag_plan(2, &peer_load, &calm, ("00", 65_000)),
+        Some(("00".to_string(), "streams-2".to_string()))
+    );
+
+    // Recent fleet override (< 60 s): held even when this instance has no local cooldown.
+    state.fleet.standing().note_overrides(Some(now - 20_000));
+    assert_eq!(
+        state.test_lag_plan(2, &peer_load, &calm, ("00", 65_000)),
+        None,
+        "fleet-wide override cooldown must hold lag_plan"
+    );
+
+    // Cooldown expired (65 s old): allowed when calm, held while a split waits fleet_settling
+    // inside the 30 s split-opportunity grace window.
+    state.fleet.standing().note_overrides(Some(now - 65_000));
+    assert_eq!(
+        state.test_lag_plan(2, &peer_load, &calm, ("00", 65_000)),
+        Some(("00".to_string(), "streams-2".to_string()))
+    );
+    assert_eq!(
+        state.test_lag_plan(2, &peer_load, &waiting, ("00", 65_000)),
+        None,
+        "waiting split must get split-opportunity grace past override cooldown"
+    );
+
+    // Past cooldown + 30 s grace (95 s old): unblocked even if split still waiting.
+    state.fleet.standing().note_overrides(Some(now - 95_000));
+    assert_eq!(
+        state.test_lag_plan(2, &peer_load, &waiting, ("00", 65_000)),
+        Some(("00".to_string(), "streams-2".to_string()))
+    );
+
+    engine_shutdown(state).await;
+}

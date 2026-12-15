@@ -2221,6 +2221,17 @@
     "scenarios": []
   },
   {
+    "name": "a_lag_plan_holds_for_fleet_override_cooldown_and_waiting_splits",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "86ad56e7825dd591b36aa1b8b469108e55aa87535442950c89494b2566427f99",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_moves.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_lag_victim_that_cannot_park_is_evacuated_by_the_lag_moves_cas",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

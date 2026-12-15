@@ -123,14 +123,25 @@ impl Pacing {
 
     /// Whether a read at `now` that found a move makes it, while the fleet's
     /// newest override is `newest_override_age_ms` old (None: no override).
-    /// A younger override holds the reads until it is a cooldown old.
-    fn due(&mut self, now: MonotonicNow, newest_override_age_ms: Option<i64>) -> bool {
+    /// A younger override holds the reads until it is a cooldown old (plus
+    /// `SPLIT_OPPORTUNITY_GRACE_MS` when `split_waiting` is true).
+    fn due(
+        &mut self,
+        now: MonotonicNow,
+        newest_override_age_ms: Option<i64>,
+        split_waiting: bool,
+    ) -> bool {
         self.streak = self.streak.saturating_add(1);
         if self.streak < SETTLED_PASSES {
             return false;
         }
         let cooldown_ms = i64::try_from(self.cooldown.as_millis()).unwrap_or(i64::MAX);
-        let young = newest_override_age_ms.map(|age| cooldown_ms.saturating_sub(age));
+        let hold_ms = if split_waiting {
+            cooldown_ms.saturating_add(super::moves::SPLIT_OPPORTUNITY_GRACE_MS)
+        } else {
+            cooldown_ms
+        };
+        let young = newest_override_age_ms.map(|age| hold_ms.saturating_sub(age));
         match young.filter(|rest| *rest > 0) {
             Some(rest) => {
                 // The reads after the hold count afresh: the two that found
@@ -228,9 +239,10 @@ struct FleetRead {
 
 impl FleetRead {
     /// The heartbeats (peeked, as every reader but the tick does), the
-    /// desired count and the overrides document; None when one is
-    /// unreadable.
-    async fn read(state: &AppState, me: &str) -> Option<Self> {
+    /// desired count and the overrides document, plus whether any fresh peer
+    /// currently reports a ready split waiting on `fleet_settling`; None when
+    /// one is unreadable.
+    async fn read(state: &AppState, me: &str) -> Option<(Self, bool)> {
         let heartbeats = state
             .fleet
             .peek_heartbeat_set()
@@ -251,17 +263,21 @@ impl FleetRead {
         let sighting = state.fleet.standing().returns_held().sighting();
         let now = state.runtime.clock.monotonic();
         let join_pending = sighting.holds(unlisted, rise_ms, now_ms(), now);
-        Some(Self {
-            active,
-            count,
-            lags,
-            reserved,
-            sources: state.fleet.standing().unmovable(),
-            overrides,
-            aged: state.fleet.bearer().aged(&state.config.fleet, me, now_ms()),
-            join_pending,
-            beats: super::share_line::beats(&candidacies),
-        })
+        let split_waiting = candidacies.values().any(Candidacy::split_waiting);
+        Some((
+            Self {
+                active,
+                count,
+                lags,
+                reserved,
+                sources: state.fleet.standing().unmovable(),
+                overrides,
+                aged: state.fleet.bearer().aged(&state.config.fleet, me, now_ms()),
+                join_pending,
+                beats: super::share_line::beats(&candidacies),
+            },
+            split_waiting,
+        ))
     }
 
     /// The move `me` would make over `prefixes` (see [`pick()`]). A member's reserved shards count
@@ -318,7 +334,7 @@ async fn pass(state: &AppState, me: &str, pacing: &mut Pacing) {
     if !pacing.may_read(now) || !may_shed(my_lag, threshold) || !uneven {
         return pacing.idle();
     }
-    let Some(read) = FleetRead::read(state, me).await else {
+    let Some((read, split_waiting)) = FleetRead::read(state, me).await else {
         return pacing.idle();
     };
     // A share about to become a joiner's would move leaves the join then moves again.
@@ -330,7 +346,7 @@ async fn pass(state: &AppState, me: &str, pacing: &mut Pacing) {
     let Some((prefix, to)) = read.plan(&state.shards.prefixes(), me, here) else {
         return pacing.nothing_to_move(now);
     };
-    if !pacing.due(now, read.newest_override_age_ms()) {
+    if !pacing.due(now, read.newest_override_age_ms(), split_waiting) {
         return;
     }
     // Giver first (F6): parked, flushed and closed here before the overrides name `to`, and only
@@ -808,59 +824,62 @@ mod tests {
     fn a_move_needs_two_consecutive_reads_that_found_it() {
         let (clock, mut pacing) = pacing(COOLDOWN);
         let now = clock.monotonic();
-        assert!(!pacing.due(now, None), "one read");
-        assert!(pacing.due(now, None), "the second");
+        assert!(!pacing.due(now, None, false), "one read");
+        assert!(pacing.due(now, None, false), "the second");
         let (_, mut pacing) = self::pacing(COOLDOWN);
-        assert!(!pacing.due(now, None));
+        assert!(!pacing.due(now, None, false));
         pacing.idle();
         assert!(
-            !pacing.due(now, None),
+            !pacing.due(now, None, false),
             "a pass that did not read restarts the count"
         );
-        assert!(pacing.due(now, None));
+        assert!(pacing.due(now, None, false));
     }
 
     #[test]
     fn a_read_with_nothing_to_move_holds_the_next_for_a_cooldown() {
         let (clock, mut pacing) = pacing(COOLDOWN);
-        assert!(!pacing.due(clock.monotonic(), None));
+        assert!(!pacing.due(clock.monotonic(), None, false));
         pacing.nothing_to_move(clock.monotonic());
         clock.advance_monotonic(COOLDOWN - Duration::from_millis(1));
         assert!(!pacing.may_read(clock.monotonic()));
         clock.advance_monotonic(Duration::from_millis(1));
         assert!(pacing.may_read(clock.monotonic()));
-        assert!(!pacing.due(clock.monotonic(), None), "the count restarts");
-        assert!(pacing.due(clock.monotonic(), None));
+        assert!(
+            !pacing.due(clock.monotonic(), None, false),
+            "the count restarts"
+        );
+        assert!(pacing.due(clock.monotonic(), None, false));
     }
 
     #[test]
     fn a_younger_override_holds_the_reads_for_the_rest_of_its_cooldown() {
         let (clock, mut pacing) = pacing(COOLDOWN);
-        assert!(!pacing.due(clock.monotonic(), None));
-        assert!(!pacing.due(clock.monotonic(), Some(40_000)));
+        assert!(!pacing.due(clock.monotonic(), None, false));
+        assert!(!pacing.due(clock.monotonic(), Some(40_000), false));
         clock.advance_monotonic(Duration::from_millis(19_999));
         assert!(!pacing.may_read(clock.monotonic()));
         clock.advance_monotonic(Duration::from_millis(1));
         assert!(pacing.may_read(clock.monotonic()));
         assert!(
-            !pacing.due(clock.monotonic(), None),
+            !pacing.due(clock.monotonic(), None, false),
             "the two reads count again after the hold"
         );
-        assert!(pacing.due(clock.monotonic(), None));
+        assert!(pacing.due(clock.monotonic(), None, false));
     }
 
     #[test]
     fn an_override_a_cooldown_old_holds_nothing() {
         let (clock, mut pacing) = pacing(COOLDOWN);
-        assert!(!pacing.due(clock.monotonic(), None));
+        assert!(!pacing.due(clock.monotonic(), None, false));
         assert!(
-            pacing.due(clock.monotonic(), Some(60_000)),
+            pacing.due(clock.monotonic(), Some(60_000), false),
             "a cooldown old"
         );
         let (clock, mut pacing) = self::pacing(COOLDOWN);
-        assert!(!pacing.due(clock.monotonic(), None));
+        assert!(!pacing.due(clock.monotonic(), None, false));
         assert!(
-            !pacing.due(clock.monotonic(), Some(59_999)),
+            !pacing.due(clock.monotonic(), Some(59_999), false),
             "a millisecond short"
         );
         assert!(
@@ -869,6 +888,15 @@ mod tests {
         );
         clock.advance_monotonic(Duration::from_millis(1));
         assert!(pacing.may_read(clock.monotonic()));
+        // While a split waits on fleet_settling, the hold extends by 30 s grace.
+        let (clock, mut pacing) = self::pacing(COOLDOWN);
+        assert!(!pacing.due(clock.monotonic(), None, true));
+        assert!(!pacing.due(clock.monotonic(), Some(89_999), true));
+        assert!(!pacing.may_read(clock.monotonic()));
+        clock.advance_monotonic(Duration::from_millis(1));
+        assert!(pacing.may_read(clock.monotonic()));
+        assert!(!pacing.due(clock.monotonic(), None, true));
+        assert!(pacing.due(clock.monotonic(), Some(90_000), true));
     }
 
     #[test]
@@ -879,8 +907,8 @@ mod tests {
         assert!(!pacing.may_read(clock.monotonic()));
         clock.advance_monotonic(Duration::from_millis(1));
         assert!(pacing.may_read(clock.monotonic()));
-        assert!(!pacing.due(clock.monotonic(), None));
-        assert!(pacing.due(clock.monotonic(), None));
+        assert!(!pacing.due(clock.monotonic(), None, false));
+        assert!(pacing.due(clock.monotonic(), None, false));
     }
 
     fn heartbeat(instance: &str, ts_ms: i64, lag: u64, wedge_ms: i64, draining: bool) -> Heartbeat {

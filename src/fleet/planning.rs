@@ -46,6 +46,8 @@ pub(super) struct Candidacy {
     boot: u64,
     /// The beat's own time, which a newer beat of the boot advances (Addendum 46's guard).
     ts_ms: i64,
+    /// Whether this member currently reports a ready split waiting on `fleet_settling`.
+    split_waiting: bool,
 }
 
 impl super::Heartbeat {
@@ -61,6 +63,8 @@ impl super::Heartbeat {
             reserved_shards: self.reserved_shards,
             boot: super::record::boot_of(&self.boot_id),
             ts_ms: self.ts_ms,
+            split_waiting: self.split_refused.as_deref()
+                == Some(crate::topology::policy_loop::FLEET_SETTLING),
         }
     }
 }
@@ -97,6 +101,11 @@ impl Candidacy {
     /// read it, whatever the peer's own standing.
     pub(super) fn publishes_views(&self) -> bool {
         self.live() && self.progress_age_ms < PROGRESS_DEADLINE_MS
+    }
+
+    /// Whether this fresh, non-draining member reports a ready split held `fleet_settling`.
+    pub(super) fn split_waiting(&self) -> bool {
+        self.live() && !self.draining && self.split_waiting
     }
 }
 
@@ -774,6 +783,26 @@ mod tests {
         assert_eq!(candidacies.unreserved(&active), ["streams-1", "streams-3"]);
         let held: Vec<usize> = active.iter().map(|m| candidacies.reserved_of(m)).collect();
         assert_eq!(held, [0, 2, 0]);
+    }
+
+    #[test]
+    fn split_waiting_requires_live_non_draining_fleet_settling_beat() {
+        let mk = |age_ms: i64, draining: bool, refused: Option<&str>| -> Candidacy {
+            let refused = refused
+                .map(|r| format!(r#","split_refused":"{r}""#))
+                .unwrap_or_default();
+            let doc = format!(
+                r#"{{"instance":"streams-1","ts_ms":{},"rps":0.0,"owned_shards":[],"draining":{draining}{refused}}}"#,
+                NOW - age_ms
+            );
+            let hb: crate::fleet::Heartbeat = serde_json::from_str(&doc).unwrap();
+            hb.candidacy(NOW)
+        };
+        assert!(mk(0, false, Some("fleet_settling")).split_waiting());
+        assert!(!mk(0, false, None).split_waiting());
+        assert!(!mk(0, false, Some("instance_full")).split_waiting());
+        assert!(!mk(0, true, Some("fleet_settling")).split_waiting());
+        assert!(!mk(RING_LIVENESS_MS, false, Some("fleet_settling")).split_waiting());
     }
 }
 

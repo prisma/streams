@@ -44,6 +44,36 @@ fn counted_home(active: &[String], overrides: &Overrides, count: u64, prefix: &s
 
 /// The outbox bound every writer of the overrides document keeps (§12.4).
 const MAX_PENDING_EVENTS: usize = 64;
+/// Extra grace past the fleet-wide override cooldown during which discretionary
+/// rebalancer moves yield when any fresh peer reports a ready split waiting on
+/// `fleet_settling` (three 10 s policy ticks, covering the 10 s peer-first grace).
+pub(super) const SPLIT_OPPORTUNITY_GRACE_MS: i64 = 30_000;
+
+/// Whether a discretionary lag move must wait for the fleet-wide override cooldown
+/// (extended by `SPLIT_OPPORTUNITY_GRACE_MS` while any fresh peer reports a split
+/// waiting on `fleet_settling`).
+pub(super) fn lag_move_cooldown_holds(
+    now_ms: i64,
+    youngest_override_ms: Option<i64>,
+    desired_computed_ms: Option<i64>,
+    cooldown_ms: i64,
+    split_waiting: bool,
+) -> bool {
+    let anchor = if split_waiting {
+        youngest_override_ms
+            .into_iter()
+            .chain(desired_computed_ms)
+            .max()
+    } else {
+        youngest_override_ms
+    };
+    let window_ms = if split_waiting {
+        cooldown_ms.saturating_add(SPLIT_OPPORTUNITY_GRACE_MS)
+    } else {
+        cooldown_ms
+    };
+    anchor.is_some_and(|at| now_ms.saturating_sub(at) < window_ms)
+}
 
 /// Why return-home last held back each shard an entry names this instance for
 /// (GATE-DECISION-s22-join-2026-11-20 Addendum 77 §1), by prefix: a diagnosis line, `return held
@@ -338,6 +368,24 @@ impl Tick<'_> {
         wedge_prefix: &str,
         wedge_max_ms: i64,
     ) -> Option<(String, String)> {
+        let docs = self.state.fleet.standing().doc_times();
+        let cooldown_ms = i64::try_from(self.state.config.fleet.rebalance_move_cooldown_secs)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1_000);
+        let split_waiting = self.candidacies.values().any(Candidacy::split_waiting);
+        if lag_move_cooldown_holds(
+            now_ms(),
+            docs.youngest_override_ms,
+            docs.desired_computed_ms,
+            cooldown_ms,
+            split_waiting,
+        ) {
+            tracing::info!(
+                split_waiting,
+                "rebalancer: lag move held for fleet override cooldown"
+            );
+            return None;
+        }
         // C11: no planned move names a listed member beyond the count.
         let counted = |name: &&String| super::record::within_count(name, self.count);
         let within: Vec<String> = self.active.iter().filter(counted).cloned().collect();
@@ -349,6 +397,35 @@ impl Tick<'_> {
         }
         let victim = self.state.lag_victim(wedge_prefix, wedge_max_ms);
         Some((victim?, target?))
+    }
+}
+
+#[cfg(test)]
+impl AppState {
+    pub(crate) fn test_lag_plan(
+        &self,
+        count: u64,
+        peer_load: &HashMap<String, (f64, u64)>,
+        beats: &[super::Heartbeat],
+        wedge: (&str, i64),
+    ) -> Option<(String, String)> {
+        let now = now_ms();
+        let candidacies: HashMap<String, Candidacy> = beats
+            .iter()
+            .map(|b| (b.instance.clone(), b.candidacy(now)))
+            .collect();
+        let active = super::planning::active_members(
+            count,
+            self.config.cli.instance_name.as_str(),
+            &candidacies,
+        );
+        self.moves(
+            self.config.cli.instance_name.as_str(),
+            &active,
+            peer_load,
+            &candidacies,
+        )
+        .lag_plan(wedge.0, wedge.1)
     }
 }
 
@@ -863,5 +940,55 @@ mod tests {
             owned + 1,
             "a void entry's leaf is owned by its ring home"
         );
+    }
+
+    #[test]
+    fn lag_move_cooldown_holds_respects_fleet_cooldown_and_split_grace_boundaries() {
+        let now = 200_000;
+        let cd = 60_000;
+        assert!(!super::lag_move_cooldown_holds(now, None, None, cd, false));
+        assert!(super::lag_move_cooldown_holds(
+            now,
+            Some(now - 59_999),
+            None,
+            cd,
+            false
+        ));
+        assert!(!super::lag_move_cooldown_holds(
+            now,
+            Some(now - 60_000),
+            None,
+            cd,
+            false
+        ));
+        // Waiting split extends hold to cooldown + 30 s grace and also honors desired_computed_ms.
+        assert!(super::lag_move_cooldown_holds(
+            now,
+            Some(now - 89_999),
+            None,
+            cd,
+            true
+        ));
+        assert!(!super::lag_move_cooldown_holds(
+            now,
+            Some(now - 90_000),
+            None,
+            cd,
+            true
+        ));
+        assert!(super::lag_move_cooldown_holds(
+            now,
+            None,
+            Some(now - 89_999),
+            cd,
+            true
+        ));
+        assert!(!super::lag_move_cooldown_holds(
+            now,
+            None,
+            Some(now - 10_000),
+            cd,
+            false
+        ));
     }
 }
