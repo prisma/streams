@@ -6,9 +6,11 @@
 //! (`topology::merge::shown_phases`, "the merge published, by phase"), the time from the merge's
 //! start to its publish, and each writer's answers and longest gap between acks.
 //!
-//! Measured on 2026-11-21 (release, idle, under the machine's lock; ci-proof/s22-coloc 379af787f)
-//! and re-measured on 2026-12-16 at 4,096 streams (25% merge line of `HANDLE_MAX_RESIDENT = 16,384`,
-//! edge change #294, `7ba84d6e`, release):
+//! Measured on 2026-11-21 (M1 Ultra, release, idle, under the machine's lock; ci-proof/s22-coloc
+//! 379af787f) and re-measured on 2026-12-16 at 4,096 streams (25% merge line of
+//! `HANDLE_MAX_RESIDENT = 16,384`, edge change #294, `7ba84d6e`, Linux x86_64 32-vCPU dev host,
+//! release, idle — not directly comparable to the 2026-11-21 M1 row because both host and the
+//! concurrent-externals clone optimisation landed in between):
 //!
 //! | shape | pause | start to publish | clones | open | checkpoints | writers' longest gap |
 //! |---|---|---|---|---|---|---|
@@ -248,7 +250,7 @@ async fn run(shape: Shape, round: u32) -> String {
 }
 
 /// **A merge's pause and its phases, three runs** (the measurement of Addenda 9 §1 and 10 of the
-/// s22 join ruling, run under the machine's lock; ignored in the suite): a quiet pair of 2,500
+/// s22 join ruling, run under the machine's lock; ignored in the suite): a quiet pair of 4,096
 /// streams on a store 20 ms away, a paced writer on each half. Each run prints its pause, start
 /// to publish, the merge's phases and each writer's answers; it asserts no `outcome_unknown` and
 /// stored equal to acked, and counts 503s.

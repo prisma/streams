@@ -128,7 +128,8 @@ The driver is the official client (gate decision meas149-reshaping,
 2026-11-16): in population mode, creates (stream and queue) and each stream
 touch's append and read follow `@prisma/streams`' rules for a refusal
 (`population_rules.rs` in the patch; the separate `--mode queue` throughput
-driver's `queue_mode.rs::create` is single-shot). A refusal the server states as "nothing written, retry" (a retryable `503` that is not
+driver's `queue_mode.rs::create` is single-shot). A refusal the server states
+as "nothing written, retry" (a retryable `503` that is not
 `outcome_unknown`, a retryable `429`, a `409 not_stream_owner` (edge changes
 #264 and #293; idempotent `PUT` creates ride through `409 not_stream_owner`
 with `Retry-After` up to 15 s), and a read's or create's transport failure) is

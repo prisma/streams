@@ -3291,7 +3291,8 @@ delegation):
   of it its clones and most of the rest the merged leaf's open, and a paced writer's longest gap
   between acks is 1.55 s: 0.45 s under `HOLD`, at about the largest pair the merge line admitted at
   `HANDLE_MAX_RESIDENT = 8,192`. Re-measured on 2026-12-16 for edge change #294 (`HANDLE_MAX_RESIDENT
-  = 16,384`, 25% merge line = 4,096 handles, 3 release runs at `7ba84d6e`): pause 571–573 ms, start
+  = 16,384`, 25% merge line = 4,096 handles, 3 release runs at `7ba84d6e`, Linux x86_64 32-vCPU
+  dev host, idle; not directly comparable to the 2026-11-21 M1 row): pause 571–573 ms, start
   to publish 1,565–1,568 ms, clones 403–404 ms, open 662–666 ms, checkpoints 145–148 ms, writers'
   longest gap 1.32 s (`0.68 s` under `HOLD`), 252/252 writes `204`. The split had its log reads (F5)
   and its warmed tails (fix 2); the merge has neither. Any further raise of `SHARD_MERGE_LINE_PCT`

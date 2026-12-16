@@ -380,9 +380,9 @@ It records, per step, the shards the live instances own (from their
 heartbeats) and the instances live, and fails a low step that ran on more
 than one instance or more than 2 shards. `--drain-secs auto` sizes the
 drain by §5's arithmetic from the constants the servers run and prints it.
-At the compressed constants with 10 s cooldowns, from 2 leaves (1 merge
-down to 1 shard) and at most 12 instances, that is
-720 + 1 × (40 + 20) + 11 × 310 = 4,190 s, so 5,237 s with the margin. Fewer
+At the compressed constants with 10 s cooldowns, from 2 leaves (0 merges
+down to `--low-max-shards 2`) and at most 12 instances, that is
+720 + 0 × (40 + 20) + 11 × 310 = 4,130 s, so 5,162 s with the margin. Fewer
 instances shorten it by 310 s each.
 
 The drain runs after a failed step too. Before it and after it, the ramp
