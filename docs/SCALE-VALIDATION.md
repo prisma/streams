@@ -171,7 +171,9 @@ forwarded once to the owner (`src/http/forward.rs`; the wire contract is in
   wait (at most 25 s) plus 5 s (else `503 forward_failed`). At most a
   quarter of `ADMIT_MAX_INFLIGHT` forwards (1,024 at the default 4,096) wait for
   owners at once; past that the client gets the 409.
-- The 409 `not_ring_owner` with `Streams-Replay-To` stays when the owner's
+- The 409 (`not_ring_owner` on raw; `not_stream_owner` with `retryable: true`
+  and `Retry-After: 1` on product, edge changes #264/#293) with
+  `Streams-Replay-To` stays when the owner's
   URL is unknown, the owner does not accept within 1 s, the forward cap is
   reached, or the handler read more than 64 KiB of the body (a product
   append over 64 KiB always).

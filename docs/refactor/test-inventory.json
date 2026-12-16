@@ -10834,6 +10834,17 @@
     "scenarios": []
   },
   {
+    "name": "opted_out_foreign_product_stream_create_answers_retryable_not_stream_owner",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "dee9025f1fd4ef44bde3774c150a27f9a35ad89cb4c71098da292756c4ff4fd9",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/product_lifecycle.rs",
+    "scenarios": []
+  },
+  {
     "name": "oracle_accepts_a_faithful_read",
     "attributes": [
       "#[test]"

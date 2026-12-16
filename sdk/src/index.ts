@@ -1120,6 +1120,7 @@ async function req<R = Response>(
   classify: (failure: StreamsError, answerLost: boolean) => unknown = (failure) => failure,
   replays: (error: StreamsError) => boolean = retryableRequestError,
   read?: (res: Response) => Promise<R | StreamsError>,
+  rideThroughOwner = false,
 ): Promise<R> {
   const h: Record<string, string> = { ...headers };
   const started = Date.now();
@@ -1180,7 +1181,7 @@ async function req<R = Response>(
       continue;
     }
     const wait = replays(error)
-      ? refusalWait(res, attempt, started, ctx.rideThroughMs ?? RIDE_THROUGH_MS, method === "PUT")
+      ? refusalWait(res, attempt, started, ctx.rideThroughMs ?? RIDE_THROUGH_MS, rideThroughOwner)
       : undefined;
     if (wait !== undefined) {
       signal?.throwIfAborted();
@@ -1472,8 +1473,9 @@ export class StreamsClient {
    * and read bodies; a send without `dedupKey` is never sent again after a lost answer (a second copy). */
   queue<T = unknown>(name: string, options: QueueOptions<T> = {}): Queue<T> {
     const key = options.encryptionKey === undefined ? undefined : presentedKey(options.encryptionKey);
-    return new Queue<T>((method, path, headers, body, signal, once = false) => req(this.ctx, method, path,
-      headers, body, signal, !once, undefined, once ? plainAppendReplays : undefined), name, options, key);
+    return new Queue<T>((method, path, headers, body, signal, once = false, rideThroughOwner = false) =>
+      req(this.ctx, method, path, headers, body, signal, !once, undefined,
+        once ? plainAppendReplays : undefined, undefined, rideThroughOwner), name, options, key);
   }
 
   async createStream<T = unknown>(
@@ -1491,6 +1493,12 @@ export class StreamsClient {
       `/v1/streams/${encName(name)}`,
       { "content-type": "application/json", ...stream._kh() },
       JSON.stringify(doc),
+      undefined,
+      true,
+      undefined,
+      undefined,
+      undefined,
+      true,
     );
     return stream;
   }

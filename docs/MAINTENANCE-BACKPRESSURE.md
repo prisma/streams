@@ -47,7 +47,8 @@ resolves ownership. Both public append surfaces converge there — the raw
 wildcard route including hierarchical names, product append/appendMany,
 every routing key, and split children on their own shard routes — so
 there is no second copy of the route grammar to drift. A non-owner
-receives `409 not_ring_owner` + `Streams-Replay-To` before admission is
+receives `409 not_ring_owner` (raw) or `409 not_stream_owner` (product,
+edge changes #264/#293) + `Streams-Replay-To` before admission is
 ever evaluated: a stale local latch cannot answer for a backlog that
 belongs to someone else.
 

@@ -281,6 +281,7 @@ export type QueueRequest = (
   body?: string,
   signal?: AbortSignal,
   once?: boolean,
+  rideThroughOwner?: boolean,
 ) => Promise<Response>;
 
 interface RawMessage {
@@ -360,7 +361,15 @@ export class Queue<T = unknown> {
   /** Creates the queue, or finds it with the same fixed configuration
    * (`created: false`); different fixed fields are `409 queue_config_conflict`. */
   async create(config: QueueConfig = {}): Promise<{ name: string; config: QueueConfig; created: boolean }> {
-    const res = await this.request("PUT", this.path(), { ...JSON_TYPE, ...this.kh("create") }, JSON.stringify(config));
+    const res = await this.request(
+      "PUT",
+      this.path(),
+      { ...JSON_TYPE, ...this.kh("create") },
+      JSON.stringify(config),
+      undefined,
+      false,
+      true,
+    );
     const body = (await res.json()) as { name: string; config: QueueConfig };
     return { ...body, created: res.status === 201 };
   }

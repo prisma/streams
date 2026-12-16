@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..971f3a5
 --- /dev/null
 +++ b/bench/population_mode.rs
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,592 @@
 +//! `--mode population`: many tiny streams or queues for Habanero's services
 +//! bench. Not part of Streams: the bench applies it to a clone.
 +//!
@@ -31,16 +31,16 @@ index 0000000..971f3a5
 +//! for that file to exist before touching, so clients that create at
 +//! different speeds touch over the same window.
 +//!
-+//! A stream touch's append and read each follow the official client's rules
-+//! for a refusal (`population_rules.rs`, a copy of `@prisma/streams`'): a
-+//! refusal the server states as "nothing written, retry" (a 409
-+//! `not_stream_owner` among them, edge change #264) is sent again on its
-+//! `Retry-After`, anything else fails the touch. A touch's latency runs
-+//! from its first attempt to its last answer, waits included. Beside them
-+//! the summary reports the first-attempt figures (touches served without a
-+//! retry, first-attempt refusals by code, the retries made) and the
-+//! refusals and failures of every second (`per_second`, by Unix second).
-+//! The queue kind sends nothing again.
++//! Creates (stream and queue) and a stream touch's append and read each
++//! follow the official client's rules (`population_rules.rs`, a copy of
++//! `@prisma/streams`'): a refusal the server states as "nothing written,
++//! retry" (a 409 `not_stream_owner` among them, edge changes #264 and #293;
++//! creates ride through `409 not_stream_owner` up to 15 s) is sent again on
++//! its `Retry-After`, anything else fails the create or touch. A touch's
++//! latency runs from its first attempt to its last answer, waits included.
++//! Beside them the summary reports first-attempt figures (touches served
++//! without a retry, first-attempt refusals by code, retries) and per-second
++//! refusals/failures (`per_second`). Queue touches send nothing again.
 +
 +use std::sync::Arc;
 +use std::collections::BTreeMap;
@@ -290,49 +290,43 @@ index 0000000..971f3a5
 +        *self.errors.lock().await.entry(kind).or_default() += 1;
 +    }
 +
-+    /// Create entity `i`, learning its owner. Whether it exists after.
++    /// Create entity `i`, learning its owner, following the SDK's create
++    /// refusal rules (`rules::Kind::Create`, edge change #293). Whether it
++    /// exists after.
 +    async fn create(&self, i: usize) -> bool {
-+        for attempt in 0..10 {
++        let started = Instant::now();
++        let mut attempt = 0u32;
++        loop {
 +            let rb = self.dress(i, reqwest::Client::put(&self.client, self.path(i)));
 +            let rb = if self.run.queue {
 +                rb.json(&serde_json::json!({}))
 +            } else {
 +                rb.json(&serde_json::json!({ "format": { "kind": "json" } }))
 +            };
-+            match rb.send().await {
++            let refused = match rb.send().await {
 +                Ok(r) => {
-+                    let replay = r.headers().contains_key("streams-replay-to");
 +                    if let Some(owner) = instance_of(&r, "streams-forwarded-to")
 +                        .or_else(|| instance_of(&r, "streams-origin"))
 +                        .or_else(|| instance_of(&r, "streams-replay-to"))
 +                    {
 +                        self.owners[i].store(owner, Ordering::Relaxed);
 +                    }
-+                    let status = r.status();
-+                    if status.is_success() {
++                    if r.status().is_success() {
 +                        return true;
 +                    }
-+                    if status == reqwest::StatusCode::CONFLICT && replay {
-+                        if attempt > 0 {
-+                            tokio::time::sleep(Duration::from_millis(250)).await;
-+                        }
-+                        continue;
-+                    }
-+                    let body = r.text().await.unwrap_or_default();
-+                    self.error(format!("create {status}: {body}")).await;
-+                    if status.as_u16() == 429 || status.as_u16() == 503 {
-+                        tokio::time::sleep(Duration::from_millis(500)).await;
-+                        continue;
-+                    }
-+                    return false;
++                    Refused::from_response("create", r).await
 +                }
-+                Err(e) => {
-+                    self.error(format!("create: {e}")).await;
-+                    tokio::time::sleep(Duration::from_millis(200)).await;
-+                }
-+            }
++                Err(e) => Refused::transport("create", &e),
++            };
++            let Some(wait) =
++                rules::again_after(rules::Kind::Create, &refused.as_answer(), attempt, ms_since(started))
++            else {
++                self.error(refused.failure).await;
++                return false;
++            };
++            attempt += 1;
++            tokio::time::sleep(Duration::from_millis(wait)).await;
 +        }
-+        false
 +    }
 +
 +    /// One request of a stream touch, sent again as the official client would

@@ -122,6 +122,7 @@ class DriverFollowsTheSdk(unittest.TestCase):
         mode = patch_file("bench/population_mode.rs")
         self.assertIn('#[path = "population_rules.rs"]\nmod rules;', mode)
         self.assertIn("rules::again_after(kind, &refused.as_answer(), attempt, ms_since(started))", mode)
+        self.assertIn("rules::again_after(rules::Kind::Create, &refused.as_answer(), attempt, ms_since(started))", mode)
         # The histogram records from before the touch's first attempt, once its last answer is in.
         self.assertIn("let started = Instant::now();\n                let mut tally = Tally::default();\n"
                       "                let touched = state.touch(i, &mut tally).await;", mode)
@@ -266,12 +267,15 @@ class Bookkeeping(unittest.TestCase):
         self.assertEqual(seen["tokens"], "/tmp/queues.txt")
         self.assertTrue(seen["queues"])
 
-    def test_create_retries_409_only_on_replay_header(self):
+    def test_create_follows_sdk_rules_and_learns_owner_from_replay_header(self):
         mode = patch_file("bench/population_mode.rs")
-        self.assertIn("for attempt in 0..10 {", mode)
-        self.assertIn('let replay = r.headers().contains_key("streams-replay-to");', mode)
-        self.assertIn("if status == reqwest::StatusCode::CONFLICT && replay {", mode)
-        self.assertIn("tokio::time::sleep(Duration::from_millis(250)).await;", mode)
+        self.assertIn('.or_else(|| instance_of(&r, "streams-replay-to"))', mode)
+        self.assertIn('Refused::from_response("create", r).await', mode)
+        self.assertIn(
+            "rules::again_after(rules::Kind::Create, &refused.as_answer(), attempt, ms_since(started))",
+            mode,
+        )
+        self.assertNotIn("Duration::from_millis(250)", mode)
 
     @unittest.skipUnless(shutil.which("bun"), "needs bun")
     def test_tenants_sh_admits_queue_containers_and_mints_queue_tokens(self):

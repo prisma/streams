@@ -154,3 +154,37 @@ for (const [label, run, ok] of [
     assert.equal(attempts, 7);
   });
 }
+
+// Other PUT routes (`stream.consumer`, `queue.setWakeup`) keep the #264
+// four-attempt schedule and do not ride through 409 not_stream_owner to 15 s.
+for (const [label, run] of [
+  ["stream.consumer", client => client.stream("orders", { encryptionKey: KEY }).consumer("c1")],
+  ["queue.setWakeup", client => client.queue("jobs", { encryptionKey: KEY }).setWakeup("https://example.com/wake")],
+]) {
+  test(`${label}: 409 not_stream_owner keeps four attempts (no 15 s create ride-through)`, async () => {
+    let attempts = 0;
+    const client = new StreamsClient({
+      url: "https://cell.example",
+      fetch: async () => {
+        attempts++;
+        return new Response(OWNER_REFUSAL, {
+          status: 409,
+          headers: { "content-type": "application/json", "retry-after": "1", "streams-replay-to": "streams-2" },
+        });
+      },
+    });
+    const { value: error, waits } = await virtualClock(async () => {
+      try {
+        await run(client);
+      } catch (caught) {
+        return caught;
+      }
+      assert.fail("the request resolved");
+    });
+    assert.ok(error instanceof StreamsError, String(error));
+    assert.equal(error.status, 409);
+    assert.equal(error.code, "not_stream_owner");
+    assert.deepEqual(waits, [1000, 1000, 1000]);
+    assert.equal(attempts, 4);
+  });
+}

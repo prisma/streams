@@ -897,3 +897,46 @@ async fn a_product_create_that_loses_to_a_live_forked_incarnation_is_idempotent(
     );
     engine_shutdown(&state).await;
 }
+
+/// Edge change #293: an opted-out product stream create (`PUT /v1/streams/{name}`)
+/// hitting a non-owner answers `409 not_stream_owner` with `retryable: true`,
+/// `Retry-After: 1`, and `Streams-Replay-To: <owner>`, before project admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn opted_out_foreign_product_stream_create_answers_retryable_not_stream_owner() {
+    let options = super::fixture_http::HttpRigOptions {
+        instance: Some("inst-a".into()),
+        prefixes: vec![String::new()],
+        ..Default::default()
+    };
+    let rig = super::fixture_http::http_rig_build(
+        mem(),
+        super::fixture_runtime::RigRuntime::first(),
+        options,
+    )
+    .await;
+    rig.state
+        .ownership
+        .set_view(vec!["inst-b".into()], std::collections::HashMap::new());
+    let hdrs = [
+        ("prisma-encryption-key", PRISMA_KEY),
+        ("streams-forwarded", "opt-out"),
+    ];
+    let (status, h, body) = preq(
+        rig.addr,
+        "PUT",
+        "/v1/streams/orders",
+        &hdrs,
+        br#"{"format":{"kind":"json"}}"#,
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(
+        h.get("streams-replay-to").map(String::as_str),
+        Some("inst-b")
+    );
+    assert_eq!(h.get("retry-after").map(String::as_str), Some("1"));
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"]["code"].as_str(), Some("not_stream_owner"));
+    assert_eq!(json["error"]["retryable"].as_bool(), Some(true));
+    engine_shutdown(&rig.state).await;
+}
