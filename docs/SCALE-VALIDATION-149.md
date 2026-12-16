@@ -215,17 +215,17 @@ A forwarded wait is held on two instances (`docs/SCALE-VALIDATION.md` §1.6), so
     4,340 s of that, about 8%. Allow a quarter over that before calling the
     drain failed.
 - **What drives the splits.** A leaf splits at 70% of `HANDLE_MAX_RESIDENT`,
-  8,192 resident handles on the 1 GiB profile, so 5,734 streams. A handle
-  stays resident `HANDLE_IDLE_EVICT_SECS` (600 s) after its touch.
-  `SHARD_APPENDS_CEILING`, 5,000 a second, never binds here: 10,000,000
-  hourly touches are 2,778 a second. With an hourly touch, about one stream
-  in six is resident at a time:
+  16,384 resident handles on the 1 GiB profile (edge change #294, raised from
+  8,192), so 11,468 streams. A handle stays resident `HANDLE_IDLE_EVICT_SECS`
+  (600 s) after its touch. `SHARD_APPENDS_CEILING`, 5,000 a second, never binds
+  here: 10,000,000 hourly touches are 2,778 a second. With an hourly touch,
+  about one stream in six is resident at a time:
 
   | Streams | Leaves on Compute | Leaves locally (60 s touch, 10 s idle-out) |
   |---:|---|---|
   | 10,000 | 1 | 1 |
-  | 100,000 | 4 | 4 |
-  | 1,000,000 | 32 | not run (§6.1) |
+  | 100,000 | 2 | 2 |
+  | 1,000,000 | 16 | not run (§6.1) |
   | 10,000,000 | 64, every leaf full: expect `topology_at_max` | not run |
 
   The table is the steady state. Creating a step's streams touches every

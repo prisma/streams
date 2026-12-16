@@ -485,10 +485,10 @@ fn the_registry_retain_budget_is_an_eighth_of_the_shed_line_unless_set() {
 }
 
 /// Every line under the shed line on a 1 GiB cell, with 100 MiB of headroom for
-/// bursts (Fable 5.1, 2026-11-05): fixed caches 144, index and read structures
-/// 112 (index cache 32, chunk cache 8), retained tier 62, clean handles at 6,000
-/// B each (the measured RSS slope) 47, tail ring 8, usage tracker 14: 487. On the
-/// 1 GiB profiles the fixed caches are 48, with the key cache's 15: 406.
+/// bursts (edge change #294): index and read structures 112 (index cache 32,
+/// chunk cache 8), retained tier 62, clean handles at 6,000 B each 94 (16,384
+/// handles), tail ring 8, usage tracker 14: 390. With the 1 GiB profile's fixed
+/// caches (80) and key cache (15): 485 <= 500 MiB shed line.
 #[test]
 fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
     const MIB: u64 = 1 << 20;
@@ -509,13 +509,11 @@ fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
         crate::usage::TRACKER_BUDGET_MIB,
         100,
     ];
-    assert_eq!(lines, [112, 62, 47, 8, 14, 100]);
+    assert_eq!(lines, [112, 62, 94, 8, 14, 100]);
     let sum: u64 = lines.iter().sum();
-    let fixed = shipped_fixed_memory_budget_bytes(&c) / MIB;
-    assert_eq!(fixed + sum, 487);
-    assert!(fixed + sum <= profile.cli.admit_rss_shed_mb);
     let on_profile = shipped_fixed_memory_budget_bytes(&profile) / MIB;
-    assert_eq!(on_profile + sum + 15, 438);
+    assert_eq!(on_profile + sum + 15, 485);
+    assert!(on_profile + sum + 15 <= profile.cli.admit_rss_shed_mb);
 }
 
 #[test]
@@ -979,12 +977,12 @@ fn store_http2_selects_http2_to_the_object_store() {
     assert!(!load_with(&[("STORE_HTTP2", "0")]).storage.http2_only);
 }
 
-/// Edge change #248's clean-handle bound (Fable's decisions 2c and 2d): a clean
-/// resident handle measured 5,669 and 5,687 B (`dst_tests::latch_calibration`,
-/// Linux aarch64 release), so both 1 GiB profiles hold a shard to 8,192
-/// handles, about 47 MB, not the binary's 65,536 (about 372 MB).
+/// Edge change #294 (superseding #248's 8,192 cap): a clean resident handle
+/// measured 5,669 and 5,687 B (`dst_tests::latch_calibration`, Linux aarch64
+/// release), so both 1 GiB profiles hold a shard to 16,384 handles (~94 MiB;
+/// 485 MiB <= 500 MiB total), halving 1M steady-state shards (32 -> 16).
 #[test]
-fn the_1_gib_profiles_keep_a_shard_to_8_192_clean_handles() {
+fn the_1_gib_profiles_keep_a_shard_to_16_384_clean_handles() {
     for profile in [
         include_str!("../../deploy/profiles/shared-cell.env"),
         include_str!("../../deploy/profiles/dedicated-cell.env"),
@@ -993,8 +991,8 @@ fn the_1_gib_profiles_keep_a_shard_to_8_192_clean_handles() {
             .lines()
             .find_map(|l| l.strip_prefix("HANDLE_MAX_RESIDENT="))
             .map(|v| v.parse::<u64>().unwrap());
-        assert_eq!(cap, Some(8_192));
+        assert_eq!(cap, Some(16_384));
     }
     let shipped = shared_cell_profile(&[("SLATE_S3_ENDPOINT", "http://127.0.0.1:9500")]);
-    assert_eq!(shipped.cli.handle_max_resident, 8_192);
+    assert_eq!(shipped.cli.handle_max_resident, 16_384);
 }

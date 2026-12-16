@@ -14503,7 +14503,7 @@
     "attributes": [
       "#[test]"
     ],
-    "function_sha256": "22c1ca68dbba1a5a196a79ae254bd2f5e5c1798a90e35c63b4e8508cf3682b98",
+    "function_sha256": "6faac449cd9ec6e630d5b6df6455eba5e6e84fb30362c349cf982d1341d1e740",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/latch_calibration.rs",

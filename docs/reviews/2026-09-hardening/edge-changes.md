@@ -4267,6 +4267,18 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-11 ("3. Combined claim+ack Wire Verb -> let's do this. Is there a more generic way to do it, such that you can do a request with multiple operations... Use your judgement and implement it in the best way possible.").
 - **Check against commit:** written with the change.
 
+### #294 (this record's commit) — 1 GiB cell profiles raise `HANDLE_MAX_RESIDENT` from `8,192` to `16,384`
+
+- **Program item:** Round-2 `f033658a` WAN verification rerun finding P1A (owner-approved 2026-12-16).
+- **Surface:** 1 GiB shipped deployment profiles (`deploy/profiles/shared-cell.env`, `deploy/profiles/dedicated-cell.env`); binary default (`65,536` in `src/config/cli.rs`) unchanged.
+- **Endpoint:** `deploy/profiles/shared-cell.env`, `deploy/profiles/dedicated-cell.env`, `src/config/tests.rs`, `src/dst/tests/latch_calibration.rs`, `bench/ramp/ramp.py`, `bench/ramp/test_ramp.py`, `docs/SCALE-VALIDATION-149.md`.
+- **Condition:** per-shard resident stream handle cap on 1 GiB cells (which also sets the 70% handle-fill split threshold at `11,468` resident handles per leaf and bounds tail-ring handle pinning).
+- **Before:** `HANDLE_MAX_RESIDENT=8192` (`~47 MiB` clean handles at 5.7 KiB/handle, `438 MiB` total 1 GiB profile budget sum), splitting at `5,734` resident handles per leaf and driving 32 shards / 19+ instances at `1M` entities.
+- **After:** `HANDLE_MAX_RESIDENT=16384` (`~94 MiB` clean handles, `485 MiB <= 500 MiB` 1 GiB profile budget sum with 100 MiB burst headroom), raising the 70% split line to `11,468` resident handles per leaf and halving `1M` steady-state shards (`32 -> 16`) and cell instance count. (`32,768` exceeds the 500 MiB shed budget at `579 MiB`.)
+- **Retry semantics:** unchanged.
+- **Status:** RATIFIED by owner approval (2026-12-16).
+- **Check against commit:** written with the change.
+
 ### #293 (this record's commit) — Product creates answer retryable `409 not_stream_owner` with `Retry-After: 1` and SDK creates ride through 15 s
 
 - **Program item:** Round-2 `f033658a` WAN verification rerun finding P2.2 (owner-approved 2026-12-16).

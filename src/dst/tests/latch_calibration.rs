@@ -3,7 +3,7 @@
 //! process's allocator. `PRESSURE_DIRTY_STREAM_WEIGHT_BYTES` is the larger of
 //! the dirty slope and the +8,000 batch's average, rounded up to 4 KiB (past
 //! the boundary when within 10% of it) and never below 8 KiB; `HANDLE_MAX_RESIDENT` in the 1 GiB profiles is held to
-//! the budget sum's 47 MB of clean handles. Run alone, in release, on Linux in a 1 GiB
+//! the budget sum's 94 MB of clean handles (edge change #294, up from #248's 47 MB). Run alone, in release, on Linux in a 1 GiB
 //! container (the weight calibrated on Linux aarch64 release, memory-layout
 //! equivalent; confirmed on AMD x86_64 Compute by the habanero run): it prints the figures and the
 //! two rules' answers; it asserts only that it measured something.
@@ -87,10 +87,10 @@ fn weight_of(slope: f64, average: f64) -> u64 {
 }
 
 /// The cap rule: 65,536 handles, or the largest power of two whose clean
-/// handles hold at most the budget sum's handle line, 47 MB.
+/// handles hold at most the budget sum's handle line, 94 MB (edge change #294).
 fn cap_of(clean: f64) -> u64 {
     let mut cap = 65_536u64;
-    while cap > 1 && cap as f64 * clean > 47_000_000.0 {
+    while cap > 1 && cap as f64 * clean > 94_000_000.0 {
         cap /= 2;
     }
     cap
@@ -154,8 +154,9 @@ mod rules {
         assert_eq!(weight_of(8_193.0, 0.0), 12_288);
         assert_eq!(weight_of(11_200.0, 0.0), 16_384);
         assert_eq!(cap_of(700.0), 65_536);
-        assert_eq!(cap_of(1_500.0), 16_384);
-        assert_eq!(cap_of(5_687.0), 8_192);
+        assert_eq!(cap_of(2_800.0), 32_768);
+        assert_eq!(cap_of(5_687.0), 16_384);
+        assert_eq!(cap_of(6_000.0), 8_192);
         assert_eq!(slope(&[(0.0, 1.0), (1.0, 3.0), (2.0, 5.0)]), 2.0);
     }
 }
