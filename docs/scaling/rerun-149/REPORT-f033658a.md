@@ -6,6 +6,7 @@
 - `6c747e67`: [`REPORT.md`](./REPORT.md) (`svc-cell-22`, `bench-s3-13`, 2026-12-12 to 2026-12-13)
 - `2026-11-02` manual ramp (pre-#149, manually pinned instance/cell counts, fleet off, billing off)
 
+**Follow-up rerun (`981b67d2`, Round 3):** [`REPORT-981b67d2.md`](./REPORT-981b67d2.md)  
 **Images:** `svc-cell-23` (built from `f033658a`), `bench-s3-13` (unchanged)  
 **Load driver:** Updated `bench.r149` on `edge-london` (51 ms RTT) and `edge-kansas` (138 ms RTT), aligning `State::create` with `sdk/scripts/refusal-schedule.json` (15 s `Retry-After` ride-through on retryable `503`s + up to 8 replays / 15 s on `409` with `Streams-Replay-To`).  
 **Raw data:** 25 consolidated runs (`steps.jsonl`) plus per-series traces (`fleet.jsonl`, `changes.jsonl`, `cpu.jsonl`, `store.json`, `probe-*.json`, client logs) archived from the Habanero WAN services bench.
