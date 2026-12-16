@@ -6,17 +6,20 @@
 //! (`topology::merge::shown_phases`, "the merge published, by phase"), the time from the merge's
 //! start to its publish, and each writer's answers and longest gap between acks.
 //!
-//! Measured on 2026-11-21 (release, idle, under the machine's lock; ci-proof/s22-coloc 379af787f):
+//! Measured on 2026-11-21 (release, idle, under the machine's lock; ci-proof/s22-coloc 379af787f)
+//! and re-measured on 2026-12-16 at 4,096 streams (25% merge line of `HANDLE_MAX_RESIDENT = 16,384`,
+//! edge change #294, `7ba84d6e`, release):
 //!
 //! | shape | pause | start to publish | clones | open | checkpoints | writers' longest gap |
 //! |---|---|---|---|---|---|---|
-//! | 2,500 streams, 20 ms away (3 runs) | 787-800 ms | 1,652-1,664 ms | 503-512 ms | 688-698 ms | 167-191 ms | 1.55 s, every write 204 |
+//! | 4,096 streams, 20 ms away (3 runs, 2026-12-16) | 571-573 ms | 1,565-1,568 ms | 403-404 ms | 662-666 ms | 145-148 ms | 1.32 s, every write 204 |
+//! | 2,500 streams, 20 ms away (3 runs, 2026-11-21) | 787-800 ms | 1,652-1,664 ms | 503-512 ms | 688-698 ms | 167-191 ms | 1.55 s, every write 204 |
 //! | 16 streams, in memory (3 runs) | 2-3 ms | 5-11 ms | 0 | 1-3 ms | 0 | 208 ms, every write 204 |
 //!
 //! A merge of one instance's own pair is not seconds: C3's 4.0, 7.2 and 1.4 s came from what its
 //! cell adds (three instances, halves just handed off), not from the merge's own work. The merged
-//! leaf's open is not warmed, and at 2,500 streams the writers' longest gap is 0.45 s under `HOLD`
-//! (NEXT-WORK §30). The 2,500-stream runs are an ignored measurement; the small pair's merge runs
+//! leaf's open is not warmed, and at 4,096 streams the writers' longest gap is 0.68 s under `HOLD`
+//! (NEXT-WORK §30). The 4,096-stream runs are an ignored measurement; the small pair's merge runs
 //! in the suite and asserts only what a merge promises: every write acked (`204`), no
 //! `outcome_unknown`, every acked record stored once, in order.
 //!
@@ -59,11 +62,11 @@ struct Shape {
     all_acked: bool,
 }
 
-/// `split_pause`'s loaded parent at a quarter of its 10,000, on a store 20 ms away, a writer on
-/// each half at 20 appends a second.
+/// The 25% merge line of `HANDLE_MAX_RESIDENT = 16,384` (edge change #294),
+/// on a store 20 ms away, a writer on each half at 20 appends a second.
 const LOADED: Shape = Shape {
-    name: "2,500 streams, 20 ms away",
-    streams: 2_500,
+    name: "4,096 streams, 20 ms away",
+    streams: 4_096,
     latency_ms: 20,
     pace: Duration::from_millis(50),
     all_acked: false,

@@ -229,9 +229,10 @@ A forwarded wait is held on two instances (`docs/SCALE-VALIDATION.md` §1.6), so
   | 10,000,000 | 64, every leaf full: expect `topology_at_max` | not run |
 
   The table is the steady state. Creating a step's streams touches every
-  stream within a minute, and that burst can leave them all resident: at
-  10,000 streams locally it left 10,003 and forced a split (gate decision
-  meas149-rerun-10000, 2026-11-17, (g)).
+  stream within a minute, and that burst can leave them all resident: under the
+  prior 8,192 cap (5,734 split line), 10,000 streams locally left 10,003
+  resident and forced a split (gate decision meas149-rerun-10000, 2026-11-17,
+  (g)); at 16,384 (11,468 split line, edge change #294) 10,000 fits on 1 leaf.
 
   At 10,000,000 streams `topology_at_max` is the expected outcome, not a
   finding. Whether the step still holds is what it shows. On Compute
@@ -283,8 +284,9 @@ shards, which instance owns each, the topology version and the live count
 have held still for `--settle-secs`, then the step is measured. The bound,
 `--settle-max-secs auto`, is 300 s plus one cooldown and 30 s per leaf the
 step adds, counting every stream resident, as the creation burst leaves them
-(§5): 340 s at 10,000 streams from one leaf with a 10 s cooldown, at most
-1,540 s at 100,000. It is not a check, the bar is. Every
+(§5): 300 s at 10,000 streams (fits on 1 leaf at 16,384 handles; 340 s at
+12,000 with a 10 s cooldown), and at most 900 s at 100,000 (16 leaves). It
+is not a check, the bar is. Every
 chunk's served share, p99, errors by code and sheds are kept beside the
 settled figures. The bar applies to the chunks too: the step's served share
 counts every chunk's touches and the measured window's, against the touches
@@ -327,17 +329,17 @@ The local ramp's top step is **100,000 streams** (owner's proviso,
     `CELL_ENVELOPE_REQUESTS_PER_SEC` 1,411 = 11,288). It is past the Mac's
     cores too: about 32 one-vCPU servers at that step, beside the driver.
 
-1,000,000 and 10,000,000 streams, and 32 to 64 instances, are Compute's,
+1,000,000 and 10,000,000 streams, and 16 to 64 instances, are Compute's,
 through Habanero (§1 to §5).
 
 ### 6.1 What the local run cannot show
 
 At 100,000 streams with a 10 s idle-out about 16,700 streams are resident,
-so the cell reaches about **4 leaves** (§5's table). The local run shows the
+so the cell reaches about **2 leaves** (§5's table). The local run shows the
 whole loop at that depth: one shard and one instance at the low steps,
 splits and scale-outs by the cell's own triggers, the merge back and the
 scale-in after the load. It cannot show:
-- depth: 32 to 64 leaves, `topology_at_max` and 32 to 64 instances;
+- depth: 16 to 64 leaves, `topology_at_max` and 16 to 64 instances;
 - the 1,000,000 and 10,000,000 steps.
 
 Those come from Habanero's Compute run. Multi-split growth in a local run
@@ -378,9 +380,9 @@ It records, per step, the shards the live instances own (from their
 heartbeats) and the instances live, and fails a low step that ran on more
 than one instance or more than 2 shards. `--drain-secs auto` sizes the
 drain by §5's arithmetic from the constants the servers run and prints it.
-At the compressed constants with 10 s cooldowns, from 4 leaves (2 merges
-down to 2 shards) and at most 12 instances, that is
-720 + 2 × (40 + 20) + 11 × 310 = 4,250 s, so 5,312 s with the margin. Fewer
+At the compressed constants with 10 s cooldowns, from 2 leaves (1 merge
+down to 1 shard) and at most 12 instances, that is
+720 + 1 × (40 + 20) + 11 × 310 = 4,190 s, so 5,237 s with the margin. Fewer
 instances shorten it by 310 s each.
 
 The drain runs after a failed step too. Before it and after it, the ramp

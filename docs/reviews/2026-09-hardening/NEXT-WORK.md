@@ -3289,10 +3289,13 @@ delegation):
 - **The merge's open is not warmed** (GATE-DECISION-s22-join-2026-11-20, Addendum 10). At 2,500
   streams on a store 20 ms away (`dst_tests::merge_pause`) a merge pauses about 0.8 s, half a second
   of it its clones and most of the rest the merged leaf's open, and a paced writer's longest gap
-  between acks is 1.55 s: 0.45 s under `HOLD`, at about the largest pair the merge line admits
-  (about 2,048 handles with unsealed data). The split had its log reads (F5) and its warmed tails
-  (fix 2); the merge has neither. Any raise of `SHARD_MERGE_LINE_PCT` or `HANDLE_MAX_RESIDENT` is
-  re-measured with `merge_pause` first.
+  between acks is 1.55 s: 0.45 s under `HOLD`, at about the largest pair the merge line admitted at
+  `HANDLE_MAX_RESIDENT = 8,192`. Re-measured on 2026-12-16 for edge change #294 (`HANDLE_MAX_RESIDENT
+  = 16,384`, 25% merge line = 4,096 handles, 3 release runs at `7ba84d6e`): pause 571–573 ms, start
+  to publish 1,565–1,568 ms, clones 403–404 ms, open 662–666 ms, checkpoints 145–148 ms, writers'
+  longest gap 1.32 s (`0.68 s` under `HOLD`), 252/252 writes `204`. The split had its log reads (F5)
+  and its warmed tails (fix 2); the merge has neither. Any further raise of `SHARD_MERGE_LINE_PCT`
+  or `HANDLE_MAX_RESIDENT` is re-measured with `merge_pause` first.
 
 ## 31. Follow-ups from the merge's lists and the scout's opens (2026-11-22)
 

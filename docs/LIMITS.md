@@ -64,15 +64,17 @@ envelope is the shared bound every project's ceilings divide:
 | Live subscriptions (SSE) | 1,200 | `SSE_MAX_CONNECTIONS` |
 | Streams | 65,536 | the per-stream maps (`REGISTRY_CACHE_MAX`) |
 | Appended bytes queued, not yet stored | 512 MiB | `MAX_UNABSORBED_BYTES_PER_INSTANCE` |
-| Resident stream handles per shard (the hot working set) | 8,192 | `HANDLE_MAX_RESIDENT` |
+| Resident stream handles per shard (the hot working set) | 16,384 | `HANDLE_MAX_RESIDENT` |
 
-Resident stream handles are the hot working set: a stream beyond them reloads
-its tail from the shard on its next touch (one store GET of the tail row), and
-the 65,536 is the per-stream maps' bound, not a hot-set guarantee. Footers are read
-whole: streams per shard are comfortable to about 100k on a 1 GiB cell. Past about
-200k streams in one object a footer is no longer cached, and sealed reads fetch it
-one at a time, slowly. Measured 2026-11-06: 100,000 tiny streams touched at 300/s on a
-1 GiB dedicated cell, peak 356 MiB, no shed.
+Resident stream handles are the hot working set (raised from 8,192 to 16,384 in
+edge change #294): a stream beyond them reloads its tail from the shard on its
+next touch (one store GET of the tail row), and the 65,536 is the per-stream
+maps' bound, not a hot-set guarantee. Footers are read whole: streams per shard
+are comfortable to about 100k on a 1 GiB cell. Past about 200k streams in one
+object a footer is no longer cached, and sealed reads fetch it one at a time,
+slowly. Measured 2026-11-06 (at the prior `HANDLE_MAX_RESIDENT = 8,192` cap):
+100,000 tiny streams touched at 300/s on a 1 GiB dedicated cell, peak 356 MiB,
+no shed.
 
 The three envelope rates are *measured* on the 1 GiB class on the reference
 rig, marked in `shared-cell.env` as pending re-measurement on the one-shard
