@@ -60,9 +60,10 @@ export interface StreamsClientOptions {
   /**
    * `transport` (default `true`): a request whose `fetch` fails is sent
    * again after 1, 2 and 4 s, within the four attempts it shares with the
-   * 429/503/409 `not_stream_owner` replay (a `503` with `Retry-After` is also sent again after
-   * them until 15 s have passed since the first, whatever `transport`
-   * says); a producer append is sent again with the same
+   * 429/503/409 `not_stream_owner` replay (a `503` with `Retry-After`, and on
+   * idempotent `PUT` creates a `409 not_stream_owner` with `Retry-After`, are
+   * also sent again after them until 15 s have passed since the first, whatever
+   * `transport` says); a producer append is sent again with the same
    * sequence, which the server deduplicates (a replay it refuses rejects
    * with `AppendOutcomeUnknownError`), and a batch settlement with
    * the same decisions (an ack the lost attempt applied counts `stale`; a
@@ -989,7 +990,9 @@ function retryableRequestError(error: unknown): boolean {
  * stream's segment (a move or a split under way, or two instances whose
  * views differ for a moment). It is decided before any write, so every
  * request kind sends it again within its four attempts, after its
- * `Retry-After` (1 s; edge change #264). After the attempts it surfaces. */
+ * `Retry-After` (1 s; edge change #264); idempotent `PUT` creates also ride
+ * through it with `Retry-After` up to `RIDE_THROUGH_MS` (15 s; edge change
+ * #293). After that budget it surfaces. */
 function ownerRefusal(error: StreamsError): boolean {
   return error.status === 409 && error.code === "not_stream_owner";
 }
@@ -997,17 +1000,20 @@ function ownerRefusal(error: StreamsError): boolean {
 /** The wait before a transport failure's replay, by the attempt that failed. */
 const TRANSPORT_BACKOFF_MS = [1000, 2000, 4000];
 
-/** How long after a request's first attempt a `503` with `Retry-After` is
- * still sent again once the four attempts are spent: a restart or a deploy
- * leaves a cell unable to serve for up to about 9 s (edge change #177). */
+/** How long after a request's first attempt a `503` with `Retry-After` (and a
+ * `409 not_stream_owner` with `Retry-After` on idempotent `PUT` creates, edge
+ * change #293) is still sent again once the four attempts are spent: a restart
+ * or a deploy leaves a cell unable to serve for up to about 9 s (edge change
+ * #177). */
 const RIDE_THROUGH_MS = 15_000;
 
 /** The wait before a refusal `replays` sends again, or `undefined` when it
  * is not sent again. Within the four attempts, its `Retry-After` (at most
- * 5 s; 1 s without one). After them, only a `503` that carries
- * `Retry-After` (a restart's or a deploy's `temporarily_unavailable`) is
- * sent again, until `rideThroughMs` after `started` (`RIDE_THROUGH_MS`
- * unless the context says otherwise), each wait its
+ * 5 s; 1 s without one). After them, a `503` that carries `Retry-After` (a
+ * restart's or a deploy's `temporarily_unavailable`), and on idempotent `PUT`
+ * creates a `409` that carries `Retry-After` (`not_stream_owner`, edge change
+ * #293), is sent again until `rideThroughMs` after `started`
+ * (`RIDE_THROUGH_MS` unless the context says otherwise), each wait its
  * `Retry-After` within [1 s, 5 s] and none past that point; any other
  * refusal surfaces. */
 function refusalWait(
@@ -1015,11 +1021,13 @@ function refusalWait(
   attempt: number,
   started: number,
   rideThroughMs: number,
+  rideThroughOwner = false,
 ): number | undefined {
   const ra = Number(res.headers.get("retry-after") ?? "1");
   const asked = (Number.isFinite(ra) ? Math.max(0, Math.min(ra, 5)) : 1) * 1000;
   if (attempt < 3) return asked;
-  if (res.status !== 503 || !res.headers.has("retry-after")) return undefined;
+  const rides = res.status === 503 || (rideThroughOwner && res.status === 409);
+  if (!rides || !res.headers.has("retry-after")) return undefined;
   const left = started + rideThroughMs - Date.now();
   return left > 0 ? Math.min(Math.max(asked, 1000), left) : undefined;
 }
@@ -1090,8 +1098,9 @@ const PER_STREAM_CODES = new Set(["not_owner", "unsupported_format", "deliver_un
  * `replays` decides which refusals are sent again on their `Retry-After`
  * within the attempts: a retryable `429` or `503`, or a `409 not_stream_owner`, except where a `503`
  * may have followed a write the server does not deduplicate (plain
- * appends). Such a `503` that carries `Retry-After` is also sent again
- * after the attempts until 15 s have passed since the first one
+ * appends). Such a `503` that carries `Retry-After` (and on idempotent `PUT`
+ * creates a `409 not_stream_owner` carrying `Retry-After`, edge change #293) is
+ * also sent again after the attempts until 15 s have passed since the first one
  * (`refusalWait`).
  *
  * `read` reads a `2xx` answer inside the attempts (a producer append's,
@@ -1171,7 +1180,7 @@ async function req<R = Response>(
       continue;
     }
     const wait = replays(error)
-      ? refusalWait(res, attempt, started, ctx.rideThroughMs ?? RIDE_THROUGH_MS)
+      ? refusalWait(res, attempt, started, ctx.rideThroughMs ?? RIDE_THROUGH_MS, method === "PUT")
       : undefined;
     if (wait !== undefined) {
       signal?.throwIfAborted();

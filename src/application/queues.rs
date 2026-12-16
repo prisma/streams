@@ -455,11 +455,15 @@ fn creation_failure(e: super::creation::CreationError) -> QueueFailure {
         F::Overloaded => C::Exhausted,
         F::Ambiguous | F::Opening | F::Unavailable => C::Unavailable,
     };
-    let code = match e.code {
-        "config_mismatch" => "queue_config_conflict",
-        code => code,
+    let (code, is_foreign) = match e.code {
+        "config_mismatch" => ("queue_config_conflict", false),
+        "not_ring_owner" => ("not_stream_owner", true),
+        code => (code, false),
     };
     let mut f = fail(class, code, e.message);
+    if is_foreign {
+        f.retryable = true;
+    }
     f.owner = e.owner;
     if e.kind == F::Unavailable {
         f.retry_after = e.retry_after;
@@ -498,5 +502,40 @@ fn op_sends(op: &NqOp) -> bool {
         NqOp::Send { .. } => true,
         NqOp::Batch(ops) => ops.iter().any(op_sends),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::creation::{CreationError, CreationFailure};
+    use super::{FailureClass, creation_failure};
+
+    /// Edge change #293: `PUT /v1/queues/{name}` for a foreign shard translates
+    /// `not_ring_owner` into retryable `409 not_stream_owner` preserving the owner,
+    /// while `config_mismatch` stays non-retryable `queue_config_conflict`.
+    #[test]
+    fn foreign_queue_create_translates_not_ring_owner_to_retryable_not_stream_owner() {
+        let foreign = creation_failure(CreationError {
+            kind: CreationFailure::Conflict,
+            code: "not_ring_owner",
+            message: "shard 0 belongs to streams-2".into(),
+            owner: Some("streams-2".into()),
+            retry_after: None,
+        });
+        assert_eq!(foreign.class, FailureClass::Conflict);
+        assert_eq!(foreign.code, "not_stream_owner");
+        assert!(foreign.retryable);
+        assert_eq!(foreign.owner.as_deref(), Some("streams-2"));
+
+        let mismatch = creation_failure(CreationError {
+            kind: CreationFailure::Conflict,
+            code: "config_mismatch",
+            message: "mismatch".into(),
+            owner: None,
+            retry_after: None,
+        });
+        assert_eq!(mismatch.class, FailureClass::Conflict);
+        assert_eq!(mismatch.code, "queue_config_conflict");
+        assert!(!mismatch.retryable);
     }
 }

@@ -189,7 +189,9 @@ impl AppState {
 }
 
 /// A creation failure on the product surface: the product error shape, the
-/// owner to replay to, and the project tag.
+/// owner to replay to, and the project tag. Foreign-shard conflicts translate
+/// raw `not_ring_owner` into retryable `409 not_stream_owner` with
+/// `Retry-After: 1` (edge change #293).
 pub(super) fn creation_error(
     error: CreationError,
     principal: Option<&RequestPrincipal>,
@@ -207,16 +209,21 @@ pub(super) fn creation_error(
         F::Ambiguous => StatusCode::REQUEST_TIMEOUT,
         F::Opening | F::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     };
-    let retryable = matches!(
-        error.kind,
-        F::Storage | F::Overloaded | F::Ambiguous | F::Opening
-    );
+    let (code, is_foreign) = match error.code {
+        "not_ring_owner" => ("not_stream_owner", true),
+        other => (other, false),
+    };
+    let retryable = is_foreign
+        || matches!(
+            error.kind,
+            F::Storage | F::Overloaded | F::Ambiguous | F::Opening
+        );
     let mut response = if error.kind == F::Unavailable {
         // A failed registry read is answered as the product's own descriptor
         // reads answer it (edge changes #58, #64 and #242).
         super::internal::descriptor_unavailable()
     } else {
-        perr(status, error.code, &error.message, None, retryable)
+        perr(status, code, &error.message, None, retryable)
     };
     if error.kind == F::WrongKey {
         response = crate::audit::tag(response, "wrong_key");
@@ -224,6 +231,7 @@ pub(super) fn creation_error(
     if let Some(owner) = error.owner.and_then(|v| v.parse().ok()) {
         response.headers_mut().insert("streams-replay-to", owner);
     }
+    response = super::answers::retry_unavailable(code, response);
     if let Some(p) = principal {
         response = crate::audit::tag_project(response, &p.project_id);
     }
@@ -375,5 +383,60 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["error"]["code"].as_str(), Some("not_stream_owner"));
         assert_eq!(json["error"]["retryable"].as_bool(), Some(true));
+    }
+
+    /// Edge change #293: a product create (`PUT /v1/streams/{name}`) refused
+    /// because another instance owns the shard answers `409 not_stream_owner`,
+    /// `retryable: true`, `Retry-After: 1`, and `Streams-Replay-To: <owner>`,
+    /// while other creation conflicts (e.g. `config_mismatch`) stay non-retryable
+    /// with no `Retry-After`.
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn foreign_create_answers_retryable_not_stream_owner_with_retry_after() {
+        let error = CreationError {
+            kind: CreationFailure::Conflict,
+            code: "not_ring_owner",
+            message: "shard 0 belongs to streams-2".into(),
+            owner: Some("streams-2".into()),
+            retry_after: None,
+        };
+        let resp = creation_error(error, None);
+        assert_eq!(resp.status().as_u16(), 409);
+        assert_eq!(
+            resp.headers()
+                .get("streams-replay-to")
+                .and_then(|v| v.to_str().ok()),
+            Some("streams-2")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["code"].as_str(), Some("not_stream_owner"));
+        assert_eq!(json["error"]["retryable"].as_bool(), Some(true));
+
+        let mismatch = creation_error(
+            CreationError {
+                kind: CreationFailure::Conflict,
+                code: "config_mismatch",
+                message: "mismatch".into(),
+                owner: None,
+                retry_after: None,
+            },
+            None,
+        );
+        assert_eq!(mismatch.status().as_u16(), 409);
+        assert_eq!(mismatch.headers().get("retry-after"), None);
+        let mbody = axum::body::to_bytes(mismatch.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let mjson: serde_json::Value = serde_json::from_slice(&mbody).unwrap();
+        assert_eq!(mjson["error"]["code"].as_str(), Some("config_mismatch"));
+        assert_eq!(mjson["error"]["retryable"].as_bool(), Some(false));
     }
 }

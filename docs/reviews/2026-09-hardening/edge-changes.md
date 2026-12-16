@@ -4267,6 +4267,18 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-11 ("3. Combined claim+ack Wire Verb -> let's do this. Is there a more generic way to do it, such that you can do a request with multiple operations... Use your judgement and implement it in the best way possible.").
 - **Check against commit:** written with the change.
 
+### #293 (this record's commit) — Product creates answer retryable `409 not_stream_owner` with `Retry-After: 1` and SDK creates ride through 15 s
+
+- **Program item:** Round-2 `f033658a` WAN verification rerun finding P2.2 (owner-approved 2026-12-16).
+- **Surface:** product (`PUT /v1/streams/{name}`, `PUT /v1/queues/{name}`) and `@prisma/streams` SDK (`createStream`, `queue.create`). Raw `PUT /v1/stream/{name}` and operator/internal routes keep `409 not_ring_owner`.
+- **Endpoint:** `src/product/ownership.rs` (`creation_error`), `src/application/queues.rs` (`creation_failure`), `sdk/src/index.ts` (`refusalWait`, `req`), `sdk/scripts/refusal-schedule.json`, `bench/ramp/population-mode.patch` (`bench/population_rules.rs`).
+- **Condition:** a product stream or queue create reaches an instance that does not own the target shard (either pre-admission `foreign_create` or mid-create `resolve`) and cannot be transparently forwarded (e.g. unanswered forward under #292, forward cap, opt-out, or transient peer cutover).
+- **Before:** `creation_error` and `creation_failure` passed through raw `409 not_ring_owner` with `"retryable": false` and no `Retry-After` header, which the SDK did not retry; and even `409 not_stream_owner` stopped after 4 attempts (3 s) rather than riding through a split/cutover window.
+- **After:** product `PUT /v1/streams/{name}` and `PUT /v1/queues/{name}` foreign-shard refusals answer `409 not_stream_owner` with `"retryable": true`, `Retry-After: 1`, and `Streams-Replay-To: <owner>` (matching every other product non-owner refusal from #264). In the SDK (and `bench/population_rules.rs` pinned to `sdk/scripts/refusal-schedule.json`), idempotent `PUT` creates ride through `409 not_stream_owner` with `Retry-After` up to `RIDE_THROUGH_MS` (15 s), while non-`PUT` requests keep 4 attempts and non-retryable `409`s (`config_mismatch`, `queue_config_conflict`, `not_ring_owner`) remain unretried.
+- **Retry semantics:** idempotent `PUT` creates safely replay on `409 not_stream_owner` up to 15 s (answering `200 OK` if an earlier attempt committed).
+- **Status:** RATIFIED by owner approval (2026-12-16).
+- **Check against commit:** written with the change.
+
 ### #292 (this record's commit) — Idempotent `PUT` stream and queue creates keep replayable `409` on unanswered forwards
 
 - **Program item:** PR #211 scaling-run finding P2.2 (owner-approved 2026-12-14).

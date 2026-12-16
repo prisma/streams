@@ -753,13 +753,11 @@ async fn enforce_rig(
 }
 
 /// A project's creates at the instance that does not own their shards are
-/// answered there without admitting the project (tuning P2 item 3a): the
-/// product create is forwarded to its owner, the queue create is answered
-/// `409 not_ring_owner` naming it; the receiving instance's tracker holds
-/// no entry and the owner's holds one, so a fleet of N instances tracks each project once, not on
-/// every instance that receives its creates. Before: the forwarding
-/// instance admitted the project too, so 100,000 tenants on 4 instances
-/// passed each one's 32,768-entry tracker within the create burst.
+/// answered there without admitting the project (tuning P2 item 3a; edge #293):
+/// stream and queue creates forward to their owner, and opted-out creates
+/// answer `409 not_stream_owner` (`retryable: true`, `Retry-After: 1`) naming
+/// it; the receiving instance's tracker holds no entry and the owner's holds
+/// one, so a fleet of N instances tracks each project once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forwarded_create_is_admitted_only_at_the_owner() {
     use super::fixture_cell::{CREATE, Token};
@@ -796,12 +794,13 @@ async fn a_forwarded_create_is_admitted_only_at_the_owner() {
         ("prisma-encryption-key", PRISMA_KEY),
         ("streams-forwarded", "opt-out"),
     ];
-    let (status, h, _) = preq(addr_a, "PUT", "/v1/queues/jobs", &opt_out, b"").await;
+    let (status, h, body) = preq(addr_a, "PUT", "/v1/queues/jobs", &opt_out, b"").await;
+    let hdr = |k: &str| h.get(k).map(String::as_str);
     assert_eq!(
-        (status, h.get("streams-replay-to").map(String::as_str)),
-        (409, Some("inst-b")),
-        "the opted-out queue create names its owner without admitting"
+        (status, hdr("streams-replay-to"), hdr("retry-after")),
+        (409, Some("inst-b"), Some("1"))
     );
+    assert!(String::from_utf8_lossy(&body).contains("\"not_stream_owner\""));
     assert_eq!(
         (a.quotas.stats().0, b.quotas.stats().0),
         (0, 1),

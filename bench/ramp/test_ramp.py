@@ -31,7 +31,11 @@ fn main() {
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
         let f: Vec<&str> = line.split('\t').collect();
-        let kind = if f[0] == "append" { rules::Kind::Append } else { rules::Kind::Read };
+        let kind = match f[0] {
+            "append" => rules::Kind::Append,
+            "create" => rules::Kind::Create,
+            _ => rules::Kind::Read,
+        };
         let stated = match f[3] { "true" => Some(true), "false" => Some(false), _ => None };
         let answer = rules::Answer { status: f[1].parse().unwrap(), code: opt(f[2]), stated, retry_after: opt(f[4]) };
         let (mut attempt, mut elapsed, mut waits) = (0u32, 0u64, Vec::new());

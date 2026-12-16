@@ -18,6 +18,15 @@ the same version, and published from that candidate's tarball.
 
 ### Changed
 
+- Product stream and queue creates (`PUT /v1/streams/{name}`,
+  `PUT /v1/queues/{name}`) whose shard belongs to another instance now answer
+  `409 not_stream_owner` (`retryable: true`, `Retry-After: 1`,
+  `Streams-Replay-To: <owner>`) instead of non-retryable `409 not_ring_owner`,
+  and the SDK's idempotent `PUT` creates (`createStream()`, `queue.create()`)
+  ride through `409 not_stream_owner` with `Retry-After` up to 15 s
+  (`RIDE_THROUGH_MS`), matching `503 temporarily_unavailable` (edge change
+  #293).
+
 - A `409` `not_stream_owner` (the instance that answered does not own the
   stream's segment for a moment, during a move or a split; nothing was
   written) is sent again on its `Retry-After`, 1 s, within the request's

@@ -607,7 +607,7 @@ new file mode 100644
 index 0000000..17d689a
 --- /dev/null
 +++ b/bench/population_rules.rs
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,105 @@
 +//! The official client's rules for sending a refused request again, copied
 +//! for the population driver so the #149 ramp measures what a customer on
 +//! `@prisma/streams` gets (gate decision meas149-reshaping, 2026-11-16, "The
@@ -629,6 +629,9 @@ index 0000000..17d689a
 +    Append,
 +    /// A read of the stream from its start.
 +    Read,
++    /// An idempotent `PUT` create: rides through `409 not_stream_owner` with
++    /// `Retry-After` up to 15 s (edge change #293).
++    Create,
 +}
 +
 +/// One attempt's answer: a refusal, or a transport failure (`status` 0).
@@ -642,11 +645,12 @@ index 0000000..17d689a
 +    pub(crate) retry_after: Option<&'a str>,
 +}
 +
-+/// How long after a request's first attempt a `503` with `Retry-After` is
-+/// still sent again once the four attempts are spent (`RIDE_THROUGH_MS`).
++/// How long after a request's first attempt a `503` with `Retry-After` (or a
++/// `409 not_stream_owner` on `Kind::Create`) is still sent again once the four
++/// attempts are spent (`RIDE_THROUGH_MS`).
 +const RIDE_THROUGH_MS: u64 = 15_000;
 +
-+/// The wait before a read's replay after a transport failure, by attempt.
++/// The wait before a read's or create's replay after a transport failure, by attempt.
 +const TRANSPORT_BACKOFF_MS: [u64; 3] = [1000, 2000, 4000];
 +
 +/// The wait in milliseconds before the request is sent again after this
@@ -656,7 +660,7 @@ index 0000000..17d689a
 +    if answer.status == 0 {
 +        return match kind {
 +            Kind::Append => None,
-+            Kind::Read => TRANSPORT_BACKOFF_MS.get(attempt as usize).copied(),
++            Kind::Read | Kind::Create => TRANSPORT_BACKOFF_MS.get(attempt as usize).copied(),
 +        };
 +    }
 +    if answer.status == 421 || answer.code == Some("wrong_cell") {
@@ -679,19 +683,21 @@ index 0000000..17d689a
 +    if !replays {
 +        return None;
 +    }
-+    refusal_wait(answer.status, answer.retry_after, attempt, elapsed_ms)
++    refusal_wait(answer.status, answer.retry_after, attempt, elapsed_ms, kind == Kind::Create)
 +}
 +
 +/// `refusalWait`: within the four attempts the `Retry-After` clamped to
-+/// [0, 5] s (1 s without one, or unreadable); after them only a `503` that
-+/// carries `Retry-After`, at least 1 s a wait, until 15 s after the first.
-+fn refusal_wait(status: u16, retry_after: Option<&str>, attempt: u32, elapsed_ms: u64) -> Option<u64> {
++/// [0, 5] s (1 s without one, or unreadable); after them a `503` (or a `409`
++/// on `Kind::Create`, edge change #293) that carries `Retry-After`, at least
++/// 1 s a wait, until 15 s after the first.
++fn refusal_wait(status: u16, retry_after: Option<&str>, attempt: u32, elapsed_ms: u64, ride_through_owner: bool) -> Option<u64> {
 +    let ra = js_number(retry_after.unwrap_or("1"));
 +    let asked = if ra.is_finite() { (ra.clamp(0.0, 5.0) * 1000.0) as u64 } else { 1000 };
 +    if attempt < 3 {
 +        return Some(asked);
 +    }
-+    if status != 503 || retry_after.is_none() {
++    let rides = status == 503 || (ride_through_owner && status == 409);
++    if !rides || retry_after.is_none() {
 +        return None;
 +    }
 +    let left = RIDE_THROUGH_MS.saturating_sub(elapsed_ms);

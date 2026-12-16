@@ -45,7 +45,7 @@ function answer(row) {
 test("the refusal table is the one the ramp's driver is checked against", () => {
   assert.ok(TABLE.rows.length >= 20);
   for (const row of TABLE.rows) {
-    assert.ok(row.kind === "append" || row.kind === "read", row.name);
+    assert.ok(row.kind === "append" || row.kind === "read" || row.kind === "create", row.name);
     assert.ok(Array.isArray(row.waits), row.name);
   }
 });
@@ -53,14 +53,20 @@ test("the refusal table is the one the ramp's driver is checked against", () => 
 for (const row of TABLE.rows) {
   test(`refusal schedule: ${row.name}`, async () => {
     let requests = 0;
-    const orders = new StreamsClient({
+    const client = new StreamsClient({
       url: "https://cell.example",
       fetch: async () => {
         requests++;
         return answer(row);
       },
-    }).stream("orders", { encryptionKey: KEY });
-    const run = row.kind === "append" ? () => orders.append({ n: 1 }) : () => orders.read();
+    });
+    const orders = client.stream("orders", { encryptionKey: KEY });
+    const run =
+      row.kind === "append"
+        ? () => orders.append({ n: 1 })
+        : row.kind === "create"
+          ? () => client.createStream("orders", { format: { kind: "json" }, encryptionKey: KEY })
+          : () => orders.read();
     const { value: error, waits } = await virtualClock(async () => {
       try {
         await run();
@@ -112,5 +118,39 @@ for (const [label, run, ok] of [
     assert.deepEqual(waits, [1000]);
     assert.equal(sent.length, 2);
     assert.deepEqual(sent[1], sent[0], "the same request is sent again");
+  });
+}
+
+// Edge change #293: idempotent PUT creates (`createStream` and `queue.create`)
+// ride through 409 not_stream_owner with Retry-After up to 15 s (past the 4 attempts).
+for (const [label, run, ok] of [
+  [
+    "createStream",
+    client => client.createStream("orders", { format: { kind: "json" }, encryptionKey: KEY }),
+    '{"name":"orders"}',
+  ],
+  [
+    "queue.create",
+    client => client.queue("jobs", { encryptionKey: KEY }).create(),
+    '{"name":"jobs","config":{}}',
+  ],
+]) {
+  test(`${label}: 409 not_stream_owner with Retry-After rides through 15 s (edge change #293)`, async () => {
+    let attempts = 0;
+    const client = new StreamsClient({
+      url: "https://cell.example",
+      fetch: async () => {
+        attempts++;
+        return attempts <= 6
+          ? new Response(OWNER_REFUSAL, {
+            status: 409,
+            headers: { "content-type": "application/json", "retry-after": "1", "streams-replay-to": "streams-2" },
+          })
+          : new Response(ok, { status: 201, headers: { "content-type": "application/json" } });
+      },
+    });
+    const { waits } = await virtualClock(() => run(client));
+    assert.deepEqual(waits, [1000, 1000, 1000, 1000, 1000, 1000]);
+    assert.equal(attempts, 7);
   });
 }
