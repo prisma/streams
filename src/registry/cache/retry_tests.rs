@@ -137,17 +137,20 @@ async fn concurrent_misses_on_the_same_stream_coalesce_to_one_fetch() {
             Err::<Option<Fetched>, &str>("boom")
         }
     });
-    let recover = cache.fill_arc(&sref, {
-        let err_fetches = err_fetches.clone();
-        let expected = expected.clone();
-        async move |_| {
-            err_fetches.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, &str>(Some(Fetched {
-                desc: Some(expected),
-                etag: None,
-            }))
-        }
-    });
+    let recover = tokio::time::timeout(
+        Duration::from_secs(2),
+        cache.fill_arc(&sref, {
+            let err_fetches = err_fetches.clone();
+            let expected = expected.clone();
+            async move |_| {
+                err_fetches.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, &str>(Some(Fetched {
+                    desc: Some(expected),
+                    etag: None,
+                }))
+            }
+        }),
+    );
     let drive_err = async {
         err_started.notified().await;
         tokio::task::yield_now().await;
@@ -155,7 +158,10 @@ async fn concurrent_misses_on_the_same_stream_coalesce_to_one_fetch() {
     };
     let (e1, e2, ()) = futures_util::future::join3(fail_lead, recover, drive_err).await;
     assert_eq!(e1.unwrap_err(), "boom");
-    assert_eq!(e2.unwrap().unwrap().name, "coal");
+    assert_eq!(
+        e2.expect("leader drop wakes waiter").unwrap().unwrap().name,
+        "coal"
+    );
     assert_eq!(err_fetches.load(Ordering::SeqCst), 2);
 }
 

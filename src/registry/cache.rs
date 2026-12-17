@@ -91,10 +91,10 @@ struct Slots {
     /// What filled slots leave as they leave the hot tier: the ETag and a
     /// compact descriptor a read past the TTL revalidates with.
     retained: retained::Retained,
-    /// Per-(stream, generation) single-flight fetch notifications: concurrent
-    /// misses on the same stream and generation wait for the leader instead of
-    /// issuing duplicate store GETs.
-    in_flight: HashMap<(crate::tenant::TenantStreamRef, u64), tokio::sync::watch::Sender<()>>,
+    /// Per-generation single-flight fetch notifications: concurrent misses on
+    /// the same slot generation wait for the leader instead of issuing
+    /// duplicate store GETs.
+    in_flight: HashMap<u64, tokio::sync::watch::Sender<()>>,
 }
 
 /// A hot cache slot's payload: shared `Arc<StreamDesc>` so cache hits clone
@@ -213,14 +213,17 @@ enum Lookup {
 /// waking any waiters so they re-check the cache slot.
 struct FetchGuard<'a> {
     cache: &'a DescriptorCache,
-    key: (crate::tenant::TenantStreamRef, u64),
+    generation: u64,
 }
 
 impl Drop for FetchGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut slots) = self.cache.slots.lock() {
-            slots.in_flight.remove(&self.key);
-        }
+        let mut slots = self
+            .cache
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.in_flight.remove(&self.generation);
     }
 }
 
@@ -268,7 +271,7 @@ impl Slots {
         let generation = self.stamp();
         self.bytes += bytes;
         self.by_ref.insert(
-            sref.clone(),
+            sref,
             Slot {
                 generation,
                 touched: Instant::now(),
@@ -277,7 +280,7 @@ impl Slots {
             },
         );
         if let Some(old) = prev_gen {
-            self.in_flight.remove(&(sref, old));
+            self.in_flight.remove(&old);
         }
         generation
     }
@@ -345,7 +348,7 @@ impl Slots {
             let gone = goes(slot);
             if gone {
                 freed += slot.bytes;
-                in_flight.remove(&(sref.clone(), slot.generation));
+                in_flight.remove(&slot.generation);
                 slot.entry
                     .iter()
                     .for_each(|e| retained.keep_parts(sref, e.desc.as_deref(), e.etag.as_deref()));
@@ -437,12 +440,11 @@ impl DescriptorCache {
                 .entry
                 .as_ref()
                 .and_then(|e| e.etag.clone().map(|t| (t, e.desc.clone())));
-            let key = (sref.clone(), seen);
-            if let Some(tx) = slots.in_flight.get(&key) {
+            if let Some(tx) = slots.in_flight.get(&seen) {
                 return Lookup::Wait(tx.subscribe());
             }
             let (tx, _) = tokio::sync::watch::channel(());
-            slots.in_flight.insert(key, tx);
+            slots.in_flight.insert(seen, tx);
             return Lookup::Fetch { seen, held };
         }
         // No slot: claim one, empty, so that a write or an eviction
@@ -456,7 +458,7 @@ impl DescriptorCache {
             .map(|(etag, desc)| (etag, Some(Arc::new(desc))));
         let seen = slots.put(sref.clone(), None);
         let (tx, _) = tokio::sync::watch::channel(());
-        slots.in_flight.insert((sref.clone(), seen), tx);
+        slots.in_flight.insert(seen, tx);
         Lookup::Fetch { seen, held }
     }
 
@@ -502,7 +504,7 @@ impl DescriptorCache {
         };
         let _guard = FetchGuard {
             cache: self,
-            key: (sref.clone(), seen),
+            generation: seen,
         };
         let if_none_match = held.as_ref().map(|(etag, _)| etag.clone());
         let (desc, etag) = match fetch(if_none_match).await? {
