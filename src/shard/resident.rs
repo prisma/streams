@@ -132,7 +132,8 @@ pub(crate) struct HotRows {
     // mt-lint: allow(name-keyed-map): consumer names are scoped by the handle's tenant-qualified stream hash
     configs: HashMap<String, ConsumerRecord>,
     /// Native queue committed state, active deliveries, and range rows.
-    native: HotRow<NativeHot>,
+    /// Boxed so ordinary stream handles do not pay for `NativeHot` inline.
+    native: HotRow<Box<NativeHot>>,
 }
 
 impl HotRows {
@@ -166,7 +167,7 @@ impl HotRows {
                 if !hot.state.deleting {
                     hot.apply_rows(rows);
                 }
-                self.native = HotRow::Hit(Some(hot));
+                self.native = HotRow::Hit(Some(Box::new(hot)));
             }
         }
     }
@@ -175,7 +176,7 @@ impl HotRows {
     /// `warm_native`, only when nothing is resident yet.
     pub(super) fn seed_native_if_absent(&mut self, hot: Option<NativeHot>) {
         if matches!(self.native, HotRow::Miss) {
-            self.native = HotRow::Hit(hot);
+            self.native = HotRow::Hit(hot.map(Box::new));
         }
     }
 
@@ -195,7 +196,7 @@ impl HotRows {
     /// The resident native queue rows, if loaded.
     pub(in crate::shard) fn native(&self) -> Option<&NativeHot> {
         match &self.native {
-            HotRow::Hit(row) => row.as_ref(),
+            HotRow::Hit(row) => row.as_deref(),
             HotRow::Miss => None,
         }
     }
@@ -203,7 +204,7 @@ impl HotRows {
     /// Mutable access to resident native queue rows, if loaded.
     pub(in crate::shard) fn native_mut(&mut self) -> Option<&mut NativeHot> {
         match &mut self.native {
-            HotRow::Hit(row) => row.as_mut(),
+            HotRow::Hit(row) => row.as_deref_mut(),
             HotRow::Miss => None,
         }
     }
@@ -442,5 +443,14 @@ mod tests {
             fresh_live.native_row(keys::DELIVERY, 3),
             HotRow::Hit(Some(ref v)) if v == &[9]
         ));
+    }
+
+    #[test]
+    fn hot_rows_boxes_native_state_so_streams_do_not_pay_for_it_inline() {
+        let size = std::mem::size_of::<HotRows>();
+        assert!(
+            size <= 72,
+            "HotRows is {size} bytes; NativeHot should be boxed"
+        );
     }
 }
