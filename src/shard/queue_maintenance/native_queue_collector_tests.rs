@@ -434,6 +434,23 @@ async fn native_queue_collection_of_due_debt_compacts_the_log_and_clears_the_deb
     let m = manifest(&r).await;
     assert!(log_l0(&m).is_empty(), "the flushed L0 SST was compacted");
     assert_eq!(log_runs(&m).len(), 1, "into one sorted run");
+    // A single pass on a fresh log with no concurrent waiter leaves the
+    // cached debt bound invalidated so the next tick captures post-ClearDebt state.
+    let r2 = rig(
+        "t/nqc-due-invalidate",
+        Some(compactor_every(Duration::from_millis(100))),
+    )
+    .await;
+    indebted(&r2, hash, 256 * MIB).await;
+    assert_eq!(
+        tokio::time::timeout(STEP_WITHIN, r2.engine.maybe_collect()).await,
+        Ok(Ok(()))
+    );
+    assert_eq!(
+        r2.engine.layout.queue_debt.bound(),
+        None,
+        "collection pass invalidates the cached debt bound"
+    );
 }
 
 /// The L0 watermark's collector yield (edge #234): while the shard log
@@ -488,9 +505,18 @@ fn missing_run() -> CompactionSpec {
 struct HeldTables {
     inner: object_store::memory::InMemory,
     held: std::sync::Mutex<Vec<String>>,
+    gets: std::sync::atomic::AtomicU64,
 }
 
 impl HeldTables {
+    fn gets(&self) -> u64 {
+        self.gets.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn reset_gets(&self) {
+        self.gets.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn hold(&self, tables: Vec<String>) {
         *self.held.lock().unwrap() = tables;
     }
@@ -534,6 +560,7 @@ impl ObjectStore for HeldTables {
         path: &object_store::path::Path,
         opts: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        self.gets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         while self.holds(path) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -749,4 +776,116 @@ async fn native_queue_collection_leaves_routine_compaction_to_the_scheduler() {
             assert_eq!(r.db.get(&key).await.unwrap().as_deref(), Some(&b"v"[..]));
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn native_queue_collection_captures_every_roster_queue_past_the_first_page() {
+    let r = rig("nqc-capture-pages", None).await;
+    let total_queues: u32 = 4_105;
+    let oldest = crate::shard::now_ms();
+    let mut batch = slatedb::WriteBatch::new();
+    for i in 0..total_queues {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&i.to_be_bytes());
+        let s = StateRow {
+            debt_bytes: 10,
+            debt_generation: 1,
+            debt_oldest_at: oldest - i64::from(i),
+            ..StateRow::default()
+        };
+        batch.put(keys::state(&hash), s.encode());
+        batch.put(keys::roster(i64::MAX, &hash), []);
+    }
+    r.db.write(batch).await.unwrap();
+    let got = r.engine.capture_debt().await.unwrap();
+    assert_eq!(got.len(), total_queues as usize);
+    let total_bytes: u64 = got.iter().map(|(c, _)| c.bytes).sum();
+    let expected_oldest = oldest - i64::from(total_queues - 1);
+    assert_eq!(total_bytes, u64::from(total_queues) * 10);
+    let min_oldest = got.iter().map(|(_, at)| *at).min();
+    assert_eq!(min_oldest, Some(expected_oldest));
+    assert_eq!(
+        r.engine.layout.queue_debt.bound(),
+        Some((total_bytes, Some(expected_oldest)))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn native_queue_collection_skips_rescanning_when_seeded_debt_is_below_trigger() {
+    let store = Arc::new(HeldTables::default());
+    let cache = Arc::new(crate::runtime::block_cache::BlockCache::with_capacity(
+        16 << 20,
+    ));
+    let settings = slatedb::config::Settings {
+        compactor_options: None,
+        ..Default::default()
+    };
+    let builder = crate::native_queue::compaction_guard::shard_log_builder(
+        "t/nqc-skip-rescan",
+        store.clone(),
+        settings,
+    )
+    .with_db_cache(cache.clone());
+    let db = Arc::new(builder.build_without_identity().await.unwrap());
+    let engine = ShardEngine::start(
+        "t/nqc-skip-rescan".to_owned(),
+        db.clone(),
+        store.clone(),
+        ShardConfig::default(),
+        None,
+        Default::default(),
+    );
+    let oldest = crate::shard::now_ms();
+    let mut batch = slatedb::WriteBatch::new();
+    for i in 0..16u32 {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&i.to_be_bytes());
+        let s = StateRow {
+            debt_bytes: 1024,
+            debt_generation: 1,
+            debt_oldest_at: oldest + i64::from(i),
+            ..StateRow::default()
+        };
+        batch.put(keys::state(&hash), s.encode());
+        batch.put(keys::roster(i64::MAX, &hash), []);
+    }
+    db.write(batch).await.unwrap();
+    db.flush_with_options(slatedb::config::FlushOptions {
+        flush_type: slatedb::config::FlushType::MemTable,
+    })
+    .await
+    .unwrap();
+    engine.clear_hot_native();
+
+    cache.release();
+    store.reset_gets();
+    assert_eq!(engine.maybe_collect().await, Ok(()));
+    assert!(store.gets() > 0, "cold capture reads flushed SSTs");
+
+    cache.release();
+    store.reset_gets();
+    assert_eq!(engine.maybe_collect().await, Ok(()));
+    assert_eq!(
+        store.gets(),
+        0,
+        "second tick skips capture_debt when seeded bound is below trigger"
+    );
+
+    // Once staged debt pushes the conservative bound over FORCE_BYTES,
+    // maybe_collect must NOT skip capture_debt (it re-reads the store and
+    // refreshes the bound back down to the actual stored debt).
+    let mut push = crate::shard::layout::queue_debt::DebtBatch::default();
+    push.add(256 * MIB, oldest);
+    engine.layout.queue_debt.note_staged(push);
+    cache.release();
+    store.reset_gets();
+    assert_eq!(engine.maybe_collect().await, Ok(()));
+    assert!(
+        store.gets() > 0,
+        "due bound forces an authoritative capture_debt"
+    );
+    assert_eq!(
+        engine.layout.queue_debt.bound(),
+        Some((16 * 1024 + 256 * MIB, Some(oldest)))
+    );
 }

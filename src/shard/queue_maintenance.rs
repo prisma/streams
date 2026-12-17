@@ -304,11 +304,6 @@ impl ShardEngine {
         }
     }
 
-    /// The roster's first page: (queue hash, next deadline).
-    async fn queue_roster(&self) -> Result<Vec<([u8; 16], i64)>, String> {
-        Ok(self.roster_page(None).await?.0)
-    }
-
     /// One page of the roster: at most `ROSTER_PAGE` rows in deadline
     /// order after the row whose key suffix (deadline ‖ hash) is `after`
     /// (from the start when `None`), and the suffix the next page starts
@@ -486,6 +481,11 @@ impl ShardEngine {
     /// scheduler has the compaction slot to itself until they drain
     /// (`layout::l0_watermark`). Only a due pass counts as a yield.
     async fn maybe_collect(&self) -> Result<(), String> {
+        if let Some((upper, earliest)) = self.layout.queue_debt.bound()
+            && !pass_due(upper, earliest, now_ms())
+        {
+            return Ok(());
+        }
         if self.due_debt().await?.is_none() || self.layout.l0.collector_yields() {
             return Ok(());
         }
@@ -513,9 +513,13 @@ impl ShardEngine {
             // A queue deleted meanwhile has no debt left to clear.
             match self.submit_native_queue(c.hash, op).await {
                 Ok(_) | Err(crate::native_queue::NqRefusal::NotFound) => {}
-                Err(e) => return Err(format!("{e:?}")),
+                Err(e) => {
+                    self.layout.queue_debt.invalidate();
+                    return Err(format!("{e:?}"));
+                }
             }
         }
+        self.layout.queue_debt.invalidate();
         tracing::info!(
             shard = %self.prefix,
             queues = captured.len(),
@@ -550,14 +554,34 @@ impl ShardEngine {
         }))
     }
 
-    /// Every roster queue's debt now, with its oldest debt time. Captured
-    /// before the flush, so every deletion it covers is in the flush.
+    /// Every roster queue's debt now, with its oldest debt time, from one
+    /// consistent snapshot (never truncated at `ROSTER_PAGE` and without
+    /// polluting the block cache). Seeds the conservative `queue_debt` bound
+    /// so quiet ticks skip re-scanning until debt can become due.
     async fn capture_debt(&self) -> Result<Vec<(Captured, i64)>, String> {
+        let epoch = self.layout.queue_debt.begin_capture();
+        let snap = self.db.snapshot().map_err(|e| e.to_string())?;
+        let scan_opts = slatedb::config::ScanOptions {
+            cache_blocks: false,
+            ..crate::native_queue::scan_options()
+        };
+        let read_opts = slatedb::config::ReadOptions {
+            cache_blocks: false,
+            ..slatedb::config::ReadOptions::default()
+        };
+        let mut it = snap
+            .scan_prefix_with_options(&keys::roster_prefix()[..], .., &scan_opts)
+            .await
+            .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for (hash, _) in self.queue_roster().await? {
-            let Some(raw) = self
-                .db
-                .get(keys::state(&hash))
+        let mut total = 0u64;
+        let mut oldest: Option<i64> = None;
+        while let Some(kv) = it.next().await.map_err(|e| e.to_string())? {
+            let Some((_, hash)) = keys::decode_roster(&kv.key) else {
+                continue;
+            };
+            let Some(raw) = snap
+                .get_with_options(keys::state(&hash), &read_opts)
                 .await
                 .map_err(|e| e.to_string())?
             else {
@@ -565,6 +589,8 @@ impl ShardEngine {
             };
             let s = StateRow::decode(&raw)?;
             if s.debt_bytes > 0 {
+                total = total.saturating_add(s.debt_bytes);
+                oldest = Some(oldest.map_or(s.debt_oldest_at, |cur| cur.min(s.debt_oldest_at)));
                 out.push((
                     Captured {
                         hash,
@@ -575,6 +601,7 @@ impl ShardEngine {
                 ));
             }
         }
+        self.layout.queue_debt.finish_capture(epoch, total, oldest);
         Ok(out)
     }
 

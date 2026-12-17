@@ -348,6 +348,7 @@ impl ShardEngine {
         for handle in handles {
             handle.hot(|h| h.native = HotRow::Miss);
         }
+        self.layout.queue_debt.invalidate();
     }
 }
 

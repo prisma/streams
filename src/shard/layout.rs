@@ -25,6 +25,7 @@ use std::ops::Bound;
 use std::sync::Mutex;
 
 pub(crate) mod l0_watermark;
+pub(crate) mod queue_debt;
 pub(crate) mod queue_gauges;
 
 /// A stream's static billing meta as its handle holds it (layout 6, f3):
@@ -65,6 +66,8 @@ pub(crate) struct LayoutState {
     pub(crate) l0: l0_watermark::L0Watermark,
     /// The shard's queue-state gauges (`queue_gauges`).
     pub(crate) queue_gauges: queue_gauges::QueueGauges,
+    /// Conservative upper bound on the shard's undeleted queue debt (`queue_debt`).
+    pub(crate) queue_debt: queue_debt::QueueDebtSummary,
     /// The next trim hint's sequence (`native_queue::hints`); 0 until the
     /// committer seeds it from the shard log.
     pub(crate) trim_seq: std::sync::atomic::AtomicU64,

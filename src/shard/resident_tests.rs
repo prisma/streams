@@ -715,7 +715,10 @@ fn native_hot_cache_bounds_key_parsing_and_row_lookup() {
     bad_tag[16] = b'S';
     assert_eq!(parse_native_offset_key(&bad_tag), None);
 
-    let mut hot = NativeHot::new(StateRow::default());
+    let mut hot = NativeHot::new(StateRow {
+        range_bytes: 64,
+        ..StateRow::default()
+    });
     assert!(!hot.has_delivery(0));
     assert!(!hot.has_range(0));
     for i in 0..256u64 {
@@ -795,4 +798,95 @@ fn native_hot_cache_bounds_key_parsing_and_row_lookup() {
     assert!(matches!(rows.native_row(keys::DELIVERY, 10), HotRow::Miss));
     rows.keep_native(st, false, BTreeMap::new());
     assert!(rows.native().is_none());
+}
+
+async fn claim_and_ack(rig: &Rig, hash: [u8; 16]) -> crate::native_queue::rows::StateRow {
+    use crate::native_queue::{NqOp, NqOut, SettleItem, SettleKind, Token};
+    let claimed = rig
+        .engine
+        .submit_native_queue(
+            hash,
+            NqOp::Claim {
+                max: 1,
+                max_bytes: 1 << 20,
+                lease_ms: None,
+                prepared: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let NqOut::Claimed { deliveries, .. } = claimed else {
+        panic!("expected claimed delivery");
+    };
+    let tok = Token {
+        offset: deliveries[0].offset,
+        lease_gen: deliveries[0].lease_gen,
+    };
+    rig.engine
+        .submit_native_queue(
+            hash,
+            NqOp::Settle {
+                items: vec![SettleItem {
+                    token: tok,
+                    kind: SettleKind::Ack,
+                    code: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    rig.engine.hot_native_state(&hash).expect("hot state")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn keep_hot_rows_tracks_staged_native_queue_debt_deltas_and_clears_prev() {
+    use crate::native_queue::{NqOp, QueueConfig, SendMessage};
+
+    let rig = Rig::start("res-queue-debt").await;
+    let hash = [0x99; 16];
+    let create = NqOp::Create {
+        cfg: QueueConfig::default(),
+        container: [7; 16],
+    };
+    rig.engine.submit_native_queue(hash, create).await.unwrap();
+
+    // Seed summary at (0, None) before any debt is staged.
+    let epoch = rig.engine.layout.queue_debt.begin_capture();
+    rig.engine.layout.queue_debt.finish_capture(epoch, 0, None);
+    assert_eq!(rig.engine.layout.queue_debt.bound(), Some((0, None)));
+
+    let msg = |body: &'static [u8]| SendMessage {
+        envelope: bytes::Bytes::from_static(body),
+        deliver_at: None,
+        dedup_tag: None,
+    };
+    let send = NqOp::Send {
+        messages: vec![msg(b"alpha"), msg(b"beta")],
+        subkey: [0u8; 32],
+        key_version: 0,
+    };
+    rig.engine.submit_native_queue(hash, send).await.unwrap();
+
+    let state1 = claim_and_ack(&rig, hash).await;
+    assert!(state1.debt_bytes > 0, "ack creates deletion debt");
+    assert_eq!(
+        rig.engine.layout.queue_debt.bound(),
+        Some((state1.debt_bytes, Some(state1.debt_oldest_at)))
+    );
+
+    // Second claim+ack adds only the delta (state2 - state1), not state2 again.
+    let state2 = claim_and_ack(&rig, hash).await;
+    assert!(state2.debt_bytes > state1.debt_bytes);
+    assert_eq!(
+        rig.engine.layout.queue_debt.bound(),
+        Some((state2.debt_bytes, Some(state2.debt_oldest_at)))
+    );
+
+    // A non-debt group (stream append) clears `prev` so a fresh capture seeing 0 yields (0, None).
+    rig.append(b"clear-prev").await.unwrap();
+    let epoch = rig.engine.layout.queue_debt.begin_capture();
+    rig.engine.layout.queue_debt.finish_capture(epoch, 0, None);
+    assert_eq!(rig.engine.layout.queue_debt.bound(), Some((0, None)));
+
+    rig.stop().await;
 }

@@ -10,6 +10,7 @@ impl CommitTransaction<'_> {
     /// engine and its handles with it.
     pub(super) fn keep_hot_rows(&mut self) {
         let mut settled_gauges = false;
+        let mut debt = crate::shard::layout::queue_debt::DebtBatch::default();
         for local in self.streams.values_mut() {
             if local
                 .queue
@@ -19,8 +20,9 @@ impl CommitTransaction<'_> {
             {
                 settled_gauges = true;
             }
-            keep_stream_hot(local);
+            keep_stream_hot(local, &mut debt);
         }
+        self.engine.layout.queue_debt.note_staged(debt);
         if settled_gauges {
             for (key, value) in self
                 .engine
@@ -34,12 +36,22 @@ impl CommitTransaction<'_> {
     }
 }
 
-fn keep_stream_hot(local: &mut super::overlay::StreamOverlay) {
+fn keep_stream_hot(
+    local: &mut super::overlay::StreamOverlay,
+    debt: &mut crate::shard::layout::queue_debt::DebtBatch,
+) {
     let configs = &local.queue.configs;
     let native = local.queue.native.take();
     local.handle.hot(|hot| {
         hot.keep(configs);
         if let Some(st) = native {
+            if st.exists {
+                let prev = hot.native().map_or(0, |n| n.state.debt_bytes);
+                debt.add(
+                    st.state.debt_bytes.saturating_sub(prev),
+                    st.state.debt_oldest_at,
+                );
+            }
             hot.keep_native(st.state, st.exists, st.rows);
         }
     });
