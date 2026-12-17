@@ -5,7 +5,7 @@
 **Commit ancestry:** `2e5d411c` (#149 local 100k closure matrix) → +29 commits → `03981df0` (#149 close-time HEAD on 2026-12-11) → +7 commits → `6c747e67` (Dec 10–12 billing-rollup and queue cost optimizations: `d3bb0d03`, `3c4516f6`, `bcfa5aee`, `2de7e4c9`, `5c5602ac`, `7e7ba451`, `6c747e67`)  
 **Images:** `svc-cell-22`, `bench-s3-13` (built on the existing Habanero HTTP/2 services bench build; host, gateway, scaler, and edges unchanged)  
 **Companion proposal:** [`PROPOSAL.md`](./PROPOSAL.md)  
-**Follow-up reruns:** [`REPORT-f033658a.md`](./REPORT-f033658a.md) (Round 2) | [`REPORT-981b67d2.md`](./REPORT-981b67d2.md) (Round 3)  
+**Follow-up reruns:** [`REPORT-f033658a.md`](./REPORT-f033658a.md) (Round 2) | [`REPORT-981b67d2.md`](./REPORT-981b67d2.md) (Round 3) | [`REPORT-bf13dd61.md`](./REPORT-bf13dd61.md) (Targeted Round 4)  
 **Raw data:** 24 consolidated runs (`steps.jsonl`) plus per-series traces (`fleet.jsonl`, `changes.jsonl`, `cpu.jsonl`, `store.json`, `probe-*.json`, client logs) archived from the Habanero WAN services bench.
 
 ---

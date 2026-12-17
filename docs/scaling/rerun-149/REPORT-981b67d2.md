@@ -7,6 +7,7 @@
 - `6c747e67` (Round 1): [`REPORT.md`](./REPORT.md) (`svc-cell-22`, `bench-s3-13`, 2026-12-12 to 2026-12-13)
 - `2026-11-02` manual ramp (pre-#149, manually pinned instance/cell counts, fleet off, billing off)
 
+**Follow-up rerun (`bf13dd61`, Targeted Round 4):** [`REPORT-bf13dd61.md`](./REPORT-bf13dd61.md)  
 **Images:** `svc-cell-24` (built from `981b67d2`), `bench-s3-13` (unchanged)  
 **Load driver:** Updated `bench.r149` on `edge-london` (51 ms RTT) and `edge-kansas` (141 ms RTT), implementing Edge Change #293 (`State::create` routed through `rules::again_after(rules::Kind::Create, ...)` for 15 s `409 not_stream_owner` + `503` ride-through with `Retry-After`, no 8-replay cap).  
 **Raw data:** 25 consolidated runs (`steps.jsonl`) plus per-series traces (`fleet.jsonl`, `changes.jsonl`, `cpu.jsonl`, `store.json`, `probe-*.json`, client logs) archived from the Habanero WAN services bench.
