@@ -536,8 +536,14 @@ fn content_type_interning_releases_reuses_and_falls_back_past_cap() {
     assert_eq!(tier.table_capacity().1, 2);
     assert_eq!(tier.content_type_slots_len(), 2);
     tier.forget(&ts("b"));
+    assert_eq!(
+        tier.table_capacity().1,
+        2,
+        "releasing one of three shared refs must keep the interned slot alive"
+    );
+    let (_, d_desc) = tier.take(&ts("d")).expect("d still retained");
+    assert_eq!(d_desc.content_type, "application/json");
     tier.forget(&ts("c"));
-    tier.forget(&ts("d"));
     assert_eq!(tier.table_capacity().1, 1);
     assert_eq!(
         tier.content_type_slots_len(),

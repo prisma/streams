@@ -153,10 +153,8 @@ fn dirty_cursor_progressed(
 }
 
 /// Whether the drain tick should run another immediate catch-up round.
-fn should_catchup(round: usize, outcome: DrainOutcome, cancelled: bool) -> bool {
-    !cancelled
-        && round < MAX_CATCHUP_ROUNDS
-        && (outcome.emitted >= CATCHUP_THRESHOLD || outcome.more_dirty_progress)
+fn should_catchup(outcome: DrainOutcome, cancelled: bool) -> bool {
+    !cancelled && (outcome.emitted >= CATCHUP_THRESHOLD || outcome.more_dirty_progress)
 }
 
 /// Run one usage drain round and up to `MAX_CATCHUP_ROUNDS - 1` immediate
@@ -167,14 +165,13 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<DrainOutcome, String>>,
 {
-    let mut rounds = 0usize;
-    loop {
-        rounds += 1;
+    for rounds in 1..=MAX_CATCHUP_ROUNDS {
         match run_one().await {
-            Ok(outcome) if should_catchup(rounds, outcome, is_cancelled()) => {}
+            Ok(outcome) if should_catchup(outcome, is_cancelled()) => {}
             Ok(_) | Err(_) => return rounds,
         }
     }
+    MAX_CATCHUP_ROUNDS
 }
 
 pub(crate) async fn drain_usage_rounds(
@@ -541,12 +538,11 @@ mod emission_tests {
             emitted,
             more_dirty_progress,
         };
-        assert!(!super::should_catchup(1, out(499, false), false));
-        assert!(super::should_catchup(1, out(256, true), false));
-        assert!(super::should_catchup(1, out(500, false), false));
-        assert!(super::should_catchup(3, out(1000, false), false));
-        assert!(!super::should_catchup(4, out(1000, true), false));
-        assert!(!super::should_catchup(1, out(1000, true), true));
+        assert!(!super::should_catchup(out(499, false), false));
+        assert!(super::should_catchup(out(256, true), false));
+        assert!(super::should_catchup(out(500, false), false));
+        assert!(super::should_catchup(out(1000, false), false));
+        assert!(!super::should_catchup(out(1000, true), true));
 
         let mut seq = vec![
             Ok(out(256, true)),

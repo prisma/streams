@@ -473,13 +473,20 @@ impl Retained {
             self.bytes = 0;
             self.content_types.clear_and_shrink();
         } else {
-            while self.bytes > target_bytes {
-                self.shed();
-            }
+            self.shed_to(target_bytes);
             self.content_types.prune();
         }
         self.by_route.shrink_to_fit();
         before.saturating_sub(self.bytes)
+    }
+
+    fn shed_to(&mut self, target_bytes: usize) {
+        for _ in 0..self.by_route.len() {
+            if self.bytes <= target_bytes {
+                break;
+            }
+            self.shed();
+        }
     }
 
     #[cfg(test)]

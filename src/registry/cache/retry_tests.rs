@@ -116,7 +116,12 @@ async fn concurrent_misses_on_the_same_stream_coalesce_to_one_fetch() {
         tokio::task::yield_now().await;
         gate.notify_waiters();
     };
-    let (r1, r2, ()) = futures_util::future::join3(f1, f2, drive).await;
+    let (r1, r2, ()) = tokio::time::timeout(
+        Duration::from_secs(2),
+        futures_util::future::join3(f1, f2, drive),
+    )
+    .await
+    .expect("coalesced fetch must complete");
     assert_eq!(fetches.load(Ordering::SeqCst), 1, "coalesced into 1 fetch");
     assert_eq!(r1.unwrap().unwrap().name, "coal");
     assert_eq!(r2.unwrap().unwrap().name, "coal");
@@ -156,7 +161,12 @@ async fn concurrent_misses_on_the_same_stream_coalesce_to_one_fetch() {
         tokio::task::yield_now().await;
         err_gate.notify_waiters();
     };
-    let (e1, e2, ()) = futures_util::future::join3(fail_lead, recover, drive_err).await;
+    let (e1, e2, ()) = tokio::time::timeout(
+        Duration::from_secs(2),
+        futures_util::future::join3(fail_lead, recover, drive_err),
+    )
+    .await
+    .expect("coalesced error recovery must complete");
     assert_eq!(e1.unwrap_err(), "boom");
     assert_eq!(
         e2.expect("leader drop wakes waiter").unwrap().unwrap().name,
@@ -210,7 +220,12 @@ async fn invalidation_wakes_coalesced_waiter_without_waiting_for_stale_leader() 
         tokio::task::yield_now().await;
         release_stale.notify_waiters();
     };
-    let (r_stale, r_waiter, ()) = futures_util::future::join3(f_stale, f_waiter, drive).await;
+    let (r_stale, r_waiter, ()) = tokio::time::timeout(
+        Duration::from_secs(2),
+        futures_util::future::join3(f_stale, f_waiter, drive),
+    )
+    .await
+    .expect("invalidation wake must complete");
     assert_eq!(
         r_stale.unwrap().unwrap().stream_epoch,
         "00000000000000000000000000000001"
