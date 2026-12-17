@@ -836,7 +836,11 @@ async fn native_queue_collection_skips_rescanning_when_seeded_debt_is_below_trig
         Default::default(),
     );
     let oldest = crate::shard::now_ms();
-    let mut batch = slatedb::WriteBatch::new();
+    // Flush state rows and roster rows into separate L0 SSTs so deleting
+    // `cache_blocks: false` on either the roster scan or the state GET
+    // populates the shared BlockCache.
+    let mut states = slatedb::WriteBatch::new();
+    let mut rosters = slatedb::WriteBatch::new();
     for i in 0..16u32 {
         let mut hash = [0u8; 16];
         hash[..4].copy_from_slice(&i.to_be_bytes());
@@ -846,21 +850,28 @@ async fn native_queue_collection_skips_rescanning_when_seeded_debt_is_below_trig
             debt_oldest_at: oldest + i64::from(i),
             ..StateRow::default()
         };
-        batch.put(keys::state(&hash), s.encode());
-        batch.put(keys::roster(i64::MAX, &hash), []);
+        states.put(keys::state(&hash), s.encode());
+        rosters.put(keys::roster(i64::MAX, &hash), []);
     }
-    db.write(batch).await.unwrap();
-    db.flush_with_options(slatedb::config::FlushOptions {
+    let memtable = slatedb::config::FlushOptions {
         flush_type: slatedb::config::FlushType::MemTable,
-    })
-    .await
-    .unwrap();
+    };
+    db.write(states).await.unwrap();
+    db.flush_with_options(memtable.clone()).await.unwrap();
+    db.write(rosters).await.unwrap();
+    db.flush_with_options(memtable).await.unwrap();
     engine.clear_hot_native();
 
     cache.release();
+    let inserted_before = cache.inserted_bytes();
     store.reset_gets();
     assert_eq!(engine.maybe_collect().await, Ok(()));
     assert!(store.gets() > 0, "cold capture reads flushed SSTs");
+    assert_eq!(
+        cache.inserted_bytes(),
+        inserted_before,
+        "capture_debt scans and state reads must bypass the shared block cache"
+    );
 
     cache.release();
     store.reset_gets();
@@ -872,8 +883,8 @@ async fn native_queue_collection_skips_rescanning_when_seeded_debt_is_below_trig
     );
 
     // Once staged debt pushes the conservative bound over FORCE_BYTES,
-    // maybe_collect must NOT skip capture_debt (it re-reads the store and
-    // refreshes the bound back down to the actual stored debt).
+    // maybe_collect must NOT skip capture_debt; finish_capture conservatively
+    // folds the latest in-flight `prev` batch on top of the snapshot total.
     let mut push = crate::shard::layout::queue_debt::DebtBatch::default();
     push.add(256 * MIB, oldest);
     engine.layout.queue_debt.note_staged(push);

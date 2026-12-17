@@ -76,14 +76,12 @@ impl QueueDebtSummary {
             return;
         };
         g.prev = batch;
-        if batch.bytes > 0 {
-            if g.seeded {
-                g.upper_bytes = g.upper_bytes.saturating_add(batch.bytes);
-                g.earliest_ms = min_opt(g.earliest_ms, batch.earliest_ms);
-            }
-            g.pending.bytes = g.pending.bytes.saturating_add(batch.bytes);
-            g.pending.earliest_ms = min_opt(g.pending.earliest_ms, batch.earliest_ms);
+        if g.seeded {
+            g.upper_bytes = g.upper_bytes.saturating_add(batch.bytes);
+            g.earliest_ms = min_opt(g.earliest_ms, batch.earliest_ms);
         }
+        g.pending.bytes = g.pending.bytes.saturating_add(batch.bytes);
+        g.pending.earliest_ms = min_opt(g.pending.earliest_ms, batch.earliest_ms);
     }
 
     /// Open a `capture_debt` snapshot window. Must be called before
