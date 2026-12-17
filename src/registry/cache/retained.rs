@@ -82,7 +82,7 @@ impl ContentTypes {
                     *count += 1;
                     return u16::try_from(idx).ok();
                 }
-                None if free.is_none() => free = Some(idx),
+                None => free = Some(idx),
                 _ => {}
             }
         }
@@ -520,6 +520,11 @@ impl Retained {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.by_route.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn content_type_slots_len(&self) -> usize {
+        self.content_types.slots.len()
     }
 
     pub(super) fn bytes(&self) -> usize {

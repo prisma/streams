@@ -243,7 +243,7 @@ fn the_compaction_round_trips_every_field() {
 /// verifier, quoted MD5 ETag) is charged at most 129 bytes, so
 /// the 64 MiB tier holds over 520,000 of them.
 #[test]
-fn an_ordinary_entry_is_charged_at_most_256_bytes() {
+fn an_ordinary_entry_is_charged_at_most_129_bytes() {
     use base64::Engine;
     let mut d = desc("sz", EPOCH, false);
     d.key_fingerprint = crate::crypto::hex(&[7u8; 16]);
@@ -519,21 +519,102 @@ fn content_type_interning_releases_reuses_and_falls_back_past_cap() {
     assert_eq!(tier.table_capacity().1, 1);
     tier.keep(&ts("c"), &make("c", "text/csv"));
     assert_eq!(tier.table_capacity().1, 2);
-    tier.keep(&ts("c"), &make("c", "application/json"));
+    assert_eq!(tier.content_type_slots_len(), 2, "reused freed slot 0");
+    tier.forget(&ts("b"));
     assert_eq!(tier.table_capacity().1, 1);
+    assert_eq!(
+        tier.content_type_slots_len(),
+        2,
+        "trailing None before prune"
+    );
     tier.trim_and_shrink(tier.bytes());
     assert_eq!(tier.table_capacity().1, 1);
+    assert_eq!(
+        tier.content_type_slots_len(),
+        1,
+        "prune popped trailing None"
+    );
 
     // Fill past MAX_INTERNED_CONTENT_TYPES (1024) so the 1025th falls back to Extra.
     let mut overflow = super::retained::Retained::new(16 << 20);
-    for i in 0..1026 {
+    for i in 0..1024 {
         let name = format!("ct-{i}");
         let ct = format!("application/x-ct-{i}");
         overflow.keep(&ts(&name), &make(&name, &ct));
     }
     assert_eq!(overflow.table_capacity().1, 1024);
-    let (_, got) = overflow.take(&ts("ct-1025")).expect("overflow entry");
-    assert_eq!(got.content_type, "application/x-ct-1025");
-    overflow.forget(&ts("ct-1024"));
+    let before = overflow.bytes();
+    let over_ct = "application/x-ct-1024";
+    overflow.keep(&ts("ct-1024"), &make("ct-1024", over_ct));
+    let expected_extra = super::retained::extra_size() + over_ct.len().next_multiple_of(8);
+    assert_eq!(
+        overflow.bytes() - before,
+        one() + expected_extra,
+        "overflow raw_content_type charges exact Extra + string heap"
+    );
+    let (_, got) = overflow.take(&ts("ct-1024")).expect("overflow entry");
+    assert_eq!(got.content_type, over_ct);
     assert_eq!(overflow.table_capacity().1, 1024);
+
+    // Freeing one slot at the 1,024 cap allows the next distinct content type
+    // to reuse that slot inline without spilling to Extra.
+    overflow.forget(&ts("ct-0"));
+    assert_eq!(overflow.table_capacity().1, 1023);
+    let before_reuse = overflow.bytes();
+    overflow.keep(&ts("ct-reused"), &make("ct-reused", "application/x-reused"));
+    assert_eq!(overflow.table_capacity().1, 1024);
+    assert_eq!(
+        overflow.bytes() - before_reuse,
+        one(),
+        "reused slot carries no Extra allocation"
+    );
+}
+
+#[test]
+fn each_extra_field_alone_prevents_empty_and_round_trips() {
+    use base64::Engine;
+    let base = || {
+        let mut d = desc("ext", EPOCH, false);
+        d.key_fingerprint = crate::crypto::hex(&[7u8; 16]);
+        d.watch_sig_key = Some(base64::engine::general_purpose::STANDARD.encode([9u8; 32]));
+        d
+    };
+    let canonical_etag = "\"0123456789abcdef0123456789abcdef\"";
+    let check = |d: crate::registry::PersistedDescriptor, etag: &str, label: &str| {
+        let sref = ts("ext");
+        let charge = super::retained::charged(&d, etag);
+        assert!(
+            charge >= one() + super::retained::extra_size(),
+            "{label}: expected Extra charge, got {charge}"
+        );
+        let (back, back_etag) = super::retained::round_trip(&d, etag, &sref).expect(label);
+        assert_eq!(back_etag, etag, "{label}: etag");
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&d).unwrap(),
+            "{label}: round trip"
+        );
+    };
+    check(base(), "W/\"weak-only\"", "raw_etag");
+    let mut d = base();
+    d.key_fingerprint = "non-hex-fp".into();
+    check(d, canonical_etag, "raw_key_fp");
+    let mut d = base();
+    d.watch_sig_key = Some("short-sig".into());
+    check(d, canonical_etag, "raw_watch_sig_key");
+    let mut d = base();
+    d.seal_op = Some("op-1".into());
+    check(d, canonical_etag, "seal_op");
+    let mut d = base();
+    d.expires_at_ms = Some(123_456);
+    check(d, canonical_etag, "expires_at_ms");
+    let mut d = base();
+    d.logical_close_ms = Some(789_012);
+    check(d, canonical_etag, "logical_close_ms");
+    let mut d = base();
+    d.ttl_secs = Some(60);
+    check(d, canonical_etag, "ttl_secs");
+    let mut d = base();
+    d.seal_gen_counter = 3;
+    check(d, canonical_etag, "seal_gen_counter");
 }
