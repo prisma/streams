@@ -58,7 +58,7 @@ impl NativeHot {
     }
 
     pub(in crate::shard) fn has_range(&self, index: u64) -> bool {
-        self.ranges.contains_key(&index)
+        (!self.state.deleting && self.state.range_bytes == 0) || self.ranges.contains_key(&index)
     }
 
     pub(in crate::shard) fn seed_delivery(&mut self, offset: u64, raw: Vec<u8>) {
@@ -82,7 +82,6 @@ impl NativeHot {
     ) {
         let deleting = state.deleting;
         let range_bytes = state.range_bytes;
-        let frontier = state.frontier;
         self.state = state;
         if deleting {
             self.deliveries.clear();
@@ -90,9 +89,12 @@ impl NativeHot {
             return;
         }
         if range_bytes == 0 {
-            let idx = crate::native_queue::range::index_of(frontier);
-            self.seed_range(idx, None);
+            self.ranges.clear();
         }
+        self.apply_rows(rows);
+    }
+
+    fn apply_rows(&mut self, rows: BTreeMap<Vec<u8>, Option<Vec<u8>>>) {
         for (key, value) in rows {
             let Some((fam, offset)) = parse_native_offset_key(&key) else {
                 continue;
@@ -160,8 +162,10 @@ impl HotRows {
         match self.native_mut() {
             Some(hot) => hot.apply_stage(state, rows),
             None => {
-                let mut hot = NativeHot::new(crate::native_queue::rows::StateRow::default());
-                hot.apply_stage(state, rows);
+                let mut hot = NativeHot::new(state);
+                if !hot.state.deleting {
+                    hot.apply_rows(rows);
+                }
                 self.native = HotRow::Hit(Some(hot));
             }
         }
@@ -215,6 +219,9 @@ impl HotRows {
                 .cloned()
                 .map_or(HotRow::Miss, |v| HotRow::Hit(Some(v)))
         } else if fam == crate::native_queue::keys::RANGE {
+            if !hot.state.deleting && hot.state.range_bytes == 0 {
+                return HotRow::Hit(None);
+            }
             hot.ranges
                 .get(&offset)
                 .cloned()
@@ -354,5 +361,86 @@ impl StreamHandle {
     pub(super) fn hot<T>(&self, f: impl FnOnce(&mut HotRows) -> T) -> Option<T> {
         let mut state = self.state.lock().ok()?;
         Some(f(&mut state.hot))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{HotRow, HotRows, NativeHot};
+    use crate::native_queue::keys;
+    use crate::native_queue::rows::StateRow;
+
+    #[test]
+    fn empty_range_bytes_derives_absent_range_without_allocating() {
+        let mut hot = HotRows::default();
+        let state = StateRow {
+            range_bytes: 0,
+            ..StateRow::default()
+        };
+        hot.seed_native_if_absent(Some(NativeHot::new(state.clone())));
+        assert!(hot.native().expect("seeded").has_range(0));
+        assert!(hot.native().expect("seeded").has_range(7));
+        assert!(matches!(hot.native_row(keys::RANGE, 0), HotRow::Hit(None)));
+        assert!(hot.native().expect("seeded").ranges.is_empty());
+
+        let deleting = StateRow {
+            deleting: true,
+            ..state.clone()
+        };
+        let mut del_hot = HotRows::default();
+        del_hot.seed_native_if_absent(Some(NativeHot::new(deleting)));
+        assert!(!del_hot.native().expect("seeded").has_range(0));
+        assert!(matches!(del_hot.native_row(keys::RANGE, 0), HotRow::Miss));
+
+        let nonempty = StateRow {
+            range_bytes: 64,
+            ..state
+        };
+        let mut ne_hot = HotRows::default();
+        ne_hot.seed_native_if_absent(Some(NativeHot::new(nonempty.clone())));
+        assert!(!ne_hot.native().expect("seeded").has_range(0));
+        assert!(matches!(ne_hot.native_row(keys::RANGE, 0), HotRow::Miss));
+
+        ne_hot
+            .native_mut()
+            .expect("seeded")
+            .seed_range(0, Some(vec![1, 2]));
+        assert!(ne_hot.native().expect("seeded").has_range(0));
+        assert!(matches!(
+            ne_hot.native_row(keys::RANGE, 0),
+            HotRow::Hit(Some(ref v)) if v == &[1, 2]
+        ));
+
+        let cleared = StateRow {
+            range_bytes: 0,
+            ..nonempty.clone()
+        };
+        ne_hot.keep_native(cleared, true, BTreeMap::new());
+        assert!(ne_hot.native().expect("kept").ranges.is_empty());
+        ne_hot.keep_native(nonempty.clone(), true, BTreeMap::new());
+        assert!(matches!(ne_hot.native_row(keys::RANGE, 0), HotRow::Miss));
+
+        let hash = [7u8; 16];
+        let mut rows = BTreeMap::new();
+        rows.insert(keys::by_offset(&hash, keys::DELIVERY, 3), Some(vec![9]));
+        let mut fresh_del = HotRows::default();
+        let del_state = StateRow {
+            deleting: true,
+            ..StateRow::default()
+        };
+        fresh_del.keep_native(del_state, true, rows.clone());
+        assert!(matches!(
+            fresh_del.native_row(keys::DELIVERY, 3),
+            HotRow::Miss
+        ));
+
+        let mut fresh_live = HotRows::default();
+        fresh_live.keep_native(nonempty, true, rows);
+        assert!(matches!(
+            fresh_live.native_row(keys::DELIVERY, 3),
+            HotRow::Hit(Some(ref v)) if v == &[9]
+        ));
     }
 }

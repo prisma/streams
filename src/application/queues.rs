@@ -278,7 +278,7 @@ impl QueueService {
             .is_some_and(|h| h.has_pressure());
         if !bound
             && let Some(adm) = self.quotas.pressure_handle(&t.desc.project_id)
-            && let Ok(h) = t.engine.stream_handle(t.hash).await
+            && let Ok(h) = t.engine.queue_stream_handle(t.hash).await
         {
             h.bind_pressure(adm);
         }
