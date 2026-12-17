@@ -18,9 +18,9 @@ index 0000000..971f3a5
 +//!
 +//! Tenancy: with BENCH_POP_TOKENS naming a file of one bearer token per
 +//! line, entity i uses token i (modulo the file's length); without it every
-+//! request carries none. Streams are pinned to the instance their create
-+//! named (`Streams-Forwarded-To` or `Streams-Origin`, or a 409's
-+//! `Streams-Replay-To`); queue i goes to instance i modulo
++//! request carries none. A create follows `Streams-Replay-To` first,
++//! then `Streams-Forwarded-To`, then `Streams-Origin`. With fixed cells,
++//! queue i goes to instance i modulo
 +//! BENCH_POP_CELLS when that is set, as separate cells take them.
 +//!
 +//! With BENCH_POP_CREATED_FILE set, the bench writes its creation counts
@@ -305,9 +305,9 @@ index 0000000..971f3a5
 +            };
 +            let refused = match rb.send().await {
 +                Ok(r) => {
-+                    if let Some(owner) = instance_of(&r, "streams-forwarded-to")
++                    if let Some(owner) = instance_of(&r, "streams-replay-to")
++                        .or_else(|| instance_of(&r, "streams-forwarded-to"))
 +                        .or_else(|| instance_of(&r, "streams-origin"))
-+                        .or_else(|| instance_of(&r, "streams-replay-to"))
 +                    {
 +                        self.owners[i].store(owner, Ordering::Relaxed);
 +                    }

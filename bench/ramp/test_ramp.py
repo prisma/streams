@@ -269,7 +269,10 @@ class Bookkeeping(unittest.TestCase):
 
     def test_create_follows_sdk_rules_and_learns_owner_from_replay_header(self):
         mode = patch_file("bench/population_mode.rs")
-        self.assertIn('.or_else(|| instance_of(&r, "streams-replay-to"))', mode)
+        # A relayed 409 can carry all three. Only Replay-To names the next hop.
+        create = mode.split("async fn create(", 1)[1].split("self.owners[i].store", 1)[0]
+        hints = [line.split('"')[1] for line in create.splitlines() if "instance_of(&r," in line]
+        self.assertEqual(hints, ["streams-replay-to", "streams-forwarded-to", "streams-origin"])
         self.assertIn('Refused::from_response("create", r).await', mode)
         self.assertIn(
             "rules::again_after(rules::Kind::Create, &refused.as_answer(), attempt, ms_since(started))",

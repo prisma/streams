@@ -119,6 +119,13 @@ the start per stream per `--period` (60 s, against #149's hour), for
 `--step-secs` (180 s) after a 30 s warm-up, as tenancy `one` or `each`
 (`--auth off` runs without tokens).
 
+On a create refusal, the population driver pins the next attempt to
+`Streams-Replay-To` when it names a valid instance. A forwarded refusal
+can also name the peer that refused it in `Streams-Forwarded-To` and the
+ingress in `Streams-Origin`. Those are fallbacks in that order. Fixed
+cell assignments still take precedence. Record the driver revision when
+comparing runs because older drivers could pin retries to the refusing peer.
+
 A step holds, as #149's did, when every stream was created, at least 98% of
 the touches due were served at a p99 of at most 2 s, and no server shed or
 was OOM-killed. The ramp stops at the first step that
