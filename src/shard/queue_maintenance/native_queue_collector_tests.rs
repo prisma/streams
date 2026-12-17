@@ -815,6 +815,43 @@ async fn native_queue_collection_captures_every_roster_queue_past_the_first_page
     );
 }
 
+async fn flush_indebted_pairs(db: &Db, oldest: i64) -> (String, String) {
+    let mut states = slatedb::WriteBatch::new();
+    let mut rosters = slatedb::WriteBatch::new();
+    for i in 0..16u32 {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&i.to_be_bytes());
+        let s = StateRow {
+            debt_bytes: 1024,
+            debt_generation: 1,
+            debt_oldest_at: oldest + i64::from(i),
+            ..StateRow::default()
+        };
+        states.put(keys::state(&hash), s.encode());
+        rosters.put(keys::roster(i64::MAX, &hash), []);
+    }
+    let memtable = slatedb::config::FlushOptions {
+        flush_type: slatedb::config::FlushType::MemTable,
+    };
+    db.write(states).await.unwrap();
+    db.flush_with_options(memtable.clone()).await.unwrap();
+    let states_sst = log_l0(&db.manifest())
+        .pop()
+        .expect("states L0 SST")
+        .sst
+        .id
+        .value()
+        .to_string();
+    db.write(rosters).await.unwrap();
+    db.flush_with_options(memtable).await.unwrap();
+    let rosters_sst = log_l0(&db.manifest())
+        .into_iter()
+        .map(|v| v.sst.id.value().to_string())
+        .find(|id| id != &states_sst)
+        .expect("rosters L0 SST");
+    (states_sst, rosters_sst)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn native_queue_collection_skips_rescanning_when_seeded_debt_is_below_trigger() {
     let store = Arc::new(HeldTables::default());
@@ -851,51 +888,33 @@ async fn native_queue_collection_skips_rescanning_when_seeded_debt_is_below_trig
     .expect("initial background collector tick completes");
 
     let oldest = crate::shard::now_ms();
-    // Flush state rows and roster rows into separate L0 SSTs so deleting
-    // `cache_blocks: false` on either the roster scan or the state GET
-    // populates the shared BlockCache.
-    let mut states = slatedb::WriteBatch::new();
-    let mut rosters = slatedb::WriteBatch::new();
-    for i in 0..16u32 {
-        let mut hash = [0u8; 16];
-        hash[..4].copy_from_slice(&i.to_be_bytes());
-        let s = StateRow {
-            debt_bytes: 1024,
-            debt_generation: 1,
-            debt_oldest_at: oldest + i64::from(i),
-            ..StateRow::default()
-        };
-        states.put(keys::state(&hash), s.encode());
-        rosters.put(keys::roster(i64::MAX, &hash), []);
-    }
-    let memtable = slatedb::config::FlushOptions {
-        flush_type: slatedb::config::FlushType::MemTable,
-    };
-    db.write(states).await.unwrap();
-    db.flush_with_options(memtable.clone()).await.unwrap();
-    let states_sst = log_l0(&db.manifest())
-        .pop()
-        .expect("states L0 SST")
-        .sst
-        .id
-        .value()
-        .to_string();
-    db.write(rosters).await.unwrap();
-    db.flush_with_options(memtable).await.unwrap();
+    let (states_sst, rosters_sst) = flush_indebted_pairs(&db, oldest).await;
     engine.clear_hot_native();
 
     cache.release();
-    let inserted_before = cache.inserted_bytes();
     store.reset_gets();
     assert_eq!(engine.maybe_collect().await, Ok(()));
     assert!(
         store.gets_matching(&states_sst) > 0,
         "cold capture reads flushed state SST"
     );
-    assert_eq!(
-        cache.inserted_bytes(),
-        inserted_before,
-        "capture_debt scans and state reads must bypass the shared block cache"
+    assert!(
+        store.gets_matching(&rosters_sst) > 0,
+        "cold capture reads flushed roster SST"
+    );
+
+    // A second direct `capture_debt()` WITHOUT clearing the block cache must
+    // still fetch both SSTs from the store, proving `cache_blocks: false` on
+    // both `scan_opts` (roster scan) and `read_opts` (state point GETs).
+    store.reset_gets();
+    assert_eq!(engine.capture_debt().await.unwrap().len(), 16);
+    assert!(
+        store.gets_matching(&states_sst) > 0,
+        "capture_debt state GETs bypass block cache (cache_blocks: false)"
+    );
+    assert!(
+        store.gets_matching(&rosters_sst) > 0,
+        "capture_debt roster scan bypasses block cache (cache_blocks: false)"
     );
 
     cache.release();

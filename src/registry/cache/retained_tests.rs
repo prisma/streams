@@ -515,12 +515,29 @@ fn content_type_interning_releases_reuses_and_falls_back_past_cap() {
     tier.keep(&ts("a"), &make("a", "text/plain"));
     tier.keep(&ts("b"), &make("b", "application/json"));
     assert_eq!(tier.table_capacity().1, 2);
+    tier.keep(&ts("d"), &make("d", "application/json"));
+    assert_eq!(
+        tier.table_capacity().1,
+        2,
+        "identical content type deduplicates"
+    );
     tier.forget(&ts("a"));
     assert_eq!(tier.table_capacity().1, 1);
     tier.keep(&ts("c"), &make("c", "text/csv"));
     assert_eq!(tier.table_capacity().1, 2);
     assert_eq!(tier.content_type_slots_len(), 2, "reused freed slot 0");
+    tier.keep(&ts("c"), &make("c", "application/json"));
+    assert_eq!(
+        tier.table_capacity().1,
+        1,
+        "replacing entry releases old slot and deduplicates into existing slot"
+    );
+    tier.keep(&ts("e"), &make("e", "text/xml"));
+    assert_eq!(tier.table_capacity().1, 2);
+    assert_eq!(tier.content_type_slots_len(), 2);
     tier.forget(&ts("b"));
+    tier.forget(&ts("c"));
+    tier.forget(&ts("d"));
     assert_eq!(tier.table_capacity().1, 1);
     assert_eq!(
         tier.content_type_slots_len(),
