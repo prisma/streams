@@ -72,10 +72,13 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new().route(PATH, axum::routing::post(entry).options(preflight))
 }
 
-/// Whether `path` is served by the data plane: a stream route, or this
-/// one. The in-flight survival bound and the idle release count both.
+/// Whether `path` is served by the data plane: a stream route, a queue route,
+/// or this one. The idle release counts arrivals on these routes so active
+/// queue traffic is not misclassified as idle and does not trigger cache/tier
+/// eviction.
 pub(crate) fn data_plane(path: &str) -> bool {
     path.starts_with("/v1/stream")
+        || path.starts_with("/v1/queues/")
         || path
             .strip_prefix("/v1/containers/")
             .is_some_and(|rest| rest.ends_with("/live:wait"))
@@ -805,7 +808,10 @@ mod tests {
         assert!(super::data_plane("/v1/containers/p1/live:wait"));
         assert!(super::data_plane("/v1/streams/a"));
         assert!(super::data_plane("/v1/stream/a"));
+        assert!(super::data_plane("/v1/queues/q"));
+        assert!(super::data_plane("/v1/queues/q/messages"));
         assert!(!super::data_plane("/v1/containers/p1/usage"));
-        assert!(!super::data_plane("/v1/queues/q"));
+        assert!(!super::data_plane("/v1/queues"));
+        assert!(!super::data_plane("/healthz"));
     }
 }
