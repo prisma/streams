@@ -120,23 +120,58 @@ pub(crate) fn spawn_telemetry(
     }
 }
 
+/// Outcome of a single `drain_once` round for catch-up scheduling.
+#[derive(Clone, Copy)]
+struct DrainOutcome {
+    emitted: usize,
+    more_dirty_progress: bool,
+}
+
+/// Snapshot each open engine's dirty-row drain cursor (sorted by prefix).
+fn drain_cursors(state: &crate::http::AppState) -> Vec<(String, Option<[u8; 16]>)> {
+    let mut cursors: Vec<(String, Option<[u8; 16]>)> = state
+        .shards
+        .engines()
+        .into_iter()
+        .map(|e| {
+            let cur = state.billing.drain_row_cursor(&e.prefix);
+            (e.prefix.clone(), cur)
+        })
+        .collect();
+    cursors.sort_by(|a, b| a.0.cmp(&b.0));
+    cursors
+}
+
+/// Whether `drain_once` made dirty-row progress and still has at least one
+/// engine with a non-empty continuation cursor (`more_dirty` or budget-split).
+fn dirty_cursor_progressed(
+    before: &[(String, Option<[u8; 16]>)],
+    after: &[(String, Option<[u8; 16]>)],
+    emitted: usize,
+) -> bool {
+    emitted > 0 && after.iter().any(|(_, c)| c.is_some()) && after != before
+}
+
 /// Whether the drain tick should run another immediate catch-up round.
-fn should_catchup(round: usize, emitted: usize, cancelled: bool) -> bool {
-    !cancelled && round < MAX_CATCHUP_ROUNDS && emitted >= CATCHUP_THRESHOLD
+fn should_catchup(round: usize, outcome: DrainOutcome, cancelled: bool) -> bool {
+    !cancelled
+        && round < MAX_CATCHUP_ROUNDS
+        && (outcome.emitted >= CATCHUP_THRESHOLD || outcome.more_dirty_progress)
 }
 
 /// Run one usage drain round and up to `MAX_CATCHUP_ROUNDS - 1` immediate
-/// catch-up rounds when the ledger append saturates the round budget.
+/// catch-up rounds when the ledger append saturates the round budget or a
+/// dirty engine still has continuation pages after making progress.
 async fn run_usage_catchup<F, Fut>(is_cancelled: impl Fn() -> bool, mut run_one: F) -> usize
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<usize, String>>,
+    Fut: Future<Output = Result<DrainOutcome, String>>,
 {
     let mut rounds = 0usize;
     loop {
         rounds += 1;
         match run_one().await {
-            Ok(emitted) if should_catchup(rounds, emitted, is_cancelled()) => {}
+            Ok(outcome) if should_catchup(rounds, outcome, is_cancelled()) => {}
             Ok(_) | Err(_) => return rounds,
         }
     }
@@ -155,13 +190,18 @@ async fn drain_usage_rounds(
             {
                 tracing::debug!("usage drain prewarm hit deadline; continuing");
             }
+            let before = drain_cursors(state);
             match drain_once(state).await {
                 Ok(emitted) => {
                     state
                         .runtime
                         .telemetry
                         .drain_succeeded(state.runtime.clock.now());
-                    Ok(emitted)
+                    let after = drain_cursors(state);
+                    Ok(DrainOutcome {
+                        emitted,
+                        more_dirty_progress: dirty_cursor_progressed(&before, &after, emitted),
+                    })
                 }
                 Err(e) => {
                     tracing::warn!("usage drain: {e}");
@@ -499,13 +539,26 @@ mod emission_tests {
 
     #[tokio::test(crate = "crate::test_rt")]
     async fn catchup_rounds_run_up_to_cap_and_stop_on_low_yield_error_or_cancel() {
-        assert!(!super::should_catchup(1, 499, false));
-        assert!(super::should_catchup(1, 500, false));
-        assert!(super::should_catchup(3, 1000, false));
-        assert!(!super::should_catchup(4, 1000, false));
-        assert!(!super::should_catchup(1, 1000, true));
+        use super::DrainOutcome;
+        let out = |emitted, more_dirty_progress| DrainOutcome {
+            emitted,
+            more_dirty_progress,
+        };
+        assert!(!super::should_catchup(1, out(499, false), false));
+        assert!(super::should_catchup(1, out(256, true), false));
+        assert!(super::should_catchup(1, out(500, false), false));
+        assert!(super::should_catchup(3, out(1000, false), false));
+        assert!(!super::should_catchup(4, out(1000, true), false));
+        assert!(!super::should_catchup(1, out(1000, true), true));
 
-        let mut seq = vec![Ok(600), Ok(600), Ok(600), Ok(600), Ok(600)].into_iter();
+        let mut seq = vec![
+            Ok(out(256, true)),
+            Ok(out(256, true)),
+            Ok(out(256, true)),
+            Ok(out(256, true)),
+            Ok(out(256, true)),
+        ]
+        .into_iter();
         assert_eq!(
             super::run_usage_catchup(
                 || false,
@@ -518,7 +571,12 @@ mod emission_tests {
             4
         );
 
-        let mut short = vec![Ok(600), Ok(100), Ok(600)].into_iter();
+        let mut short = vec![
+            Ok(out(600, false)),
+            Ok(out(100, false)),
+            Ok(out(600, false)),
+        ]
+        .into_iter();
         assert_eq!(
             super::run_usage_catchup(
                 || false,
@@ -531,7 +589,7 @@ mod emission_tests {
             2
         );
 
-        let mut fail = vec![Ok(600), Err("transient".to_string())].into_iter();
+        let mut fail = vec![Ok(out(600, false)), Err("transient".to_string())].into_iter();
         assert_eq!(
             super::run_usage_catchup(
                 || false,
@@ -544,7 +602,7 @@ mod emission_tests {
             2
         );
 
-        let mut cancelled = vec![Ok(900), Ok(900)].into_iter();
+        let mut cancelled = vec![Ok(out(900, true)), Ok(out(900, true))].into_iter();
         assert_eq!(
             super::run_usage_catchup(
                 || true,
@@ -556,6 +614,38 @@ mod emission_tests {
             .await,
             1
         );
+    }
+
+    #[test]
+    fn dirty_cursor_progress_requires_emitted_continuation_and_advance() {
+        let p = "shard-0".to_string();
+        let h1 = Some([1u8; 16]);
+        let h2 = Some([2u8; 16]);
+        assert!(super::dirty_cursor_progressed(
+            &[(p.clone(), None)],
+            &[(p.clone(), h1)],
+            256
+        ));
+        assert!(super::dirty_cursor_progressed(
+            &[(p.clone(), h1)],
+            &[(p.clone(), h2)],
+            256
+        ));
+        assert!(!super::dirty_cursor_progressed(
+            &[(p.clone(), h1)],
+            &[(p.clone(), None)],
+            256
+        ));
+        assert!(!super::dirty_cursor_progressed(
+            &[(p.clone(), h1)],
+            &[(p.clone(), h1)],
+            10
+        ));
+        assert!(!super::dirty_cursor_progressed(
+            &[(p.clone(), None)],
+            &[(p, h1)],
+            0
+        ));
     }
 
     #[derive(Debug, Default)]
