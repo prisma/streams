@@ -148,7 +148,8 @@ impl PendingPages {
         self.pages.push_back(page);
     }
 
-    /// Drop every page below `boundary` (a seal took them).
+    /// Drop every page below `boundary` (a seal took them), releasing the
+    /// backing `VecDeque` allocation once no unsealed pages remain.
     pub(crate) fn seal_below(&mut self, boundary: u64) {
         while self
             .pages
@@ -156,6 +157,9 @@ impl PendingPages {
             .is_some_and(|(_, last, _)| *last < boundary)
         {
             self.pages.pop_front();
+        }
+        if self.pages.is_empty() {
+            self.pages = std::collections::VecDeque::new();
         }
     }
 
@@ -201,5 +205,30 @@ impl PendingPages {
         if let Some(page) = self.pages.iter_mut().find(|p| p.0 == first) {
             page.2 = f(&page.2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::PendingPages;
+
+    #[test]
+    fn seal_below_releases_buffer_only_once_emptied() {
+        let mut p = PendingPages::default();
+        p.push((0, 0, Bytes::from_static(b"a")));
+        p.push((1, 1, Bytes::from_static(b"b")));
+        assert!(p.pages.capacity() > 0);
+        p.seal_below(1);
+        assert_eq!(p.from(0).count(), 1);
+        assert_eq!(p.from(0).next().expect("remaining").0, 1);
+        p.seal_below(2);
+        assert!(p.is_empty());
+        assert_eq!(
+            p.pages.capacity(),
+            0,
+            "emptied PendingPages must release its VecDeque buffer"
+        );
     }
 }
