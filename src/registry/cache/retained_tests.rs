@@ -223,7 +223,12 @@ fn the_compaction_round_trips_every_field() {
     let mut soft = base.clone();
     soft.soft_deleted = true;
     for d in [base, odd, tomb, sealed, soft] {
-        for etag in ["\"0123456789abcdef0123456789abcdef\"", "17", "W/\"weak\""] {
+        for etag in [
+            "0123456789abcdef0123456789abcdef",
+            "\"0123456789abcdef0123456789abcdef\"",
+            "17",
+            "W/\"weak\"",
+        ] {
             let (back, tag) = super::retained::round_trip(&d, etag, &sref).expect("ordinary");
             assert_eq!(
                 serde_json::to_value(&back).unwrap(),
@@ -235,8 +240,8 @@ fn the_compaction_round_trips_every_field() {
 }
 
 /// A production-shaped ordinary entry (hex epoch and fingerprint, base64
-/// verifier, quoted MD5 ETag) is charged at most 256 bytes, so
-/// the 64 MiB tier holds at least 262,144 of them.
+/// verifier, quoted MD5 ETag) is charged at most 129 bytes, so
+/// the 64 MiB tier holds over 520,000 of them.
 #[test]
 fn an_ordinary_entry_is_charged_at_most_256_bytes() {
     use base64::Engine;
@@ -244,7 +249,7 @@ fn an_ordinary_entry_is_charged_at_most_256_bytes() {
     d.key_fingerprint = crate::crypto::hex(&[7u8; 16]);
     d.watch_sig_key = Some(base64::engine::general_purpose::STANDARD.encode([9u8; 32]));
     let charged = super::retained::charged(&d, "\"0123456789abcdef0123456789abcdef\"");
-    assert!(charged <= 256, "charged {charged} bytes");
+    assert!(charged <= 129, "charged {charged} bytes");
 }
 
 /// Past its budget the tier sheds the least recently kept entries first:
@@ -350,10 +355,10 @@ fn an_entry_is_charged_exactly_its_size_key_control_byte_and_raw_heap() {
     d.key_fingerprint = "f".repeat(17);
     d.watch_sig_key = Some("w".repeat(3));
     d.seal_op = Some("s".repeat(33));
-    // 9 -> 16, 17 -> 24, 3 -> 8, 33 -> 40.
+    // 9 -> 16, 17 -> 24, 3 -> 8, 33 -> 40, plus the boxed Extra struct.
     assert_eq!(
         super::retained::charged(&d, "W/\"weak1\""),
-        fixed + 16 + 24 + 8 + 40,
+        fixed + super::retained::extra_size() + 16 + 24 + 8 + 40,
         "raw strings"
     );
 }
@@ -492,4 +497,43 @@ fn trim_and_shrink_sheds_to_target_prunes_interned_and_shrinks_capacity() {
     let (cap_zero, interned_zero) = tier.table_capacity();
     assert_eq!(cap_zero, 0);
     assert_eq!(interned_zero, 0);
+}
+
+#[test]
+fn content_type_interning_releases_reuses_and_falls_back_past_cap() {
+    let mut tier = super::retained::Retained::new(1 << 20);
+    let make = |name: &str, ct: &str| {
+        let mut d = desc(name, EPOCH, false);
+        d.content_type = ct.into();
+        d.key_fingerprint = crate::crypto::hex(&[7u8; 16]);
+        crate::registry::CachedDesc {
+            desc: Some(crate::registry::StreamDesc::try_from(d).unwrap()),
+            at: std::time::Instant::now(),
+            etag: Some("\"0123456789abcdef0123456789abcdef\"".into()),
+        }
+    };
+    tier.keep(&ts("a"), &make("a", "text/plain"));
+    tier.keep(&ts("b"), &make("b", "application/json"));
+    assert_eq!(tier.table_capacity().1, 2);
+    tier.forget(&ts("a"));
+    assert_eq!(tier.table_capacity().1, 1);
+    tier.keep(&ts("c"), &make("c", "text/csv"));
+    assert_eq!(tier.table_capacity().1, 2);
+    tier.keep(&ts("c"), &make("c", "application/json"));
+    assert_eq!(tier.table_capacity().1, 1);
+    tier.trim_and_shrink(tier.bytes());
+    assert_eq!(tier.table_capacity().1, 1);
+
+    // Fill past MAX_INTERNED_CONTENT_TYPES (1024) so the 1025th falls back to Extra.
+    let mut overflow = super::retained::Retained::new(16 << 20);
+    for i in 0..1026 {
+        let name = format!("ct-{i}");
+        let ct = format!("application/x-ct-{i}");
+        overflow.keep(&ts(&name), &make(&name, &ct));
+    }
+    assert_eq!(overflow.table_capacity().1, 1024);
+    let (_, got) = overflow.take(&ts("ct-1025")).expect("overflow entry");
+    assert_eq!(got.content_type, "application/x-ct-1025");
+    overflow.forget(&ts("ct-1024"));
+    assert_eq!(overflow.table_capacity().1, 1024);
 }
