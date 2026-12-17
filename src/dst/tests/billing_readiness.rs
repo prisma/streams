@@ -388,3 +388,81 @@ async fn prewarm_dirty_registry_warms_dirty_descriptors_into_cache() {
     );
     engine_shutdown(&rig.state).await;
 }
+
+async fn await_engine_clean(engine: &crate::shard::ShardEngine) {
+    let wait = async {
+        while !engine
+            .usage_dirty_page(None, 300)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+        .await
+        .expect("all dirty rows acknowledged");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn drain_usage_rounds_catches_up_past_one_256_row_page_and_sorts_cursors() {
+    let _clock = crate::billing::billing_clock_lock().read().await;
+    let opts = HttpRigOptions {
+        seal: Some(super::fixture_http::cold_sealer),
+        cli: |cli| cli.initial_shards = Some(1),
+        ..HttpRigOptions::default()
+    };
+    let rig = http_rig_build(mem(), RigRuntime::first(), opts).await;
+    let json = [("content-type", "application/json")];
+    for n in 0..270 {
+        let path = format!("/v1/stream/cu-{n}");
+        assert_eq!(hreq(rig.addr, "PUT", &path, &json, b"").await.0, 201);
+        assert_eq!(
+            hreq(rig.addr, "POST", &path, &json, br#"[{"n":1}]"#)
+                .await
+                .0,
+            204
+        );
+    }
+    let before = crate::billing::telemetry_loop::drain_cursors(&rig.state);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].1, None);
+
+    let rounds = crate::billing::telemetry_loop::drain_usage_rounds(&rig.state, || false).await;
+    assert_eq!(
+        rounds, 2,
+        "270 dirty rows on 1 shard must trigger a second catch-up round"
+    );
+    await_engine_clean(&rig.state.shards.engines()[0]).await;
+    let after = crate::billing::telemetry_loop::drain_cursors(&rig.state);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].1, None);
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn drain_cursors_returns_prefixes_sorted() {
+    let opts = HttpRigOptions {
+        prefixes: vec!["0".into(), "1".into()],
+        seal: Some(super::fixture_http::cold_sealer),
+        ..HttpRigOptions::default()
+    };
+    let rig = http_rig_build(mem(), RigRuntime::first(), opts).await;
+    let json = [("content-type", "application/json")];
+    for n in 0..16 {
+        let path = format!("/v1/stream/sc-{n}");
+        assert_eq!(hreq(rig.addr, "PUT", &path, &json, b"").await.0, 201);
+        assert_eq!(
+            hreq(rig.addr, "POST", &path, &json, br#"[{"n":1}]"#)
+                .await
+                .0,
+            204
+        );
+    }
+    let cursors = crate::billing::telemetry_loop::drain_cursors(&rig.state);
+    assert_eq!(cursors.len(), 2);
+    assert!(cursors[0].0 < cursors[1].0, "cursors must be prefix-sorted");
+    rig.shutdown().await;
+}

@@ -8662,6 +8662,28 @@
     "scenarios": []
   },
   {
+    "name": "drain_cursors_returns_prefixes_sorted",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "21dae03ca9586207ec30accb4a2efba20596145ce05a8137816e530c84c5b8c5",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_readiness.rs",
+    "scenarios": []
+  },
+  {
+    "name": "drain_usage_rounds_catches_up_past_one_256_row_page_and_sorts_cursors",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "3552a8ff9bda1ac0629210482e3c6b5835fc47fbfc86d977836d515562306f51",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_readiness.rs",
+    "scenarios": []
+  },
+  {
     "name": "dropped_delete_stream_retires_exactly_once",
     "attributes": [
       "#[tokio::test(crate = \"crate::test_rt\")]"

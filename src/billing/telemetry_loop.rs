@@ -98,7 +98,7 @@ pub(crate) fn spawn_telemetry(
                     biased;
                     _ = cancel.cancelled() => break,
                     _ = async {
-                        drain_usage_rounds(&state, &cancel).await;
+                        drain_usage_rounds(&state, || cancel.is_cancelled()).await;
                         if let Err(e) = crate::ops::drain_ops_once(&state).await {
                             tracing::warn!("ops drain: {e}");
                         }
@@ -128,7 +128,7 @@ struct DrainOutcome {
 }
 
 /// Snapshot each open engine's dirty-row drain cursor (sorted by prefix).
-fn drain_cursors(state: &crate::http::AppState) -> Vec<(String, Option<[u8; 16]>)> {
+pub(crate) fn drain_cursors(state: &crate::http::AppState) -> Vec<(String, Option<[u8; 16]>)> {
     let mut cursors: Vec<(String, Option<[u8; 16]>)> = state
         .shards
         .engines()
@@ -177,40 +177,37 @@ where
     }
 }
 
-async fn drain_usage_rounds(
+pub(crate) async fn drain_usage_rounds(
     state: &Arc<crate::http::AppState>,
-    cancel: &crate::tasks::Cancellation,
-) {
-    let _ = run_usage_catchup(
-        || cancel.is_cancelled(),
-        || async {
-            if tokio::time::timeout(PREWARM_DEADLINE, prewarm_dirty_registry(state))
-                .await
-                .is_err()
-            {
-                tracing::debug!("usage drain prewarm hit deadline; continuing");
+    is_cancelled: impl Fn() -> bool,
+) -> usize {
+    run_usage_catchup(is_cancelled, || async {
+        if tokio::time::timeout(PREWARM_DEADLINE, prewarm_dirty_registry(state))
+            .await
+            .is_err()
+        {
+            tracing::debug!("usage drain prewarm hit deadline; continuing");
+        }
+        let before = drain_cursors(state);
+        match drain_once(state).await {
+            Ok(emitted) => {
+                state
+                    .runtime
+                    .telemetry
+                    .drain_succeeded(state.runtime.clock.now());
+                let after = drain_cursors(state);
+                Ok(DrainOutcome {
+                    emitted,
+                    more_dirty_progress: dirty_cursor_progressed(&before, &after, emitted),
+                })
             }
-            let before = drain_cursors(state);
-            match drain_once(state).await {
-                Ok(emitted) => {
-                    state
-                        .runtime
-                        .telemetry
-                        .drain_succeeded(state.runtime.clock.now());
-                    let after = drain_cursors(state);
-                    Ok(DrainOutcome {
-                        emitted,
-                        more_dirty_progress: dirty_cursor_progressed(&before, &after, emitted),
-                    })
-                }
-                Err(e) => {
-                    tracing::warn!("usage drain: {e}");
-                    Err(e)
-                }
+            Err(e) => {
+                tracing::warn!("usage drain: {e}");
+                Err(e)
             }
-        },
-    )
-    .await;
+        }
+    })
+    .await
 }
 
 /// Concurrently pre-warm the descriptor cache for the next dirty billing
