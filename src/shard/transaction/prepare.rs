@@ -1,4 +1,5 @@
 use super::*;
+use crate::shard::resident::HotRow;
 use futures_util::StreamExt;
 
 /// At most this many cold streams of a group load at once. A cell of tiny
@@ -101,7 +102,8 @@ impl CommitTransaction<'_> {
         let resident = engine.resident_handle(&hash);
         let handle = if let Some(handle) = resident {
             if let Some(reads) = &cold.native
-                && let Some(seeded) = Self::warm_native(engine, &hash, Some(&handle), reads).await
+                && let HotRow::Hit(seeded) =
+                    Self::warm_native(engine, &hash, Some(&handle), reads).await
             {
                 handle.hot(|hot| hot.seed_native_if_absent(seeded));
             }
@@ -110,7 +112,7 @@ impl CommitTransaction<'_> {
             let native = async {
                 match &cold.native {
                     Some(reads) => Self::warm_native(engine, &hash, None, reads).await,
-                    None => None,
+                    None => HotRow::Miss,
                 }
             };
             let (handle, seeded) = futures_util::future::join(
@@ -118,7 +120,7 @@ impl CommitTransaction<'_> {
                 native,
             )
             .await;
-            if let (Ok(handle), Some(seeded)) = (&handle, seeded) {
+            if let (Ok(handle), HotRow::Hit(seeded)) = (&handle, seeded) {
                 handle.hot(|hot| hot.seed_native_if_absent(seeded));
             }
             handle

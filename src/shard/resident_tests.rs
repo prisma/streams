@@ -748,7 +748,10 @@ fn native_hot_cache_bounds_key_parsing_and_row_lookup() {
     let mut rows = HotRows::default();
     assert!(rows.native_mut().is_none());
     assert!(matches!(rows.native_row(keys::DELIVERY, 1), HotRow::Miss));
-    rows.seed_native_if_absent(hot);
+    rows.seed_native_if_absent(None);
+    assert!(matches!(rows.take_native_state(), HotRow::Hit(None)));
+    assert!(matches!(rows.take_native_state(), HotRow::Miss));
+    rows.seed_native_if_absent(Some(hot));
     assert!(rows.native().is_some());
     assert!(rows.native_mut().is_some());
     // Second seed_native_if_absent does not overwrite an already-resident cache.
@@ -756,7 +759,7 @@ fn native_hot_cache_bounds_key_parsing_and_row_lookup() {
         frontier: 99,
         ..StateRow::default()
     };
-    rows.seed_native_if_absent(NativeHot::new(other));
+    rows.seed_native_if_absent(Some(NativeHot::new(other)));
     assert_eq!(rows.native().unwrap().state.frontier, 0);
     assert!(matches!(
         rows.native_row(keys::DELIVERY, 256),

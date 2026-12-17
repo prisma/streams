@@ -158,10 +158,16 @@ impl NativeStage {
 
 impl super::super::CommitTransaction<'_> {
     pub(super) async fn nq_load(&self, hash: &[u8; 16]) -> Result<NativeStage, NqRefusal> {
-        if let Some(state) = self.engine.hot_native_state(hash) {
-            return Ok(NativeStage::from_cached(state));
+        use crate::shard::resident::{HotRow, HotRows};
+        let cached = self
+            .engine
+            .resident_handle(hash)
+            .and_then(|h| h.hot(HotRows::take_native_state));
+        match cached {
+            Some(HotRow::Hit(Some(state))) => Ok(NativeStage::from_cached(state)),
+            Some(HotRow::Hit(None)) => Ok(NativeStage::absent()),
+            Some(HotRow::Miss) | None => NativeStage::load(self.engine, hash).await,
         }
-        NativeStage::load(self.engine, hash).await
     }
 
     pub(super) fn nq_put(&mut self, st: &mut NativeStage, key: Vec<u8>, value: Vec<u8>) {

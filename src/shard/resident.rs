@@ -26,8 +26,10 @@ const MAX_HOT_DELIVERIES: usize = 256;
 const MAX_HOT_RANGES: usize = 32;
 
 /// Lookup result for a cached native-queue row on a resident handle.
-pub(in crate::shard) enum HotRow {
-    Hit(Option<Vec<u8>>),
+#[derive(Default)]
+pub(in crate::shard) enum HotRow<T = Vec<u8>> {
+    Hit(Option<T>),
+    #[default]
     Miss,
 }
 
@@ -128,7 +130,7 @@ pub(crate) struct HotRows {
     // mt-lint: allow(name-keyed-map): consumer names are scoped by the handle's tenant-qualified stream hash
     configs: HashMap<String, ConsumerRecord>,
     /// Native queue committed state, active deliveries, and range rows.
-    native: Option<NativeHot>,
+    native: HotRow<NativeHot>,
 }
 
 impl HotRows {
@@ -152,40 +154,59 @@ impl HotRows {
         rows: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     ) {
         if !exists {
-            self.native = None;
+            self.native = HotRow::Miss;
             return;
         }
-        match &mut self.native {
+        match self.native_mut() {
             Some(hot) => hot.apply_stage(state, rows),
             None => {
                 let mut hot = NativeHot::new(crate::native_queue::rows::StateRow::default());
                 hot.apply_stage(state, rows);
-                self.native = Some(hot);
+                self.native = HotRow::Hit(Some(hot));
             }
         }
     }
 
     /// Seed committed native queue rows loaded from the store during
     /// `warm_native`, only when nothing is resident yet.
-    pub(super) fn seed_native_if_absent(&mut self, hot: NativeHot) {
-        if self.native.is_none() {
-            self.native = Some(hot);
+    pub(super) fn seed_native_if_absent(&mut self, hot: Option<NativeHot>) {
+        if matches!(self.native, HotRow::Miss) {
+            self.native = HotRow::Hit(hot);
+        }
+    }
+
+    /// Only a successful state lookup can seed a missing row. Staging
+    /// consumes that observation once, then the group's overlay takes over.
+    pub(super) fn take_native_state(&mut self) -> HotRow<crate::native_queue::rows::StateRow> {
+        match &self.native {
+            HotRow::Hit(Some(hot)) => HotRow::Hit(Some(hot.state.clone())),
+            HotRow::Hit(None) => {
+                self.native = HotRow::Miss;
+                HotRow::Hit(None)
+            }
+            HotRow::Miss => HotRow::Miss,
         }
     }
 
     /// The resident native queue rows, if loaded.
     pub(in crate::shard) fn native(&self) -> Option<&NativeHot> {
-        self.native.as_ref()
+        match &self.native {
+            HotRow::Hit(row) => row.as_ref(),
+            HotRow::Miss => None,
+        }
     }
 
     /// Mutable access to resident native queue rows, if loaded.
     pub(in crate::shard) fn native_mut(&mut self) -> Option<&mut NativeHot> {
-        self.native.as_mut()
+        match &mut self.native {
+            HotRow::Hit(row) => row.as_mut(),
+            HotRow::Miss => None,
+        }
     }
 
     /// Look up a cached `DELIVERY` or `RANGE` row value.
     pub(in crate::shard) fn native_row(&self, fam: u8, offset: u64) -> HotRow {
-        let Some(hot) = self.native.as_ref() else {
+        let Some(hot) = self.native() else {
             return HotRow::Miss;
         };
         if fam == crate::native_queue::keys::DELIVERY {
@@ -317,7 +338,7 @@ impl ShardEngine {
             .cloned()
             .collect();
         for handle in handles {
-            handle.hot(|h| h.native = None);
+            handle.hot(|h| h.native = HotRow::Miss);
         }
     }
 }

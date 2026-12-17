@@ -147,6 +147,57 @@ fn leased(answers: Vec<NqResult>) -> Vec<DeliveryView> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn cold_creates_read_each_missing_state_once_and_keep_the_committed_queue() {
+    let (e, db) = engine("nq-cold-create").await;
+    let held = hold_native_state_reads("nq-cold-create");
+    let create = || NqOp::Create {
+        cfg: QueueConfig::default(),
+        container: super::CONTAINER,
+    };
+    let ops = (0..QUEUES).map(|_| create()).collect();
+    let (together, answers) = held_group(&e, &held, ops).await;
+    assert_eq!(together, TOGETHER);
+    assert_eq!(answers.len(), usize::from(QUEUES));
+    for (n, answer) in (0..QUEUES).zip(answers) {
+        assert!(matches!(answer, Ok(NqOut::Config { created: true, .. })));
+        let raw = db.get(keys::state(&hash(n))).await.unwrap().unwrap();
+        let state = StateRow::decode(&raw).unwrap();
+        assert_eq!(state.container, super::CONTAINER);
+        assert_eq!(state.queued_messages, 0);
+    }
+    assert_eq!(held.total(), usize::from(QUEUES));
+    for answer in on_each(&e, |_| create()).await {
+        assert!(matches!(answer, NqOut::Config { created: false, .. }));
+    }
+    assert_eq!(held.total(), usize::from(QUEUES));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn cold_create_does_not_replace_a_state_row_that_failed_to_decode() {
+    let (e, db) = engine("nq-cold-invalid").await;
+    let h = hash(0);
+    let key = keys::state(&h);
+    db.put(key.clone(), b"bad".to_vec()).await.unwrap();
+    let held = hold_native_state_reads("nq-cold-invalid");
+    held.release();
+    let result = e
+        .submit_native_queue(
+            h,
+            NqOp::Create {
+                cfg: QueueConfig::default(),
+                container: super::CONTAINER,
+            },
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(crate::native_queue::NqRefusal::Internal(_))
+    ));
+    assert_eq!(held.total(), 2, "staging must retry the failed warm read");
+    assert_eq!(db.get(key).await.unwrap().unwrap().as_ref(), b"bad");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_group_loads_its_cold_queues_state_rows_together() {
     let (e, _db) = engine("nq-cold-state").await;
     queues_with_a_message(&e).await;

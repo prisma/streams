@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::stage::{NativeStage, index_range, key_time};
 use crate::native_queue::{NqOp, keys};
-use crate::shard::resident::NativeHot;
+use crate::shard::resident::{HotRow, HotRows, NativeHot};
 use crate::shard::transaction::CommitTransaction;
 use crate::shard::{ShardEngine, StreamHandle, now_ms};
 
@@ -83,37 +83,36 @@ impl CommitTransaction<'_> {
     /// Read what the group's operations on the native queue `hash` will
     /// read: its state row, the stored rows a claim's or a sweep's walk of
     /// each index reads, and each settled delivery's delivery row. Rows
-    /// already resident on `handle`'s `HotRows` are skipped; rows loaded
-    /// cold from the store are returned in `NativeHot` so the caller seeds
-    /// the handle once and staging never re-reads them.
+    /// already resident on `handle`'s `HotRows` are skipped. A successful
+    /// lookup seeds the handle even when the row was absent. A failed
+    /// lookup leaves staging to load the row and report any error.
     pub(in crate::shard::transaction) async fn warm_native(
         engine: &ShardEngine,
         hash: &[u8; 16],
         handle: Option<&Arc<StreamHandle>>,
         reads: &NativeReads,
-    ) -> Option<NativeHot> {
+    ) -> HotRow<NativeHot> {
         let target = WarmTarget {
             engine,
             hash,
             handle,
         };
         let mut seeded: Option<NativeHot> = None;
-        let cached = handle.and_then(|h| h.hot(|hot| hot.native().map(|n| n.state.clone()))?);
+        // Discard any unconsumed absence from a group aborted before staging.
+        let cached = handle.and_then(|h| h.hot(HotRows::take_native_state));
         let mut st = match cached {
-            Some(state) => NativeStage::from_cached(state),
-            None => {
+            Some(HotRow::Hit(Some(state))) => NativeStage::from_cached(state),
+            _ => {
                 let Ok(st) = NativeStage::load(engine, hash).await else {
-                    return None;
+                    return HotRow::Miss;
                 };
-                if st.exists {
-                    seeded = Some(NativeHot::new(st.state.clone()));
+                if !st.exists {
+                    return HotRow::Hit(None);
                 }
+                seeded = Some(NativeHot::new(st.state.clone()));
                 st
             }
         };
-        if !st.exists {
-            return seeded;
-        }
         if reads.claim > 0 {
             Self::warm_claim(&target, &mut seeded, &mut st, reads.claim).await;
         }
@@ -121,7 +120,7 @@ impl CommitTransaction<'_> {
             Self::warm_sweep(&target, &mut seeded, &mut st).await;
         }
         Self::warm_settles(&target, &mut seeded, &reads.settles).await;
-        seeded
+        seeded.map_or(HotRow::Miss, |hot| HotRow::Hit(Some(hot)))
     }
 
     /// The stored rows a claim of at most `max` messages walks, of each
