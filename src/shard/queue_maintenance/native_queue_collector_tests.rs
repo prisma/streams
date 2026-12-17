@@ -505,16 +505,21 @@ fn missing_run() -> CompactionSpec {
 struct HeldTables {
     inner: object_store::memory::InMemory,
     held: std::sync::Mutex<Vec<String>>,
-    gets: std::sync::atomic::AtomicU64,
+    gets: std::sync::Mutex<Vec<String>>,
 }
 
 impl HeldTables {
-    fn gets(&self) -> u64 {
-        self.gets.load(std::sync::atomic::Ordering::Relaxed)
+    fn gets_matching(&self, needle: &str) -> usize {
+        self.gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.contains(needle))
+            .count()
     }
 
     fn reset_gets(&self) {
-        self.gets.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.gets.lock().unwrap().clear();
     }
 
     fn hold(&self, tables: Vec<String>) {
@@ -560,7 +565,7 @@ impl ObjectStore for HeldTables {
         path: &object_store::path::Path,
         opts: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        self.gets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.gets.lock().unwrap().push(path.as_ref().to_owned());
         while self.holds(path) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -835,6 +840,16 @@ async fn native_queue_collection_skips_rescanning_when_seeded_debt_is_below_trig
         None,
         Default::default(),
     );
+    // Wait for `collector_loop`'s immediate `t = 0` tick to seed the empty
+    // shard so it sleeps for `COLLECT_TICK` (30 s) and cannot race Tick 1.
+    tokio::time::timeout(STEP_WITHIN, async {
+        while engine.layout.queue_debt.bound().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial background collector tick completes");
+
     let oldest = crate::shard::now_ms();
     // Flush state rows and roster rows into separate L0 SSTs so deleting
     // `cache_blocks: false` on either the roster scan or the state GET
@@ -858,6 +873,13 @@ async fn native_queue_collection_skips_rescanning_when_seeded_debt_is_below_trig
     };
     db.write(states).await.unwrap();
     db.flush_with_options(memtable.clone()).await.unwrap();
+    let states_sst = log_l0(&db.manifest())
+        .pop()
+        .expect("states L0 SST")
+        .sst
+        .id
+        .value()
+        .to_string();
     db.write(rosters).await.unwrap();
     db.flush_with_options(memtable).await.unwrap();
     engine.clear_hot_native();
@@ -866,7 +888,10 @@ async fn native_queue_collection_skips_rescanning_when_seeded_debt_is_below_trig
     let inserted_before = cache.inserted_bytes();
     store.reset_gets();
     assert_eq!(engine.maybe_collect().await, Ok(()));
-    assert!(store.gets() > 0, "cold capture reads flushed SSTs");
+    assert!(
+        store.gets_matching(&states_sst) > 0,
+        "cold capture reads flushed state SST"
+    );
     assert_eq!(
         cache.inserted_bytes(),
         inserted_before,
@@ -877,7 +902,7 @@ async fn native_queue_collection_skips_rescanning_when_seeded_debt_is_below_trig
     store.reset_gets();
     assert_eq!(engine.maybe_collect().await, Ok(()));
     assert_eq!(
-        store.gets(),
+        store.gets_matching(&states_sst),
         0,
         "second tick skips capture_debt when seeded bound is below trigger"
     );
@@ -892,7 +917,7 @@ async fn native_queue_collection_skips_rescanning_when_seeded_debt_is_below_trig
     store.reset_gets();
     assert_eq!(engine.maybe_collect().await, Ok(()));
     assert!(
-        store.gets() > 0,
+        store.gets_matching(&states_sst) > 0,
         "due bound forces an authoritative capture_debt"
     );
     assert_eq!(
