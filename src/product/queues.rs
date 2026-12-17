@@ -228,7 +228,10 @@ pub(crate) fn failure_response(f: QueueFailure) -> Response {
     if let Some(owner) = f.owner.and_then(|o| o.parse().ok()) {
         r.headers_mut().insert("streams-replay-to", owner);
     }
-    if let Some(secs) = f.retry_after {
+    // Only native queues get this default. Stream consumers share the error code.
+    let unavailable =
+        status == StatusCode::SERVICE_UNAVAILABLE && f.retryable && f.code == "queue_unavailable";
+    if let Some(secs) = f.retry_after.or(unavailable.then_some(1)) {
         r.headers_mut().insert("retry-after", secs.into());
     }
     super::answers::retry_unavailable(f.code, r)
@@ -395,5 +398,7 @@ async fn queue_entry_inner(
     }
 }
 
+#[cfg(test)]
+mod failure_tests;
 #[cfg(test)]
 mod ops_tests;

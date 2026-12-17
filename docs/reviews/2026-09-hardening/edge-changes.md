@@ -4267,6 +4267,17 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-11 ("3. Combined claim+ack Wire Verb -> let's do this. Is there a more generic way to do it, such that you can do a request with multiple operations... Use your judgement and implement it in the best way possible.").
 - **Check against commit:** written with the change.
 
+### #295 (this record's commit) — Retryable native queue unavailability defaults to a one-second retry delay
+
+- **Surface and endpoints** — Native queue HTTP failures under `/v1/queues`, including `PUT /v1/queues/{name}` and message operations. The adapter is `src/product/queues.rs::failure_response`.
+- **Condition** — A top-level HTTP 503 with code `queue_unavailable`, `retryable: true` and no explicit delay. Round 3 at `981b67d2` recorded 3,175 such terminal create failures during the single-tenant million-queue burst.
+- **Before** — The response omitted `Retry-After`. The SDK stopped after four attempts.
+- **After** — The response carries `Retry-After: 1` with the same status and JSON. Explicit delays, including zero, take precedence. Stream consumers, other codes such as `queue_timeout`, and inline errors in HTTP 200 `:ops` results are unchanged.
+- **Retry semantics and affected clients** — Eligible SDK requests can continue within the existing 15-second default budget from the first attempt. The ramp uses this rule for creates. Its single-shot queue touches do not retry. The separate 409 ownership refusals already had a delay.
+- **Risk grade and reason** — Medium. An unplanned fence can strand acknowledgements after a write. Replaying a send without a `dedupKey` can duplicate it under the at-least-once contract. Persistent internal errors can also take longer to surface. This change leaves retry eligibility intact.
+- **Pinning tests** — `product::queues::failure_tests::{a_moved_native_queue_asks_for_one_second, only_retryable_native_queue_unavailability_gains_a_default_delay, a_stream_consumer_with_the_same_error_code_keeps_its_retry_schedule}` and `dst::dst_tests::parked_waits::a_queues_sends_parked_at_a_splits_barrier_leave_the_write_gate`.
+- **Status** — Ratified by the owner on 2026-12-17. Carbon reviewed the scope before implementation.
+
 ### #294 (this record's commit) — 1 GiB cell profiles raise `HANDLE_MAX_RESIDENT` from `8,192` to `16,384`
 
 - **Program item:** Round-2 `f033658a` WAN verification rerun finding P1A (owner-approved 2026-12-16).

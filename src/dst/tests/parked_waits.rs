@@ -918,7 +918,9 @@ async fn a_queues_sends_parked_at_a_splits_barrier_leave_the_write_gate() {
         let body = format!(r#"{{"body":{{"n":{n}}}}}"#);
         let sent = preq(addr, "POST", &path, &key, body.as_bytes());
         let answered = tokio::time::timeout(Duration::from_secs(20), sent).await;
-        let (status, code) = answered.map_or((0, String::new()), |(status, _, raw)| {
+        let (status, code) = answered.map_or((0, String::new()), |(status, h, raw)| {
+            let retry = h.get("retry-after").map(String::as_str);
+            assert_eq!(retry, (status == 503).then_some("1"));
             let answer: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
             let code = answer["error"]["code"].as_str().or(answer["code"].as_str());
             (status, code.unwrap_or_default().to_string())
