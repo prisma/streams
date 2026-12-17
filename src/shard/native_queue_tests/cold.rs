@@ -239,18 +239,37 @@ async fn a_group_walks_its_cold_queues_indexes_together() {
     }
 }
 
-/// A group of claims of cold queues each holding one untaken message reads
-/// the range row at each lane's frontier together: the row a claim reads
-/// to step the frontier.
+/// A group of claims of cold queues skips range-row DB reads when
+/// `range_bytes == 0` (no open/scheduled range row exists), and reads every
+/// non-empty lane's range row together when `range_bytes > 0`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_group_reads_its_cold_claims_range_rows_together() {
     let (e, _db) = engine("nq-cold-range").await;
     queues_with_a_message(&e).await;
+    // With range_bytes == 0, claiming the first message skips futile range GETs.
+    let held = hold_native_row_reads("nq-cold-range");
+    let claims = (0..QUEUES).map(|_| claim_one()).collect();
+    let (together, answers) = held_group(&e, &held, claims).await;
+    assert_eq!(
+        (together, held.total()),
+        (0, 0),
+        "empty range_bytes skips range row reads"
+    );
+    assert_eq!(leased(answers).len(), usize::from(QUEUES));
+
+    // With an open delivery on offset 0 (range_bytes > 0) and a second untaken
+    // message on offset 1, claiming loads every non-empty range row together.
+    on_each(&e, |_| send_op(vec![msg("m2")])).await;
     let held = hold_native_row_reads("nq-cold-range");
     let claims = (0..QUEUES).map(|_| claim_one()).collect();
     let (together, answers) = held_group(&e, &held, claims).await;
     assert_eq!(together, TOGETHER, "the claims' range rows load together");
-    assert_eq!(leased(answers).len(), usize::from(QUEUES));
+    assert_eq!(answers.len(), usize::from(QUEUES));
+    assert!(answers.iter().all(|a| matches!(
+        a,
+        Ok(NqOut::Claimed { deliveries, .. })
+            if deliveries.len() == 1 && deliveries[0].offset == 1
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
@@ -527,6 +546,10 @@ async fn a_claims_read_ahead_stops_at_the_first_entry_past_its_clock() {
 async fn a_sweep_reads_ahead_the_lane_only_once_its_expiry_is_due() {
     let (e, db) = engine("nq-cold-lane").await;
     queues_with_a_message(&e).await;
+    // Lease offset 0 so each queue holds a live range row (range_bytes > 0),
+    // then send offset 1 as the untaken lane message whose expiry is checked.
+    let _tokens = claim_each(&e).await;
+    on_each(&e, |_| send_op(vec![msg("m2")])).await;
     let held = hold_native_row_reads("nq-cold-lane");
     let sweeps = (0..QUEUES)
         .map(|_| NqOp::Sweep {
