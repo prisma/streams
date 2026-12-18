@@ -210,14 +210,23 @@ impl Controller {
         live.sort_by_key(|segment| segment.lo);
         let min_age = self.cooldown_secs.saturating_mul(1000);
         let now = self.topology.scaler.clock.now().ms();
-        let Some(pair) = live.windows(2).find(|pair| {
-            pair[0].hi == pair[1].lo
-                && now - pair[0].created_ms >= min_age
-                && now - pair[1].created_ms >= min_age
-        }) else {
+        let old_enough = |segment: &crate::segmap::SegmentDesc| now - segment.created_ms >= min_age;
+        let adjacent = live
+            .windows(2)
+            .filter(|pair| pair[0].hi == pair[1].lo && old_enough(pair[0]) && old_enough(pair[1]));
+        // The first adjacent pair whose segments their owners find cold
+        // (`merge_probe`): a hot sibling on another instance is not merged.
+        let mut chosen = None;
+        for pair in adjacent {
+            let verdict = super::merge_probe::probe(&self.topology, desc, pair[0], pair[1]).await;
+            if verdict == super::merge_probe::Verdict::Merge {
+                chosen = Some((pair[0].seg_id, pair[1].seg_id));
+                break;
+            }
+        }
+        let Some((a, b)) = chosen else {
             return Some(false);
         };
-        let (a, b) = (pair[0].seg_id, pair[1].seg_id);
         let done =
             topology::execute_merge_fenced(&self.topology, &desc.sref(), &desc.stream_epoch, a, b)
                 .await;

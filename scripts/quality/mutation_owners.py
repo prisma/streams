@@ -688,6 +688,9 @@ OWNERS = (
           'dst_tests::consumer_owners::'),
     owner('http_segment_append', 'src/http/internal_routes/segment_append.rs',
           'dst_tests::consumer_owners::a_dead_letter_copy application::append::relay::'),
+    # The merge heat route (A5).
+    owner('http_segment_heat', 'src/http/internal_routes/segment_heat.rs',
+          'dst_tests::scaler_merge_probe::'),
     # The sealed-lanes peer read (A1).
     owner('http_segment_lanes', 'src/http/internal_routes/segment_lanes.rs',
           'dst_tests::segment_lanes::'),

@@ -56,7 +56,7 @@ const ISS = argOne("issuer", "https://auth.prisma.io");
 // operation the token does not name (CONTROL-PLANE-INTEGRATION §8.1);
 // the default names the telemetry relay, the segment read, and the
 // seal's segment close and takeover fence.
-const WORKLOAD_OPS = argOne("workload-ops", "telemetry-append,segment-read,segment-close,seal-fence,segment-lanes,segment-receive,segment-settle,segment-ready,segment-append").split(",");
+const WORKLOAD_OPS = argOne("workload-ops", "telemetry-append,segment-read,segment-close,seal-fence,segment-lanes,segment-receive,segment-settle,segment-ready,segment-append,segment-heat").split(",");
 const FAULT_API = process.argv.includes("--enable-fault-api");
 
 // ---- cells --------------------------------------------------------------

@@ -2065,6 +2065,17 @@
     "scenarios": []
   },
   {
+    "name": "a_hot_sibling_on_another_server_is_never_merged_and_an_idle_one_is",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "66aed43fdd955fc4b6f34e80c589fb89294ba4f5c9701d289df2f5131b81340a",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/scaler_merge_probe.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_hot_stream_on_a_one_server_ring_never_splits_so_a_grown_ring_keeps_it_on_its_owner",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

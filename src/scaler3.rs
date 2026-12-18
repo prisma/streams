@@ -337,10 +337,6 @@ type Decisions = (
     Vec<(crate::tenant::TenantStreamRef, String)>,
 );
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "evaluate_state; one pass ranks every sketched segment against the same policy, limits and cooldown clock; splitting it would hide which rule chose each split or merge"
-)]
 fn evaluate_state(
     g: &mut State,
     now_ms: i64,
@@ -423,16 +419,19 @@ fn evaluate_state(
         g.last_transition_ms
             .insert((name.clone(), epoch.clone()), now_ms);
     }
-    // Merge candidates: streams with >= 2 sketched segments, EVERY one
-    // cold for 4x the split patience, respecting the same cooldown. The
-    // driver validates adjacency and ages against the live map.
-    let mut per_stream: HashMap<&crate::tenant::TenantStreamRef, (usize, bool, String)> =
+    // Merge candidates: split streams whose EVERY sketched segment is cold
+    // for 4x the split patience, respecting the same cooldown. A segment
+    // on another instance, or one idle past its sketch, has no sketch
+    // here: the driver names the pair against the live map and asks each
+    // segment's owner for its heat (`merge_probe`).
+    let mut per_stream: HashMap<&crate::tenant::TenantStreamRef, (u32, bool, String)> =
         HashMap::new();
-    for ((name, _), sk) in g.sketches.iter() {
+    for ((name, seg_id), sk) in g.sketches.iter() {
         let e = per_stream
             .entry(name)
             .or_insert((0, true, sk.epoch.clone()));
-        e.0 += 1;
+        // A sketched segment past the root says the stream has split.
+        e.0 = e.0.max(*seg_id);
         e.1 &= sk.cold_streak >= merge_patience(pol);
         // Segments sketched under DIFFERENT incarnations never merge:
         // the decision would be about two different collections.
@@ -441,7 +440,7 @@ fn evaluate_state(
     let merge_candidates: Vec<(crate::tenant::TenantStreamRef, String)> = per_stream
         .into_iter()
         .filter(|(name, (n, all_cold, epoch))| {
-            *n >= 2
+            *n >= 1
                 && *all_cold
                 && now_ms
                     - g.last_transition_ms
@@ -452,13 +451,18 @@ fn evaluate_state(
         })
         .map(|(name, (_, _, epoch))| (name.clone(), epoch))
         .collect();
-    let mut merge_candidates = merge_candidates;
     for (name, epoch) in &merge_candidates {
         g.last_transition_ms
             .insert((name.clone(), epoch.clone()), now_ms);
     }
     g.prune(now_ms, pol);
-    out.sort_by(|a, b| {
+    in_order((out, merge_candidates))
+}
+
+/// One pass's decisions in a stable order: by project, stream, incarnation
+/// and segment.
+fn in_order((mut splits, mut merges): Decisions) -> Decisions {
+    splits.sort_by(|a, b| {
         (a.0.project_id().as_str(), a.0.name().as_str(), &a.1, a.2).cmp(&(
             b.0.project_id().as_str(),
             b.0.name().as_str(),
@@ -466,14 +470,14 @@ fn evaluate_state(
             b.2,
         ))
     });
-    merge_candidates.sort_by(|a, b| {
+    merges.sort_by(|a, b| {
         (a.0.project_id().as_str(), a.0.name().as_str(), &a.1).cmp(&(
             b.0.project_id().as_str(),
             b.0.name().as_str(),
             &b.1,
         ))
     });
-    (out, merge_candidates)
+    (splits, merges)
 }
 
 // Transport compatibility entry points contain no transition decisions.
@@ -528,6 +532,7 @@ pub(crate) async fn resume(
 pub(crate) use crate::application::topology::close_segment_on_engine;
 
 pub(crate) mod controller;
+pub(crate) mod merge_probe;
 
 /// The evaluation loop keeps at most 4096 pending hints and executes at most
 /// 16 per turn, serially per incarnation, under a shared 60-second deadline.
@@ -643,6 +648,7 @@ mod tests {
     mod bookkeeping;
     mod first_transition;
     mod fixtures;
+    mod merge;
     mod rate_thresholds;
     use fixtures::{chosen, cold_pair, sketch, splittable, test_desc};
 

@@ -505,6 +505,8 @@ mod runtime_usage;
 mod scaler_controller;
 #[path = "tests/scaler_loop.rs"]
 mod scaler_loop;
+#[path = "tests/scaler_merge_probe.rs"]
+mod scaler_merge_probe;
 #[path = "tests/scaler_split_gate.rs"]
 mod scaler_split_gate;
 

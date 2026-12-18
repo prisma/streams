@@ -54,6 +54,9 @@ pub(crate) enum InternalOperation {
     /// An append on behalf of an internal caller that does not own the
     /// target segment (`segment_append`): a dead-letter copy.
     SegmentAppend,
+    /// How hot a segment is at its owner, asked before a merge
+    /// (`segment_heat`).
+    SegmentHeat,
 }
 
 impl InternalOperation {
@@ -74,6 +77,7 @@ impl InternalOperation {
             Self::SegmentSettle => "segment-settle",
             Self::SegmentReady => "segment-ready",
             Self::SegmentAppend => "segment-append",
+            Self::SegmentHeat => "segment-heat",
         }
     }
 }
@@ -143,10 +147,15 @@ pub(super) fn table() -> Router<Arc<AppState>> {
             "/v1/internal/segment-append/{*name}",
             post(segment_append::segment_append),
         )
+        .route(
+            "/v1/internal/segment-heat/{*name}",
+            post(segment_heat::segment_heat),
+        )
 }
 
 mod segment_append;
 mod segment_consumer;
+mod segment_heat;
 mod segment_lanes;
 
 /// `?fence_to=`: the takeover's reserved generation. Required.

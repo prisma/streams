@@ -443,6 +443,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::scaler_merge_probe",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "Merge heat probe DSTs (A5): on two instances over one store a cold segment is not merged with a sibling that is hot at its own owner, an idle pair merges, the heat route answers only for a shard its instance owns, and an instance does not propose a pair whose low segment is another's; the compiler and the DST suite exercise the module.",
+      "syntax": "path = \"tests/scaler_merge_probe.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::fixture_cell",
       "path": "src/dst/dst_tests.rs",
       "reason": "The shared-cell rig (shared-cells PLAN section 4.1, Layer A): one enforce-mode cell serving many projects that reuse every name, routing key, producer, consumer group and encryption key, with each project's exact append ledger, its feeds and its journal reader; the shared-cell scale, lifecycle and hostile modules use it; compiler and the full DST suite exercise the module.",
