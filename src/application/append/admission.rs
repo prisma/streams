@@ -22,37 +22,45 @@ fn rate_limit_refusal(
     .map_err(|e| e.retry(hit.retry_ms().div_ceil(1000).max(1)))
 }
 
-#[expect(
-    clippy::fn_params_excessive_bools,
-    clippy::too_many_arguments,
-    reason = "admit_usage; admission takes the request's parts and its two independent flags as the handler resolved them; a request struct or an enum would restate the request"
-)]
+pub(super) struct UsageTarget<'a> {
+    pub(super) desc: &'a StreamDesc,
+    pub(super) identity: [u8; 16],
+    pub(super) close_only: bool,
+    pub(super) valid_content: bool,
+    pub(super) stored_bytes: usize,
+    pub(super) record_count: usize,
+}
+
 pub(super) fn admit_usage(
     usage: &crate::usage::UsageService,
-    desc: &StreamDesc,
-    close_only: bool,
-    valid_content: bool,
-    stored_bytes: usize,
-    record_count: usize,
+    target: &UsageTarget<'_>,
 ) -> Result<Arc<crate::usage::Counters>, AppendFailure> {
-    let name_hash = desc.route_hash().0;
-    let counters = if enforces_stream_rate_limit(desc, !close_only && valid_content) {
-        match usage.admit_append(&name_hash, stored_bytes as u64, record_count as u64) {
+    let has_payload = !target.close_only && target.valid_content;
+    let counters = if enforces_stream_rate_limit(target.desc, has_payload) {
+        match usage.admit_append(
+            &target.identity,
+            target.stored_bytes as u64,
+            target.record_count as u64,
+        ) {
             Err(hit) => return rate_limit_refusal(usage, &hit),
             Ok(c) => {
                 c.requests
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                c.records
-                    .fetch_add(record_count as u64, std::sync::atomic::Ordering::Relaxed);
-                c.bytes_in
-                    .fetch_add(stored_bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                c.records.fetch_add(
+                    target.record_count as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                c.bytes_in.fetch_add(
+                    target.stored_bytes as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 c
             }
         }
     } else {
         // Close-only / deferred-error requests skip admission; a single
         // resolve here still beats the old two-site double resolve.
-        usage.counters(&name_hash)
+        usage.counters(&target.identity)
     };
 
     Ok(counters)
@@ -60,11 +68,23 @@ pub(super) fn admit_usage(
 
 #[cfg(test)]
 mod tests {
-    use super::admit_usage;
+    use super::{UsageTarget, admit_usage};
     use crate::config::AdmissionConfig;
+    use crate::registry::StreamDesc;
     use crate::runtime::SystemClock;
     use crate::usage::UsageService;
     use std::sync::Arc;
+
+    fn target(desc: &StreamDesc) -> UsageTarget<'_> {
+        UsageTarget {
+            desc,
+            identity: desc.resolve_segment("").identity,
+            close_only: false,
+            valid_content: true,
+            stored_bytes: 1_000,
+            record_count: 1,
+        }
+    }
 
     #[test]
     fn reserved_streams_bypass_per_stream_rate_limit_while_customer_streams_enforce_it() {
@@ -77,20 +97,28 @@ mod tests {
         let reserved = crate::sse::feed::tests::test_desc("_usage");
         for i in 0..4 {
             assert!(
-                admit_usage(&usage, &reserved, false, true, 1_000, 1).is_ok(),
+                admit_usage(&usage, &target(&reserved)).is_ok(),
                 "reserved _usage append #{i} must bypass per-stream token bucket"
             );
         }
 
         let customer = crate::sse::feed::tests::test_desc("customer-stream");
-        assert!(admit_usage(&usage, &customer, false, true, 1_000, 1).is_ok());
-        assert!(admit_usage(&usage, &customer, false, true, 1_000, 1).is_ok());
+        assert!(admit_usage(&usage, &target(&customer)).is_ok());
+        assert!(admit_usage(&usage, &target(&customer)).is_ok());
         assert!(
-            admit_usage(&usage, &customer, false, true, 1_000, 1).is_err(),
+            admit_usage(&usage, &target(&customer)).is_err(),
             "customer stream must still enforce per-stream token bucket"
         );
         // Close-only and invalid-content customer requests still skip admission.
-        assert!(admit_usage(&usage, &customer, true, true, 1_000, 1).is_ok());
-        assert!(admit_usage(&usage, &customer, false, false, 1_000, 1).is_ok());
+        let close_only = UsageTarget {
+            close_only: true,
+            ..target(&customer)
+        };
+        let invalid = UsageTarget {
+            valid_content: false,
+            ..target(&customer)
+        };
+        assert!(admit_usage(&usage, &close_only).is_ok());
+        assert!(admit_usage(&usage, &invalid).is_ok());
     }
 }

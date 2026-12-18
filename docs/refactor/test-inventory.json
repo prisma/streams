@@ -10539,6 +10539,17 @@
     "scenarios": []
   },
   {
+    "name": "non_owner_append_answers_409_before_rate_admission_and_debits_nothing",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "c6803b4cdf537c9235f8fad96666146bf15c833062cfa243ba66e0e123756bc0",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/append_application.rs",
+    "scenarios": []
+  },
+  {
     "name": "non_owner_skips_deleted_queue_and_locally_owned_split_streams",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -12231,7 +12242,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "016b0f760026261da280ea6a5bba8f23a9dc809b2c4cec391986774fedcc8102",
+    "function_sha256": "6723fe64dd8ab905b8ec3373a453f6cec3df8db31a950d738544c7eb0c7be2a3",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/runtime_usage.rs",
@@ -14755,6 +14766,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/runtime_isolation.rs",
+    "scenarios": []
+  },
+  {
+    "name": "two_segment_stream_admits_twice_the_per_segment_rate_limit",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "c281d9acd9a212e66d7ccd617daa5039b40e034246608d00eec50884d0aad427",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/append_application.rs",
     "scenarios": []
   },
   {

@@ -573,7 +573,7 @@
         {
           "file": "src/dst/tests/runtime_usage.rs",
           "name": "r10_append_admission_and_committed_counters_share_only_their_runtime",
-          "sha256": "016b0f760026261da280ea6a5bba8f23a9dc809b2c4cec391986774fedcc8102"
+          "sha256": "6723fe64dd8ab905b8ec3373a453f6cec3df8db31a950d738544c7eb0c7be2a3"
         }
       ]
     },

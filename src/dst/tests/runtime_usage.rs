@@ -36,14 +36,15 @@ async fn r10_append_admission_and_committed_counters_share_only_their_runtime() 
         ("content-type", "text/plain"),
         ("stream-encryption-key", PRISMA_KEY),
     ];
-    for rig in &rigs {
-        assert_eq!(
-            hreq(rig.addr, "PUT", "/v1/stream/same-usage", &headers, b"")
-                .await
-                .0,
-            201
-        );
-    }
+    assert_eq!(
+        hreq(rigs[0].addr, "PUT", "/v1/stream/same-usage", &headers, b"")
+            .await
+            .0,
+        201
+    );
+    let sref = rigs[0].state.deployment.raw_adapter_sref("same-usage");
+    let desc = rigs[0].state.registry.get(&sref).await.unwrap().unwrap();
+    assert!(rigs[1].state.registry.create(desc.clone()).await.unwrap().0);
     for rig in &rigs {
         let status = hreq(
             rig.addr,
@@ -80,11 +81,9 @@ async fn r10_append_admission_and_committed_counters_share_only_their_runtime() 
         .0,
         200 | 204
     ));
-    let hash = crate::crypto::RouteHash::for_stream(
-        &rigs[0].state.deployment.raw_adapter_sref("same-usage"),
-    );
-    let a = rigs[0].state.runtime.usage.counters(&hash.0);
-    let b = rigs[1].state.runtime.usage.counters(&hash.0);
+    let identity = desc.resolve_segment("").identity;
+    let a = rigs[0].state.runtime.usage.counters(&identity);
+    let b = rigs[1].state.runtime.usage.counters(&identity);
     assert!(!Arc::ptr_eq(&a, &b));
     assert_eq!(
         (

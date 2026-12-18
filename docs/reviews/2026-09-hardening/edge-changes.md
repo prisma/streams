@@ -4267,6 +4267,21 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-11 ("3. Combined claim+ack Wire Verb -> let's do this. Is there a more generic way to do it, such that you can do a request with multiple operations... Use your judgement and implement it in the best way possible.").
 - **Check against commit:** written with the change.
 
+### #300 (this record's commit) — Append rate admission resolves segment ownership first and debits per live segment (`&seg.identity`)
+
+- **Program item:** Converged pre-MVP scaling & historic-key-reads plan, Part A item A6 (owner-approved 2026-12-18).
+- **Surface:** raw and product append routes (`POST /v1/stream/{name}`, `POST /v1/streams/{name}/records:append`, `POST /v1/streams/{name}/records:appendBatch`, `POST /v1/streams/{name}:seal`).
+- **Endpoint:** `src/application/append.rs` (`execute_once`), `src/application/append/route.rs` (`resolve_segment`), `src/application/append/admission.rs` (`admit_usage`), `src/application/append/submit.rs` (`submit`).
+- **Condition:** a content append on a single-segment or multi-segment stream when `LIMIT_{BYTES,REQS,RECS}_PER_SEC` is active, or an append reaching an instance that does not own the resolved segment's shard.
+- **Before:** `admit_usage` ran before segment and shard-owner resolution and keyed its token bucket by `&desc.route_hash().0`: a non-owner debited its local usage bucket before returning `409 not_ring_owner` (turning repeated non-owner arrivals into `429` instead of `409`), and every segment of a split stream shared one per-stream bucket on co-resident shards.
+- **After:** `route::resolve_segment` resolves the target segment and its owning `ShardEngine` (`ShardDirectory::resolve_routed`) before `admit_usage`, and `admit_usage` debits `&seg.identity`. A non-owner answers `409` with `Streams-Replay-To` before touching `UsageService` (zero tracked entries or debited tokens), and an `N`-segment stream admits `N×` the per-segment rate ceiling across its live segments.
+- **Retry semantics:** a non-owner append consistently answers replayable `409` (forwarded by `http::forward` when eligible) rather than degrading into a `429` wait; per-segment `429 limit_*_per_sec` `Retry-After` semantics are unchanged.
+- **Who is affected:** partitioned writers scaling throughput across split segments, and appends arriving at a stale router / non-owning peer. Single-segment streams on their owning instance have identical rate limits.
+- **Pinning tests:** `dst::dst_tests::append_application::{non_owner_append_answers_409_before_rate_admission_and_debits_nothing, two_segment_stream_admits_twice_the_per_segment_rate_limit}`, `dst::dst_tests::runtime_usage::r10_append_admission_and_committed_counters_share_only_their_runtime`, `application::append::admission::tests::reserved_streams_bypass_per_stream_rate_limit_while_customer_streams_enforce_it`.
+- **Risk grade and reason:** low — aligns admission with the existing `"per stream shard"` contract and concurrency slot (`stream_slot(seg.identity)`), while eliminating phantom non-owner debits.
+- **Status:** RATIFIED by owner approval (2026-12-18; provisional number #300 for Wave 2 renumbering).
+- **Check against commit:** written with the change.
+
 ### #295 (this record's commit) — Retryable native queue unavailability defaults to a one-second retry delay
 
 - **Surface and endpoints** — Native queue HTTP failures under `/v1/queues`, including `PUT /v1/queues/{name}` and message operations. The adapter is `src/product/queues.rs::failure_response`.

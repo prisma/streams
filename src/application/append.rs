@@ -337,16 +337,20 @@ async fn execute_once(
     let close_carries_content = !entries.is_empty();
     // Admission, the autoscaler and billing all measure the stored records.
     let bytes: usize = entries.iter().map(|e| e.len()).sum();
+    let routing_key = command.routing_key.clone();
+    let routed = route::resolve_segment(state, &mut desc, &routing_key).await?;
+    let seg = &routed.seg;
     let usage_c = admission::admit_usage(
         &state.usage,
-        &desc,
-        close_only,
-        deferred.is_none(),
-        bytes,
-        entries.len(),
+        &admission::UsageTarget {
+            desc: &desc,
+            identity: seg.identity,
+            close_only,
+            valid_content: deferred.is_none(),
+            stored_bytes: bytes,
+            record_count: entries.len(),
+        },
     )?;
-    let routing_key = command.routing_key.clone();
-    let seg = route::resolve_segment(state, &mut desc, &routing_key).await?;
     let _stream_slot = match state.admission.stream_slot(seg.identity) {
         Ok(s) => s,
         Err(_) => {
@@ -358,22 +362,11 @@ async fn execute_once(
             .retry(1));
         }
     };
-    let producer_lineage: Vec<[u8; 16]> = match &desc.segments {
-        Some(map) if map.segments.len() > 1 => {
-            // Nearest first: the committer stops at the first row it finds.
-            map.lineage()
-                .into_iter()
-                .rev()
-                .filter(|sg| sg.seg_id != seg.seg_id && sg.contains(seg.point) && !sg.is_live())
-                .map(|sg| desc.dynamic_segment_identity(sg.seg_id))
-                .collect()
-        }
-        _ => Vec::new(),
-    };
+    let producer_lineage = route::producer_lineage(&desc, seg);
     if !close_only && deferred.is_none() {
         state
             .scaler
-            .note_append(&desc, &seg, bytes as u64, entries.len() as u64);
+            .note_append(&desc, seg, bytes as u64, entries.len() as u64);
     }
     let kv = command.key_version;
     let subkey = cached_subkey(&key, &epoch, &routing_key, kv);
@@ -422,7 +415,8 @@ async fn execute_once(
         }),
         resp: tx,
     };
-    let outcome = submit::submit(state, &desc, &seg, req, rx).await?;
+    let seg_id = seg.seg_id;
+    let outcome = submit::submit(state, &desc, &routed, req, rx).await?;
 
     close::complete(
         state,
@@ -435,7 +429,7 @@ async fn execute_once(
     .await?;
     match outcome {
         Ok(ack) => Ok(crate::application::append::AppendOutcome {
-            seg_id: seg.seg_id,
+            seg_id,
             materialized: desc.segments.is_some(),
             next_offset: ack.next_offset,
             last_offset: ack.last_offset,
@@ -446,7 +440,7 @@ async fn execute_once(
             descriptor: desc,
         }),
         Err(error) => Err(AppendFailure::from_commit(
-            seg.seg_id,
+            seg_id,
             desc.segments.is_some(),
             error,
         )),

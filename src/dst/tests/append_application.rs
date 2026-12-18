@@ -787,3 +787,199 @@ async fn a_wrong_encryption_key_is_refused_by_append_authorization() {
     assert_eq!(json["error"]["code"], "stale_or_wrong_credentials");
     engine_shutdown(&state).await;
 }
+
+fn ten_byte_limits() -> crate::config::AdmissionConfig {
+    crate::config::AdmissionConfig {
+        limit_bytes_per_sec: 10.0,
+        limit_reqs_per_sec: 0.0,
+        limit_recs_per_sec: 0.0,
+        limit_burst_secs: 1.0,
+        ..Default::default()
+    }
+}
+
+fn frozen_ten_byte_usage() -> std::sync::Arc<crate::usage::UsageService> {
+    std::sync::Arc::new(crate::usage::UsageService::new(
+        &ten_byte_limits(),
+        std::sync::Arc::new(crate::runtime::ManualClock::at(0)),
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn non_owner_append_answers_409_before_rate_admission_and_debits_nothing() {
+    use super::fixture_http::{HttpRigOptions, http_rig_build};
+    use super::fixture_requests::hreq;
+    use super::fixture_runtime::RigRuntime;
+
+    let shared = mem();
+    let mut rigs = Vec::new();
+    for (incarnation, name) in [(61, "inst-a"), (62, "inst-b")] {
+        rigs.push(
+            http_rig_build(
+                shared.clone(),
+                RigRuntime::incarnation(incarnation),
+                HttpRigOptions {
+                    instance: Some(name.into()),
+                    prefixes: vec!["0".into(), "1".into()],
+                    admission: Some(ten_byte_limits()),
+                    usage: Some(frozen_ten_byte_usage()),
+                    ..Default::default()
+                },
+            )
+            .await,
+        );
+    }
+    for rig in &rigs {
+        rig.state
+            .ownership
+            .set_ring_active(vec!["inst-a".into(), "inst-b".into()]);
+        rig.state.ownership.set_override("0", "inst-a");
+        rig.state.ownership.set_override("1", "inst-b");
+    }
+    let sref = rigs[0].state.deployment.raw_adapter_sref("non-owner-rate");
+    let route = crate::crypto::RouteHash::for_stream(&sref).0;
+    let home = crate::registry::shard_for_hash(&rigs[0].state.shards.prefixes(), &route);
+    let (owner, non_owner, owner_name) = if home == "0" {
+        (&rigs[0], &rigs[1], "inst-a")
+    } else {
+        (&rigs[1], &rigs[0], "inst-b")
+    };
+    let text = [
+        ("content-type", "text/plain"),
+        ("stream-encryption-key", PRISMA_KEY),
+    ];
+    assert_eq!(
+        hreq(owner.addr, "PUT", "/v1/stream/non-owner-rate", &text, b"")
+            .await
+            .0,
+        201
+    );
+    for _ in 0..2 {
+        let (st, headers, _) = hreq(
+            non_owner.addr,
+            "POST",
+            "/v1/stream/non-owner-rate",
+            &text,
+            b"0123456789",
+        )
+        .await;
+        assert_eq!(
+            (st, headers.get("streams-replay-to").map(String::as_str)),
+            (409, Some(owner_name)),
+            "non-owner must redirect with 409, never debiting into a 429"
+        );
+    }
+    assert_eq!(non_owner.state.runtime.usage.tracked_streams(), 0);
+    assert!(non_owner.state.runtime.usage.snapshot().is_empty());
+    for rig in &rigs {
+        engine_shutdown(&rig.state).await;
+    }
+}
+
+fn text_command(
+    desc: &crate::registry::StreamDesc,
+    rk: &str,
+    body: &'static [u8],
+) -> AppendCommand {
+    AppendCommand {
+        producer: None,
+        request_hash: None,
+        routing_key: rk.into(),
+        ..command(desc, "unused", body)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn two_segment_stream_admits_twice_the_per_segment_rate_limit() {
+    use super::fixture_http::{HttpRigOptions, http_rig_build};
+    use super::fixture_requests::hreq;
+    use super::fixture_runtime::RigRuntime;
+    use crate::application::append::FailureClass;
+    use crate::application::read::{ReadCommand, ReadMode, ReadPosition, ReadStart};
+    use std::sync::atomic::Ordering;
+
+    let opts = HttpRigOptions {
+        admission: Some(ten_byte_limits()),
+        usage: Some(frozen_ten_byte_usage()),
+        ..Default::default()
+    };
+    let single = http_rig_build(mem(), RigRuntime::incarnation(63), opts).await;
+    let text = [
+        ("content-type", "text/plain"),
+        ("stream-encryption-key", PRISMA_KEY),
+    ];
+    let (code, _, _) = hreq(single.addr, "PUT", "/v1/stream/two-seg-rate", &text, b"").await;
+    assert_eq!(code, 201);
+    let two_sref = single.state.deployment.raw_adapter_sref("two-seg-rate");
+    assert!(
+        crate::scaler3::execute_split(&single.state, &two_sref, 0, 0x8000_0000_0000_0000).await
+    );
+    single.state.registry.invalidate(&two_sref);
+    let split_desc = single.state.registry.get(&two_sref).await.unwrap().unwrap();
+    let find_rk = |high: bool| {
+        (0..)
+            .map(|n| format!("rk-{high}-{n}"))
+            .find(|k| (crate::registry::StreamDesc::key_point(k) >= 0x8000_0000_0000_0000) == high)
+            .unwrap()
+    };
+    let (low_rk, high_rk) = (find_rk(false), find_rk(true));
+    let (seg_low, seg_high) = (
+        split_desc.resolve_segment(&low_rk),
+        split_desc.resolve_segment(&high_rk),
+    );
+    assert_ne!(seg_low.identity, seg_high.identity);
+
+    let (app, rs) = (single.state.append_service(), single.state.read_service());
+    let limited = (
+        FailureClass::Capacity,
+        AppendCode::RateLimited("limit_bytes_per_sec"),
+    );
+    for (seg, rk, want, over) in [
+        (&seg_low, &low_rk, &b"0123456789"[..], &b"x"[..]),
+        (&seg_high, &high_rk, &b"abcdefghij"[..], &b"y"[..]),
+    ] {
+        let ok = app
+            .execute(text_command(&split_desc, rk, want))
+            .await
+            .unwrap();
+        assert_eq!((ok.seg_id, ok.next_offset), (seg.seg_id, 1));
+        let err = app
+            .execute(text_command(&split_desc, rk, over))
+            .await
+            .unwrap_err();
+        assert_eq!((err.class, err.code), limited);
+        let c = single.state.runtime.usage.counters(&seg.identity);
+        let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        assert_eq!(
+            (
+                load(&c.requests),
+                load(&c.records),
+                load(&c.bytes_in),
+                load(&c.plaintext_bytes)
+            ),
+            (1, 1, 10, 10)
+        );
+        let at = ReadPosition {
+            segment: seg.seg_id,
+            after: 0,
+        };
+        let out = rs
+            .execute_read(ReadCommand {
+                descriptor: split_desc.clone(),
+                key: Some(skey()),
+                start: ReadStart::Position(at),
+                selector: Some(rk.clone()),
+                mode: ReadMode::Replay,
+                visibility: crate::shard::Deliver::Durable,
+                max_bytes: 1024,
+                tail_max_bytes: 1024,
+                allow_remote: false,
+                refresh: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.records.len(), 1);
+        assert_eq!(out.records[0].payload.as_ref(), want);
+    }
+    engine_shutdown(&single.state).await;
+}
