@@ -354,11 +354,7 @@ pub(crate) async fn run(validated: ValidatedServerConfig) -> anyhow::Result<()> 
             config.cli.streams_auth_mode
         );
     }
-    let auth_service = std::sync::Arc::new(crate::auth::AuthService::new(
-        auth_mode,
-        config.cli.streams_auth_issuer.clone(),
-        &config.cli.cell_id,
-    )?);
+    let auth_service = crate::auth_feed::tigris::new_auth_service(&config, auth_mode)?;
     // Shared cells H1/L2: every policy snapshot publishes through the
     // ceiling of the cell `config` describes, so it goes in before the
     // feed refresher publishes the first one.
@@ -700,22 +696,7 @@ pub(crate) async fn run(validated: ValidatedServerConfig) -> anyhow::Result<()> 
     }
     // MULTITENANCY Stage 5: feed refresher — an immediate first fetch,
     // then a cadence well inside the staleness window (checked above).
-    if auth_mode != crate::auth::AuthMode::Off {
-        crate::auth_feed::spawn_refresher(
-            auth_service.clone(),
-            Box::new(crate::auth_feed::FileKeySource(
-                config.cli.streams_auth_keys_file.clone().unwrap(),
-            )),
-            Box::new(crate::auth_feed::FilePolicySource(
-                config.cli.streams_auth_policy_file.clone().unwrap(),
-            )),
-            Box::new(crate::auth_feed::FileGrantSource(
-                config.cli.streams_auth_grants_file.clone().unwrap(),
-            )),
-            std::time::Duration::from_secs(config.cli.streams_auth_refresh_secs.max(1)),
-            &tasks,
-        );
-    }
+    crate::auth_feed::tigris::spawn_configured(&config, auth_mode, auth_service.clone(), &tasks)?;
     // Unified scaler (ROUTING-V3 §5): sketch-driven splits/merges.
     crate::scaler3::start(Arc::downgrade(&state), &tasks);
     // TLA-019-F4: the service, not a client repeating DELETE, settles the

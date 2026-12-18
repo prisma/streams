@@ -6319,6 +6319,14 @@
       "path": "src/application/append/content.rs",
       "reason": "Task-local pre-validated, minified record list scoped across one product append execution so parse_content avoids re-parsing JSON twice while preserving identical record-ceiling and capacity checks; compiler checks the expansion and product append tests pin byte identity.",
       "syntax": "tokio::task_local"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 2,
+      "owner": "crate::spawn_configured",
+      "path": "src/auth_feed/tigris.rs",
+      "reason": "Mirrors spawn_refresher's cooperative cancellation loop: selects between cancellation, cadence tick, and rate-limited kid_wakeup before polling Tigris, then cancels promptly if shutdown arrives mid-poll.",
+      "syntax": "tokio::select"
     }
   ]
 }

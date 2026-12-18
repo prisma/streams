@@ -175,7 +175,6 @@ fn remove_file_quiet(path: &PathBuf, label: &str) {
 impl NvmeCacheStore {
     /// Open (creating if absent) a configured cache directory on local NVMe,
     /// sweeping any stale `.tmp` or orphaned `.bin` files from prior crashes.
-    #[cfg(test)]
     pub(crate) fn open(dir: PathBuf) -> anyhow::Result<Arc<Self>> {
         Self::open_inner(dir, false)
     }
@@ -228,6 +227,26 @@ impl NvmeCacheStore {
         (self.policy_lru.bytes(), self.grant_lru.bytes())
     }
 
+    #[cfg(test)]
+    pub(crate) fn clear_lru_for_test(&self) {
+        let mut p = self
+            .policy_lru
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        p.map.clear();
+        p.order.clear();
+        p.bytes = 0;
+        let mut g = self
+            .grant_lru
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.map.clear();
+        g.order.clear();
+        g.bytes = 0;
+    }
+
     /// Atomically persist `bytes` under `<sha>.bin` and increment its refcount
     /// under the refcount lock so concurrent snapshot `Drop` cannot unlink it.
     pub(crate) fn put_and_retain(&self, sha: [u8; 32], bytes: &[u8]) -> anyhow::Result<()> {
@@ -239,14 +258,9 @@ impl NvmeCacheStore {
             .refcounts
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let needs_rename = !refs.contains_key(&sha) || !dst.exists();
-        if needs_rename {
-            if let Err(err) = std::fs::rename(&tmp_path, &dst) {
-                remove_file_quiet(&tmp_path, "cleanup of temp partition failed");
-                return Err(err.into());
-            }
-        } else {
-            remove_file_quiet(&tmp_path, "cleanup of duplicate temp partition failed");
+        if let Err(err) = std::fs::rename(&tmp_path, &dst) {
+            remove_file_quiet(&tmp_path, "cleanup of temp partition failed");
+            return Err(err.into());
         }
         let count = refs.entry(sha).or_insert(0);
         *count = count.saturating_add(1);

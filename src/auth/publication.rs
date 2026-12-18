@@ -16,6 +16,7 @@
 //! feed contract.
 
 mod partitioned;
+pub(crate) use partitioned::CommitMeta;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

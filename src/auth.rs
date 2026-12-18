@@ -35,14 +35,15 @@ mod refusal;
 mod signing_key;
 mod verified;
 pub(crate) use lease::{AuthLease, LeaseInvalidReason};
+pub(crate) use publication::CommitMeta;
 use publication::HighWater;
 pub(crate) use refusal::{Denial, Refusal};
 #[cfg(test)]
 pub(crate) use signing_key::key_fp;
 pub(crate) use signing_key::{JwksKey, KeyAudience, audience_shared};
 
-use arc_swap::ArcSwap;
 use jsonwebtoken::Algorithm;
+use std::path::PathBuf;
 
 use crate::project_policy::{CredentialStatus, ProjectStatus};
 use crate::tenant::{CanonicalPrefix, ProjectId, Scope, ScopeSet, StreamGrant, validate_cell_id};
@@ -319,7 +320,7 @@ pub(crate) struct AuthService {
     pub mode: AuthMode,
     issuer: String,
     cell_id: Arc<str>,
-    jwks: ArcSwap<JwksSnapshot>,
+    jwks: freshness::FeedSlot<JwksSnapshot>,
     cache: Arc<partition::NvmeCacheStore>,
     projects: freshness::FeedSlot<partition::PartitionedPolicySnapshot>,
     credentials: freshness::FeedSlot<partition::PartitionedGrantSnapshot>,
@@ -375,15 +376,28 @@ pub(crate) fn unverified_exp(token: &str) -> Option<i64> {
 }
 
 impl AuthService {
+    #[cfg(test)]
     pub(crate) fn new(mode: AuthMode, issuer: String, cell_id: &str) -> anyhow::Result<Self> {
+        Self::new_with_cache_dir(mode, issuer, cell_id, None)
+    }
+
+    pub(crate) fn new_with_cache_dir(
+        mode: AuthMode,
+        issuer: String,
+        cell_id: &str,
+        cache_dir: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
         validate_cell_id(cell_id)
             .map_err(|e| anyhow::anyhow!("invalid cell id {cell_id:?}: {e}"))?;
-        let cache = partition::NvmeCacheStore::new_ephemeral()?;
+        let cache = match cache_dir {
+            Some(dir) => partition::NvmeCacheStore::open(dir)?,
+            None => partition::NvmeCacheStore::new_ephemeral()?,
+        };
         Ok(Self {
             mode,
             issuer,
             cell_id: Arc::from(cell_id),
-            jwks: ArcSwap::from_pointee(JwksSnapshot::empty()),
+            jwks: freshness::FeedSlot::new(JwksSnapshot::empty()),
             projects: freshness::FeedSlot::new(partition::PartitionedPolicySnapshot::empty(
                 Arc::clone(&cache),
             )),
@@ -403,6 +417,55 @@ impl AuthService {
             gen_tx: tokio::sync::watch::channel(0u64).0,
             staleness_max_secs: std::sync::atomic::AtomicI64::new(POLICY_STALENESS_MAX_SECS),
         })
+    }
+
+    pub(crate) fn cell_id(&self) -> &str {
+        &self.cell_id
+    }
+
+    pub(crate) fn etag_clear_seq(&self) -> u64 {
+        self.etag_clear_seq.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evict_partition_caches_for_test(&self) {
+        self.cache.clear_lru_for_test();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nvme_partition_path_for_test(&self, sha: [u8; 32]) -> PathBuf {
+        self.cache.path_for(sha)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn policy_served_sha_for_test(&self, partition: u8) -> Option<[u8; 32]> {
+        self.projects.load().partitions[usize::from(partition)]
+    }
+
+    pub(crate) fn current_policy_state(
+        &self,
+    ) -> (
+        u64,
+        u64,
+        [[u8; 32]; crate::auth_feed::binary::PARTITION_COUNT],
+    ) {
+        let snap = self.projects.load();
+        (self.projects.pub_seq(), snap.feed_version, snap.source_shas)
+    }
+
+    pub(crate) fn current_grant_state(
+        &self,
+    ) -> (
+        u64,
+        u64,
+        [[u8; 32]; crate::auth_feed::binary::PARTITION_COUNT],
+    ) {
+        let snap = self.credentials.load();
+        (
+            self.credentials.pub_seq(),
+            snap.feed_version,
+            snap.source_shas,
+        )
     }
 
     /// Effective policy/grant staleness window (seconds).
@@ -709,7 +772,7 @@ impl AuthService {
         serde_json::json!({
             "stalenessMaxSecs": self.staleness_max_secs(),
             "nvmeReadErrors": self.cache.nvme_read_errors(),
-            "jwks": { "keys": jwks.keys.len(), "ageSecs": age(jwks.fetched_at_unix) },
+            "jwks": { "keys": jwks.keys.len(), "ageSecs": age(self.jwks.fetched_at()) },
             "policies": {
                 "projects": policies.len(),
                 "feedVersion": policies.feed_version,

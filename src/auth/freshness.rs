@@ -24,6 +24,12 @@ pub(super) trait SnapshotStamp {
     fn fetched_at_unix(&self) -> i64;
 }
 
+impl SnapshotStamp for JwksSnapshot {
+    fn fetched_at_unix(&self) -> i64 {
+        self.fetched_at_unix
+    }
+}
+
 impl SnapshotStamp for PartitionedPolicySnapshot {
     fn fetched_at_unix(&self) -> i64 {
         self.fetched_at_unix
@@ -59,7 +65,6 @@ impl<T: SnapshotStamp> FeedSlot<T> {
         self.snapshot.load()
     }
 
-    #[cfg(test)]
     pub(super) fn load_full(&self) -> Arc<T> {
         self.snapshot.load_full()
     }
@@ -89,7 +94,7 @@ impl AuthService {
     pub(super) fn fresh_jwks(&self, now: i64) -> Result<Guard<Arc<JwksSnapshot>>, AuthError> {
         let snap = self.jwks.load();
         let window = JWKS_STALENESS_MAX_SECS;
-        self.refuse_stale(snap.fetched_at_unix, window, now, AuthError::KeysStale)?;
+        self.refuse_stale(self.jwks.fetched_at(), window, now, AuthError::KeysStale)?;
         Ok(snap)
     }
 
@@ -146,7 +151,7 @@ impl AuthService {
     /// stamps `fetched_at_unix`.
     pub(crate) fn unpublished_feeds(&self) -> Vec<&'static str> {
         [
-            ("jwks", self.jwks.load().fetched_at_unix),
+            ("jwks", self.jwks.fetched_at()),
             ("policies", self.projects.fetched_at()),
             ("grants", self.credentials.fetched_at()),
         ]
@@ -154,6 +159,50 @@ impl AuthService {
         .filter(|(_, fetched_at_unix)| *fetched_at_unix == 0)
         .map(|(feed, _)| feed)
         .collect()
+    }
+
+    /// Stamp freshness in place for JWKS when an authoritative remote check
+    /// confirms the keys object is unchanged. Returns `false` if JWKS has not
+    /// been published yet.
+    pub(crate) fn touch_jwks_freshness(&self, fetched_at_unix: i64) -> bool {
+        if self.jwks.fetched_at() == 0 {
+            return false;
+        }
+        self.jwks.refresh_fetched_at(fetched_at_unix);
+        true
+    }
+
+    /// Stamp freshness in place for policies when unchanged on remote.
+    pub(crate) fn touch_policies_freshness(&self, fetched_at_unix: i64) -> bool {
+        if self.projects.fetched_at() == 0 {
+            return false;
+        }
+        self.projects.refresh_fetched_at(fetched_at_unix);
+        true
+    }
+
+    /// Stamp freshness in place for grants when unchanged on remote.
+    pub(crate) fn touch_grants_freshness(&self, fetched_at_unix: i64) -> bool {
+        if self.credentials.fetched_at() == 0 {
+            return false;
+        }
+        self.credentials.refresh_fetched_at(fetched_at_unix);
+        true
+    }
+
+    /// Stamp freshness in place for all three feeds on a `304 Not Modified`
+    /// response on `head.json`. Returns `false` if any feed is unpublished.
+    pub(crate) fn touch_all_feeds_freshness(&self, fetched_at_unix: i64) -> bool {
+        if self.jwks.fetched_at() == 0
+            || self.projects.fetched_at() == 0
+            || self.credentials.fetched_at() == 0
+        {
+            return false;
+        }
+        self.jwks.refresh_fetched_at(fetched_at_unix);
+        self.projects.refresh_fetched_at(fetched_at_unix);
+        self.credentials.refresh_fetched_at(fetched_at_unix);
+        true
     }
 }
 

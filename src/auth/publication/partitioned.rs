@@ -62,6 +62,15 @@ impl Drop for StagedRefGuard<'_> {
     }
 }
 
+/// Commit metadata shared across full-snapshot and incremental Tigris commits.
+#[derive(Clone, Copy)]
+pub(crate) struct CommitMeta {
+    pub(crate) fetched_at_unix: i64,
+    pub(crate) feed_version: u64,
+    pub(crate) expected_pub_seq: Option<u64>,
+    pub(crate) expected_raw_count: Option<u64>,
+}
+
 /// One pre-staged policy partition ready to commit into `AuthService`.
 pub(crate) struct StagedPolicyPartition {
     pub(crate) partition: u8,
@@ -276,8 +285,12 @@ impl AuthService {
         }
         self.commit_staged_policies(
             &staged,
-            snapshot.fetched_at_unix,
-            snapshot.feed_version,
+            CommitMeta {
+                fetched_at_unix: snapshot.fetched_at_unix,
+                feed_version: snapshot.feed_version,
+                expected_pub_seq: None,
+                expected_raw_count: None,
+            },
             guard,
         )
     }
@@ -302,25 +315,112 @@ impl AuthService {
         }
         self.commit_staged_grants(
             &staged,
-            snapshot.fetched_at_unix,
-            snapshot.feed_version,
+            CommitMeta {
+                fetched_at_unix: snapshot.fetched_at_unix,
+                feed_version: snapshot.feed_version,
+                expected_pub_seq: None,
+                expected_raw_count: None,
+            },
             guard,
         )
+    }
+
+    /// Decode, apply `CellCeiling`, stage onto NVMe, and atomically commit
+    /// changed `PSPP` v1 partitions fetched from Tigris.
+    pub(crate) fn stage_and_commit_tigris_policies(
+        &self,
+        changed: Vec<(u8, [u8; 32], Option<Bytes>)>,
+        meta: CommitMeta,
+    ) -> Result<(), &'static str> {
+        let mut guard = StagedRefGuard::new(&self.cache);
+        let mut scratch = Vec::new();
+        let mut staged = Vec::with_capacity(changed.len());
+        for (p, source_sha, raw_opt) in changed {
+            let mut part = match raw_opt {
+                None => StagedPolicyPartition {
+                    partition: p,
+                    source_sha,
+                    served_sha: None,
+                    indexed: None,
+                    count: 0,
+                    reserved_dropped: 0,
+                },
+                Some(raw) => {
+                    let decoded = IndexedPolicyPartition::decode(p, raw)
+                        .map_err(|_| "invalid PSPP policy partition from Tigris")?;
+                    let policies: Vec<ProjectPolicy> = decoded.iter().collect();
+                    self.stage_policy_bucket(p, policies, &mut guard, &mut scratch)?
+                }
+            };
+            // Always record the wire pre-ceiling SHA so steady-state polls
+            // recognize unchanged partitions even when CellCeiling modified them.
+            part.source_sha = source_sha;
+            staged.push(part);
+        }
+        self.commit_staged_policies(&staged, meta, guard)
+    }
+
+    /// Decode, stage onto NVMe, and atomically commit changed `PSGP` v1
+    /// partitions fetched from Tigris.
+    pub(crate) fn stage_and_commit_tigris_grants(
+        &self,
+        changed: Vec<(u8, [u8; 32], Option<Bytes>)>,
+        meta: CommitMeta,
+    ) -> Result<(), &'static str> {
+        let mut guard = StagedRefGuard::new(&self.cache);
+        let mut staged = Vec::with_capacity(changed.len());
+        for (p, source_sha, raw_opt) in changed {
+            let part = match raw_opt {
+                None => StagedGrantPartition {
+                    partition: p,
+                    source_sha,
+                    served_sha: None,
+                    indexed: None,
+                    count: 0,
+                },
+                Some(raw) => {
+                    let decoded = IndexedGrantPartition::decode(p, raw.clone())
+                        .map_err(|_| "invalid PSGP grant partition from Tigris")?;
+                    let count = u32::try_from(decoded.row_count())
+                        .map_err(|_| "grant partition count overflow")?;
+                    let indexed = Arc::new(decoded);
+                    self.cache
+                        .put_and_retain(source_sha, &raw)
+                        .map_err(|_| "failed to write NVMe grant partition")?;
+                    guard.track(source_sha);
+                    self.cache
+                        .cache_grant_partition(source_sha, Arc::clone(&indexed));
+                    StagedGrantPartition {
+                        partition: p,
+                        source_sha,
+                        served_sha: Some(source_sha),
+                        indexed: Some(indexed),
+                        count,
+                    }
+                }
+            };
+            staged.push(part);
+        }
+        self.commit_staged_grants(&staged, meta, guard)
     }
 
     fn commit_staged_policies(
         &self,
         staged: &[StagedPolicyPartition],
-        fetched_at_unix: i64,
-        feed_version: u64,
+        meta: CommitMeta,
         guard: StagedRefGuard<'_>,
     ) -> Result<(), &'static str> {
         self.check_high_water_unpoisoned();
         let Ok(mut hw) = self.high_water.lock() else {
             return Err("high-water lock poisoned");
         };
+        if let Some(want_seq) = meta.expected_pub_seq
+            && self.projects.pub_seq() != want_seq
+        {
+            return Err("concurrent policy publication");
+        }
         let cur = self.projects.load();
-        if feed_version < cur.feed_version {
+        if meta.feed_version < cur.feed_version {
             return Err("policy feed_version regressed");
         }
         let mut next_parts = cur.partitions;
@@ -337,12 +437,22 @@ impl AuthService {
             next_dropped[i] = s.reserved_dropped;
             by_part[i] = Some(s);
         }
+        if let Some(want_count) = meta.expected_raw_count {
+            let got: u64 = next_counts
+                .iter()
+                .zip(next_dropped.iter())
+                .map(|(&c, &d)| u64::from(c) + u64::from(d))
+                .sum();
+            if got != want_count {
+                return Err("policy manifest count mismatch");
+            }
+        }
         let leaves: [[u8; 32]; PARTITION_COUNT] = std::array::from_fn(|i| {
             next_parts[i].unwrap_or_else(|| empty_policy_sha(u8::try_from(i).unwrap_or(0)))
         });
         let digest = merkle_root(&leaves);
         if let Some((g, d)) = hw.policy_gen
-            && feed_version == g
+            && meta.feed_version == g
             && digest != d
         {
             return Err("same policy generation with different content");
@@ -380,14 +490,14 @@ impl AuthService {
                 counts: next_counts,
                 reserved_dropped: next_dropped,
                 served_merkle_root: digest,
-                fetched_at_unix,
-                feed_version,
+                fetched_at_unix: meta.fetched_at_unix,
+                feed_version: meta.feed_version,
             },
         );
         let dropped_total = next.total_reserved_dropped;
         let committed_root = next.served_merkle_root;
         guard.defuse();
-        hw.policy_gen = Some((feed_version, committed_root));
+        hw.policy_gen = Some((meta.feed_version, committed_root));
         self.projects.store(Arc::new(next));
         self.cell_ceiling().published(dropped_total);
         self.published();
@@ -398,16 +508,20 @@ impl AuthService {
     fn commit_staged_grants(
         &self,
         staged: &[StagedGrantPartition],
-        fetched_at_unix: i64,
-        feed_version: u64,
+        meta: CommitMeta,
         guard: StagedRefGuard<'_>,
     ) -> Result<(), &'static str> {
         self.check_high_water_unpoisoned();
         let Ok(mut hw) = self.high_water.lock() else {
             return Err("high-water lock poisoned");
         };
+        if let Some(want_seq) = meta.expected_pub_seq
+            && self.credentials.pub_seq() != want_seq
+        {
+            return Err("concurrent grant publication");
+        }
         let cur = self.credentials.load();
-        if feed_version < cur.feed_version {
+        if meta.feed_version < cur.feed_version {
             return Err("grant feed_version regressed");
         }
         let mut next_parts = cur.partitions;
@@ -421,12 +535,18 @@ impl AuthService {
             next_counts[i] = s.count;
             by_part[i] = Some(s);
         }
+        if let Some(want_count) = meta.expected_raw_count {
+            let got: u64 = next_counts.iter().map(|&c| u64::from(c)).sum();
+            if got != want_count {
+                return Err("grant manifest count mismatch");
+            }
+        }
         let leaves: [[u8; 32]; PARTITION_COUNT] = std::array::from_fn(|i| {
             next_parts[i].unwrap_or_else(|| empty_grant_sha(u8::try_from(i).unwrap_or(0)))
         });
         let digest = merkle_root(&leaves);
         if let Some((g, d)) = hw.grant_gen
-            && feed_version == g
+            && meta.feed_version == g
             && digest != d
         {
             return Err("same grant generation with different content");
@@ -463,13 +583,13 @@ impl AuthService {
                 source_shas: next_source,
                 counts: next_counts,
                 served_merkle_root: digest,
-                fetched_at_unix,
-                feed_version,
+                fetched_at_unix: meta.fetched_at_unix,
+                feed_version: meta.feed_version,
             },
         );
         let committed_root = next.served_merkle_root;
         guard.defuse();
-        hw.grant_gen = Some((feed_version, committed_root));
+        hw.grant_gen = Some((meta.feed_version, committed_root));
         self.credentials.store(Arc::new(next));
         self.published();
         drop(hw);

@@ -410,6 +410,10 @@ impl IndexedGrantPartition {
         })
     }
 
+    pub(crate) fn row_count(&self) -> usize {
+        self.offsets.len()
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.offsets.len()

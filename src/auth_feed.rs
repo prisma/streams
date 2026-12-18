@@ -48,6 +48,7 @@ use crate::tenant::ProjectId;
 pub(crate) mod binary;
 pub(crate) mod binary_index;
 mod compact;
+pub(crate) mod tigris;
 
 /// Verification keys, mirroring `PolicySource`/`GrantSource`.
 #[async_trait::async_trait]
