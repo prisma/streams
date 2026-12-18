@@ -18,6 +18,7 @@ pub(crate) mod metrics;
 pub(crate) mod object;
 pub(crate) mod object_table;
 pub(crate) mod pending;
+pub(crate) mod postings;
 pub(crate) mod runindex;
 
 #[cfg(test)]

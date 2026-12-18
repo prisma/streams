@@ -73,10 +73,11 @@ use super::trim::{Hold, LiveQueue, QueueView};
 use super::{GcError, duration_ms, lock};
 use crate::native_queue::intervals::Released;
 use crate::shard::ShardEngine;
-use crate::spill::directory::{self, DirEntry, KeySummary};
+use crate::spill::directory::{self, DirEntry};
 use crate::spill::gc::{self, Decrements, HeadState, Refcount};
 use crate::spill::object::{self, ObjectId};
 use crate::spill::object_table::{self, Table};
+use crate::spill::postings::{self, Seeded, Summary};
 use crate::spill::runindex::{self, Orphans};
 
 // The rule in integers: both sides times 1e15 * 2^30 (no rounding):
@@ -494,9 +495,9 @@ impl ShardEngine {
         let queues = self.queue_streams(by_stream.keys()).await?;
         let inputs = copy_inputs(&by_stream, &queues)?;
         let index = GcError::Index;
-        let keys: Vec<KeySummary> = inputs
+        let keys: Vec<Summary> = inputs
             .iter()
-            .map(KeySummary::of)
+            .map(Summary::of)
             .collect::<Result<_, _>>()
             .map_err(index)?;
         let encoded = object::encode(&inputs).map_err(|e| GcError::Index(format!("{e:?}")))?;
@@ -537,7 +538,7 @@ impl ShardEngine {
         &self,
         id: ObjectId,
         encoded: &object::EncodedObject,
-        keys: &[KeySummary],
+        keys: &[Summary],
         by_stream: &ByStream,
     ) -> Result<CleanReport, GcError> {
         let old: Vec<&DirEntry> = by_stream.values().flatten().map(|(e, _)| e).collect();
@@ -547,9 +548,9 @@ impl ShardEngine {
         }
         let mut batch = WriteBatch::new();
         let zeroed = self.stage_decrements(&mut batch, &superseded).await?;
-        let rows: Vec<(&object::EncodedChunk, &KeySummary)> =
+        let rows: Vec<(&object::EncodedChunk, &Summary)> =
             encoded.chunks.iter().zip(keys).collect();
-        batch.put(directory::directory_key(id), directory::encode_row(&rows));
+        batch.put(directory::directory_key(id), postings::encode(&rows));
         let row = Refcount {
             live_bytes: encoded.chunks.iter().map(|c| u64::from(c.entry.len)).sum(),
             live_chunks: encoded.chunks.len() as u64,
@@ -562,11 +563,11 @@ impl ShardEngine {
             bytes: old.iter().map(|e| u64::from(e.chunk_len)).sum(),
         };
         batch.put(runindex::orphan_key(id), runindex::encode_orphans(orphans));
-        let entries: Vec<([u8; 16], DirEntry)> = encoded
+        let entries: Vec<([u8; 16], Seeded)> = encoded
             .chunks
             .iter()
             .zip(keys)
-            .map(|(c, k)| (c.entry.hash, DirEntry::of(id, c, k.clone())))
+            .map(|(c, k)| (c.entry.hash, Seeded::of(id, c, k)))
             .collect();
         for (hash, e) in &entries {
             self.publish_consolidated(*hash, e, true);

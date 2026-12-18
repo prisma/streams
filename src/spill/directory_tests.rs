@@ -3,9 +3,10 @@
 #![cfg(test)]
 use bytes::Bytes;
 
+use super::directory::row::{decode_row, encode_row};
 use super::directory::{
-    DirEntry, Directory, KeySummary, MAX_SUMMARY_KEYS, decode_row, directory_key, encode_row,
-    fingerprint, parse_directory_key,
+    DirEntry, Directory, KeySummary, MAX_SUMMARY_KEYS, directory_key, fingerprint,
+    parse_directory_key,
 };
 use super::object::{ChunkInput, ObjectId, encode};
 use super::test_pages::keyed_page;
@@ -316,7 +317,7 @@ fn a_stream_is_charged_its_slot_its_capacity_and_its_entries_heap() {
         [41, 41 + entry, 41 + 4 * entry]
     );
     let mut d = Directory::default();
-    let own = entry_own_heap(&tiny(0));
+    let own = entry_own_heap(&tiny(0), None);
     assert_eq!(own, 8, "one summary key");
     d.insert([1; 16], tiny(0));
     assert_eq!(d.bytes(), stream_charge(1) + own, "one entry");
@@ -408,7 +409,7 @@ fn a_row_decoded_into_a_range_keeps_each_kept_chunks_offset() {
     let inputs = [chunk(low, 0, &["x".into()]), chunk(high, 0, &["y".into()])];
     let object = encode(&inputs).unwrap();
     let summaries: Vec<_> = inputs.iter().map(|c| KeySummary::of(c).unwrap()).collect();
-    let row = encode_row(&[
+    let row = super::directory::encode_row(&[
         (&object.chunks[0], &summaries[0]),
         (&object.chunks[1], &summaries[1]),
     ]);
@@ -455,4 +456,32 @@ fn a_row_whose_max_ts_no_chunk_can_carry_is_refused() {
         decode_row(OBJECT, &build(u64::MAX)).is_none(),
         "u64::MAX cannot be a chunk time"
     );
+}
+
+#[test]
+fn layout_nine_seeds_are_packed_only_for_mixed_chunks() {
+    let inputs = [
+        chunk([1; 16], 0, &[String::new(); 1]),
+        chunk([2; 16], 0, &["same".into(), "same".into()]),
+        chunk([3; 16], 0, &keys(20)),
+    ];
+    let object = encode(&inputs).unwrap();
+    use crate::spill::postings::{self, Summary};
+    let sums: Vec<_> = inputs.iter().map(|c| Summary::of(c).unwrap()).collect();
+    let pairs: Vec<_> = object.chunks.iter().zip(&sums).collect();
+    let row = Bytes::from(postings::encode(&pairs));
+    assert_eq!(row.first(), Some(&9), "layout 9 directory envelope");
+    let rows = postings::decode(OBJECT, &row).unwrap();
+    assert_eq!(rows[0].1.seed.bytes().len(), 0);
+    assert_eq!(rows[1].1.seed.bytes().len(), 0);
+    let mixed = &rows[2].1;
+    assert!(mixed.seed.bytes().len() <= 8 * 20);
+    let pages: Vec<_> = mixed.seed.pages(mixed).collect();
+    assert_eq!(pages.len(), 20);
+    assert_eq!(pages[19].first, 19);
+    assert_ne!(pages[0].fp, postings::seed::fingerprint(&[4; 16], "k0"));
+    let mut corrupt = row.to_vec();
+    let at = corrupt.len() - 6;
+    corrupt[at] ^= 1;
+    assert!(postings::decode(OBJECT, &Bytes::from(corrupt)).is_none());
 }

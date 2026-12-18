@@ -33,9 +33,10 @@ use slatedb::WriteBatch;
 mod picked_tests;
 
 use crate::shard::{RingScan, ShardEngine};
-use crate::spill::directory::{self, DirEntry, KeySummary};
+use crate::spill::directory::{self, DirEntry};
 use crate::spill::gc::{self, Decrements};
 use crate::spill::object::{self, ChunkInput};
+use crate::spill::postings::{self, Seeded, Summary};
 use crate::spill::runindex::{self, Orphans};
 
 /// A chunk this small is worth consolidating.
@@ -214,7 +215,7 @@ impl ShardEngine {
             return Ok(false);
         }
         let input = consolidated_input(job.hash, &job.chunks)?;
-        let keys = KeySummary::of(&input)?;
+        let keys = Summary::of(&input)?;
         let encoded = object::encode(std::slice::from_ref(&input)).map_err(|e| format!("{e:?}"))?;
         let claim = self.claim_object();
         let id = claim.id;
@@ -231,7 +232,7 @@ impl ShardEngine {
             .await
             .map_err(|e| e.to_string())?;
         let chunk = encoded.chunks.first().ok_or("an object of no chunk")?;
-        let entry = DirEntry::of(id, chunk, keys.clone());
+        let entry = Seeded::of(id, chunk, &keys);
         let orphans = Orphans {
             chunks: job.chunks.len() as u64,
             bytes: job.chunks.iter().map(|(e, _)| u64::from(e.chunk_len)).sum(),
@@ -247,7 +248,7 @@ impl ShardEngine {
             .map_err(|e| e.to_string())?;
         batch.put(
             directory::directory_key(id),
-            directory::encode_row(&[(chunk, &keys)]),
+            postings::encode(&[(chunk, &keys)]),
         );
         batch.put(
             gc::refcount_key(id),
@@ -310,7 +311,7 @@ impl ShardEngine {
     }
 
     /// Publish (or withdraw) a consolidated chunk's directory entry.
-    pub(super) fn publish_consolidated(&self, hash: [u8; 16], entry: &DirEntry, publish: bool) {
+    pub(super) fn publish_consolidated(&self, hash: [u8; 16], entry: &Seeded, publish: bool) {
         let mut dir = self
             .layout
             .seal

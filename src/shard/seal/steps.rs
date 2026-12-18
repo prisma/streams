@@ -9,10 +9,11 @@ use object_store::{PutMode, PutOptions, PutPayload};
 use super::{SealState, Trigger};
 use crate::crypto_page::CheckedPage;
 use crate::shard::{CommitOp, ShardEngine, StreamHandle};
-use crate::spill::directory::{self, DirEntry, KeySummary};
+use crate::spill::directory;
 use crate::spill::gc;
 use crate::spill::object::{self, ChunkInput, ObjectError, ObjectId};
 use crate::spill::pending::PendingPage;
+use crate::spill::postings::{self, Seeded as DirEntry, Summary};
 
 /// One stream's advance in a seal's commit.
 #[derive(Clone, Debug)]
@@ -382,7 +383,7 @@ impl ShardEngine {
     ) -> Result<UploadedObject, SealError> {
         let summaries = inputs
             .iter()
-            .map(KeySummary::of)
+            .map(Summary::of)
             .collect::<Result<Vec<_>, _>>()
             .map_err(SealError::Store)?;
         let encoded = object::encode(&inputs).map_err(SealError::Encode)?;
@@ -406,7 +407,7 @@ impl ShardEngine {
             .chunks
             .iter()
             .zip(&summaries)
-            .map(|(c, keys)| (c.entry.hash, DirEntry::of(id, c, keys.clone())))
+            .map(|(c, keys)| (c.entry.hash, DirEntry::of(id, c, keys)))
             .collect();
         #[cfg(test)]
         let late = sp.late_directory();
@@ -421,7 +422,7 @@ impl ShardEngine {
         Ok(UploadedObject {
             rows: SealObjectRows {
                 dir_key: directory::directory_key(id),
-                dir_value: directory::encode_row(&rows),
+                dir_value: postings::encode(&rows),
                 ref_key: gc::refcount_key(id),
                 ref_value: gc::encode_refcount(&gc::Refcount {
                     live_bytes: encoded.chunks.iter().map(|c| u64::from(c.entry.len)).sum(),

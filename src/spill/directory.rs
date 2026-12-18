@@ -19,13 +19,22 @@ use super::object::{ChunkInput, ObjectId};
 
 #[cfg(kani)]
 mod proofs;
-mod row;
+pub(super) mod row;
 pub(crate) mod split;
 
+use super::postings::{Seeded, seed::Seed};
 use row::{BLOOM_BITS_PER_KEY, halves, holds_bits, set_bits};
-pub(crate) use row::{
-    DirEntry, KeySummary, MAX_BLOOM_BYTES, MAX_SUMMARY_KEYS, decode_row, encode_row,
-};
+pub(crate) use row::{DirEntry, KeySummary, MAX_BLOOM_BYTES, MAX_SUMMARY_KEYS};
+
+pub(crate) fn decode_row(id: ObjectId, raw: &[u8]) -> Option<Vec<([u8; 16], DirEntry)>> {
+    let rows = super::postings::decode(id, &bytes::Bytes::copy_from_slice(raw))?;
+    Some(rows.into_iter().map(|(hash, s)| (hash, s.entry)).collect())
+}
+
+#[cfg(test)]
+pub(crate) fn encode_row(chunks: &[(&super::object::EncodedChunk, &KeySummary)]) -> Vec<u8> {
+    super::postings::envelope(chunks, std::iter::empty())
+}
 
 pub(crate) const DIRECTORY_TAG: u8 = crate::keyspace::tag::DIRECTORY;
 pub(crate) const REFCOUNT_TAG: u8 = crate::keyspace::tag::REFCOUNT;
@@ -139,10 +148,12 @@ pub(crate) fn fingerprint(routing_key: &str) -> u64 {
 /// One stream's entries, sorted by (last offset, object). A `BTreeMap` here
 /// allocates a whole 1.5 KiB leaf node for a stream's one chunk.
 type StreamEntries = Vec<DirEntry>;
+type SeedKey = (ObjectId, u64);
 
 #[derive(Default)]
 pub(crate) struct Directory {
     streams: HashMap<[u8; 16], StreamEntries>,
+    seeds: std::collections::BTreeMap<SeedKey, Seed>,
     entries: u64,
     /// What the streams allocate, by `stream_charge` and `entry_own_heap` (the
     /// seal stats' gauge, and this directory's share of `process_bytes`).
@@ -174,16 +185,24 @@ pub(crate) fn stream_charge(capacity: usize) -> u64 {
 }
 
 /// An entry's own heap: its key summary and anchors.
-pub(crate) fn entry_own_heap(e: &DirEntry) -> u64 {
+pub(crate) fn entry_own_heap(e: &DirEntry, seed: Option<&Seed>) -> u64 {
     let summary = match &e.keys {
         KeySummary::Keys(keys) => keys.len() * size_of::<u64>(),
         KeySummary::Bloom(bits) => bits.len(),
     };
-    let bytes = summary + e.anchors.len() * size_of::<super::object::Anchor>();
+    let bytes = seed
+        .filter(|s| !s.bytes().is_empty())
+        .map_or(0, |s| s.bytes().len() + 2 * size_of::<(SeedKey, Seed)>())
+        + summary
+        + e.anchors.len() * size_of::<super::object::Anchor>();
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
 impl Directory {
+    pub(crate) fn seed(&self, e: &DirEntry) -> Option<&Seed> {
+        self.seeds.get(&(e.object, e.chunk_off))
+    }
+
     fn grow(&mut self, added: u64) {
         self.bytes += added;
         PROCESS_BYTES.fetch_add(added, std::sync::atomic::Ordering::Relaxed);
@@ -194,8 +213,10 @@ impl Directory {
         PROCESS_BYTES.fetch_sub(removed, std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub(crate) fn insert(&mut self, hash: [u8; 16], entry: DirEntry) {
-        let added = entry_own_heap(&entry);
+    pub(crate) fn insert(&mut self, hash: [u8; 16], entry: impl Into<Seeded>) {
+        let Seeded { entry, seed } = entry.into();
+        let added = entry_own_heap(&entry, Some(&seed));
+        let position = (entry.object, entry.chunk_off);
         let key = (entry.last, entry.object);
         let stream = self.streams.entry(hash).or_default();
         // A stream is new exactly when it has no capacity: it keeps its
@@ -208,7 +229,8 @@ impl Directory {
         match stream.binary_search_by_key(&key, |e| (e.last, e.object)) {
             Ok(at) => {
                 if let Some(held) = stream.get_mut(at) {
-                    replaced = entry_own_heap(held);
+                    let old = self.seeds.remove(&(held.object, held.chunk_off));
+                    replaced = entry_own_heap(held, old.as_ref());
                     *held = entry;
                 }
             }
@@ -223,6 +245,9 @@ impl Directory {
             }
         }
         let after = stream_charge(stream.capacity());
+        if !seed.bytes().is_empty() {
+            self.seeds.insert(position, seed);
+        }
         self.grow(added + after - before);
         self.shrink(replaced);
     }
@@ -237,7 +262,8 @@ impl Directory {
             return;
         };
         let removed = stream.remove(at);
-        let mut released = entry_own_heap(&removed);
+        let seed = self.seeds.remove(&(removed.object, removed.chunk_off));
+        let mut released = entry_own_heap(&removed, seed.as_ref());
         if stream.is_empty() {
             released += stream_charge(stream.capacity());
             self.streams.remove(hash);
@@ -272,13 +298,21 @@ impl Directory {
     pub(crate) fn recounted_bytes(&self) -> u64 {
         let streams = self.streams.values();
         streams
-            .map(|s| stream_charge(s.capacity()) + s.iter().map(entry_own_heap).sum::<u64>())
-            .sum()
+            .map(|s| {
+                stream_charge(s.capacity())
+                    + s.iter()
+                        .map(|e| entry_own_heap(e, self.seed(e)))
+                        .sum::<u64>()
+            })
+            .sum::<u64>()
     }
 
     /// Tests: each entry's own heap.
     #[cfg(test)]
     pub(crate) fn entry_bytes(&self) -> impl Iterator<Item = u64> + '_ {
-        self.streams.values().flatten().map(entry_own_heap)
+        self.streams
+            .values()
+            .flatten()
+            .map(|e| entry_own_heap(e, self.seed(e)))
     }
 }

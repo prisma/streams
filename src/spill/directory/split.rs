@@ -4,13 +4,16 @@
 //! chunk starts where the previous one ended), so no row is ever re-encoded with entries dropped:
 //! every reader decodes the whole row and keeps only its range's entries.
 
+#[cfg(test)]
 use super::{DirEntry, decode_row};
 use crate::keyspace::EntityHash;
 use crate::keyspace::range::Range;
 use crate::spill::object::ObjectId;
+use crate::spill::postings::Seeded;
 
 /// The `(hash, entry)` pairs of `object`'s `'K'` row whose entity hash `range` holds, each with
 /// the offset the whole row gives it; `None` for bytes `decode_row` refuses.
+#[cfg(test)]
 pub(crate) fn decode_row_in_range(
     object: ObjectId,
     raw: &[u8],
@@ -19,4 +22,14 @@ pub(crate) fn decode_row_in_range(
     let mut entries = decode_row(object, raw)?;
     entries.retain(|(hash, _)| range.contains(EntityHash::from_stored(*hash)));
     Some(entries)
+}
+
+pub(crate) fn in_range(
+    id: ObjectId,
+    raw: &bytes::Bytes,
+    range: crate::keyspace::range::Range,
+) -> Option<Vec<([u8; 16], Seeded)>> {
+    let mut all = crate::spill::postings::decode(id, raw)?;
+    all.retain(|(hash, _)| range.contains(EntityHash::from_stored(*hash)));
+    Some(all)
 }

@@ -105,7 +105,7 @@ impl ShardEngine {
         let mut dir = Directory::default();
         while let Some(kv) = rows.next().await? {
             let decoded = directory::parse_directory_key(&kv.key)
-                .and_then(|id| directory::split::decode_row_in_range(id, &kv.value, self.range()));
+                .and_then(|id| directory::split::in_range(id, &kv.value, self.range()));
             let Some(entries) = decoded else {
                 self.note_corrupt_index_row("directory", &kv.key);
                 continue;

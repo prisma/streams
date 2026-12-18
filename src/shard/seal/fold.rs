@@ -274,7 +274,7 @@ pub(crate) struct FoldReport {
 }
 
 /// One directory row: its object and its streams' entries.
-type DirRow = (ObjectId, Vec<([u8; 16], DirEntry)>);
+type DirRow = (ObjectId, Vec<([u8; 16], crate::spill::postings::Seeded)>);
 
 /// What F1 found.
 #[derive(Default)]
@@ -507,7 +507,7 @@ impl ShardEngine {
                 break;
             }
             let decoded = directory::parse_directory_key(&kv.key).and_then(|id| {
-                let entries = directory::split::decode_row_in_range(id, &kv.value, self.range())?;
+                let entries = directory::split::in_range(id, &kv.value, self.range())?;
                 Some((id, entries))
             });
             match decoded {
@@ -740,7 +740,7 @@ fn build_fold(
     let mut streams: BTreeMap<[u8; 16], Vec<DirEntry>> = BTreeMap::new();
     for (_, entries) in &scan.rows {
         for (hash, e) in entries {
-            streams.entry(*hash).or_default().push(e.clone());
+            streams.entry(*hash).or_default().push(e.entry.clone());
         }
     }
     let orphans = scan
