@@ -281,7 +281,7 @@ impl AppState {
             shards: self.shards.clone(),
             peer: self.peer.clone(),
             keys: self.keys.clone(),
-            append: Arc::new(self.append_service()),
+            append: Arc::new(self.append_service().internal()),
         })
     }
 

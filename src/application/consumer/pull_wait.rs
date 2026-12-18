@@ -31,10 +31,15 @@
 //! The first wait of each pull always walks once more: its view is taken
 //! after the first walk, so a record committed during that walk could
 //! otherwise go unseen. From then on each wait compares the view the
-//! previous wait recorded as it ended, before the walk that followed. A pull
-//! whose lineage holds a segment this instance does not serve, or whose
-//! engine closed, has no local notification to wait on and walks every
-//! 50 ms, as every pull did.
+//! previous wait recorded as it ended, before the walk that followed.
+//!
+//! A pull waits on the segments that could deliver next (its frontier,
+//! `walk`). One that another instance owns is waited on there: the owner
+//! holds a `segment-ready` request until the segment shows the consumer
+//! something other than what the pull last saw (A2), so a commit on
+//! another server wakes the pull as a local one does. Only a pull whose
+//! engine closed, or whose segment's owner does not answer, walks again
+//! after a pause instead.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -42,12 +47,54 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::{ConsumerSegment, ConsumerService};
+use super::ConsumerService;
+use super::frontier::Segment;
+use crate::application::consumer_remote::{ReadyReply, ReadyRequest, relay_ready};
 use crate::shard::{ShardEngine, StreamHandle};
 
-/// The walk interval of a pull that cannot wait on local notifications, as
-/// every waiting pull walked before.
-const FOREIGN_POLL: Duration = Duration::from_millis(50);
+/// The pause before a pull walks again when it has nothing to wait on: its
+/// engine closed, or a segment's owner did not answer.
+const UNWATCHED_PAUSE: Duration = Duration::from_millis(50);
+
+/// A segment a pull that leased nothing waits on, and the instance that
+/// owns it when this one does not.
+#[derive(Clone, Debug)]
+pub(crate) struct Waiting {
+    pub segment: Segment,
+    pub owner: Option<String>,
+}
+
+/// What a pull waits on: its frontier's segments, for one consumer
+/// generation of one incarnation.
+pub(crate) struct Waits<'a> {
+    pub desc: &'a crate::registry::StreamDesc,
+    pub consumer: &'a str,
+    pub generation: u64,
+    pub segments: &'a [Waiting],
+}
+
+impl Waits<'_> {
+    /// What foreign segment `waiting` shows the consumer at its owner, once
+    /// it differs from `seen` or `wait` passes; `None` when the owner did
+    /// not answer.
+    pub(crate) async fn ready(
+        &self,
+        service: &ConsumerService,
+        waiting: &Waiting,
+        seen: Option<View>,
+        wait: Duration,
+    ) -> Option<View> {
+        let owner = waiting.owner.as_deref()?;
+        let request = ReadyRequest {
+            consumer: self.consumer.to_string(),
+            generation: self.generation,
+            wait_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            seen: seen.map(View::reply),
+        };
+        let shown = relay_ready(service, self.desc, owner, &waiting.segment, &request);
+        shown.await.map(View::of)
+    }
+}
 
 /// One pull's waits: the view of its lineage each wait last saw.
 #[derive(Default)]
@@ -59,9 +106,25 @@ pub(crate) struct PullPark {
 /// the consumer's queue state there (generation, cursor, settled marks and
 /// every lease with its deadline and generation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct View {
+pub(crate) struct View {
     durable: u64,
     consumer: u64,
+}
+
+impl View {
+    fn of(reply: ReadyReply) -> Self {
+        View {
+            durable: reply.durable,
+            consumer: reply.digest,
+        }
+    }
+
+    fn reply(self) -> ReadyReply {
+        ReadyReply {
+            durable: self.durable,
+            digest: self.consumer,
+        }
+    }
 }
 
 /// A lineage segment this instance serves, held for the length of a wait.
@@ -70,37 +133,64 @@ struct Watched {
     handle: Arc<StreamHandle>,
 }
 
+/// What woke a wait.
+enum Woke {
+    /// A local segment committed.
+    Local,
+    /// Foreign segment `0` answered what it shows now, or did not answer.
+    Foreign(usize, Option<View>),
+}
+
+type Wake<'a> = std::pin::Pin<Box<dyn Future<Output = Woke> + Send + 'a>>;
+
 impl PullPark {
-    /// Wait, parked, until `consumer` may have a deliverable message in
-    /// `lineage` or `deadline` passes, having its project pay the
-    /// coverage of the walks that leased nothing first. True: walk the
-    /// lineage again; false: the deadline passed (already, or while the
+    /// Wait, parked, until the consumer may have a deliverable message in
+    /// one of the segments it waits on or `deadline` passes, having its
+    /// project pay the coverage of the walks that leased nothing first.
+    /// True: walk again; false: the deadline passed (already, or while the
     /// project was in read debt, or with no read memory free) and the pull
     /// answers empty.
     pub(crate) async fn wait(
         &self,
         service: &Arc<ConsumerService>,
-        lineage: &[ConsumerSegment],
-        consumer: &str,
+        waits: &Waits<'_>,
         deadline: Instant,
     ) -> bool {
         crate::admission::park::pay_coverage();
         if Instant::now() >= deadline {
             return false;
         }
-        let watched = watch(service, lineage).await;
+        let watched = watch_local(service, waits.segments).await;
         let _parked = crate::admission::park::park();
         let walk = match watched {
-            Some(watched) => self.until_moved(&watched, consumer, deadline).await,
-            None => poll(deadline).await,
+            Some(watched) => self.until_moved(service, &watched, waits, deadline).await,
+            None => pause(deadline).await,
         };
         walk && crate::admission::park::out_of_read_debt(deadline).await
             && crate::admission::park::resume(deadline).await
     }
 
-    /// Wait on `watched` until a view moved, a lease expired or `deadline`
-    /// passed: true, walk again.
-    async fn until_moved(&self, watched: &[Watched], consumer: &str, deadline: Instant) -> bool {
+    /// Wait on the local segments `watched` and on the foreign ones of
+    /// `waits` until a view moved, a lease expired or `deadline` passed:
+    /// true, walk again.
+    async fn until_moved(
+        &self,
+        service: &ConsumerService,
+        watched: &[Watched],
+        waits: &Waits<'_>,
+        deadline: Instant,
+    ) -> bool {
+        let foreign: Vec<&Waiting> = waits
+            .segments
+            .iter()
+            .filter(|w| w.owner.is_some())
+            .collect();
+        // What each foreign segment last showed; asked once, without
+        // waiting, before the first comparison.
+        let mut shown: Vec<Option<View>> = Vec::with_capacity(foreign.len());
+        for waiting in &foreign {
+            shown.push(waits.ready(service, waiting, None, Duration::ZERO).await);
+        }
         loop {
             // Registered before the view is read, so no commit after the
             // read goes unnoticed.
@@ -108,16 +198,32 @@ impl PullPark {
                 .iter()
                 .map(|w| Box::pin(w.handle.notify.notified()))
                 .collect();
-            let Some((views, lease)) = observe(watched, consumer) else {
-                return poll(deadline).await;
+            let Some((mut views, lease)) = observe(watched, waits.consumer) else {
+                return pause(deadline).await;
             };
+            let Some(remote) = shown.iter().copied().collect::<Option<Vec<View>>>() else {
+                return pause(deadline).await;
+            };
+            views.extend(remote);
             if self.moved(views) {
                 return true;
             }
             let wake = lease.map_or(deadline, |at| at.min(deadline));
-            let woken = futures_util::future::select_all(notified);
-            if tokio::time::timeout_at(wake, woken).await.is_err() {
+            let left = wake.saturating_duration_since(Instant::now());
+            let mut wakes: Vec<Wake<'_>> = notified.into_iter().map(local_wake).collect();
+            for (i, waiting) in foreign.iter().enumerate() {
+                let seen = shown.get(i).copied().flatten();
+                wakes.push(foreign_wake(service, waits, waiting, (i, seen, left)));
+            }
+            if wakes.is_empty() {
+                tokio::time::sleep_until(wake).await;
                 return true;
+            }
+            let woken = futures_util::future::select_all(wakes);
+            match tokio::time::timeout_at(wake, woken).await {
+                Err(_) => return true,
+                Ok((Woke::Local, ..)) => {}
+                Ok((Woke::Foreign(i, view), ..)) => shown[i] = view,
             }
         }
     }
@@ -134,6 +240,61 @@ impl PullPark {
     }
 }
 
+/// A local segment's commit as a wake.
+fn local_wake<'a>(notified: std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>) -> Wake<'a> {
+    Box::pin(async move {
+        notified.await;
+        Woke::Local
+    })
+}
+
+/// Foreign segment `at.0`'s readiness at its owner as a wake: what it
+/// shows once that differs from `at.1`, within `at.2`.
+fn foreign_wake<'a>(
+    service: &'a ConsumerService,
+    waits: &'a Waits<'a>,
+    waiting: &'a Waiting,
+    at: (usize, Option<View>, Duration),
+) -> Wake<'a> {
+    let (i, seen, left) = at;
+    Box::pin(async move { Woke::Foreign(i, waits.ready(service, waiting, seen, left).await) })
+}
+
+/// The owner's side of `segment-ready`: what the segment of `handle` shows
+/// the request's consumer, once it differs from what the request saw or
+/// its wait passes. `None` when the engine closed or the state is
+/// poisoned.
+pub(super) async fn shown(
+    engine: &Arc<ShardEngine>,
+    handle: &Arc<StreamHandle>,
+    request: &ReadyRequest,
+) -> Option<ReadyReply> {
+    let watched = [Watched {
+        engine: engine.clone(),
+        handle: handle.clone(),
+    }];
+    let deadline = Instant::now() + Duration::from_millis(request.wait_ms.min(25_000));
+    let seen = request.seen.map(View::of);
+    loop {
+        let notified = handle.notify.notified();
+        let (views, lease) = observe(&watched, &request.consumer)?;
+        let view = *views.first()?;
+        if seen != Some(view) || Instant::now() >= deadline {
+            return Some(view.reply());
+        }
+        let wake = lease.map_or(deadline, |at| at.min(deadline));
+        if tokio::time::timeout_at(wake, notified).await.is_err() && lease.is_some() {
+            // A lease expired: the consumer may lease its record again,
+            // though no view moved.
+            let expired = View {
+                consumer: view.consumer.wrapping_add(1),
+                ..view
+            };
+            return Some(expired.reply());
+        }
+    }
+}
+
 /// A multiplexed wait's watch on one consumer's lineage (layout 6A package
 /// 2): the same segments, views and lease deadlines a waiting pull watches,
 /// held across the request's walks, plus whether the consumer is drained
@@ -142,8 +303,11 @@ impl PullPark {
 /// configuration read and no Receive through the committer.
 pub(crate) struct LineageWatch {
     watched: Vec<Watched>,
-    /// Each segment's sealed end; `None` for a live one.
+    /// Each watched segment's sealed end; `None` for a live one.
     ends: Vec<Option<u64>>,
+    /// Whether another instance serves a segment of the lineage: what the
+    /// consumer has there is not known here.
+    foreign: bool,
 }
 
 /// The views a walk was taken against (`LineageWatch::seen`).
@@ -151,17 +315,31 @@ pub(crate) struct LineageWatch {
 pub(crate) struct Seen(Vec<View>);
 
 impl LineageWatch {
-    /// The lineage of `desc`, when this instance serves every segment.
+    /// The segments of `desc`'s lineage this instance serves, and whether
+    /// another instance serves some: those are waited on at their owners
+    /// (`Waits::ready`). `None` when a segment's engine cannot be had here.
     pub(crate) async fn of(
         service: &Arc<ConsumerService>,
         desc: &crate::registry::StreamDesc,
     ) -> Option<Self> {
         let lineage = super::consumer_segments(desc);
-        let watched = watch(service, &lineage).await?;
-        Some(Self {
-            watched,
-            ends: lineage.iter().map(|segment| segment.3).collect(),
-        })
+        let mut watch = Self {
+            watched: Vec::with_capacity(lineage.len()),
+            ends: Vec::with_capacity(lineage.len()),
+            foreign: false,
+        };
+        for (_, identity, route, end) in lineage {
+            match service.engine_for(&route).await {
+                Ok(engine) => {
+                    let handle = engine.stream_handle(identity).await.ok()?;
+                    watch.watched.push(Watched { engine, handle });
+                    watch.ends.push(end);
+                }
+                Err(refused) if refused.owner.is_some() => watch.foreign = true,
+                Err(_) => return None,
+            }
+        }
+        Some(watch)
     }
 
     /// Whether `consumer` has nothing left to lease on any segment: every
@@ -173,21 +351,22 @@ impl LineageWatch {
     /// as loading its rows would make it. A closed engine, a poisoned or
     /// unloaded state is not drained: the walk decides.
     pub(crate) fn drained(&self, consumer: &str) -> bool {
-        self.watched.iter().zip(&self.ends).all(|(w, end)| {
-            if w.engine.is_closed() {
-                return false;
-            }
-            let Ok(state) = w.handle.state.lock() else {
-                return false;
-            };
-            let tail = end.unwrap_or(state.durable.next);
-            let cursor = state
-                .queue
-                .consumers
-                .get(consumer)
-                .map_or(0, |cs| cs.cursor);
-            state.queue.loaded && cursor >= tail
-        })
+        !self.foreign
+            && self.watched.iter().zip(&self.ends).all(|(w, end)| {
+                if w.engine.is_closed() {
+                    return false;
+                }
+                let Ok(state) = w.handle.state.lock() else {
+                    return false;
+                };
+                let tail = end.unwrap_or(state.durable.next);
+                let cursor = state
+                    .queue
+                    .consumers
+                    .get(consumer)
+                    .map_or(0, |cs| cs.cursor);
+                state.queue.loaded && cursor >= tail
+            })
     }
 
     /// What a walk of `consumer` taken now may read: on each segment the
@@ -232,25 +411,23 @@ impl LineageWatch {
     }
 }
 
-/// Walk again after one poll interval (or at the deadline): the wait of a
-/// pull with no local notification to wait on, or whose engine closed.
-async fn poll(deadline: Instant) -> bool {
-    tokio::time::sleep_until((Instant::now() + FOREIGN_POLL).min(deadline)).await;
+/// Walk again after a pause (or at the deadline): the wait of a pull with
+/// nothing to wait on.
+async fn pause(deadline: Instant) -> bool {
+    tokio::time::sleep_until((Instant::now() + UNWATCHED_PAUSE).min(deadline)).await;
     true
 }
 
-/// The lineage's segments, when this instance serves every one of them.
-async fn watch(
-    service: &Arc<ConsumerService>,
-    lineage: &[ConsumerSegment],
-) -> Option<Vec<Watched>> {
-    let mut watched = Vec::with_capacity(lineage.len());
-    for &(_, identity, route, _) in lineage {
-        let engine = service.engine_for(&route).await.ok()?;
-        let handle = engine.stream_handle(identity).await.ok()?;
+/// The segments of `waiting` this instance serves, held for the length of
+/// a wait; `None` when one of them cannot be had here.
+async fn watch_local(service: &Arc<ConsumerService>, waiting: &[Waiting]) -> Option<Vec<Watched>> {
+    let mut watched = Vec::with_capacity(waiting.len());
+    for waiting in waiting.iter().filter(|w| w.owner.is_none()) {
+        let engine = service.engine_for(&waiting.segment.route).await.ok()?;
+        let handle = engine.stream_handle(waiting.segment.identity).await.ok()?;
         watched.push(Watched { engine, handle });
     }
-    (!watched.is_empty()).then_some(watched)
+    Some(watched)
 }
 
 /// Each segment's view and the earliest future deadline among the

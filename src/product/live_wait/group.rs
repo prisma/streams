@@ -21,9 +21,87 @@ use super::AppState;
 use super::Refusal;
 use super::wire::GroupSpec;
 use crate::application::consumer::{
-    ConsumerAccess, ConsumerService, LineageWatch, PULL_COVERAGE_BYTES, PullInput, Seen,
+    ConsumerAccess, ConsumerService, LineageWatch, PULL_COVERAGE_BYTES, PullInput, PullOutcome,
+    Seen, View, Waiting, Waits,
 };
 use crate::tenant::{Scope, TenantStreamRef};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The segments another instance owns that the last walk that leased
+/// nothing waits on (A2): each is waited on at its owner, which holds a
+/// `segment-ready` request until the segment shows the consumer something
+/// new, so a commit on another server wakes the group as a local one does.
+struct Remote {
+    service: Arc<ConsumerService>,
+    desc: crate::registry::StreamDesc,
+    generation: u64,
+    waiting: Vec<Waiting>,
+    /// What each segment last showed the consumer; `None` before it was
+    /// asked.
+    shown: Mutex<Vec<Option<View>>>,
+    /// A segment showed something new since the walk.
+    moved: AtomicBool,
+}
+
+impl Remote {
+    /// The foreign segments of an empty walk's `outcome`, keeping what
+    /// `earlier` knows each last showed.
+    fn of(service: &Arc<ConsumerService>, outcome: PullOutcome, earlier: Option<&Remote>) -> Self {
+        let waiting: Vec<Waiting> = outcome.waiting.into_iter().collect();
+        let waiting: Vec<Waiting> = waiting.into_iter().filter(|w| w.owner.is_some()).collect();
+        let known = |waiting: &Waiting| {
+            let earlier = earlier?;
+            let at = earlier
+                .waiting
+                .iter()
+                .position(|w| w.segment == waiting.segment)?;
+            earlier.shown.lock().ok()?.get(at).copied().flatten()
+        };
+        let shown = waiting.iter().map(known).collect();
+        Remote {
+            service: service.clone(),
+            desc: outcome.descriptor,
+            generation: outcome.generation,
+            waiting,
+            shown: Mutex::new(shown),
+            moved: AtomicBool::new(false),
+        }
+    }
+
+    /// Wait on segment `at` at its owner until it shows the consumer
+    /// something other than what it last showed, or `deadline` passes.
+    async fn wake(&self, consumer: &str, at: usize, deadline: Instant) {
+        let Some(waiting) = self.waiting.get(at) else {
+            return;
+        };
+        let seen = self
+            .shown
+            .lock()
+            .ok()
+            .and_then(|shown| shown.get(at).copied().flatten());
+        let waits = Waits {
+            desc: &self.desc,
+            consumer,
+            generation: self.generation,
+            segments: &self.waiting,
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let view = waits.ready(&self.service, waiting, seen, left).await;
+        if view.is_none() {
+            // The owner did not answer: walk again, after a pause.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        if let Ok(mut shown) = self.shown.lock()
+            && let Some(slot) = shown.get_mut(at)
+        {
+            *slot = view;
+        }
+        if view != seen || view.is_none() {
+            self.moved.store(true, Ordering::Relaxed);
+        }
+    }
+}
 
 pub(super) struct Group {
     sref: TenantStreamRef,
@@ -35,6 +113,8 @@ pub(super) struct Group {
     /// The views the last walk that leased nothing was taken against, and
     /// the earliest live lease deadline then; `None` before the first walk.
     walked: Option<(Seen, Option<Instant>)>,
+    /// The foreign segments that walk waits on.
+    remote: Option<Remote>,
 }
 
 /// A rendered group answer: the pull answer's fields, its messages served
@@ -75,6 +155,7 @@ impl Group {
             visibility_ms,
             lineage,
             walked: None,
+            remote: None,
         })
     }
 
@@ -87,6 +168,10 @@ impl Group {
             return true;
         };
         if lease.is_some_and(|at| Instant::now() >= at) {
+            return true;
+        }
+        let moved = |remote: &Remote| remote.moved.load(Ordering::Relaxed);
+        if self.remote.as_ref().is_some_and(moved) {
             return true;
         }
         self.lineage
@@ -102,6 +187,22 @@ impl Group {
     /// Every lineage segment's commit notification, registered now.
     pub(super) fn notified(&self) -> Vec<tokio::sync::futures::Notified<'_>> {
         self.lineage.notified()
+    }
+
+    /// One wait for each foreign segment the last empty walk waits on:
+    /// each ends when its segment shows the consumer something new at its
+    /// owner, or at `deadline`.
+    pub(super) fn foreign_wakes(
+        &self,
+        deadline: Instant,
+    ) -> Vec<std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>>> {
+        let Some(remote) = &self.remote else {
+            return Vec::new();
+        };
+        let wake = |at: usize| -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(remote.wake(&self.consumer, at, deadline))
+        };
+        (0..remote.waiting.len()).map(wake).collect()
     }
 
     /// What a walk now may read: the records past the consumer's cursor
@@ -143,6 +244,7 @@ impl Group {
             .map_err(refused)?;
         if out.messages.is_empty() {
             self.walked = seen;
+            self.remote = Some(Remote::of(&service, out, self.remote.as_ref()));
             if self.walked.is_none() {
                 // A closed engine or a poisoned state: nothing to watch.
                 return Err(Box::new(super::not_owner()));
@@ -150,6 +252,7 @@ impl Group {
             return Ok(None);
         }
         self.walked = None;
+        self.remote = None;
         crate::billing::meter_pull(
             state,
             &out.descriptor,

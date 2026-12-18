@@ -67,6 +67,17 @@ impl super::ShardEngine {
     #[cfg(test)]
     pub(crate) const LANE_CACHE_BYTES: u64 = lane_cache::LANE_CACHE_BYTES;
 
+    /// Whether every group this engine applied is durable: nothing its
+    /// store shows a reader now can still be lost with the engine. A reader
+    /// that keeps what it read as final (a consumer's drained segment) asks
+    /// after its read: a group that wrote what it saw is then durable, or
+    /// still counted here.
+    pub(crate) fn applied_is_durable(&self) -> bool {
+        self.in_flight
+            .lock()
+            .is_ok_and(|handoff| handoff.pending().is_empty())
+    }
+
     /// The lane rows segment `identity` itself holds for routing key
     /// `key_hash`, as this engine's store has them: its row of producer
     /// `producer` and, when `seq`, its Stream-Seq row. A segment's own

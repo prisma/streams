@@ -493,14 +493,13 @@ fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
     const MIB: u64 = 1 << 20;
     let c = load_with(&[]);
     let profile = shared_cell_profile(&[("SLATE_S3_ENDPOINT", "http://127.0.0.1:9500")]);
-    assert_eq!(
-        (
-            crate::spill::cache::INDEX_CACHE_BYTES / MIB,
-            crate::shard::ShardEngine::LANE_CACHE_BYTES / MIB,
-            crate::spill::cache::CHUNK_CACHE_BYTES / MIB,
-        ),
-        (28, 4, 8)
-    );
+    let caches = [
+        crate::spill::cache::INDEX_CACHE_BYTES,
+        crate::shard::ShardEngine::LANE_CACHE_BYTES,
+        crate::application::consumer::frontier::FRONTIER_MEMO_BYTES,
+        crate::spill::cache::CHUNK_CACHE_BYTES,
+    ];
+    assert_eq!(caches.map(|bytes| bytes / MIB), [26, 4, 2, 8]);
     let lines = [
         crate::spill::budget::INDEX_AND_READ_BYTES / MIB,
         c.registry_retain_bytes() as u64 / MIB,

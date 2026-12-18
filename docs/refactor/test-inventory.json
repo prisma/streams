@@ -726,6 +726,17 @@
     "scenarios": []
   },
   {
+    "name": "a_consumer_gets_every_record_of_both_children_once_in_key_order",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "c87143f820906ae48cc71437245db58ab315cdf2fe1268b68a34bd159d48314e",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_owners.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_consumer_settles_part_of_a_page_and_resumes_inside_it",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -1010,6 +1021,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/shared_cell_hostile.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_dead_letter_copy_reaches_a_stream_another_server_owns",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "154905e65f60c7a5a97153a7c7bc2e7fd0298e97016ad71d7d36947bd309377d",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_owners.rs",
     "scenarios": []
   },
   {
@@ -2500,6 +2522,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_topology.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_live_wait_group_is_woken_by_a_commit_on_another_server",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "b4d6d35a2380ba4eb5d7937cad5ff07d9c5f7687d798b4b56125bd108c568e4a",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_owners.rs",
     "scenarios": []
   },
   {
@@ -6623,6 +6656,17 @@
     "scenarios": []
   },
   {
+    "name": "a_waiting_pull_is_woken_by_a_commit_on_another_server",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "973b649f7f25ef855f970132091a50254ff48c7466a715406ca5bdb77ee44f16",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_owners.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_walk_scenario_excludes_an_injected_billing_clock",
     "attributes": [
       "#[tokio::test(crate = \"crate::test_rt\")]"
@@ -7744,6 +7788,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/quota_enforcement.rs",
+    "scenarios": []
+  },
+  {
+    "name": "an_undrained_sealed_segment_holds_back_its_own_range_only",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "3a9d6366241dbe3743068abfbe4ded4073d43810a5a787f74316f532cfd52aab",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_owners.rs",
     "scenarios": []
   },
   {

@@ -5,6 +5,7 @@ mod close;
 mod content;
 mod contract;
 mod predecessor;
+mod relay;
 mod route;
 mod submit;
 use crate::application::read_keys::{cached_subkey, fingerprint_matches};
@@ -17,6 +18,7 @@ pub(crate) use contract::{
     AuthorizedAppend, FailureClass, parse_producer, product_request_hash,
 };
 pub(crate) use predecessor::WireLanes;
+pub(crate) use relay::{InternalAppend, WireAppend, WireAppended};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 const APPEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);

@@ -683,6 +683,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::consumer_owners",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "Cross-owner consumer DSTs (A2 and A3): on two instances over one store a consumer gets every record of both split children once in key order through either instance, an undrained sealed segment holds back its own key range only, a waiting pull and a live:wait group are woken by a commit on the other server, and a dead-letter copy reaches a stream the other server owns; the compiler and the DST suite exercise the module.",
+      "syntax": "path = \"tests/consumer_owners.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::queue_product",
       "path": "src/dst/dst_tests.rs",
       "reason": "Native queue scenarios over real HTTP rigs (docs/QUEUES-DESIGN.md section 11, edge change #186): create, send, claim with the body decrypted and ack deleting the page and rows; retry and lease-expiry redelivery; dedup and the exact send refusals; the failed view and redrive; pause, peek, cancel, republish, discard and a parked claim; delete fencing sends and leaving no queue row; and queue streams refused on the stream surfaces; compiler and the full DST suite exercise the module.",
@@ -5999,6 +6007,22 @@
       "path": "src/shard/lane_rows.rs",
       "reason": "The bounded lane memory (A1: lanes pinned on a handle until durable, and the process's lane cache) is a shard module beside the lane rows it holds; it is declared from this sibling by path because src/shard.rs is at its line ceiling and feeds five formal receipts. The compiler, its own tests and the cross-server lane DSTs exercise it.",
       "syntax": "path = \"lane_cache.rs\""
+    },
+    {
+      "category": "global",
+      "count": 1,
+      "owner": "crate::memo::MEMO",
+      "path": "src/application/consumer/frontier.rs",
+      "reason": "The process's consumer frontier memo (consumer::frontier::FRONTIER_MEMO_BYTES, a spill::budget line carved from the index cache): one byte budget for the process; entries are facts about durable consumer cursors (a sealed segment a consumer generation drained), keyed by registry instance, stream incarnation, generation and consumer, and any entry may be dropped at any time.",
+      "syntax": "std :: sync :: LazyLock < Memo >"
+    },
+    {
+      "category": "global",
+      "count": 1,
+      "owner": "crate::<PageCache as Default>::default::INSTANCES",
+      "path": "src/registry/lineage_archive.rs",
+      "reason": "The next registry number of the process: each registry takes one at construction so a process-wide memo of facts about its incarnations (the consumer frontier memo) never mixes two registries' incarnations, as two instances in one test process would; a counter, no runtime or tenant state.",
+      "syntax": "std :: sync :: atomic :: AtomicU64"
     },
     {
       "category": "global",

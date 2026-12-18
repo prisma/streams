@@ -1,230 +1,157 @@
 //! Active consumer delivery, lease settlement and durable dead-letter handoff.
 use super::{
     AuthorizedConsumerContext, AuthorizedStreamContext, ConsumerFailure, ConsumerService,
-    DeliveryMessage, FailureClass, PullInput, PullOutcome, SettleInput, SettleOutcome,
-    consumer_segments, failure,
+    DeliveryMessage, FailureClass, SettleInput, SettleOutcome, failure,
 };
 use crate::admission::park::ReadReservation;
 use crate::admission::read_memory::ReadHold;
 use crate::application::append::AppendCode;
-use crate::application::consumer_remote::relay_queue_cursor;
-use crate::application::read_remote::InternalTarget;
 use crate::registry::StreamDesc;
 use bytes::Bytes;
 use serde_json::value::RawValue;
 use std::sync::Arc;
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "pull; the pull walks the lineage oldest-first and each segment's skip, stop and deliver verdicts depend on the walk so far; splitting it would separate the verdicts from the walk that orders them"
-)]
-#[expect(
-    clippy::excessive_nesting,
-    reason = "pull; the walk nests each foreign segment's drain probe and each sealed segment's cursor check inside the lineage loop; flattening it would separate the skip from the segment it skips"
-)]
-pub(crate) async fn pull(
-    context: AuthorizedConsumerContext,
-    doc: PullInput,
-) -> Result<PullOutcome, ConsumerFailure> {
-    let AuthorizedConsumerContext {
-        stream:
-            AuthorizedStreamContext {
-                service: state,
-                desc,
-                key: skey,
-                epoch,
-                consumer: cname,
-            },
-        record,
-    } = context;
-    let cgen = record.generation;
-    let cfg = record.config;
-    let max = doc
-        .max
-        .unwrap_or(cfg.max_batch_records as usize)
-        .clamp(1, cfg.max_batch_records as usize);
-    let visibility = crate::queue::visibility_window_ms(doc.visibility_ms, &cfg);
-    let wait = doc.wait_ms.unwrap_or(0).min(25_000);
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait);
+/// One consumer's call on one segment, as the segment's owner runs it: the
+/// stream's incarnation and key, and the consumer's name, generation and
+/// configuration, which the home instance read from the consumer's record.
+pub(crate) struct SegmentCall<'a> {
+    pub state: &'a Arc<ConsumerService>,
+    pub desc: &'a StreamDesc,
+    pub key: &'a crate::crypto::StreamKey,
+    pub epoch: [u8; 16],
+    pub consumer: &'a str,
+    pub generation: u64,
+    pub config: &'a crate::queue::ConsumerConfig,
+}
 
-    let lineage = consumer_segments(&desc);
-
-    'outer: loop {
-        // Walk the lineage oldest-first. A sealed, fully-settled
-        // segment is skipped; a sealed segment with backlog STOPS the
-        // walk (strict predecessor-first — successors of an undrained
-        // predecessor never deliver); an empty LIVE segment yields to
-        // its siblings (split leaves hold disjoint key ranges, so no
-        // ordering constraint exists between them).
-        let mut total_backlog = 0u64;
-        for (seg_id, identity, route, sealed_end) in lineage.iter().copied() {
-            let engine = match state.engine_for(&route).await {
-                Ok(e) => e,
-                Err(r) => {
-                    // Cross-owner pull: a FOREIGN drained predecessor or
-                    // empty live sibling must not stop the walk — probe
-                    // its cursor/tail on the owner and skip past it. A
-                    // foreign segment with deliverable backlog keeps the
-                    // ownership 409 (leases are owner-local; the router
-                    // replays the pull to the owner, which now skips OUR
-                    // segments the same way — converges).
-                    if foreign_segment_drained(
-                        &state,
-                        &desc,
-                        seg_id,
-                        &cname,
-                        cgen,
-                        sealed_end,
-                        r.owner.as_deref(),
-                    )
-                    .await
-                    {
-                        continue;
-                    }
-                    return Err(r);
-                }
-            };
-            if let Some(end) = sealed_end {
-                let cursor = engine
-                    .queue_cursor(identity, &cname, cgen)
-                    .await
-                    .map_err(|m| {
-                        failure(
-                            FailureClass::Unavailable,
-                            "queue_unavailable",
-                            &m.to_string(),
-                            None,
-                            true,
-                        )
-                    })?;
-                if cursor >= end {
-                    continue; // drained predecessor
-                }
-            }
-            let DeliveryCoverage {
-                keys_map,
-                by_off,
-                covered_to,
-            } = read_coverage(
-                DeliveryRead {
-                    state: &state,
-                    key: &skey,
-                    epoch,
-                    consumer: &cname,
-                    generation: cgen,
-                },
-                &engine,
-                identity,
-            )
-            .await?;
-            #[cfg(test)]
-            crate::failpoints::pause_pull_before_receive(&desc.name).await;
-            let qout = engine
-                .submit_queue(
-                    identity,
-                    crate::queue::QueueOp::Receive {
-                        consumer: cname.clone(),
-                        cgen,
-                        max,
-                        visibility_ms: visibility,
-                        max_deliveries: cfg.max_attempts,
-                        keys: keys_map,
-                        covered_to,
-                    },
-                )
-                .await;
-            let (leased, backlog, poisoned) = match qout {
-                Ok(crate::queue::QueueOut::Received {
-                    leased,
-                    backlog,
-                    poisoned,
-                }) => (leased, backlog, poisoned),
-                Ok(_) => unreachable!("receive answers Received"),
-                Err(m) => return Err(queue_op_failure(&m)),
-            };
-            // Poison blocks only its own key: the leases this Receive granted
-            // are delivered whether or not the handoff settled anything.
-            let handoff = dlq_and_settle(
-                &state, &desc, &cfg, cgen, &cname, &skey, &epoch, identity, &engine, seg_id,
-                &poisoned, &by_off,
-            )
-            .await;
-            if !leased.is_empty() {
-                let now = crate::shard::now_ms();
-                let messages = delivery_messages(
-                    MessageContext {
-                        desc: &desc,
-                        key: &skey,
-                        epoch,
-                        segment: seg_id,
-                        generation: cgen,
-                        deadline_ms: now + visibility as i64,
-                    },
-                    &leased,
-                    &by_off,
-                )?;
-                let delivered_payload: u64 = leased
-                    .iter()
-                    .filter_map(|(off, ..)| by_off.get(off))
-                    .map(|(_, p)| p.len() as u64)
-                    .sum();
-                return Ok(PullOutcome {
-                    messages,
-                    backlog: total_backlog + backlog,
-                    payload_bytes: delivered_payload,
-                    descriptor: desc,
-                });
-            }
-            if handoff.settled > 0 {
-                continue 'outer; // settled poison may have unblocked keys
-            }
-            total_backlog += backlog;
-            if sealed_end.is_some() && backlog > 0 {
-                // Undrained sealed predecessor (all remaining records
-                // leased/blocked): successors must wait.
-                break;
-            }
+impl SegmentCall<'_> {
+    fn read(&self) -> DeliveryRead<'_> {
+        DeliveryRead {
+            state: self.state,
+            key: self.key,
+            epoch: self.epoch,
+            consumer: self.consumer,
+            generation: self.generation,
         }
-        if doc.park.wait(&state, &lineage, &cname, deadline).await {
-            continue 'outer;
-        }
-        return Ok(PullOutcome {
-            messages: Vec::new(),
-            backlog: total_backlog,
-            payload_bytes: 0,
-            descriptor: desc,
-        });
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "foreign_segment_drained; the probe takes the descriptor, segment, consumer, generation, sealed end and owner separately as the walk resolved them; a probe struct would exist only for this signature"
-)]
-async fn foreign_segment_drained(
-    state: &Arc<ConsumerService>,
-    desc: &StreamDesc,
-    segment: u32,
-    consumer: &str,
-    generation: u64,
-    sealed_end: Option<u64>,
-    owner: Option<&str>,
-) -> bool {
-    let Some(base) = owner.and_then(|owner| state.peer.url_for(owner)) else {
-        return false;
-    };
-    let Some(target) = InternalTarget::of(desc, segment) else {
-        return false;
-    };
-    let Some((cursor, tail)) =
-        relay_queue_cursor(state, &base, &desc.sref(), &target, consumer, generation).await
-    else {
-        return false;
-    };
-    match sealed_end {
-        Some(end) => cursor >= end,
-        None => tail <= cursor,
+/// How many messages a Receive may lease, and for how long.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Lease {
+    pub max: usize,
+    pub visibility_ms: u32,
+}
+
+/// What a Receive on one segment did.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Received {
+    pub messages: Vec<DeliveryMessage>,
+    /// Records past the cursor the Receive could not lease now.
+    pub backlog: u64,
+    pub payload_bytes: u64,
+    /// Poisoned leases the dead-letter handoff settled: keys they blocked
+    /// may deliver on the next walk.
+    pub settled_poison: usize,
+    /// The segment is sealed and the consumer's cursor is at its end.
+    pub drained: bool,
+    /// And the cursor that says so is durable: the segment stays drained
+    /// for this consumer generation, whatever happens to its engine.
+    pub drained_for_good: bool,
+}
+
+/// One Receive of `call`'s consumer on `segment`, which `engine` serves:
+/// the coverage read from the consumer's cursor, the durable Receive, the
+/// dead-letter handoff of what it found poisoned, and the messages of the
+/// leases it granted. A sealed segment the consumer has drained answers
+/// `drained` and leases nothing.
+pub(crate) async fn receive_local(
+    call: &SegmentCall<'_>,
+    engine: &Arc<crate::shard::ShardEngine>,
+    segment: &super::frontier::Segment,
+    lease: Lease,
+) -> Result<Received, ConsumerFailure> {
+    let identity = segment.identity;
+    if let Some(end) = segment.sealed_end {
+        let cursor = engine.queue_cursor(identity, call.consumer, call.generation);
+        let cursor = cursor
+            .await
+            .map_err(|error| unavailable(&error.to_string()))?;
+        if cursor >= end {
+            return Ok(Received {
+                drained: true,
+                drained_for_good: engine.applied_is_durable(),
+                ..Default::default()
+            });
+        }
     }
+    let coverage = read_coverage(call.read(), engine, identity).await?;
+    #[cfg(test)]
+    crate::failpoints::pause_pull_before_receive(&call.desc.name).await;
+    let op = crate::queue::QueueOp::Receive {
+        consumer: call.consumer.to_string(),
+        cgen: call.generation,
+        max: lease.max,
+        visibility_ms: lease.visibility_ms,
+        max_deliveries: call.config.max_attempts,
+        keys: coverage.keys_map,
+        covered_to: coverage.covered_to,
+    };
+    let (leased, backlog, poisoned) = match engine.submit_queue(identity, op).await {
+        Ok(crate::queue::QueueOut::Received {
+            leased,
+            backlog,
+            poisoned,
+        }) => (leased, backlog, poisoned),
+        Ok(_) => unreachable!("receive answers Received"),
+        Err(m) => return Err(queue_op_failure(&m)),
+    };
+    let by_off = coverage.by_off;
+    // Poison blocks only its own key: the leases this Receive granted are
+    // delivered whether or not the handoff settled anything.
+    let handoff = dlq_and_settle(
+        call.state,
+        call.desc,
+        call.config,
+        call.generation,
+        call.consumer,
+        call.key,
+        &call.epoch,
+        identity,
+        engine,
+        segment.seg_id,
+        &poisoned,
+        &by_off,
+    )
+    .await;
+    let context = MessageContext {
+        desc: call.desc,
+        key: call.key,
+        epoch: call.epoch,
+        segment: segment.seg_id,
+        generation: call.generation,
+        deadline_ms: crate::shard::now_ms() + i64::from(lease.visibility_ms),
+    };
+    let payload =
+        |(off, ..): &(u64, u32, u32, [u8; 16])| by_off.get(off).map(|(_, p)| p.len() as u64);
+    Ok(Received {
+        messages: delivery_messages(context, &leased, &by_off)?,
+        backlog,
+        payload_bytes: leased.iter().filter_map(payload).sum(),
+        settled_poison: handoff.settled,
+        drained: false,
+        drained_for_good: false,
+    })
+}
+
+fn unavailable(message: &str) -> ConsumerFailure {
+    failure(
+        FailureClass::Unavailable,
+        "queue_unavailable",
+        message,
+        None,
+        true,
+    )
 }
 
 /// Encode only leases granted by the committer, with the same key, stream
@@ -434,10 +361,91 @@ async fn read_coverage(
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "settle; settlement decides the acknowledged, released, dead-lettered and expired outcomes against one durable Receive; splitting it would separate the outcomes from the leases they settle"
-)]
+/// One segment's lease settlements: `(offset, lease generation)`, with a
+/// retry's delay or an extend's visibility window.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SettleOps {
+    pub acks: Vec<(u64, u32)>,
+    pub retries: Vec<(u64, u32, u32)>,
+    pub extends: Vec<(u64, u32, u32)>,
+}
+
+/// What a settle did on one segment.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SettledPart {
+    pub acked: usize,
+    pub retried: usize,
+    pub extended: usize,
+    pub dlq: usize,
+    pub backlog: u64,
+    pub stale: usize,
+    pub dlq_blocked: usize,
+}
+
+/// One settle of `call`'s consumer on `segment`, which `engine` serves: the
+/// durable Settle and the dead-letter handoff of what it found poisoned.
+pub(crate) async fn settle_local(
+    call: &SegmentCall<'_>,
+    engine: &Arc<crate::shard::ShardEngine>,
+    segment: &super::frontier::Segment,
+    ops: SettleOps,
+) -> Result<SettledPart, ConsumerFailure> {
+    let identity = segment.identity;
+    let op = crate::queue::QueueOp::Settle {
+        consumer: call.consumer.to_string(),
+        cgen: call.generation,
+        acks: ops.acks,
+        retries: ops.retries,
+        extends: ops.extends,
+        max_deliveries: call.config.max_attempts,
+    };
+    let settled = engine.submit_queue(identity, op).await;
+    let crate::queue::QueueOut::Settled {
+        acked,
+        retried,
+        extended,
+        dlq,
+        backlog,
+        stale,
+        poisoned,
+    } = settled.map_err(|m| queue_op_failure(&m))?
+    else {
+        unreachable!("settle answers Settled");
+    };
+    let mut part = SettledPart {
+        acked,
+        retried,
+        extended,
+        dlq,
+        backlog,
+        stale,
+        dlq_blocked: 0,
+    };
+    if poisoned.is_empty() {
+        return Ok(part);
+    }
+    let (_hold, by_off) =
+        handoff_records(call.read(), call.config, engine, identity, &poisoned).await?;
+    let handoff = dlq_and_settle(
+        call.state,
+        call.desc,
+        call.config,
+        call.generation,
+        call.consumer,
+        call.key,
+        &call.epoch,
+        identity,
+        engine,
+        segment.seg_id,
+        &poisoned,
+        &by_off,
+    )
+    .await;
+    part.dlq = handoff.settled;
+    part.dlq_blocked = handoff.blocked;
+    Ok(part)
+}
+
 pub(crate) async fn settle(
     context: AuthorizedConsumerContext,
     doc: SettleInput,
@@ -458,7 +466,7 @@ pub(crate) async fn settle(
     // Tokens name their segment: group per segment, one committer
     // settle each. Invalid or foreign tokens are counted, never errors
     // (spec §2.5).
-    let lineage = consumer_segments(&desc);
+    let lineage = super::walk::whole_lineage(&state, &desc).await?;
     let mut stale_local = 0usize;
     type SegOps = (Vec<(u64, u32)>, Vec<(u64, u32, u32)>, Vec<(u64, u32, u32)>);
     let mut per_seg: std::collections::HashMap<u32, SegOps> = Default::default();
@@ -469,7 +477,9 @@ pub(crate) async fn settle(
             // this lease belongs to a dead incarnation (round 16).
             Ok(lt)
                 if lt.consumer_gen == cgen
-                    && lineage.iter().any(|(sid, ..)| *sid == lt.msg.seg_id) =>
+                    && lineage
+                        .iter()
+                        .any(|segment| segment.seg_id == lt.msg.seg_id) =>
             {
                 Some((lt.msg.seg_id, lt.msg.offset, lt.lease_gen))
             }
@@ -505,65 +515,33 @@ pub(crate) async fn settle(
     let (mut acked, mut retried, mut extended, mut dlq, mut backlog, mut stale) =
         (0usize, 0usize, 0usize, 0usize, 0u64, 0usize);
     let mut dlq_blocked = 0usize;
+    let call = SegmentCall {
+        state: &state,
+        desc: &desc,
+        key: &skey,
+        epoch,
+        consumer: &cname,
+        generation: cgen,
+        config: &cfg,
+    };
     for (sid, (acks, retries, extends)) in per_seg {
-        let Some((seg_id, identity, route, _)) = lineage.iter().find(|(s, ..)| *s == sid).copied()
-        else {
+        let Some(segment) = lineage.iter().find(|segment| segment.seg_id == sid) else {
             continue;
         };
-        let engine = match state.engine_for(&route).await {
-            Ok(e) => e,
-            Err(r) => return Err(r),
+        let ops = SettleOps {
+            acks,
+            retries,
+            extends,
         };
-        let out = engine
-            .submit_queue(
-                identity,
-                crate::queue::QueueOp::Settle {
-                    consumer: cname.clone(),
-                    cgen,
-                    acks,
-                    retries,
-                    extends,
-                    max_deliveries: cfg.max_attempts,
-                },
-            )
-            .await;
-        let (a, r, e2, d, bl, st2, poisoned) = match out {
-            Ok(crate::queue::QueueOut::Settled {
-                acked,
-                retried,
-                extended,
-                dlq,
-                backlog,
-                stale,
-                poisoned,
-            }) => (acked, retried, extended, dlq, backlog, stale, poisoned),
-            Ok(_) => unreachable!("settle answers Settled"),
-            Err(m) => return Err(queue_op_failure(&m)),
-        };
-        acked += a;
-        retried += r;
-        extended += e2;
-        backlog += bl;
-        stale += st2;
-        if poisoned.is_empty() {
-            dlq += d;
-        } else {
-            let read = DeliveryRead {
-                state: &state,
-                key: &skey,
-                epoch,
-                consumer: &cname,
-                generation: cgen,
-            };
-            let (_hold, by_off) = handoff_records(read, &cfg, &engine, identity, &poisoned).await?;
-            let handoff = dlq_and_settle(
-                &state, &desc, &cfg, cgen, &cname, &skey, &epoch, identity, &engine, seg_id,
-                &poisoned, &by_off,
-            )
-            .await;
-            dlq += handoff.settled;
-            dlq_blocked += handoff.blocked;
-        }
+        // On the segment's owner: here, or over `segment-settle`.
+        let part = super::walk::settle_segment(&call, segment, ops).await?;
+        acked += part.acked;
+        retried += part.retried;
+        extended += part.extended;
+        backlog += part.backlog;
+        stale += part.stale;
+        dlq += part.dlq;
+        dlq_blocked += part.dlq_blocked;
     }
     Ok(SettleOutcome {
         acked,

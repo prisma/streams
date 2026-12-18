@@ -192,6 +192,8 @@ mod consumer_delete;
 #[path = "tests/consumer_generations.rs"]
 mod consumer_generations;
 
+#[path = "tests/consumer_owners.rs"]
+mod consumer_owners;
 #[path = "tests/consumer_product.rs"]
 mod consumer_product;
 

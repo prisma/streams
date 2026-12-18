@@ -1,16 +1,19 @@
 //! Consumer workflows. Each operation holds a project/stream incarnation and
 //! consumer generation before touching a queue. Protocol adapters only parse and render.
 mod deletion;
-mod delivery;
+pub(crate) mod delivery;
+pub(crate) mod frontier;
 mod pull_wait;
+mod walk;
 use crate::application::read_remote::InternalTarget;
 use crate::crypto::StreamKey;
 use crate::registry::StreamDesc;
 pub(crate) use deletion::delete;
-pub(crate) use delivery::{PULL_COVERAGE_BYTES, pull, settle};
-pub(crate) use pull_wait::{LineageWatch, Seen};
+pub(crate) use delivery::{PULL_COVERAGE_BYTES, settle};
+pub(crate) use pull_wait::{LineageWatch, Seen, View, Waiting, Waits};
 use serde_json::json;
 use std::sync::Arc;
+pub(crate) use walk::pull;
 
 #[derive(Clone)]
 pub(crate) struct ConsumerService {
@@ -18,7 +21,9 @@ pub(crate) struct ConsumerService {
     pub(crate) shards: crate::shard_directory::ShardDirectory,
     pub(crate) peer: crate::peer::PeerClient,
     pub(crate) keys: Arc<crate::history::KeyCache>,
-    pub(crate) append: Arc<super::append::AppendService>,
+    /// The append service a dead-letter copy is written through: local, or
+    /// relayed to the target stream's owner.
+    pub(crate) append: Arc<super::append::InternalAppend>,
 }
 impl ConsumerService {
     async fn engine_for(
@@ -53,7 +58,7 @@ pub(crate) struct ConsumerFailure {
     pub(crate) auth: Option<Box<crate::auth::AuthError>>,
     pub(crate) deletion_debt: Option<Box<DeletionDebt>>,
 }
-fn failure(
+pub(crate) fn failure(
     class: FailureClass,
     code: &'static str,
     message: &str,
@@ -292,7 +297,7 @@ pub(crate) struct PullInput {
     pub(crate) park: pull_wait::PullPark,
 }
 /// Fields in the order the Receive body has always carried them.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DeliveryMessage {
     pub(crate) attempts: u32,
@@ -306,6 +311,11 @@ pub(crate) struct PullOutcome {
     pub(crate) messages: Vec<DeliveryMessage>,
     pub(crate) backlog: u64,
     pub(crate) payload_bytes: u64,
+    /// When nothing was leased: the segments that could deliver next, for a
+    /// caller that waits itself (`live:wait`).
+    pub(crate) waiting: Vec<Waiting>,
+    /// The consumer generation the pull ran under.
+    pub(crate) generation: u64,
     pub(crate) descriptor: StreamDesc,
 }
 #[derive(serde::Deserialize, Default)]

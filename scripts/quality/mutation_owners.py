@@ -682,6 +682,12 @@ OWNERS = (
           'dst_tests::runtime_engine_lifecycle::r17a_each_required_engine_exit_changes_real_health_and_readyz '
           'dst_tests::shard_ownership::a_fleet_instance_is_unready_until_its_first_view'),
     owner('http_close_identity', 'src/http/close_identity.rs', 'http::close_identity:: dst_tests::seal_fencing:: dst_tests::seal_coordination:: dst_tests::security_seal::'),
+    # A consumer's calls on a segment its home does not own, and the
+    # internal append relay's receiver (A2, A3).
+    owner('http_segment_consumer', 'src/http/internal_routes/segment_consumer.rs',
+          'dst_tests::consumer_owners::'),
+    owner('http_segment_append', 'src/http/internal_routes/segment_append.rs',
+          'dst_tests::consumer_owners::a_dead_letter_copy application::append::relay::'),
     # The sealed-lanes peer read (A1).
     owner('http_segment_lanes', 'src/http/internal_routes/segment_lanes.rs',
           'dst_tests::segment_lanes::'),

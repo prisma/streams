@@ -107,9 +107,20 @@ impl LineageScope {
 
 /// The registry's bounded cache of loaded pages, least recently used out
 /// first.
-#[derive(Default)]
 pub(in crate::registry) struct PageCache {
     pages: Mutex<Pages>,
+    /// This registry's number among the process's registries.
+    instance: u64,
+}
+
+impl Default for PageCache {
+    fn default() -> Self {
+        static INSTANCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            pages: Mutex::default(),
+            instance: INSTANCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
 }
 
 /// A cached page's identity: the stream, its incarnation and the page.
@@ -393,6 +404,13 @@ impl Registry {
             epoch,
             identity,
         })
+    }
+
+    /// This registry's number among the process's registries: what scopes a
+    /// process-wide memo of facts about its incarnations, so two registries
+    /// in one process (two instances in a test) never share one.
+    pub(crate) fn instance(&self) -> u64 {
+        self.cache.lineage.instance
     }
 
     /// The serving descriptor of `sref` as its whole lineage view: every

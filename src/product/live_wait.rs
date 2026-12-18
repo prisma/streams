@@ -528,6 +528,12 @@ fn wakes_of<'w>(wakes: &mut FuturesUnordered<Wake<'w>>, slot: &'w Slot, deadline
         }
         Kind::Group(g) => {
             wakes.extend(g.notified().into_iter().map(signal));
+            for foreign in g.foreign_wakes(deadline) {
+                wakes.push(Box::pin(async move {
+                    foreign.await;
+                    Woken::Signal
+                }));
+            }
             if let Some(at) = g.lease_deadline() {
                 wakes.push(Box::pin(async move {
                     tokio::time::sleep_until(at.min(deadline)).await;

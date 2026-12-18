@@ -17,9 +17,9 @@ use std::sync::Arc;
 type State = Arc<crate::http::AppState>;
 type Addr = std::net::SocketAddr;
 
-struct Pair {
-    a: HttpRig,
-    b: HttpRig,
+pub(super) struct Pair {
+    pub(super) a: HttpRig,
+    pub(super) b: HttpRig,
 }
 
 async fn instance(store: Arc<dyn object_store::ObjectStore>, name: &str, n: u64) -> HttpRig {
@@ -32,7 +32,7 @@ async fn instance(store: Arc<dyn object_store::ObjectStore>, name: &str, n: u64)
 }
 
 /// Two instances that know each other's URLs; no ring yet.
-async fn pair() -> Pair {
+pub(super) async fn pair() -> Pair {
     let store = mem();
     let a = instance(store.clone(), "inst-a", 1).await;
     let b = instance(store, "inst-b", 2).await;
@@ -47,7 +47,7 @@ async fn pair() -> Pair {
 
 /// Publish the ring on both instances: the shard of stream `name` is
 /// `inst-a`'s, the other shard `inst-b`'s.
-fn ring(pair: &Pair, name: &str) {
+pub(super) fn ring(pair: &Pair, name: &str) {
     let sref = pair.a.state.deployment.raw_adapter_sref(name);
     let route = crate::crypto::RouteHash::for_stream(&sref).0;
     let home = crate::registry::shard_for_hash(&pair.a.state.shards.prefixes(), &route);
@@ -60,7 +60,7 @@ fn ring(pair: &Pair, name: &str) {
     }
 }
 
-async fn stored(state: &State, name: &str) -> StreamDesc {
+pub(super) async fn stored(state: &State, name: &str) -> StreamDesc {
     let sref = state.deployment.raw_adapter_sref(name);
     state.registry.invalidate(&sref);
     state.registry.get(&sref).await.unwrap().unwrap()
@@ -69,7 +69,11 @@ async fn stored(state: &State, name: &str) -> StreamDesc {
 /// Split stream `name`'s root on `inst-a` so that routing key `key` goes
 /// to the high child, and return that child: on `inst-b`'s shard, with the
 /// sealed root left on `inst-a`'s.
-async fn split_key_away(pair: &Pair, name: &str, key: &str) -> crate::registry::SegRoute {
+pub(super) async fn split_key_away(
+    pair: &Pair,
+    name: &str,
+    key: &str,
+) -> crate::registry::SegRoute {
     let sref = pair.a.state.deployment.raw_adapter_sref(name);
     let at = StreamDesc::key_point(key);
     assert!(crate::scaler3::execute_split(&pair.a.state, &sref, 0, at).await);
