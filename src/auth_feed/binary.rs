@@ -490,6 +490,11 @@ mod tests {
         // + record(2+8 + 2 + 2 + 1 + 8 + 8) = 78 bytes.
         assert_eq!(p_buf.len(), 78);
         assert_eq!(&p_buf[0..4], b"PSPP");
+        let p_sha: [u8; 32] = sha2::Sha256::digest(&p_buf).into();
+        assert_eq!(
+            hex(&p_sha),
+            "98c9958e7df57460915eb3e150ebf348452176e27d5263bafaebd8c9bedff092"
+        );
 
         let g = CredentialGrant {
             credential_id: Arc::from("strcred_123"),
@@ -508,6 +513,11 @@ mod tests {
         // + expires(8) + prefix_count(2) + prefix(2+14) = 72 bytes.
         assert_eq!(g_buf.len(), 72);
         assert_eq!(&g_buf[0..4], b"PSGP");
+        let g_sha: [u8; 32] = sha2::Sha256::digest(&g_buf).into();
+        assert_eq!(
+            hex(&g_sha),
+            "937079eaab763977f9ae042cda9d6222f4411c399edc8a7783f5a1011d6efd7c"
+        );
 
         // Scope round-trip covers all 13 scopes and rejects unknown bits.
         for scope in Scope::ALL {
@@ -517,13 +527,18 @@ mod tests {
         }
         assert!(scope_set_from_u16(0x2000).is_err());
 
-        // Single-partition update matches full Merkle root computation.
+        // Single-partition update matches full Merkle root computation and TS golden hash.
         let mut leaves: [[u8; 32]; PARTITION_COUNT] =
             std::array::from_fn(|idx| empty_policy_sha(u8::try_from(idx).unwrap()));
-        leaves[partition_of("proj_456") as usize] = sha2::Sha256::digest(&p_buf).into();
+        leaves[partition_of("proj_456") as usize] = p_sha;
         let mut snap = PolicySnapshot::empty();
         snap.projects.insert(p.project_id.clone(), p);
-        assert_eq!(policy_snapshot_merkle_root(&snap), merkle_root(&leaves));
+        let root = merkle_root(&leaves);
+        assert_eq!(policy_snapshot_merkle_root(&snap), root);
+        assert_eq!(
+            hex(&root),
+            "f014c9eae89cf865bdc493db69401a07745b15611818e5b400e589c2bc486e89"
+        );
         assert_eq!(
             hex(&empty_policy_partition(0)),
             "50535050010000000000000000000000"

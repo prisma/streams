@@ -449,6 +449,10 @@ impl AuthService {
         u64,
         [[u8; 32]; crate::auth_feed::binary::PARTITION_COUNT],
     ) {
+        let _hw = self
+            .high_water
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let snap = self.projects.load();
         (self.projects.pub_seq(), snap.feed_version, snap.source_shas)
     }
@@ -460,6 +464,10 @@ impl AuthService {
         u64,
         [[u8; 32]; crate::auth_feed::binary::PARTITION_COUNT],
     ) {
+        let _hw = self
+            .high_water
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let snap = self.credentials.load();
         (
             self.credentials.pub_seq(),

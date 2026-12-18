@@ -486,14 +486,15 @@ impl TigrisAuthFeed {
         let repair = clear_seq != self.last_etag_clear_seq;
         if repair {
             self.last_etag = None;
-            self.last_etag_clear_seq = clear_seq;
         }
 
+        // Capture timestamp BEFORE the S3 round-trip so slow responses cannot
+        // stretch staleness beyond the true observation time (item 93).
+        let asked_at = unix_now();
         let etag_opt = self.last_etag.clone();
         let loaded = match self.fetch_head(etag_opt).await {
             Ok(HeadFetch::NotModified) => {
-                let now = unix_now();
-                if self.auth.touch_all_feeds_freshness(now) {
+                if self.auth.touch_all_feeds_freshness(asked_at) {
                     return TigrisPollReport {
                         not_modified: true,
                         keys: RefreshOutcome::Published,
@@ -523,16 +524,20 @@ impl TigrisAuthFeed {
         };
 
         let (etag, head) = loaded;
-        let now = unix_now();
-        let keys = self.sync_keys(head.keys_sha, now).await;
-        let policies = self.sync_policies(&head, repair, now).await;
-        let grants = self.sync_grants(&head, repair, now).await;
+        let keys = self.sync_keys(head.keys_sha, asked_at).await;
+        let policies = self.sync_policies(&head, repair, asked_at).await;
+        let grants = self.sync_grants(&head, repair, asked_at).await;
 
         if keys == RefreshOutcome::Published
             && policies == RefreshOutcome::Published
             && grants == RefreshOutcome::Published
         {
-            self.last_etag = etag;
+            self.last_etag_clear_seq = clear_seq;
+            if self.auth.etag_clear_seq() == clear_seq {
+                self.last_etag = etag;
+            } else {
+                self.last_etag = None;
+            }
         } else {
             self.last_etag = None;
         }

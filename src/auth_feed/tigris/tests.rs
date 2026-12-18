@@ -438,3 +438,59 @@ async fn tigris_poller_partial_failure_clears_etag_and_nvme_error_repairs() {
             .is_ok()
     );
 }
+
+#[tokio::test(crate = "crate::test_rt")]
+async fn tigris_poller_retries_nvme_repair_after_transient_s3_failure() {
+    let store = CountingStore::new();
+    let keys = test_keys_json();
+    let auth = Arc::new(
+        AuthService::new(AuthMode::Enforce, "https://auth.prisma.io".into(), "cell-1").unwrap(),
+    );
+    let p1 = mk_policy("proj_alpha", 1);
+    let g1 = mk_grant("strcred_alpha", "proj_alpha", 1);
+    let _p_sha = publish_to_store(&store, &keys, 1, &[p1], &[g1]).await;
+
+    let mut poller = TigrisAuthFeed::new(store.clone(), HEAD_KEY, Arc::clone(&auth)).unwrap();
+    let r1 = poller.poll_once().await;
+    assert_eq!(
+        [r1.keys, r1.policies, r1.grants],
+        [RefreshOutcome::Published; 3]
+    );
+    assert!(poller.last_etag.is_some());
+
+    // Delete the served NVMe partition file and trigger PolicyStale (bumps etag_clear_seq).
+    let pid = ProjectId::new("proj_alpha").unwrap();
+    let served_sha = auth
+        .policy_served_sha_for_test(partition_of("proj_alpha"))
+        .expect("non-empty policy partition");
+    auth.evict_partition_caches_for_test();
+    std::fs::remove_file(auth.nvme_partition_path_for_test(served_sha)).unwrap();
+    assert_eq!(
+        auth.status_and_quotas(&pid, crate::auth_feed::unix_now()),
+        Err(AuthError::PolicyStale)
+    );
+
+    // Transient S3 failure during the first repair poll (head manifest temporarily absent).
+    let head_path = ObjectPath::parse(HEAD_KEY).unwrap();
+    let saved_head = store.get(&head_path).await.unwrap().bytes().await.unwrap();
+    store.delete(&head_path).await.unwrap();
+    let r2 = poller.poll_once().await;
+    assert_eq!(
+        [r2.keys, r2.policies, r2.grants],
+        [RefreshOutcome::Unavailable; 3]
+    );
+
+    // Restore head manifest and poll again with NO intervening request: repair MUST still run!
+    store.put(&head_path, saved_head.into()).await.unwrap();
+    let r3 = poller.poll_once().await;
+    assert!(!r3.not_modified);
+    assert_eq!(
+        [r3.keys, r3.policies, r3.grants],
+        [RefreshOutcome::Published; 3]
+    );
+    assert!(
+        auth.status_and_quotas(&pid, crate::auth_feed::unix_now())
+            .is_ok(),
+        "NVMe partition must be repaired on retry after transient S3 failure"
+    );
+}
