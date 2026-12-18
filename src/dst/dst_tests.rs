@@ -7,9 +7,6 @@
 //! Scope remains seeded object-store fault injection; Tokio task scheduling
 //! is not claimed to be globally deterministic (see docs/DST.md).
 
-#[path = "tests/watch_admission.rs"]
-mod watch_admission;
-
 #[path = "tests/seal_cancellation.rs"]
 mod seal_cancellation;
 
@@ -470,11 +467,6 @@ mod topology_rise;
 
 #[path = "tests/topology_scaling.rs"]
 mod topology_scaling;
-
-#[path = "tests/watch_lookups.rs"]
-mod watch_lookups;
-#[path = "tests/watch_observation.rs"]
-mod watch_observation;
 
 #[path = "review_security.rs"]
 mod review_security;

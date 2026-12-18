@@ -46,7 +46,6 @@ pub(crate) struct AppendService {
     pub(crate) usage: Arc<crate::usage::UsageService>,
     pub(crate) scaler: Arc<crate::scaler3::Scaler>,
     pub(crate) keys: Arc<crate::history::KeyCache>,
-    pub(crate) watches: Arc<crate::application::watch::WatchService>,
     pub(crate) lifecycle: crate::application::lifecycle::LifecycleService,
     pub(crate) creation: Arc<crate::application::creation::CreationService>,
     pub(crate) auth: Arc<crate::auth::AuthService>,
@@ -372,8 +371,6 @@ async fn execute_once(
     let subkey = cached_subkey(&key, &epoch, &routing_key, kv);
     state.keys.put(seg.identity, key, epoch);
 
-    let touch = state.watches.append_touch(&desc, &entries);
-
     #[cfg(test)]
     if !close {
         crate::failpoints::pause_append_before_enqueue(&name).await;
@@ -405,7 +402,7 @@ async fn execute_once(
         producer: close_plan.producer.clone(),
         deferred_error: deferred,
         sealed_reject_new: close_plan.sealed_reject_new,
-        touch,
+        touch: None,
         seal_gen: close_plan.generation,
         billing: (!crate::billing::is_reserved_stream(&desc.name)).then(|| {
             std::sync::Arc::new(crate::billing::BillingRef {

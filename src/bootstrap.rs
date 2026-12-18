@@ -163,14 +163,6 @@ pub(crate) fn engine_config(args: &crate::config::CliArgs) -> ShardConfig {
     reason = "run; the probe delete is best effort, the supervisor rejects a spawn only while stopping (the fork-debt reconciler logs that rejection itself), and the capability publication is advisory; handled results would only restate what boot already logs"
 )]
 #[expect(
-    clippy::expect_used,
-    reason = "run; covers exactly one site, the maintenance-worker spawn, and none in the shard opener or the fork-debt reconciler start: the runtime's task supervisor is fresh at boot, so it accepts that worker; a fallible spawn would leave the process serving without maintenance"
-)]
-#[expect(
-    clippy::unwrap_used,
-    reason = "run; covers exactly four sites, the shared-cache lock and the three auth file paths, and none in the shard opener or the fork-debt reconciler start: a poisoned cache lock at boot would mean a half-built shared cache, and those paths were validated by the CLI parser before boot began; recovering the former or re-checking the latter would boot on state the parser already rejected"
-)]
-#[expect(
     clippy::excessive_nesting,
     reason = "run; boot nests each shard opener's flush stagger, database open and close callback inside the opener closure it hands the directory, while the fork-debt reconciler start stays flat; flattening them would separate the opener from the shard it builds"
 )]
@@ -409,9 +401,6 @@ pub(crate) async fn run(validated: ValidatedServerConfig) -> anyhow::Result<()> 
     );
 
     let keys = Arc::new(KeyCache::default());
-    let touch = Arc::new(crate::touch::TouchRegistry::with_entropy(
-        runtime_caps.entropy.clone(),
-    ));
 
     // Shards open lazily on first routed request (COMPUTE-SPEC §5.1):
     // opening fences the previous owner, so ownership follows routing.
@@ -421,7 +410,6 @@ pub(crate) async fn run(validated: ValidatedServerConfig) -> anyhow::Result<()> 
     let opener = |notifier: crate::shard_directory::ShardCloseNotifier| -> crate::sharddir::OpenAt {
         let shard_store = shard_store.clone();
         let data_store = data_store.clone();
-        let touch = touch.clone();
         let settings = shard_settings(&config.cli, &config.engine);
         let shared_cache = runtime_caps.shared_cache.clone();
         // Every engine's configuration, built once: the settings-derived
@@ -436,7 +424,6 @@ pub(crate) async fn run(validated: ValidatedServerConfig) -> anyhow::Result<()> 
                 let shard_config = shard_config.clone();
                 let shared_cache = shared_cache.clone();
                 let data_store = data_store.clone();
-                let touch = touch.clone();
                 let mut settings = settings.clone();
                 // O14a: desynchronize WAL flush ticks across shards. 16
                 // shards flushing on the same phase PUT in synchronized
@@ -480,11 +467,9 @@ pub(crate) async fn run(validated: ValidatedServerConfig) -> anyhow::Result<()> 
                         .await
                         .with_context(|| format!("load maintenance state for shard {prefix}"))?;
                     let on_close = {
-                        let touch = touch.clone();
                         let prefix = prefix.clone();
                         let notifier = notifier.clone();
                         Arc::new(move || {
-                            touch.close_shard(&prefix);
                             notifier.closed(&prefix, incarnation);
                         }) as Arc<dyn Fn() + Send + Sync>
                     };
@@ -554,7 +539,7 @@ pub(crate) async fn run(validated: ValidatedServerConfig) -> anyhow::Result<()> 
             let cache: std::sync::Mutex<Option<(String, i64)>> = std::sync::Mutex::new(None);
             std::sync::Arc::new(move |force: bool| {
                 let now = chrono::Utc::now().timestamp();
-                let mut c = cache.lock().unwrap();
+                let mut c = cache.lock().ok()?;
                 if !force
                     && let Some((tok, exp)) = c.as_ref()
                     && now < exp - 30
@@ -592,7 +577,6 @@ pub(crate) async fn run(validated: ValidatedServerConfig) -> anyhow::Result<()> 
         protocol_clock: runtime_caps.clock.clone(),
         config: config.clone(),
         registry: Arc::new(registry),
-        watches: std::sync::OnceLock::new(),
         reads: std::sync::OnceLock::new(),
         creations: std::sync::OnceLock::new(),
         shards: shard_directory,
@@ -612,7 +596,6 @@ pub(crate) async fn run(validated: ValidatedServerConfig) -> anyhow::Result<()> 
         ownership,
         data_store,
         keys,
-        touch,
         origin_marker: if config.cli.instance_name.is_empty() {
             format!("streams/{}", env!("CARGO_PKG_VERSION"))
         } else {
@@ -662,7 +645,7 @@ pub(crate) async fn run(validated: ValidatedServerConfig) -> anyhow::Result<()> 
         .runtime
         .request_work
         .start(&tasks)
-        .expect("fresh runtime accepts maintenance worker");
+        .map_err(|_| anyhow::anyhow!("fresh runtime accepts maintenance worker"))?;
     // Every fallible step has passed: the long-lived loops start here.
     // An instance that never becomes ready must exit rather than sit in
     // rotation-limbo (see spawn_unready_watchdog).

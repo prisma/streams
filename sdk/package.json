@@ -1,7 +1,7 @@
 {
   "name": "@prisma/streams",
   "version": "0.3.0-beta.1",
-  "description": "Prisma Streams product SDK — encrypted, append-only collections with routing keys, consumers, and watches",
+  "description": "Prisma Streams product SDK — encrypted, append-only collections with routing keys and consumers",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -50,7 +50,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test scripts/*.test.mjs && node scripts/auth-behavior.mjs && node scripts/watch-capability-vector.mjs",
+    "test": "node --test scripts/*.test.mjs && node scripts/auth-behavior.mjs",
     "prepack": "npm run build"
   },
   "devDependencies": {

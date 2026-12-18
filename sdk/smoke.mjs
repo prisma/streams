@@ -21,16 +21,14 @@ function check(name, cond, extra = "") {
 const container = process.env.STREAMS_CONTAINER ?? "proj_local";
 const client = new StreamsClient({ url, token, container });
 
-// Create with watches; idempotent retry.
+// Create; idempotent retry.
 const orders = await client.createStream("smoke/orders", {
   encryptionKey,
   format: { kind: "json" },
-  watches: [{ name: "by-customer", fields: ["/customerId"] }],
 });
 await client.createStream("smoke/orders", {
   encryptionKey,
   format: { kind: "json" },
-  watches: [{ name: "by-customer", fields: ["/customerId"] }],
 });
 check("create + idempotent retry", true);
 
@@ -108,42 +106,6 @@ for (const m of batch.messages) m.ack();
 const settled = await batch.settle();
 check("settle acks", settled.acked === 5, `acked ${settled.acked}`);
 
-// Watch: the SDK derives the watch key and signs the observation URL
-// offline. This only works if the client's derivation matches the
-// server's byte for byte, so the round trip below is the real test of
-// both — plus the persisted signature verifier.
-const defs = await orders.watches();
-check("watch definitions listed", defs[0]?.name === "by-customer");
-
-const watch = await orders.watch("by-customer", ["c7"]);
-check("watch key derived client-side", /^[0-9a-f]{16}$/.test(watch.key), watch.key);
-const pending = watch.wait({ cursor: "now", timeoutMs: 10000 });
-await new Promise((r) => setTimeout(r, 300));
-await orders.append({ customerId: "c7", n: 0 }, { routingKey: "c7" });
-const ev = await Promise.race([
-  pending,
-  new Promise((r) => setTimeout(() => r({ invalidated: false, reason: "timeout" }), 12000)),
-]);
-check("signed watch URL observes the derived key", ev.invalidated === true, JSON.stringify(ev));
-
-// The URL is a standalone capability: no key, no token, no SDK.
-// (Stage 4b: url() MINTS a short-lived capability, so it is async,
-// and the wire is cap=<exp>.<hex16> — sig= is retired.)
-const bareUrl = await watch.url({ timeoutMs: 1000 });
-const bare = await fetch(bareUrl);
-check("watch URL needs no credentials", bare.status === 200, `status ${bare.status}`);
-// A tampered capability is refused.
-const forged = await fetch(bareUrl.replace(/cap=([^&]*)[0-9a-f]{4}/, "cap=$10000"));
-check("forged capability refused", forged.status === 403, `status ${forged.status}`);
-// Wrong value count is caught before any request.
-let cardinality = false;
-try {
-  await orders.watch("by-customer", ["a", "b"]);
-} catch (e) {
-  cardinality = e.code === "invalid_watch_values";
-}
-check("watch value cardinality checked", cardinality);
-
 // Cancellation actually ends the in-flight long poll.
 {
   const ac = new AbortController();
@@ -156,19 +118,6 @@ check("watch value cardinality checked", cardinality);
   await Promise.race([pump, new Promise((r) => setTimeout(r, 6000))]);
   const took = Date.now() - started;
   check("abort ends the long poll promptly", took < 5000, `${took}ms`);
-}
-
-// A URL-safe base64 key derives the same watch key as its standard form.
-{
-  const urlSafe = encryptionKey.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  const alt = client.stream("smoke/orders", { encryptionKey: urlSafe });
-  let derived = null;
-  try {
-    derived = (await alt.watch("by-customer", ["c7"])).key;
-  } catch (e) {
-    derived = `threw: ${e.message}`;
-  }
-  check("base64url keys derive watch keys", derived === watch.key, String(derived));
 }
 
 // A generated key (32 random bytes, unpadded base64url) is a key the

@@ -197,7 +197,6 @@ async fn rig_clock_is_the_runtime_clock() {
 struct RigIdentities {
     boot_id: String,
     stream_epoch: String,
-    touch_epoch: String,
     registry_ops: Vec<(crate::dst::StoreOp, String)>,
 }
 
@@ -216,10 +215,6 @@ async fn observe_rig_identities(runtime: RigRuntime) -> RigIdentities {
         .await
         .unwrap()
         .expect("created");
-    let journal = state.touch.journal(
-        desc.storage_hash(),
-        crate::crypto::RouteHash::for_stream(&desc.sref()),
-    );
     let registry_ops = trace
         .events()
         .into_iter()
@@ -229,25 +224,20 @@ async fn observe_rig_identities(runtime: RigRuntime) -> RigIdentities {
     RigIdentities {
         boot_id: state.runtime.identity.boot_id.clone(),
         stream_epoch: desc.stream_epoch.clone(),
-        touch_epoch: journal.epoch.clone(),
         registry_ops,
     }
 }
 
 /// PR 4.1.1 proof (a): the same base seed and the same incarnation,
 /// on separate stores under the same schedule, reproduce every
-/// migrated identity — boot id, stream epoch, touch-journal epoch —
-/// and the registry-class store trace.
+/// migrated identity — boot id and stream epoch — and the
+/// registry-class store trace.
 #[tokio::test(crate = "crate::test_rt")]
 async fn same_incarnation_reproduces_identities_epochs_and_registry_trace() {
     let a = observe_rig_identities(RigRuntime::incarnation(0)).await;
     let b = observe_rig_identities(RigRuntime::incarnation(0)).await;
     assert_eq!(a.boot_id, b.boot_id, "boot id reproduces");
     assert_eq!(a.stream_epoch, b.stream_epoch, "stream epoch reproduces");
-    assert_eq!(
-        a.touch_epoch, b.touch_epoch,
-        "touch-journal epoch reproduces"
-    );
     assert!(
         !a.registry_ops.is_empty(),
         "the registry trace must not be vacuous"
@@ -272,23 +262,18 @@ async fn distinct_incarnations_have_distinct_pinned_identities() {
         a.stream_epoch, b.stream_epoch,
         "distinct first stream epochs"
     );
-    assert_ne!(
-        a.touch_epoch, b.touch_epoch,
-        "distinct first touch-journal epochs"
-    );
     assert_eq!(
         b.boot_id, b_again.boot_id,
         "an incarnation reproduces itself"
     );
-    assert_eq!(b.touch_epoch, b_again.touch_epoch);
     assert_eq!(
-        (a.boot_id.as_str(), a.touch_epoch.as_str()),
-        ("5faa1cef78f5d4b5cd55004166359f76", "01f56451db1eaf18"),
+        a.boot_id.as_str(),
+        "5faa1cef78f5d4b5cd55004166359f76",
         "incarnation 0 is pinned"
     );
     assert_eq!(
-        (b.boot_id.as_str(), b.touch_epoch.as_str()),
-        ("50646a49dd1f31431aee147661543e10", "f83e80b818978a16"),
+        b.boot_id.as_str(),
+        "50646a49dd1f31431aee147661543e10",
         "incarnation 1 is pinned"
     );
 }
@@ -542,93 +527,6 @@ async fn shutdown_terminates_a_live_sse_subscription() {
     assert!(ended, "the live subscription must end with the runtime");
 }
 
-/// PR 4.1.1 proof (c): a touch cursor is PROCESS-LOCAL — its epoch
-/// names the journal incarnation that issued it. A restarted server (a
-/// new rig incarnation over the same persisted store) recreates the
-/// in-memory journal under a new epoch, so the old cursor gets the
-/// existing stale answer: an explicit RESYNC, never a silent false.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn restart_invalidates_process_local_touch_cursors() {
-    let store = mem();
-    let rig_a = http_rig_build(
-        store.clone(),
-        RigRuntime::first(),
-        HttpRigOptions::default(),
-    )
-    .await;
-    let addr_a = rig_a.addr;
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, b) = preq(
-        addr_a,
-        "PUT",
-        "/v1/streams/wres",
-        &key,
-        br#"{"format":{"kind":"json"},"watches":[{"name":"by-customer","fields":["/customerId"]}]}"#,
-    )
-    .await;
-    assert_eq!(st, 201, "{}", String::from_utf8_lossy(&b));
-    let khex = crate::product::watch_key_hex(
-        "by-customer",
-        &["/customerId".to_string()],
-        &["\"c1\"".to_string()],
-    );
-    // A matching append plants the journal through the real writer path.
-    let (st, _, _) = preq(
-        addr_a,
-        "POST",
-        "/v1/streams/wres/records",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-routing-key", "c1"),
-        ],
-        br#"{"customerId":"c1","total":1}"#,
-    )
-    .await;
-    assert_eq!(st, 200);
-    let path = |cursor: &str| {
-        format!("/v1/streams/wres/watches/by-customer/keys/{khex}?cursor={cursor}&timeoutMs=200")
-    };
-    let wait = |addr: std::net::SocketAddr, cursor: String| async move {
-        let (st, _, b) = preq(addr, "GET", &path(&cursor), &key, b"").await;
-        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
-        serde_json::from_slice::<serde_json::Value>(&b).unwrap()
-    };
-    // The append's touch is ingested after durability, so a waiter
-    // parked at "now" may observe it ("changed") or time out; either
-    // answer carries a cursor of THIS journal incarnation.
-    let v = wait(addr_a, "now".to_string()).await;
-    assert_ne!(v["reason"], "resync", "{v}");
-    let cursor = v["cursor"].as_str().unwrap().to_string();
-    let epoch_of = |c: &str| c.split(':').next().unwrap().to_string();
-    assert!(
-        cursor.contains(':'),
-        "a journal cursor is <epoch>:<generation>: {cursor}"
-    );
-    // Valid where it was issued: waiting at the cursor's own generation
-    // times out rather than resyncing.
-    let v = wait(addr_a, cursor.clone()).await;
-    assert_eq!(v["invalidated"], false, "{v}");
-
-    // Restart: the old server surface and its supervised runtime loops
-    // are terminated through the supervisor (PR 6-F), then a NEW
-    // incarnation starts over the same store.
-    let report = rig_a
-        .tasks
-        .shutdown(std::time::Duration::from_secs(2))
-        .await;
-    assert!(report.terminated("http"), "{report:?}");
-    drop(rig_a);
-    let (_state_b, addr_b) = http_rig_at(store, RigRuntime::incarnation(1)).await;
-    let v = wait(addr_b, cursor.clone()).await;
-    assert_eq!(v["invalidated"], true, "{v}");
-    assert_eq!(v["reason"], "resync", "{v}");
-    assert_ne!(
-        epoch_of(v["cursor"].as_str().unwrap()),
-        epoch_of(&cursor),
-        "the restarted journal carries a NEW epoch"
-    );
-}
-
 /// PR 4.1.1 proof (d): a stream epoch is PERSISTED resource identity.
 /// An ordinary restart (new incarnation, same store) serves the same
 /// epoch; hard deletion followed by recreation is a new resource, and
@@ -644,18 +542,25 @@ async fn stream_epoch_survives_restart_but_not_recreation() {
     .await;
     let addr_a = rig_a.addr;
     let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let body = br#"{"format":{"kind":"json"},"watches":[{"name":"by-customer","fields":["/customerId"]}]}"#;
-    let epoch_of = |b: &[u8]| {
-        serde_json::from_slice::<serde_json::Value>(b).unwrap()["epoch"]
-            .as_str()
-            .expect("epoch exposed for watches")
-            .to_string()
+    let body = br#"{"format":{"kind":"json"}}"#;
+    let epoch_of = |state: &std::sync::Arc<crate::http::AppState>| {
+        let state = state.clone();
+        async move {
+            state
+                .registry
+                .get(&state.deployment.raw_adapter_sref("inc"))
+                .await
+                .unwrap()
+                .unwrap()
+                .stream_epoch
+                .clone()
+        }
     };
     let (st, _, b) = preq(addr_a, "PUT", "/v1/streams/inc", &key, body).await;
     assert_eq!(st, 201, "{}", String::from_utf8_lossy(&b));
-    let (st, _, b) = preq(addr_a, "GET", "/v1/streams/inc", &[], b"").await;
+    let (st, _, _) = preq(addr_a, "GET", "/v1/streams/inc", &[], b"").await;
     assert_eq!(st, 200);
-    let e1 = epoch_of(&b);
+    let e1 = epoch_of(&rig_a.state).await;
 
     // Restart: terminate the old server surface and its supervised
     // loops, then the persisted epoch is what the new incarnation
@@ -666,11 +571,11 @@ async fn stream_epoch_survives_restart_but_not_recreation() {
         .await;
     assert!(report.terminated("http"), "{report:?}");
     drop(rig_a);
-    let (_state_b, addr_b) = http_rig_at(store, RigRuntime::incarnation(1)).await;
-    let (st, _, b) = preq(addr_b, "GET", "/v1/streams/inc", &[], b"").await;
+    let (state_b, addr_b) = http_rig_at(store, RigRuntime::incarnation(1)).await;
+    let (st, _, _) = preq(addr_b, "GET", "/v1/streams/inc", &[], b"").await;
     assert_eq!(st, 200);
     assert_eq!(
-        epoch_of(&b),
+        epoch_of(&state_b).await,
         e1,
         "an ordinary restart preserves the descriptor's persisted stream epoch"
     );
@@ -684,7 +589,11 @@ async fn stream_epoch_survives_restart_but_not_recreation() {
     );
     let (st, _, b) = preq(addr_b, "PUT", "/v1/streams/inc", &key, body).await;
     assert_eq!(st, 201, "{}", String::from_utf8_lossy(&b));
-    let (st, _, b) = preq(addr_b, "GET", "/v1/streams/inc", &[], b"").await;
+    let (st, _, _) = preq(addr_b, "GET", "/v1/streams/inc", &[], b"").await;
     assert_eq!(st, 200);
-    assert_ne!(epoch_of(&b), e1, "recreation mints a new stream epoch");
+    assert_ne!(
+        epoch_of(&state_b).await,
+        e1,
+        "recreation mints a new stream epoch"
+    );
 }

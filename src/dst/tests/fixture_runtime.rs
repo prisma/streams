@@ -22,12 +22,11 @@ pub(super) const RIG_SEED: u64 = 0x5eed_0000_0000_0001;
 pub(super) const RIG_START_MS: i64 = 1_700_000_000_000;
 
 /// One process's runtime capabilities: the domain-separated entropy
-/// streams ("runtime-identity", "stream-epoch", "touch-journal") and
-/// the manual clock the test drives.
+/// streams ("runtime-identity", "stream-epoch") and the manual clock the
+/// test drives.
 pub(super) struct RigRuntime {
     pub(super) caps: crate::runtime::RuntimeCaps,
     pub(super) clock: crate::runtime::ManualClock,
-    pub(super) touch_entropy: Arc<dyn crate::runtime::Entropy>,
 }
 
 /// Fold the incarnation into the base seed (splitmix64 finalizer over
@@ -50,11 +49,7 @@ pub(super) fn rig_runtime(base_seed: u64, incarnation: RigIncarnation) -> RigRun
         Arc::new(SeededEntropy::domain(seed, "stream-epoch")),
         "dst-instance",
     );
-    RigRuntime {
-        caps,
-        clock,
-        touch_entropy: Arc::new(SeededEntropy::domain(seed, "touch-journal")),
-    }
+    RigRuntime { caps, clock }
 }
 
 impl RigRuntime {

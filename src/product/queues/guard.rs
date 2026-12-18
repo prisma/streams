@@ -59,19 +59,12 @@ pub(crate) async fn stream_refusal(
         }
         return Some(r);
     }
-    // A preflight and a capability carrier name no tenant here.
+    // A preflight names no tenant here.
     let enforce = state.auth.mode == crate::auth::AuthMode::Enforce;
     if method == Method::OPTIONS || (enforce && principal.is_none()) {
         return None;
     }
     let route = super::super::classify_route(name).ok()?;
-    // The self-authorizing watch wait reads its descriptor through the
-    // watch lookup budget (phase B step 15); a read here first would fill
-    // the cache unbudgeted. A queue feeds no watch journal, so a wait on
-    // one observes nothing a queue route should own.
-    if matches!(route, super::super::ProductRoute::WatchWait { .. }) {
-        return None;
-    }
     let stream = super::super::route_stream_name(&route);
     // mt-lint: allow(stream-ref-construction): ingress — the product entry's stream qualified with the verified principal's project, as product.rs does
     let sref = super::tenant_of(state, principal).stream_ref(stream);

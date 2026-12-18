@@ -28,8 +28,6 @@ const pathOf = call => new URL(call.url).pathname;
 function serve(call) {
   const path = pathOf(call);
   if (path === "/v1/streams") return json({ streams: [] });
-  if (path.endsWith("/watches")) return json({ watches: [{ name: "w", fields: ["/a"] }] });
-  if (path.includes("/watches/w/keys/")) return json({ invalidated: false, cursor: "c1" });
   if (path.endsWith(":pull")) return json({ messages: [MESSAGE], backlog: 0 });
   if (path.endsWith(":settle")) return json({ acked: 1, retried: 0, extended: 0, dlq: 0, stale: 0, backlog: 0 });
   if (path.endsWith(":scan")) return json([], { "prisma-scan-complete": "true" });
@@ -58,7 +56,6 @@ function fixture({ match = () => true, answers = [], options = {} } = {}) {
 
 const route = (method, path) => call => call.method === method && pathOf(call) === path;
 const pulls = route("POST", "/v1/streams/orders/consumers/workers:pull");
-const waits = call => call.method === "GET" && pathOf(call).startsWith("/v1/streams/orders/watches/w/keys/");
 
 // Every backoff runs at once; the delays the SDK asked for are recorded.
 async function fastTimers(run) {
@@ -225,7 +222,6 @@ const replayed = [
   { name: "read", method: "GET", path: "/v1/streams/orders/records", run: f => f.stream.read({ routingKey: "a" }) },
   { name: "scan", method: "GET", path: "/v1/streams/orders:scan",
     run: async f => { const out = []; for await (const r of f.stream.scan()) out.push(r); return out; } },
-  { name: "watches", method: "GET", path: "/v1/streams/orders/watches", run: f => f.stream.watches() },
   { name: "seal", method: "POST", path: "/v1/streams/orders:seal", run: f => f.stream.seal() },
   { name: "consumer()", method: "PUT", path: "/v1/streams/orders/consumers/workers", run: consumer },
   { name: "consumer config", method: "GET", path: "/v1/streams/orders/consumers/workers",
@@ -234,8 +230,6 @@ const replayed = [
     run: async f => (await consumer(f)).delete() },
   { name: "pull", method: "POST", path: "/v1/streams/orders/consumers/workers:pull",
     run: async f => (await consumer(f)).pull({ max: 1 }) },
-  { name: "watch wait", match: waits,
-    run: async f => (await f.stream.watch("w", [1])).wait({ cursor: "c0" }) },
   { name: "a producer append", method: "POST", path: "/v1/streams/orders/records",
     run: f => f.stream.producer("p", { ephemeral: true }).append({ n: 1 }) },
   { name: "settle", method: "POST", path: "/v1/streams/orders/consumers/workers:settle",
@@ -246,9 +240,6 @@ const replayed = [
     } },
 ];
 
-// A watch wait's URL carries a capability each attempt mints for itself.
-const withoutCap = url => { const u = new URL(url); u.searchParams.delete("cap"); return String(u); };
-
 for (const op of replayed) {
   test(`${op.name} replays a transport failure: the same request twice, then success`, async () => {
     const f = fixture({ match: op.match ?? route(op.method, op.path), answers: [thrown()] });
@@ -256,7 +247,7 @@ for (const op of replayed) {
     assert.equal(f.matched.length, 2);
     const [first, second] = f.matched;
     assert.equal(second.method, first.method);
-    assert.equal(withoutCap(second.url), withoutCap(first.url));
+    assert.equal(second.url, first.url);
     assert.equal(second.body, first.body);
     assert.deepEqual(second.headers, first.headers);
     assert.deepEqual(delays, [1000]);
@@ -369,97 +360,6 @@ test("abort during the consumer loop's backoff ends the iterator at once", async
     assert.deepEqual(await outcome.promise, { value: { value: undefined, done: true } });
     assert.equal(f.matched.length, 1);
     assert.deepEqual(await iterator.closed, { status: "closed" });
-  } finally {
-    timer.restore();
-    await outcome.promise;
-  }
-});
-
-// ---- watch loop ---------------------------------------------------------
-
-const CHANGED = { invalidated: true, reason: "changed", cursor: "c2" };
-
-test("watch.subscribe() rides out a transport failure and a 503 and yields the event", async () => {
-  const f = fixture({ match: waits, answers: [thrown(), busy(), ok(CHANGED)] });
-  const iterator = (await f.stream.watch("w", [1])).subscribe()[Symbol.asyncIterator]();
-  const { value: first, delays } = await fastTimers(() => iterator.next());
-  assert.deepEqual(first, { value: CHANGED, done: false });
-  assert.equal(f.matched.length, 3);
-  assert.deepEqual(delays, [1000, 0]);
-  await iterator.return();
-});
-
-test("watch.subscribe() reconnects past the request's budget at the same cursor", async () => {
-  const f = fixture({ match: waits, answers: [thrown(), thrown(), thrown(), thrown(), ok(CHANGED)] });
-  const iterator = (await f.stream.watch("w", [1])).subscribe({ from: "c0" })[Symbol.asyncIterator]();
-  const { value: first, delays } = await fastTimers(() => iterator.next());
-  assert.deepEqual(first, { value: CHANGED, done: false });
-  assert.equal(f.matched.length, 5);
-  assert.deepEqual(f.matched.map(c => new URL(c.url).searchParams.get("cursor")), ["c0", "c0", "c0", "c0", "c0"]);
-  assert.ok(f.matched.every(c => new URL(c.url).searchParams.get("cap")?.startsWith("proj.")));
-  assert.deepEqual(delays, [1000, 2000, 4000, 1000]);
-  await iterator.return();
-});
-
-test("a watch wait's replay carries a capability minted for it, not one that expired while the dropped wait hung", async () => {
-  const real = Date.now;
-  let now = real();
-  Date.now = () => now;
-  try {
-    // The connection dies silently; fetch gives up on the headers 300 s later.
-    const f = fixture({ match: waits, answers: [() => { now += 300_000; throw new TypeError("headers timeout"); }] });
-    const watch = await f.stream.watch("w", [1]);
-    const { value } = await fastTimers(() => watch.wait({ cursor: "c0" }));
-    assert.equal(value.cursor, "c1");
-    assert.equal(f.matched.length, 2);
-    const expiry = call => Number(new URL(call.url).searchParams.get("cap").split(".")[1]);
-    const seconds = Math.floor(now / 1000);
-    assert.ok(expiry(f.matched[0]) < seconds, "the first wait's capability expired while it hung");
-    assert.equal(expiry(f.matched[1]), seconds + 240, "the replay's capability is minted at its own attempt");
-  } finally {
-    Date.now = real;
-  }
-});
-
-test("watch.subscribe() ends at a permanent refusal after one wait", async () => {
-  const f = fixture({ match: waits, answers: [answer(403,
-    '{"error":{"code":"watch_unauthorized","message":"capability refused","retryable":false}}')] });
-  const iterator = (await f.stream.watch("w", [1])).subscribe()[Symbol.asyncIterator]();
-  const { value: error } = await fastTimers(() => rejection(iterator.next()));
-  assert.equal(error.code, "watch_unauthorized");
-  assert.equal(f.matched.length, 1);
-});
-
-test("abort during a parked watch wait ends watch.subscribe() instead of rejecting", async () => {
-  let entered;
-  const parked = new Promise(resolve => { entered = resolve; });
-  const f = fixture({ match: waits, answers: [call => new Promise((_resolve, reject) => {
-    entered();
-    call.signal.addEventListener("abort", () => reject(call.signal.reason), { once: true });
-  })] });
-  const controller = new AbortController();
-  const iterator = (await f.stream.watch("w", [1])).subscribe({ signal: controller.signal })[Symbol.asyncIterator]();
-  const outcome = observe(iterator.next());
-  await parked;
-  controller.abort();
-  assert.deepEqual(await outcome.promise, { value: { value: undefined, done: true } });
-  assert.equal(f.matched.length, 1);
-});
-
-test("abort during the watch loop's backoff ends watch.subscribe() at once", async () => {
-  const f = fixture({ match: waits, answers: [thrown()], options: { retry: { transport: false } } });
-  const controller = new AbortController();
-  const iterator = (await f.stream.watch("w", [1])).subscribe({ signal: controller.signal })[Symbol.asyncIterator]();
-  const timer = holdTimer(1000);
-  const outcome = observe(iterator.next());
-  try {
-    assert.equal(await Promise.race([timer.entered.then(() => "backoff"), outcome.promise.then(() => "settled")]), "backoff");
-    controller.abort();
-    await drain();
-    assert.equal(outcome.settled, true);
-    assert.equal(timer.cleared(), true);
-    assert.deepEqual(await outcome.promise, { value: { value: undefined, done: true } });
-    assert.equal(f.matched.length, 1);
   } finally {
     timer.restore();
     await outcome.promise;

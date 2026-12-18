@@ -4,13 +4,12 @@ use super::fixture_http::{engine_shutdown, http_rig};
 use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, preq};
 use super::fixture_storage::mem;
 
-/// Typed creation, idempotence, config conflict, metadata shape, and the
-/// collection's watch answers, which no cache may store.
+/// Typed creation, idempotence, config conflict, and metadata shape.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn product_create_metadata_roundtrip() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
-    let cfg = br#"{"format":{"kind":"json"},"expiry":{"idle":"30d"},"watches":[{"name":"by-customer","fields":["/customerId"]}]}"#;
+    let cfg = br#"{"format":{"kind":"json"},"expiry":{"idle":"30d"}}"#;
     let (st, _, b) = preq(
         addr,
         "PUT",
@@ -28,7 +27,6 @@ async fn product_create_metadata_roundtrip() {
     assert_eq!(v["contentType"], "application/json");
     assert_eq!(v["sealed"], false);
     assert_eq!(v["expiry"]["idle"], "2592000s");
-    assert_eq!(v["watches"][0]["name"], "by-customer");
 
     // Idempotent re-PUT → 200.
     let (st, _, _) = preq(
@@ -65,22 +63,11 @@ async fn product_create_metadata_roundtrip() {
     let (st, _, b) = preq(addr, "GET", "/v1/streams/customers/acme/orders", &[], b"").await;
     assert_eq!(st, 200);
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["watches"][0]["fields"][0], "/customerId");
+    assert!(v.get("watches").is_none());
     let text = String::from_utf8_lossy(&b).to_string();
     for leak in ["fingerprint", "segment", "route_hash", "layout_version"] {
         assert!(!text.contains(leak), "metadata leaks {leak}: {text}");
     }
-    // The watch definitions (WIRE-MATRIX §2.17) and an observation that
-    // times out (§2.18).
-    let watches = "/v1/streams/customers/acme/orders/watches";
-    let definition = r#"{"name":"by-customer","fields":["/customerId"]}"#;
-    let list = format!(r#"{{"watches":[{definition}]}}"#);
-    assert_watch_answer(addr, watches, &list, None).await;
-    let one = format!("{watches}/by-customer");
-    assert_watch_answer(addr, &one, definition, None).await;
-    let wait = format!("{watches}/by-customer/keys/0000000000000000?timeoutMs=1");
-    let timed_out = r#"{"invalidated":false}"#;
-    assert_watch_answer(addr, &wait, timed_out, Some("no-referrer")).await;
     // Unknown config fields rejected (v1 typo guard).
     let (st, _, _) = preq(
         addr,
@@ -92,38 +79,6 @@ async fn product_create_metadata_roundtrip() {
     .await;
     assert_eq!(st, 400);
     engine_shutdown(&state).await;
-}
-
-/// A watch answer is 200 JSON that no cache may store, with `referrer` as
-/// its `Referrer-Policy` (an observation's URL may carry a capability), and
-/// `want` as its body exactly, but for an observation's two opaque cursors.
-async fn assert_watch_answer(
-    addr: std::net::SocketAddr,
-    path: &str,
-    want: &str,
-    referrer: Option<&str>,
-) {
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, h, b) = preq(addr, "GET", path, &key, b"").await;
-    let header = |name: &str| h.get(name).map(String::as_str);
-    assert_eq!(
-        (
-            st,
-            header("content-type"),
-            header("cache-control"),
-            header("referrer-policy")
-        ),
-        (200, Some("application/json"), Some("no-store"), referrer),
-        "{path}: {}",
-        String::from_utf8_lossy(&b)
-    );
-    let mut v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    if let Some(observation) = v.as_object_mut() {
-        observation.remove("cursor");
-        observation.remove("streamCursor");
-    }
-    let want: serde_json::Value = serde_json::from_str(want).unwrap();
-    assert_eq!(v, want, "{path}");
 }
 
 /// The clean switch rejects experimental product inputs; __ds is
@@ -327,13 +282,13 @@ async fn typed_creation_dual_contract() {
     let store = mem();
     let (state, addr) = http_rig(store).await;
 
-    // Product create with watches, then a raw idempotent PUT.
+    // Product create, then a raw idempotent PUT.
     let (st, _, _) = preq(
         addr,
         "PUT",
         "/v1/streams/dual1",
         &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"json"},"expiry":{"idle":"30d"},"watches":[{"name":"w","fields":["/a"]}]}"#,
+        br#"{"format":{"kind":"json"},"expiry":{"idle":"30d"}}"#,
     )
     .await;
     assert_eq!(st, 201);
@@ -353,21 +308,6 @@ async fn typed_creation_dual_contract() {
         200,
         "raw PUT compares protocol config only: {}",
         String::from_utf8_lossy(&b)
-    );
-    // Watches survived the raw PUT.
-    let (st, _, b) = preq(
-        addr,
-        "GET",
-        "/v1/streams/dual1/watches",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 200);
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(
-        v["watches"][0]["name"], "w",
-        "raw PUT must not clear watches"
     );
 
     // Raw create, then product create with matching config: one
@@ -469,17 +409,6 @@ async fn typed_creation_dual_contract() {
     assert_eq!(st, 200);
     let recs: Vec<serde_json::Value> = serde_json::from_slice(&b).unwrap();
     assert!(recs.is_empty(), "product create must not append its config");
-
-    // Watches on a bytes stream are rejected at creation.
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/dual4",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"format":{"kind":"bytes"},"watches":[{"name":"w","fields":["/a"]}]}"#,
-    )
-    .await;
-    assert_eq!(st, 400, "watches require JSON");
     engine_shutdown(&state).await;
 }
 
@@ -938,5 +867,93 @@ async fn opted_out_foreign_product_stream_create_answers_retryable_not_stream_ow
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["error"]["code"].as_str(), Some("not_stream_owner"));
     assert_eq!(json["error"]["retryable"].as_bool(), Some(true));
+    engine_shutdown(&rig.state).await;
+}
+
+/// Edge change #303: JSON-pointer watches are retired across stream creation,
+/// `/v1/streams/{name}/watches*` routes (including capability-carrier auth
+/// bypass), and multiplexed `live:wait` subscriptions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn watches_surface_is_retired_across_create_routes_and_live_wait() {
+    let rig = super::fixture_http::http_rig_build(
+        mem(),
+        super::fixture_runtime::RigRuntime::first(),
+        super::fixture_http::HttpRigOptions {
+            auth: Some("secret".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let auth_key = [
+        ("authorization", "Bearer secret"),
+        ("prisma-encryption-key", PRISMA_KEY),
+    ];
+    let bearer = [("authorization", "Bearer secret")];
+    let (st, _, b) = preq(
+        rig.addr,
+        "PUT",
+        "/v1/streams/retired-watch",
+        &auth_key,
+        br#"{"format":{"kind":"json"},"watches":[{"name":"w","fields":["/id"]}]}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        400,
+        "create with watches accepted: {}",
+        String::from_utf8_lossy(&b)
+    );
+    let (st_get, _, _) = preq(rig.addr, "GET", "/v1/streams/retired-watch", &bearer, b"").await;
+    assert_eq!(st_get, 404, "rejected create must store no descriptor");
+
+    let (st_ok, _, _) = preq(
+        rig.addr,
+        "PUT",
+        "/v1/streams/plain",
+        &auth_key,
+        br#"{"format":{"kind":"json"}}"#,
+    )
+    .await;
+    assert_eq!(st_ok, 201);
+    for path in [
+        "/v1/streams/plain/watches",
+        "/v1/streams/plain/watches/w",
+        "/v1/streams/plain/watches/w/keys/0000000000000000",
+    ] {
+        let (st_no_auth, _, _) = preq(
+            rig.addr,
+            "GET",
+            &format!("{path}?cap=proj-test.9999999999.deadbeef"),
+            &[(
+                "authorization",
+                "Prisma-Watch proj-test.9999999999.deadbeef",
+            )],
+            b"",
+        )
+        .await;
+        assert_eq!(
+            st_no_auth, 401,
+            "capability carrier bypassed auth on {path}"
+        );
+        let (st_authed, _, _) = preq(rig.addr, "GET", path, &bearer, b"").await;
+        assert_eq!(st_authed, 404, "watch route still served on {path}");
+    }
+    let lw_body = format!(
+        r#"{{"subs":[{{"id":"w","kind":"watch","stream":"plain","key":"{PRISMA_KEY}","watch":"w","watchKey":"0000000000000000"}}]}}"#
+    );
+    let (st_lw, _, b_lw) = preq(
+        rig.addr,
+        "POST",
+        "/v1/containers/proj-test/live:wait",
+        &bearer,
+        lw_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        st_lw,
+        400,
+        "live:wait watch accepted: {}",
+        String::from_utf8_lossy(&b_lw)
+    );
     engine_shutdown(&rig.state).await;
 }

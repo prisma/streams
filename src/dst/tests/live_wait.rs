@@ -456,44 +456,6 @@ async fn a_woken_group_reserves_what_was_appended_not_a_whole_coverage() {
     engine_shutdown(&state).await;
 }
 
-/// A watch from `now` is answered at once with the journal's cursor; from
-/// that cursor, a matching append answers it invalidated, `changed`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_watch_pins_its_cursor_and_a_matching_append_invalidates_it() {
-    let (state, addr) = http_rig(mem()).await;
-    create(
-        addr,
-        "wt",
-        br#"{"format":{"kind":"json"},"watches":[{"name":"byId","fields":["/id"]}]}"#,
-    )
-    .await;
-    let key = crate::product::watch_key_hex("byId", &["/id".to_string()], &["\"c7\"".to_string()]);
-    let sub = |cursor: &str| {
-        json!({"id": "w", "kind": "watch", "stream": "wt", "key": PRISMA_KEY,
-               "watch": "byId", "watchKey": key, "cursor": cursor})
-    };
-    let (_, answer, took) =
-        live_wait(addr, project(&state), &[], &json!({"subs": [sub("now")]})).await;
-    let pinned = entry(&answer, "w")["event"].clone();
-    assert_eq!(pinned["invalidated"], json!(false), "{answer}");
-    assert!(took < Duration::from_secs(2));
-    let body = json!({"waitMs": 10_000, "subs": [sub(pinned["cursor"].as_str().unwrap())]});
-    let waiting = live_wait(addr, project(&state), &[], &body);
-    let appending = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        append(addr, "wt", "", &json!({"id": "c7"})).await;
-    };
-    let ((_, answer, took), ()) = futures_util::future::join(waiting, appending).await;
-    let event = &entry(&answer, "w")["event"];
-    assert_eq!(
-        (&event["invalidated"], &event["reason"]),
-        (&json!(true), &json!("changed")),
-        "{answer}"
-    );
-    assert!(took < Duration::from_secs(3), "woken after {took:?}");
-    engine_shutdown(&state).await;
-}
-
 const PROJECT: &str = "proj-live";
 
 /// `c-full` holds every scope over every name; `c-a` reads records and

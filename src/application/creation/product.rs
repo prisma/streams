@@ -5,7 +5,6 @@ pub(crate) struct ProductCreateConfig {
     pub content_type: String,
     pub ttl_secs: Option<u64>,
     pub expires_at_ms: Option<i64>,
-    pub watches: Vec<crate::registry::WatchDefinition>,
 }
 pub(crate) enum ProductCreateError {
     Creation(CreationError),
@@ -143,7 +142,6 @@ impl CreationService {
                 != crate::registry::media_type(&cfg.content_type)
                 || d.ttl_secs != cfg.ttl_secs
                 || (cfg.ttl_secs.is_none() && d.expires_at_ms != cfg.expires_at_ms)
-                || d.watch_definitions != cfg.watches
             {
                 return Err(CreationError::new(
                     CreationFailure::Conflict,
@@ -161,23 +159,15 @@ impl CreationService {
             Ok(d)
         };
         let build_fresh = || {
-            let (mut d, epoch) = fresh_desc(
+            fresh_desc(
                 self,
                 &sref,
                 &key,
                 cfg.content_type.clone(),
                 cfg.ttl_secs,
                 cfg.expires_at_ms,
-            );
-            d.watch_definitions = cfg.watches.clone();
-            // Only this key-bearing creation attempt can install the verifier.
-            use base64::Engine;
-            let token = crate::crypto::touch_token(&key, &epoch);
-            d.watch_sig_key = Some(
-                base64::engine::general_purpose::STANDARD
-                    .encode(crate::crypto::wait_sig_key(&token, &epoch)),
-            );
-            d
+            )
+            .0
         };
         let internal = |e: object_store::Error| {
             CreationError::new(CreationFailure::Storage, "internal", &e.to_string())

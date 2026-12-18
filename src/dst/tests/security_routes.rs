@@ -140,126 +140,6 @@ async fn hierarchical_names_do_not_shadow_subresources() {
     engine_shutdown(&state).await;
 }
 
-/// The signed watch URL is the ONE product route that authorizes
-/// itself, and "looks like a watch URL" was decided by substring tests
-/// on the raw path. Collection names are hierarchical, so
-/// `acme/watches/x/keys/y/extra` is a legal COLLECTION whose path
-/// contains every fragment a watch URL has — it, and its `/records`
-/// subresource, skipped the account token entirely. Records could be
-/// read with the encryption key alone, which is exactly the credential
-/// separation the product surface exists to keep.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn only_the_exact_signed_watch_route_skips_the_token() {
-    let store = mem();
-    let (state, addr) = http_rig_auth(store, "tok").await;
-    let auth = [
-        ("authorization", "Bearer tok"),
-        ("prisma-encryption-key", PRISMA_KEY),
-    ];
-    // A collection whose NAME carries every watch-URL fragment.
-    let evil = "acme/watches/x/keys/y/extra";
-    let (st, _, b) = preq(
-        addr,
-        "PUT",
-        &format!("/v1/streams/{evil}"),
-        &auth,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(st, 201, "{}", String::from_utf8_lossy(&b));
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        &format!("/v1/streams/{evil}/records"),
-        &auth,
-        br#"{"secret":"x"}"#,
-    )
-    .await;
-    assert_eq!(st, 200);
-
-    // Without the token, with a capability pasted on, every one of
-    // these is 401 — the observation exception is EXACTLY the watch
-    // wait route, and the retired sig= spelling buys nothing anywhere.
-    let key_only = [("prisma-encryption-key", PRISMA_KEY)];
-    for path in [
-        format!("/v1/streams/{evil}?cap=1.aa"),
-        format!("/v1/streams/{evil}/records?cap=1.aa"),
-        format!("/v1/streams/{evil}/records?routingKey=&cap=1.aa"),
-        format!("/v1/streams/{evil}/watches?cap=1.aa"),
-        format!("/v1/streams/{evil}/consumers/c?cap=1.aa"),
-        format!("/v1/streams/{evil}/records?sig=anything"),
-        // a watch-shaped path with EXTRA segments after the key
-        "/v1/streams/acme/watches/w/keys/0011223344556677/extra?cap=1.aa".to_string(),
-        "/v1/streams/acme/watches/w/keys/0011223344556677/extra?sig=x".to_string(),
-    ] {
-        let (st, _, b) = preq(addr, "GET", &path, &key_only, b"").await;
-        assert_eq!(
-            st,
-            401,
-            "token bypass via {path}: {}",
-            String::from_utf8_lossy(&b)
-        );
-    }
-    // The write path is refused too, before any body is read.
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        &format!("/v1/streams/{evil}/records?sig=anything"),
-        &key_only,
-        br#"{"n":1}"#,
-    )
-    .await;
-    assert_eq!(st, 401);
-
-    // The exact signed route still works without a token: create a
-    // collection WITH a watch, derive the URL, present it bare.
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/wauth",
-        &auth,
-        br#"{"format":{"kind":"json"},"watches":[{"name":"w","fields":["/id"]}]}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
-    let (_, _, b) = preq(addr, "GET", "/v1/streams/wauth", &auth, b"").await;
-    let meta: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    let epoch: [u8; 16] = crate::crypto::unhex(meta["epoch"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let key = crate::crypto::StreamKey::from_b64(PRISMA_KEY).unwrap();
-    let khex = crate::product::watch_key_hex("w", &["/id".to_string()], &[r#""a""#.to_string()]);
-    let tok = crate::crypto::touch_token(&key, &epoch);
-    let exp = crate::shard::now_ms() / 1000 + 120;
-    let cap = format!(
-        "proj-test.{exp}.{}",
-        crate::crypto::watch_capability_sig(
-            &crate::crypto::wait_sig_key(&tok, &epoch),
-            &state.deployment.raw_adapter_sref("wauth"),
-            meta["epoch"].as_str().unwrap(),
-            "w",
-            &khex,
-            "GET",
-            exp,
-        )
-    );
-    let path =
-        format!("/v1/streams/wauth/watches/w/keys/{khex}?cursor=now&timeoutMs=150&cap={cap}");
-    let (st, _, b) = preq(addr, "GET", &path, &[], b"").await;
-    assert_eq!(
-        st,
-        200,
-        "the exact signed route must still self-authorize: {}",
-        String::from_utf8_lossy(&b)
-    );
-    // …but not without the signature.
-    let bare = format!("/v1/streams/wauth/watches/w/keys/{khex}?cursor=now&timeoutMs=150");
-    let (st, _, _) = preq(addr, "GET", &bare, &[], b"").await;
-    assert_eq!(st, 401);
-    engine_shutdown(&state).await;
-}
-
 /// CORS that only answers preflights is not CORS: the browser passes
 /// the OPTIONS and then blocks the response it was asking about.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
@@ -491,7 +371,6 @@ async fn product_requires_the_account_token() {
         ("POST", "/v1/streams/sec/consumers/w:pull", &b"{}"[..]),
         ("POST", "/v1/streams/sec/consumers/w:settle", &b"{}"[..]),
         ("DELETE", "/v1/streams/sec/consumers/w", &b""[..]),
-        ("GET", "/v1/streams/sec/watches", &b""[..]),
         ("GET", "/v1/streams", &b""[..]),
         ("POST", "/v1/streams/sec:seal", &b"{}"[..]),
         ("DELETE", "/v1/streams/sec", &b""[..]),

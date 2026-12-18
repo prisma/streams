@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::http::{AppState, append_failure_status};
-use crate::registry::{StreamDesc, WatchDefinition};
+use crate::registry::StreamDesc;
 use internal::DescriptorReadAnswer;
 
 /// Reserved protocol control namespace (appendix §2.6): never a
@@ -210,8 +210,6 @@ struct CreateDoc {
     format: FormatDoc,
     #[serde(default)]
     expiry: Option<ExpiryDoc>,
-    #[serde(default)]
-    watches: Option<Vec<WatchDefinition>>,
 }
 
 #[derive(Deserialize)]
@@ -234,8 +232,6 @@ struct ExpiryDoc {
 }
 
 const MAX_CONFIG_BODY: usize = 64 * 1024;
-const MAX_WATCH_DEFS: usize = 64;
-const MAX_WATCH_FIELDS: usize = 16;
 
 /// Parse a duration like "30d" / "12h" / "45m" / "30s" / plain seconds
 /// into whole seconds (Stage 7 §7: equivalent spellings normalize to
@@ -258,11 +254,6 @@ use crate::application::creation::ProductCreateConfig as ParsedCreate;
 #[allow(
     clippy::result_large_err,
     reason = "transport boundary returns Axum wire response directly; application errors stay compact"
-)]
-#[expect(
-    clippy::too_many_lines,
-    clippy::excessive_nesting,
-    reason = "parse_create_doc; the create document is validated field by field in one pass whose watch-field check nests inside the watch spec; splitting it or flattening the check would separate the fields from the document they validate"
 )]
 fn parse_create_doc(body: &Bytes) -> Result<ParsedCreate, Response> {
     if body.len() > MAX_CONFIG_BODY {
@@ -343,79 +334,10 @@ fn parse_create_doc(body: &Bytes) -> Result<ParsedCreate, Response> {
             (None, None) => (None, None),
         },
     };
-    let watches = doc.watches.unwrap_or_default();
-    if !watches.is_empty() {
-        if content_type != "application/json" {
-            return Err(perr(
-                StatusCode::BAD_REQUEST,
-                "invalid_config",
-                "watches require format.kind = json",
-                None,
-                false,
-            ));
-        }
-        if watches.len() > MAX_WATCH_DEFS {
-            return Err(perr(
-                StatusCode::BAD_REQUEST,
-                "invalid_config",
-                "too many watch definitions (max 64)",
-                None,
-                false,
-            ));
-        }
-        let mut names = std::collections::HashSet::new();
-        for w in &watches {
-            if w.name.is_empty()
-                || w.name.len() > 128
-                || w.name.contains('/')
-                || w.name.chars().any(|c| c.is_control())
-                || w.name == "."
-                || w.name == ".."
-            {
-                return Err(perr(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_config",
-                    "invalid watch name",
-                    None,
-                    false,
-                ));
-            }
-            if !names.insert(&w.name) {
-                return Err(perr(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_config",
-                    "duplicate watch name",
-                    None,
-                    false,
-                ));
-            }
-            if w.fields.is_empty() || w.fields.len() > MAX_WATCH_FIELDS {
-                return Err(perr(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_config",
-                    "watch needs 1-16 fields",
-                    None,
-                    false,
-                ));
-            }
-            for f in &w.fields {
-                if !f.starts_with('/') {
-                    return Err(perr(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_config",
-                        "watch fields are JSON pointers starting with '/'",
-                        None,
-                        false,
-                    ));
-                }
-            }
-        }
-    }
     Ok(ParsedCreate {
         content_type,
         ttl_secs,
         expires_at_ms,
-        watches,
     })
 }
 
@@ -441,23 +363,10 @@ pub(crate) enum ProductRoute {
         name: String,
         consumer: String,
     },
-    Watches {
-        name: String,
-    },
-    Watch {
-        name: String,
-        watch: String,
-    },
     /// Customer usage lookup (§10): control-plane metadata — bearer
     /// auth, no record key, a rollup point read.
     Usage {
         name: String,
-    },
-    /// The ONE route that can authorize itself, with a signature.
-    WatchWait {
-        name: String,
-        watch: String,
-        key: String,
     },
 }
 
@@ -499,45 +408,8 @@ pub(crate) fn classify_route(path: &str) -> Result<ProductRoute, Response> {
         };
         return Ok(ProductRoute::Consumer { name, consumer });
     }
-    if rest == "watches" {
-        return Ok(ProductRoute::Watches { name });
-    }
     if rest == "usage" || rest == "usage/current" {
         return Ok(ProductRoute::Usage { name });
-    }
-    if let Some(wrest) = rest.strip_prefix("watches/") {
-        // `{watch}/keys/{key}` is the signed observation resource, and
-        // it is exact: the watch name is one segment, the key is one
-        // segment, and nothing may follow.
-        if let Some((watch, key)) = wrest.split_once("/keys/") {
-            if !watch.is_empty() && !watch.contains('/') && !key.is_empty() && !key.contains('/') {
-                return Ok(ProductRoute::WatchWait {
-                    name,
-                    watch: watch.to_string(),
-                    key: key.to_string(),
-                });
-            }
-            return Err(perr(
-                StatusCode::NOT_FOUND,
-                "unknown_route",
-                "watch observation URLs are /watches/{watch}/keys/{key}",
-                None,
-                false,
-            ));
-        }
-        if wrest.contains('/') {
-            return Err(perr(
-                StatusCode::NOT_FOUND,
-                "unknown_route",
-                "watch names are one path segment",
-                None,
-                false,
-            ));
-        }
-        return Ok(ProductRoute::Watch {
-            name,
-            watch: wrest.to_string(),
-        });
     }
     Err(perr(
         StatusCode::NOT_FOUND,
@@ -548,43 +420,13 @@ pub(crate) fn classify_route(path: &str) -> Result<ProductRoute, Response> {
     ))
 }
 
-/// ACCOUNT authorization (spec Stage 8 §14). The token authorizes
-/// account/product operations; the encryption key is a SEPARATE
-/// credential that proves record access, and neither substitutes for
-/// the other. The one exception is an exact signed watch-observation
-/// URL, a delegated capability that authorizes itself — verified
-/// against the descriptor's persisted verifier inside the handler.
-///
-/// Returns the 401 to send, or None when the request may proceed.
-/// §15: the observation capability arrives as `Authorization:
-/// Prisma-Watch <cap>` (preferred) or, for EventSource clients, a
-/// SHORT-LIVED `cap=` query parameter. The retired unexpiring `sig=`
-/// design is gone — clean switch.
-fn watch_capability_carrier(path: &str, method: &Method, query: &str, headers: &HeaderMap) -> bool {
-    method == Method::GET
-        && (query.split('&').any(|kv| kv.starts_with("cap="))
-            || headers
-                .get(axum::http::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.starts_with("Prisma-Watch ")))
-        && matches!(classify_route(path), Ok(ProductRoute::WatchWait { .. }))
-}
-
-/// MULTITENANCY Stage 5 shadow trial: run a NON-capability product
-/// bearer through the full customer pipeline and count the outcome.
-/// Observation only, and called from the REQUEST WRAPPERS exactly once
-/// per request — the auth gate (one caller, the product wrapper) stays
-/// side-effect free, so the shadow count is taken here and only here.
-pub(crate) fn shadow_observe_request(
-    state: &AppState,
-    path: &str,
-    method: &Method,
-    query: &str,
-    headers: &HeaderMap,
-) {
-    if state.auth.mode != crate::auth::AuthMode::Shadow
-        || watch_capability_carrier(path, method, query, headers)
-    {
+/// MULTITENANCY Stage 5 shadow trial: run a product bearer through the
+/// full customer pipeline and count the outcome. Observation only, and
+/// called from the REQUEST WRAPPERS exactly once per request — the auth
+/// gate (one caller, the product wrapper) stays side-effect free, so the
+/// shadow count is taken here and only here.
+pub(crate) fn shadow_observe_request(state: &AppState, headers: &HeaderMap) {
+    if state.auth.mode != crate::auth::AuthMode::Shadow {
         return;
     }
     let bearer = headers
@@ -601,10 +443,7 @@ fn route_stream_name(route: &ProductRoute) -> &str {
         ProductRoute::Collection { name }
         | ProductRoute::Records { name }
         | ProductRoute::Consumer { name, .. }
-        | ProductRoute::Watches { name }
-        | ProductRoute::Watch { name, .. }
-        | ProductRoute::Usage { name }
-        | ProductRoute::WatchWait { name, .. } => name,
+        | ProductRoute::Usage { name } => name,
     }
 }
 
@@ -881,11 +720,9 @@ fn quota_refusal_response(refusal: &crate::quota::QuotaRefusal) -> Response {
     )
 }
 
-/// Authentication state at the transport boundary. A capability carrier is
-/// deliberately unverified: it cannot supply tenant admission or attribution.
+/// Authentication state at the transport boundary.
 pub(crate) enum ProductAuthorization {
     Preflight,
-    CapabilityCarrier,
     Principal(Box<crate::auth::RequestPrincipal>),
     Deployment,
 }
@@ -907,14 +744,10 @@ pub(crate) fn product_auth_gate(
     state: &AppState,
     path: &str,
     method: &Method,
-    query: &str,
     headers: &HeaderMap,
 ) -> Result<ProductAuthorization, Response> {
     if method == Method::OPTIONS {
         return Ok(ProductAuthorization::Preflight);
-    }
-    if watch_capability_carrier(path, method, query, headers) {
-        return Ok(ProductAuthorization::CapabilityCarrier);
     }
     if state.auth.mode == crate::auth::AuthMode::Enforce {
         // §9 order: the exact route parses FIRST (grammar errors are
@@ -1143,7 +976,7 @@ pub(crate) async fn product_entry(
                 ProductAuthorization::Deployment => {
                     crate::application::consumer::ConsumerAccess::Deployment
                 }
-                ProductAuthorization::CapabilityCarrier | ProductAuthorization::Preflight => {
+                ProductAuthorization::Preflight => {
                     return perr(
                         StatusCode::FORBIDDEN,
                         "unauthorized",
@@ -1198,68 +1031,6 @@ pub(crate) async fn product_entry(
                     None,
                     false,
                 ),
-            };
-        }
-        ProductRoute::Watches { name } => {
-            return if method == Method::GET {
-                product_watches_list(state, &tenant, name).await
-            } else {
-                perr(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "method_not_allowed",
-                    "watches are read-only (GET)",
-                    None,
-                    false,
-                )
-            };
-        }
-        ProductRoute::Watch { name, watch } => {
-            return if method == Method::GET {
-                product_watch_get(state, &tenant, name, watch).await
-            } else {
-                perr(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "method_not_allowed",
-                    "watches are read-only (GET)",
-                    None,
-                    false,
-                )
-            };
-        }
-        ProductRoute::WatchWait { name, watch, key } => {
-            return if method == Method::GET {
-                product_watch_wait(
-                    state,
-                    &tenant,
-                    name,
-                    watch,
-                    key,
-                    headers,
-                    &query,
-                    match &authorization {
-                        ProductAuthorization::Principal(p) => {
-                            crate::application::watch::WatchAccess::AdmittedAccount(p)
-                        }
-                        ProductAuthorization::CapabilityCarrier => {
-                            crate::application::watch::WatchAccess::CapabilityCarrier
-                        }
-                        ProductAuthorization::Deployment => {
-                            crate::application::watch::WatchAccess::Deployment
-                        }
-                        ProductAuthorization::Preflight => {
-                            unreachable!("preflight returned before dispatch")
-                        }
-                    },
-                )
-                .await
-            } else {
-                perr(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "method_not_allowed",
-                    "watches are read-only (GET)",
-                    None,
-                    false,
-                )
             };
         }
         ProductRoute::Collection { .. } => {}
@@ -1344,16 +1115,6 @@ async fn product_create(
         Ok(c) => c,
         Err(r) => return r,
     };
-    // §6.1 Stage-5c: watch definitions ride the create BODY, so the
-    // watches.manage scope is only checkable here — streams.create
-    // alone must not attach watches (their capabilities are then
-    // derivable offline by any key holder, §15).
-    if !cfg.watches.is_empty()
-        && let Some(p) = principal
-        && let Err(e) = p.require(crate::tenant::Scope::WatchesManage)
-    {
-        return crate::audit::tag_project(auth_failure_response(&e), &p.project_id);
-    }
     let result = state
         .creation_service()
         .create_product(tenant.stream_ref(&name), key, cfg, principal)
@@ -1406,15 +1167,6 @@ fn metadata_response(desc: &StreamDesc, status: StatusCode) -> Response {
     });
     if !expiry.is_null() {
         out["expiry"] = expiry;
-    }
-    if !desc.watch_definitions.is_empty() {
-        out["watches"] = serde_json::to_value(&desc.watch_definitions).unwrap();
-        // The incarnation salt. Not a secret — it is the HKDF salt, and
-        // it grants nothing on its own — but a client needs it to
-        // derive watch-observation signatures from the stream key
-        // without a round trip. Only collections that HAVE watches
-        // carry it, since nothing else uses it client-side.
-        out["epoch"] = json!(desc.stream_epoch);
     }
     Response::builder()
         .status(status)
@@ -3144,118 +2896,6 @@ async fn settle_authorized(
     }
 }
 
-// ---- Stage 2b: watches ----------------------------------------------
-
-#[cfg(test)]
-pub(crate) use crate::application::watch::watch_key_hex;
-
-fn watch_def_json(w: &crate::registry::WatchDefinition) -> serde_json::Value {
-    json!({"name": w.name, "fields": w.fields})
-}
-
-async fn product_watches_list(
-    state: Arc<AppState>,
-    tenant: &crate::tenant::ProjectId,
-    name: String,
-) -> Response {
-    match state
-        .watch_service()
-        .definitions(&tenant.stream_ref(&name))
-        .await
-    {
-        Ok(definitions) => json_ok_no_store(
-            &json!({ "watches": definitions.iter().map(watch_def_json).collect::<Vec<_>>() }),
-        ),
-        Err(error) => watch_failure_response(error),
-    }
-}
-
-async fn product_watch_get(
-    state: Arc<AppState>,
-    tenant: &crate::tenant::ProjectId,
-    name: String,
-    watch: String,
-) -> Response {
-    match state
-        .watch_service()
-        .definitions(&tenant.stream_ref(&name))
-        .await
-    {
-        Ok(definitions) => match definitions
-            .iter()
-            .find(|definition| definition.name == watch)
-        {
-            Some(definition) => json_ok_no_store(&watch_def_json(definition)),
-            None => watch_failure_response(crate::application::watch::WatchFailure::UnknownWatch),
-        },
-        Err(error) => watch_failure_response(error),
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "product_watch_wait; the parameters are the request's typed context parts, not tunables; a bundle struct for this single call site would only rename the same positional list"
-)]
-async fn product_watch_wait(
-    state: Arc<AppState>,
-    tenant: &crate::tenant::ProjectId,
-    name: String,
-    watch: String,
-    key_hex: String,
-    headers: HeaderMap,
-    query: &str,
-    access: crate::application::watch::WatchAccess<'_>,
-) -> Response {
-    use crate::application::watch::WatchCredentials;
-    // Parse a carrier without surfacing syntax diagnostics until proof exists.
-    let parsed_query = strict_query(query, &["cursor", "cap", "timeoutMs"]);
-    let capability = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Prisma-Watch "))
-        .map(str::to_string)
-        .or_else(|| {
-            parsed_query
-                .as_ref()
-                .ok()
-                .and_then(|query| query.get("cap").cloned())
-        });
-    let service = state.watch_service();
-    let verified = match service
-        .authenticate(
-            &tenant.stream_ref(&name),
-            watch,
-            key_hex,
-            WatchCredentials {
-                capability,
-                encryption_key: product_key(&headers),
-            },
-            access,
-        )
-        .await
-    {
-        Ok(proof) => proof,
-        Err(error) => return watch_failure_response(error),
-    };
-    let query = match parsed_query {
-        Ok(query) => query,
-        Err(response) => return response,
-    };
-    let cursor = query
-        .get("cursor")
-        .cloned()
-        .unwrap_or_else(|| "now".to_string());
-    let timeout = match q_num::<u64>(&query, "timeoutMs", "invalid_timeout_ms") {
-        Ok(value) => std::time::Duration::from_millis(value.unwrap_or(25_000).min(25_000)),
-        Err(response) => return response,
-    };
-    let body = match service.wait(verified, cursor, timeout).await {
-        Ok(observation) => watch_event(observation),
-        Err(error) => return watch_failure_response(error),
-    };
-    watch_observation_response(&body)
-}
-
 /// GET /v1/streams — the paginated product catalog (spec Stage 8 §10).
 /// One object-store LIST over the registry prefix; no per-stream GET
 /// fan-out beyond the descriptors the page returns.
@@ -3396,7 +3036,7 @@ pub(crate) async fn product_list(
 }
 
 mod answers;
-use answers::{json_ok_no_store, watch_event, watch_observation_response};
+use answers::json_ok_no_store;
 mod read_failure;
 pub(crate) use read_failure::render_product_read_failure;
 mod append_body;
@@ -3503,98 +3143,6 @@ pub(crate) async fn run_seal(
         claim_gen,
     )
     .await
-}
-
-fn watch_failure_response(error: crate::application::watch::WatchFailure) -> Response {
-    use crate::application::watch::WatchFailure;
-    match error {
-        WatchFailure::Unauthorized(project) => {
-            let response = crate::audit::tag(
-                perr(
-                    StatusCode::FORBIDDEN,
-                    "watch_unauthorized",
-                    "a valid observation capability or Prisma-Encryption-Key is required; under enforce the key observes only beside a verified token",
-                    None,
-                    false,
-                ),
-                "watch_unauthorized",
-            );
-            match project {
-                Some(project) => crate::audit::tag_project(response, &project),
-                None => response,
-            }
-        }
-        WatchFailure::PolicyStale(project) => crate::audit::tag_project(
-            perr(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "policy_stale",
-                "project policy is stale; retry shortly",
-                None,
-                true,
-            ),
-            &project,
-        ),
-        WatchFailure::ProjectInactive(project) => crate::audit::tag_project(
-            crate::audit::tag(
-                perr(
-                    StatusCode::FORBIDDEN,
-                    "container_not_active",
-                    "the container is not active",
-                    None,
-                    false,
-                ),
-                "container_not_active",
-            ),
-            &project,
-        ),
-        WatchFailure::Quota(project, refusal) => {
-            crate::audit::tag_project(quota_refusal_response(&refusal), &project)
-        }
-        WatchFailure::LookupBusy => {
-            let (code, status) = ("watch_lookup_busy", StatusCode::TOO_MANY_REQUESTS);
-            let message = "this cell is busy looking up unverified watch capabilities; retry";
-            let mut busy = perr(status, code, message, None, true);
-            busy.headers_mut()
-                .insert("retry-after", axum::http::HeaderValue::from_static("1"));
-            crate::audit::tag(busy, code)
-        }
-        WatchFailure::InvalidKey => perr(
-            StatusCode::BAD_REQUEST,
-            "invalid_watch_key",
-            "watch key must be 16 hex chars",
-            None,
-            false,
-        ),
-        WatchFailure::Creating => perr(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "creating",
-            "stream is still being created; retry",
-            None,
-            true,
-        ),
-        WatchFailure::NotFound => perr(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "stream not found",
-            None,
-            false,
-        ),
-        WatchFailure::UnknownWatch => perr(
-            StatusCode::NOT_FOUND,
-            "unknown_watch",
-            "no such watch definition",
-            None,
-            false,
-        ),
-        WatchFailure::Storage(message) => perr(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &message,
-            None,
-            true,
-        ),
-        WatchFailure::Resolve(e) => read_failure::resolve(e, crate::http::resolve_error_response),
-    }
 }
 
 #[cfg(test)]

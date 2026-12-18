@@ -50,7 +50,7 @@ impl QueueDeletion {
         self.drain(&target).await?;
         self.service
             .creation
-            .delete(self.stream.clone(), &self.service.touch)
+            .delete(self.stream.clone())
             .await
             .map_err(|e| WorkError::Storage(e.message))
     }

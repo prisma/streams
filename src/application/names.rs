@@ -1,5 +1,5 @@
 //! Product-addressable names shared by application workflows and route parsing.
-const RESERVED_FINAL_SEGMENTS: [&str; 3] = ["records", "consumers", "watches"];
+const RESERVED_FINAL_SEGMENTS: [&str; 2] = ["records", "consumers"];
 
 pub(crate) struct ProductStreamName(crate::tenant::CanonicalStreamName);
 
@@ -25,10 +25,10 @@ impl ProductNameError {
             Self::Structural(N::DotComponent) => "'.' and '..' segments are not allowed",
             Self::Structural(N::ReservedRoot) => "the __ds namespace is reserved",
             Self::ReservedSubresourceName => {
-                "'records', 'consumers' and 'watches' are reserved subresource names"
+                "'records' and 'consumers' are reserved subresource names"
             }
             Self::SubresourceShapedName => {
-                "this name is already a subresource path (…/records, …/consumers/{name}, …/watches/…)"
+                "this name is already a subresource path (…/records, …/consumers/{name})"
             }
         }
     }
@@ -72,20 +72,14 @@ pub(crate) fn split_subresource(path: &str) -> Option<(&str, &str)> {
     let seg: Vec<&str> = path.split('/').collect();
     let n = seg.len();
     // (segments consumed from the end, the shape's leading keyword)
-    let shapes: [(usize, &str); 7] = [
-        (4, "watches"),   // watches/{watch}/keys/{key}
-        (2, "watches"),   // watches/{watch}
+    let shapes: [(usize, &str); 4] = [
         (2, "consumers"), // consumers/{consumer}
         (2, "usage"),     // usage/current
-        (1, "watches"),   // watches
         (1, "records"),   // records
         (1, "usage"),     // usage (§10 customer lookup)
     ];
     for (take, head) in shapes {
         if n <= take || seg[n - take] != head {
-            continue;
-        }
-        if take == 4 && seg[n - 2] != "keys" {
             continue;
         }
         let stream_len: usize = seg[..n - take].iter().map(|s| s.len() + 1).sum();

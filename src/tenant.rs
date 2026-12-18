@@ -355,7 +355,6 @@ pub(crate) enum HashDomain {
     RouteChildV1,
     StorageV1,
     SegmentV1,
-    WatchCapabilityV1,
 }
 
 impl HashDomain {
@@ -365,7 +364,6 @@ impl HashDomain {
             HashDomain::RouteChildV1 => b"route-child-v1",
             HashDomain::StorageV1 => b"storage-v1",
             HashDomain::SegmentV1 => b"segment-v1",
-            HashDomain::WatchCapabilityV1 => b"watch-capability-v1",
         }
     }
 }

@@ -171,7 +171,6 @@ pub(crate) struct AppState {
     /// lifecycle leases. Production shares RuntimeCaps.clock; wire fixtures
     /// explicitly supply the same real-time domain as their JWT/policy feeds.
     pub(crate) protocol_clock: Arc<dyn crate::runtime::Clock>,
-    pub(crate) watches: std::sync::OnceLock<Arc<crate::application::watch::WatchService>>,
     pub registry: Arc<Registry>,
     pub(crate) reads: std::sync::OnceLock<Arc<crate::application::read::ReadService>>,
     pub(crate) creations: std::sync::OnceLock<Arc<crate::application::creation::CreationService>>,
@@ -221,7 +220,6 @@ pub(crate) struct AppState {
     pub ownership: crate::ownership::OwnershipService,
     pub data_store: Arc<dyn ObjectStore>,
     pub keys: Arc<KeyCache>,
-    pub touch: Arc<crate::touch::TouchRegistry>,
     /// MULTITENANCY Stage 5: the auth service — inert in Off mode,
     /// observing in Shadow, gating (Stage 5b) in Enforce.
     pub auth: std::sync::Arc<crate::auth::AuthService>,
@@ -247,7 +245,6 @@ impl AppState {
             quotas: self.quotas.clone(),
             scaler: self.runtime.scaler.clone(),
             keys: self.keys.clone(),
-            watches: self.watch_service(),
             lifecycle: self.lifecycle_service(),
             creation: self.creation_service(),
             auth: self.auth.clone(),
@@ -304,22 +301,6 @@ impl AppState {
                     quotas: self.quotas.clone(),
                     admission: self.admission.clone(),
                 })
-            })
-            .clone()
-    }
-
-    pub(crate) fn watch_service(&self) -> Arc<crate::application::watch::WatchService> {
-        self.watches
-            .get_or_init(|| {
-                Arc::new(crate::application::watch::WatchService::new(
-                    self.registry.clone(),
-                    self.auth.clone(),
-                    self.quotas.clone(),
-                    self.keys.clone(),
-                    self.touch.clone(),
-                    self.shards.clone(),
-                    self.protocol_clock.clone(),
-                ))
             })
             .clone()
     }
@@ -1466,13 +1447,7 @@ async fn project_usage_axum_inner(
     req: axum::extract::Request,
 ) -> Response {
     let query = req.uri().query().unwrap_or("").to_string();
-    crate::product::shadow_observe_request(
-        &state,
-        req.uri().path(),
-        req.method(),
-        &query,
-        req.headers(),
-    );
+    crate::product::shadow_observe_request(&state, req.headers());
     // Stage 5d: ONE verification; the principal's project is the
     // authority the handler compares the path against (the URL tenant
     // is a claim to check, never a router hint). Off/shadow keep the
@@ -1543,13 +1518,12 @@ pub(crate) async fn product_entry_axum_inner(
     let query = crate::product::read_memory::paged_query(&state, &method, &name, req.uri());
     // Authorize BEFORE buffering. Reading up to MAX_BODY_BYTES first
     // let an unauthenticated caller make the server allocate 32 MiB per
-    // request; the gate needs only the path, method, query and headers.
-    crate::product::shadow_observe_request(&state, &name, &method, &query, &headers);
-    let authorization =
-        match crate::product::product_auth_gate(&state, &name, &method, &query, &headers) {
-            Ok(p) => p,
-            Err(r) => return crate::product::with_product_cors(r),
-        };
+    // request; the gate needs only the path, method and headers.
+    crate::product::shadow_observe_request(&state, &headers);
+    let authorization = match crate::product::product_auth_gate(&state, &name, &method, &headers) {
+        Ok(p) => p,
+        Err(r) => return crate::product::with_product_cors(r),
+    };
     let principal = authorization.principal();
     // §17.3: acquire project admission BEFORE reading the body (enforce mode
     // only); the guard holds the inflight slot for the handler's lifetime.
@@ -2085,13 +2059,11 @@ pub(crate) fn creation_error_response(
 }
 
 async fn delete_stream(state: Arc<AppState>, sref: crate::tenant::TenantStreamRef) -> Response {
-    match state.creation_service().delete(sref, &state.touch).await {
+    match state.creation_service().delete(sref).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => creation_error_response(error),
     }
 }
-
-// ---- state-protocol touch surface (collapsible GET-per-key model) ----
 
 fn parse_ts_hint(headers: &HeaderMap) -> Option<i64> {
     let raw = headers.get("stream-timestamp")?.to_str().ok()?;

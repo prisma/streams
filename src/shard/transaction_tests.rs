@@ -12,7 +12,6 @@ type QueueReply = oneshot::Receiver<Result<QueueOut, String>>;
 struct Fixture {
     engine: Arc<ShardEngine>,
     usage: Arc<crate::usage::Counters>,
-    journal: Arc<crate::touch::TouchJournal>,
 }
 impl Fixture {
     async fn new() -> Self {
@@ -36,11 +35,9 @@ impl Fixture {
             None,
             Default::default(),
         );
-        let journal = crate::touch::TouchJournal::start(&crate::runtime::OsEntropy);
         Self {
             engine,
             usage: Arc::new(Default::default()),
-            journal,
         }
     }
     fn append(&self, hash: [u8; 16], sequence: u64, finish: AppendFinish) -> (CommitOp, Reply) {
@@ -70,11 +67,7 @@ impl Fixture {
                 }),
                 deferred_error: None,
                 sealed_reject_new: None,
-                touch: Some(TouchFeed {
-                    journal: self.journal.clone(),
-                    key_ids: vec![3],
-                    next_offset: 0,
-                }),
+                touch: None,
                 usage: self.usage.clone(),
                 resp,
             }),
@@ -152,16 +145,6 @@ impl Fixture {
     async fn assert_quiet(&self) {
         assert_eq!(self.usage.plaintext_bytes.load(Ordering::SeqCst), 0);
         assert_eq!(self.usage.frame_bytes.load(Ordering::SeqCst), 0);
-        assert!(matches!(
-            self.journal
-                .wait(
-                    &format!("{}:0", self.journal.epoch),
-                    vec![3],
-                    Duration::ZERO
-                )
-                .await,
-            crate::touch::WaitOutcome::Timeout { end_offset: 0, .. }
-        ));
         for hash in [HASH, FINAL] {
             let handle = self.engine.stream_handle(hash).await.unwrap();
             assert_eq!(handle.state.lock().unwrap().durable.next, 0);
@@ -355,10 +338,9 @@ async fn r03a_mixed_transaction_preserves_every_row_reply_and_publication() {
                     effects.queue_acks.len(),
                     effects.tails.len(),
                     effects.ring_pub.len(),
-                    effects.touches.len(),
                     effects.usage.len()
                 ),
-                (6, 2, 2, 2, 2, 2)
+                (6, 2, 2, 2, 2)
             );
         }
         drop(dispatch);
@@ -391,17 +373,6 @@ async fn r03a_mixed_transaction_preserves_every_row_reply_and_publication() {
         let _dispatch_finished = engine.test_hold_dispatch().await;
         assert_eq!(fixture.usage.plaintext_bytes.load(Ordering::SeqCst), 14);
         assert_eq!(fixture.usage.frame_bytes.load(Ordering::SeqCst), total);
-        assert!(matches!(
-            fixture
-                .journal
-                .wait(
-                    &format!("{}:0", fixture.journal.epoch),
-                    vec![3],
-                    Duration::from_secs(1)
-                )
-                .await,
-            crate::touch::WaitOutcome::Touched { end_offset: 1, .. }
-        ));
         for hash in [HASH, FINAL] {
             let handle = fixture.engine.stream_handle(hash).await.unwrap();
             let state = handle.state.lock().unwrap();
@@ -413,7 +384,6 @@ async fn r03a_mixed_transaction_preserves_every_row_reply_and_publication() {
             assert_eq!(ring.batches[0].frames[0].0, 0);
         }
     }
-    fixture.journal.close();
     fixture.engine.begin_close();
     fixture
         .engine
@@ -441,7 +411,6 @@ async fn append_over_planted_row(
         .unwrap()
         .unwrap();
     let unchanged = fixture.rows().await == before;
-    fixture.journal.close();
     fixture.engine.begin_close();
     fixture
         .engine
@@ -520,7 +489,6 @@ async fn r53_a_stream_seq_past_the_tail_rows_u16_leaves_the_stream_openable() {
         Some(long.len()),
         "the lane row holds the whole sequence"
     );
-    fixture.journal.close();
     fixture.engine.begin_close();
     fixture
         .engine

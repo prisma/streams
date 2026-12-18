@@ -789,21 +789,3 @@ mod cursors {
         assert_eq!(parse("000000R0000000000030000000"), Ok((3, 6)));
     }
 }
-
-mod capability {
-    /// wait_sig_key = HKDF-SHA256(salt=stream_epoch, ikm=touch_token)
-    ///                  .expand("wait-sig-v1", 32)
-    /// — the verifier persisted in the registry for signed
-    /// watch-observation URLs. Expected hex recomputed independently
-    /// from RFC 5869.
-    #[test]
-    fn golden_layout4_wait_sig_key_derivation() {
-        let token = [0x77u8; 32];
-        let epoch = [0xEEu8; 16];
-        let out = crate::crypto::wait_sig_key(&token, &epoch);
-        assert_eq!(
-            crate::crypto::hex(&out),
-            "8ba1362434fa72f4d2c6b6ea0d5e7ee227f02008f1b2e2158eb8213fb6e3b314"
-        );
-    }
-}

@@ -78,15 +78,13 @@ fn shard_bound_stream(route: &super::ProductRoute, op: ProductOperation) -> Opti
             | Op::Scan
             | Op::ConsumerPull
             | Op::ConsumerSettle
-            | Op::WatchWait
     ) {
         return None;
     }
     match route {
         super::ProductRoute::Collection { name }
         | super::ProductRoute::Records { name }
-        | super::ProductRoute::Consumer { name, .. }
-        | super::ProductRoute::WatchWait { name, .. } => Some(name.as_str()),
+        | super::ProductRoute::Consumer { name, .. } => Some(name.as_str()),
         _ => None,
     }
 }
@@ -309,17 +307,7 @@ mod tests {
             name: "s".into(),
             consumer: "c".into(),
         };
-        let wait = R::WatchWait {
-            name: "s".into(),
-            watch: "w".into(),
-            key: "k".into(),
-        };
         let usage = R::Usage { name: "s".into() };
-        let watches = R::Watches { name: "s".into() };
-        let watch = R::Watch {
-            name: "s".into(),
-            watch: "w".into(),
-        };
         for (route, op) in [
             (&recs, Op::Append),
             (&recs, Op::AppendBatch),
@@ -328,7 +316,6 @@ mod tests {
             (&col, Op::Scan),
             (&cons, Op::ConsumerPull),
             (&cons, Op::ConsumerSettle),
-            (&wait, Op::WatchWait),
         ] {
             assert_eq!(shard_bound_stream(route, op), Some("s"), "{op:?}");
         }
@@ -340,8 +327,6 @@ mod tests {
             (&cons, Op::ConsumerPut),
             (&cons, Op::ConsumerGet),
             (&cons, Op::ConsumerDelete),
-            (&watches, Op::WatchList),
-            (&watch, Op::WatchGet),
             (&usage, Op::Usage),
             (&usage, Op::Append),
         ] {

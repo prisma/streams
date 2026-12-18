@@ -237,10 +237,7 @@ impl CommitTransaction<'_> {
             self.batch
                 .put(seq_key(&hash, &req.key_hash), seq.clone().into_bytes());
         }
-        if let Some(mut t) = req.touch {
-            t.next_offset = local.fields.next;
-            self.effects.touches.push(t);
-        }
+        if let Some(_unused) = req.touch {}
         self.effects.acks.push((
             req.resp,
             Ok(AppendAck {

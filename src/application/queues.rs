@@ -40,7 +40,6 @@ pub(crate) struct QueueService {
     pub(crate) shards: crate::shard_directory::ShardDirectory,
     pub(crate) creation: Arc<super::creation::CreationService>,
     pub(crate) work: Arc<super::request_work::RequestWork>,
-    pub(crate) touch: Arc<crate::touch::TouchRegistry>,
     pub(crate) admission: crate::admission::AdmissionController,
     pub(crate) quotas: crate::quota::QuotaRegistry,
     pub(crate) admission_config: crate::config::AdmissionConfig,
@@ -372,7 +371,6 @@ impl QueueService {
             content_type: crate::native_queue::QUEUE_CONTENT_TYPE.to_string(),
             ttl_secs: None,
             expires_at_ms: None,
-            watches: Vec::new(),
         };
         match self
             .creation

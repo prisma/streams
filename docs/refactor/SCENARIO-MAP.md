@@ -16,7 +16,7 @@ Catalogue source: `docs/dst/SCENARIO-CATALOG.md` (189 scenarios).
 ## Counts
 
 - scenarios inventoried: **189**
-- mapped to concrete tests: **143** (full 116, partial 25, external 2)
+- mapped to concrete tests: **143** (full 118, partial 23, external 2)
 - unmapped (no concrete test): **46**
 
 Status labels as recorded in the catalogue:
@@ -105,6 +105,6 @@ Existing/Strengthen/L1-now entries are the gaps that matter
 - **TOP-015** (L2-sim): Ring preference versus possession
 - **TOP-017** (Existing field/focused): Split under load with response loss — Campaign-level: bench/costab/run-split.sh + split-driver.py. In-suite nearest (no fault injection): split_children_land_on_distinct_engines:7064.
 - **TOP-020** (L2-sim): Repeated split/merge does not leak parents/tasks
-- **WAT-005** (L1-now): Watch split lineage — GAP: no watch-definition-across-split test (SSE/livefeed lineage is covered; watches are not).
-- **WAT-006** (L1-now): Watch definition lifecycle ABA — GAP: no delete/recreate-during-parked-watch-update test.
+- **WAT-005** (L1-now): Watch split lineage — Retired before MVP (edge change #303): JSON-pointer watches removed.
+- **WAT-006** (L1-now): Watch definition lifecycle ABA — Retired before MVP (edge change #303): JSON-pointer watches removed.
 

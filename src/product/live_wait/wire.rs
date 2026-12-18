@@ -1,7 +1,7 @@
 //! The multiplexed wait's request body and its limits
 //! (docs/refactor/WIRE-MATRIX.md §2.24): one long-poll carrying a client's
-//! tails, consumer-group pulls and watch waits. Every bound is checked
-//! before anything is resolved, so a malformed body costs no store work.
+//! tails and consumer-group pulls. Every bound is checked before anything is
+//! resolved, so a malformed body costs no store work.
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -39,8 +39,6 @@ struct SubBody {
     group: Option<String>,
     max: Option<usize>,
     visibility_ms: Option<u64>,
-    watch: Option<String>,
-    watch_key: Option<String>,
 }
 
 /// A validated request.
@@ -60,7 +58,6 @@ pub(super) struct Sub {
 pub(super) enum Spec {
     Tail(TailSpec),
     Group(GroupSpec),
-    Watch(WatchSpec),
 }
 
 pub(super) struct TailSpec {
@@ -75,13 +72,6 @@ pub(super) struct GroupSpec {
     pub(super) group: String,
     pub(super) max: Option<usize>,
     pub(super) visibility_ms: Option<u64>,
-}
-
-pub(super) struct WatchSpec {
-    pub(super) key: String,
-    pub(super) watch: String,
-    pub(super) watch_key: String,
-    pub(super) cursor: String,
 }
 
 /// Why a body is refused (400 `invalid_body`, or 429
@@ -149,9 +139,6 @@ impl SubBody {
                 if self.group.is_some() || self.max.is_some() || self.visibility_ms.is_some() {
                     return Err(field("tail", "group, max or visibilityMs"));
                 }
-                if self.watch.is_some() || self.watch_key.is_some() {
-                    return Err(field("tail", "watch or watchKey"));
-                }
                 let applied = match self.deliver.as_deref() {
                     None | Some("durable") => false,
                     Some("applied") => true,
@@ -173,9 +160,6 @@ impl SubBody {
                 if self.cursor.is_some() || self.routing_key.is_some() || self.deliver.is_some() {
                     return Err(field("group", "cursor, routingKey or deliver"));
                 }
-                if self.watch.is_some() || self.watch_key.is_some() {
-                    return Err(field("group", "watch or watchKey"));
-                }
                 Spec::Group(GroupSpec {
                     key: self.key.clone().ok_or_else(|| need("group", "key"))?,
                     group: self.group.clone().ok_or_else(|| need("group", "group"))?,
@@ -183,26 +167,9 @@ impl SubBody {
                     visibility_ms: self.visibility_ms,
                 })
             }
-            "watch" => {
-                if self.group.is_some() || self.max.is_some() || self.visibility_ms.is_some() {
-                    return Err(field("watch", "group, max or visibilityMs"));
-                }
-                if self.routing_key.is_some() || self.deliver.is_some() {
-                    return Err(field("watch", "routingKey or deliver"));
-                }
-                Spec::Watch(WatchSpec {
-                    key: self.key.clone().ok_or_else(|| need("watch", "key"))?,
-                    watch: self.watch.clone().ok_or_else(|| need("watch", "watch"))?,
-                    watch_key: self
-                        .watch_key
-                        .clone()
-                        .ok_or_else(|| need("watch", "watchKey"))?,
-                    cursor: self.cursor.clone().unwrap_or_else(|| "now".into()),
-                })
-            }
             other => {
                 return Err(Invalid::Body(format!(
-                    "subscription {:?}: kind {other:?} is not tail, group or watch",
+                    "subscription {:?}: kind {other:?} is not tail or group",
                     self.id
                 )));
             }
@@ -219,7 +186,7 @@ impl SubBody {
 mod tests {
     use super::{
         DEFAULT_MAX_BYTES, GroupSpec, Invalid, MAX_MAX_BYTES, MAX_SUBS, MAX_WAIT, MIN_MAX_BYTES,
-        Request, Spec, TailSpec, WatchSpec,
+        Request, Spec, TailSpec,
     };
     use std::time::Duration;
 
@@ -254,8 +221,7 @@ mod tests {
         let r = parse(
             r#"{"subs":[
               {"id":"t","kind":"tail","stream":"a","key":"k","cursor":"now","routingKey":"r","deliver":"applied"},
-              {"id":"g","kind":"group","stream":"b","key":"k","group":"g1","max":3,"visibilityMs":500},
-              {"id":"w","kind":"watch","stream":"c","key":"k","watch":"byId","watchKey":"00ff"}]}"#,
+              {"id":"g","kind":"group","stream":"b","key":"k","group":"g1","max":3,"visibilityMs":500}]}"#,
         )
         .unwrap();
         assert!(matches!(
@@ -266,18 +232,14 @@ mod tests {
             &r.subs[1].spec,
             Spec::Group(GroupSpec { group, max: Some(3), visibility_ms: Some(500), .. }) if group == "g1"
         ));
-        assert!(matches!(
-            &r.subs[2].spec,
-            Spec::Watch(WatchSpec { watch, cursor, key, .. }) if watch == "byId" && cursor == "now" && key == "k"
-        ));
         for bad in [
             r#"{"subs":[{"id":"t","kind":"tail","stream":"a","key":"k","group":"g"}]}"#,
             r#"{"subs":[{"id":"g","kind":"group","stream":"a","key":"k","group":"g","cursor":"c"}]}"#,
             r#"{"subs":[{"id":"g","kind":"group","stream":"a","key":"k","group":"g","seen":"s"}]}"#,
-            r#"{"subs":[{"id":"w","kind":"watch","stream":"a","watch":"x","watchKey":"1"}]}"#,
+            r#"{"subs":[{"id":"w","kind":"watch","stream":"a","key":"k"}]}"#,
+            r#"{"subs":[{"id":"w","kind":"watch","stream":"a","key":"k","watch":"x","watchKey":"00ff"}]}"#,
             r#"{"subs":[{"id":"t","kind":"tail","stream":"a"}]}"#,
             r#"{"subs":[{"id":"g","kind":"group","stream":"a","key":"k"}]}"#,
-            r#"{"subs":[{"id":"w","kind":"watch","stream":"a","watch":"x"}]}"#,
             r#"{"subs":[{"id":"t","kind":"sse","stream":"a","key":"k"}]}"#,
             r#"{"subs":[{"id":"t","kind":"tail","stream":"a","key":"k","deliver":"soon"}]}"#,
             r#"{"subs":[{"id":"t","kind":"tail","stream":"a","key":"k","extra":1}]}"#,

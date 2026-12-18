@@ -651,42 +651,27 @@
     }
   },
   {
-    "id": "WAT-001",
-    "owner": "src/application/watch.rs",
-    "state": "partial",
-    "mechanism": "pause remote durability; waiter must not wake; release and require read sees data immediately.",
-    "disposition": "Wakes ride post-durability acker ingest ('TouchFeed -> post-durability acker ingest', ~9770) and 9736 asserts no spurious wake before fence; the explicit 'pause durability, waiter must not wake' hold is not driven.",
-    "closure_evidence": {
-      "source_tests": [
-        "src/dst/tests/watch_observation.rs::touch_close_shard_matches_route_hash_not_storage_hash",
-        "src/dst/tests/watch_observation.rs::product_watch_wakes_on_matching_append"
-      ],
-      "execution": "Requires final-HEAD execution receipt for local tests; source-symbol availability is not a pass.",
-      "remaining": "Pending: pause remote durability; waiter must not wake; release and require read sees data immediately."
-    }
-  },
-  {
     "id": "WAT-005",
-    "owner": "src/application/watch.rs",
+    "owner": "src/product.rs",
     "state": "pending",
     "mechanism": "watch active across split/merge, matching updates once.",
-    "disposition": "GAP: no watch-definition-across-split test (SSE/livefeed lineage is covered; watches are not).",
+    "disposition": "Retired before MVP (edge change #303): JSON-pointer watches removed; watch creation configs, /watches* routes, and live:wait watch subscriptions are rejected.",
     "closure_evidence": {
       "source_tests": [],
       "execution": "Requires final-HEAD execution receipt for local tests; source-symbol availability is not a pass.",
-      "remaining": "Pending: watch active across split/merge, matching updates once."
+      "remaining": "Superseded by pre-MVP watch retirement (edge change #303)."
     }
   },
   {
     "id": "WAT-006",
-    "owner": "src/application/watch.rs",
+    "owner": "src/product.rs",
     "state": "pending",
     "mechanism": "delete/recreate collection while old watch update is parked; replacement unchanged.",
-    "disposition": "GAP: no delete/recreate-during-parked-watch-update test.",
+    "disposition": "Retired before MVP (edge change #303): JSON-pointer watches removed; watch creation configs, /watches* routes, and live:wait watch subscriptions are rejected.",
     "closure_evidence": {
       "source_tests": [],
       "execution": "Requires final-HEAD execution receipt for local tests; source-symbol availability is not a pass.",
-      "remaining": "Pending: delete/recreate collection while old watch update is parked; replacement unchanged."
+      "remaining": "Superseded by pre-MVP watch retirement (edge change #303)."
     }
   },
   {
@@ -694,7 +679,7 @@
     "owner": "src/security and public transport adapters",
     "state": "local_mechanism",
     "mechanism": "unauthenticated 32 MiB request rejected before body allocation/read.",
-    "disposition": "Actual Body::poll_frame sentinel across raw and product paths: unauthorized mutation requests, valid bodyless reads, signed watch access and expired watch tokens must not poll. Poll count stays zero; response status is checked. This is the body-poll mechanism, not a payload-allocation proxy.",
+    "disposition": "Actual Body::poll_frame sentinel across raw and product paths: unauthorized mutation requests and valid bodyless reads must not poll (retired watch routes refuse unauthenticated callers 401 before body polling). Poll count stays zero; response status is checked. This is the body-poll mechanism, not a payload-allocation proxy.",
     "closure_evidence": {
       "source_tests": [
         "src/dst/review_security.rs::r15_bodyless_and_unauthorized_requests_never_poll_the_body"

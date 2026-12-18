@@ -323,53 +323,7 @@ async fn live_subscribers_and_watches_see_only_their_project() {
             project(i)
         );
     }
-    watches_stay_inside_their_project(&cell, (watched[0], watched[1])).await;
     engine_shutdown(&cell.state).await;
-}
-
-/// Every project creates `w` with the shared watch `by-customer` and its
-/// own `own-<i>`, and lists exactly those two. Then `b` waits on key
-/// `c42` from its current cursor: `a`'s matching append on its own `w`
-/// does not invalidate it, and `b`'s own does.
-async fn watches_stay_inside_their_project(cell: &Cell, (a, b): (usize, usize)) {
-    for_each(cell.projects, |i| async move {
-        let body = format!(
-            r#"{{"format":{{"kind":"json"}},"watches":[{{"name":"by-customer","fields":["/customerId"]}},{{"name":"own-{i}","fields":["/x"]}}]}}"#
-        );
-        let (st, _, b) = cell.call(i, "PUT", "/v1/streams/w", body.as_bytes()).await;
-        assert_eq!(st, 201, "{} w: {}", project(i), String::from_utf8_lossy(&b));
-        let v = cell.json(i, "GET", "/v1/streams/w/watches").await;
-        let names: Vec<&str> = v["watches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|w| w["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, ["by-customer", &format!("own-{i}")], "{}", project(i));
-    })
-    .await;
-    let fields = ["/customerId".to_string()];
-    let khex = crate::product::watch_key_hex("by-customer", &fields, &["\"c42\"".to_string()]);
-    let wait = format!("/v1/streams/w/watches/by-customer/keys/{khex}");
-    // `b`'s position before anything touched `c42` (a wait that ends at
-    // once); each wait then resumes from the previous answer's cursor,
-    // so no outcome depends on when a wait parks.
-    let start = cell
-        .json(b, "GET", &format!("{wait}?cursor=now&timeoutMs=1"))
-        .await;
-    let mut cursor = start["cursor"].as_str().unwrap().to_string();
-    for (writer, woken) in [(a, false), (b, true)] {
-        let touch = br#"{"customerId":"c42"}"#;
-        let (st, _, _) = cell
-            .call(writer, "POST", "/v1/streams/w/records", touch)
-            .await;
-        assert_eq!(st, 200, "{} touch", project(writer));
-        let path = format!("{wait}?cursor={cursor}&timeoutMs=1500");
-        let answer = cell.json(b, "GET", &path).await;
-        let seen = (project(b), project(writer));
-        assert_eq!(answer["invalidated"], woken, "{seen:?}: {answer}");
-        cursor = answer["cursor"].as_str().unwrap().to_string();
-    }
 }
 
 /// Every key of every name, read once from the beginning.

@@ -604,9 +604,7 @@ pub(super) async fn http_rig_build(
     let RigRuntime {
         caps: rig_runtime,
         clock,
-        touch_entropy,
     } = runtime;
-    let touch = Arc::new(crate::touch::TouchRegistry::with_entropy(touch_entropy));
     // The rig's owned configuration (WP-01 PR 3.1): the no-environment
     // knob posture — every knob default, no env overlay. PR 4.1.1.1:
     // the CLI half comes from the HERMETIC fixture, never from a parse
@@ -665,7 +663,6 @@ pub(super) async fn http_rig_build(
         protocol_clock,
         config: rig_config.clone(),
         registry: Arc::new(registry),
-        watches: std::sync::OnceLock::new(),
         reads: std::sync::OnceLock::new(),
         creations: std::sync::OnceLock::new(),
         peer,
@@ -699,7 +696,6 @@ pub(super) async fn http_rig_build(
         ownership,
         data_store: store,
         keys,
-        touch,
         origin_marker: "dst-instance".to_string(),
         auth: auth_service.unwrap_or_else(|| {
             std::sync::Arc::new(

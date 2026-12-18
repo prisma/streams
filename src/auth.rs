@@ -738,14 +738,7 @@ impl AuthService {
         }
     }
 
-    /// Project status + quotas for a NON-JWT principal (watch
-    /// capabilities). SR2 finding 3: this must carry the SAME
-    /// freshness contract as JWT verification — a capability holding
-    /// a policy older than the staleness window fails CLOSED
-    /// (`PolicyStale` -> retryable 503), never open on a stale
-    /// `Active`. `Ok(None)` = the project is not served here (absent
-    /// from a FRESH snapshot, or placed on another cell); the caller's
-    /// uniform refusal applies.
+    #[cfg(test)]
     pub(crate) fn status_and_quotas(
         &self,
         project: &crate::tenant::ProjectId,

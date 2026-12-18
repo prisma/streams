@@ -553,18 +553,3 @@ pub(crate) async fn resume_at_most(
         None => true,
     }
 }
-
-/// Park the served request against the instance's live pool only, for a
-/// wait that already holds its place in its project's share (a watch
-/// wait's live-subscription slot).
-pub(crate) fn park_instance() -> Option<Parked> {
-    REQUEST
-        .try_with(|request| {
-            Some(Parked {
-                _instance: request.ticket.ctl.park()?,
-                _project: None,
-            })
-        })
-        .ok()
-        .flatten()
-}

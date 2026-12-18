@@ -220,35 +220,6 @@ test("liveMux: false waits per stream and never asks for the multiplexed wait", 
   c.close();
 });
 
-test("a watch waits through the wait from its pinned cursor and yields only invalidations", async () => {
-  const seen = [];
-  const c = await cell({
-    onWait: async (body) => {
-      const w = body.subs.find((s) => s.kind === "watch");
-      seen.push([w.cursor, w.watch, w.watchKey, w.key, w.stream]);
-      if (w.cursor === "now") return [{ id: w.id, event: { invalidated: false, cursor: "j:1" } }];
-      await pause(20);
-      return [{ id: w.id, event: { invalidated: true, reason: "changed", cursor: "j:2" } }];
-    },
-  });
-  const client = c.client();
-  const { Watch } = await import("../dist/index.js");
-  const stream = client.stream("cfg", { encryptionKey: KEY });
-  const watch = new Watch(client["ctx"], stream, "byId", "00112233445566ff", KEY, "00".repeat(16));
-  const controller = new AbortController();
-  const it = watch.subscribe({ signal: controller.signal })[Symbol.asyncIterator]();
-  const first = await it.next();
-  assert.deepEqual(first.value, { invalidated: true, reason: "changed", cursor: "j:2" });
-  assert.deepEqual(seen.slice(0, 2), [
-    ["now", "byId", "00112233445566ff", KEY, "cfg"],
-    ["j:1", "byId", "00112233445566ff", KEY, "cfg"],
-  ]);
-  assert.equal(c.requests.filter((r) => r.path.includes("/watches/")).length, 0, "no capability wait");
-  controller.abort();
-  await it.return?.();
-  c.close();
-});
-
 test("more waiting subscriptions than one request carries are split across requests of at most 256", async () => {
   const c = await cell({
     onWait: async (body, req) => {

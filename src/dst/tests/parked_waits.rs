@@ -280,37 +280,23 @@ async fn a_record_committed_during_the_first_walk_reaches_the_pull() {
     engine_shutdown(&state).await;
 }
 
-/// A long-poll, a consumer pull and a watch wait that are waiting are
-/// parked: in flight, exactly as parked, and the write gate at an
+/// A long-poll, a consumer pull and a native-queue claim that are waiting
+/// are parked: in flight, exactly as parked, and the write gate at an
 /// in-flight cap of 2 admits an append beside the three of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn waiting_reads_pulls_and_watches_are_parked_and_leave_the_write_gate() {
     let (state, addr) = http_rig(mem()).await;
-    let watched = br#"{"format":{"kind":"json"},"watches":[{"name":"w","fields":["/k"]}]}"#;
-    assert_eq!(
-        call(addr, "PUT", "/v1/streams/parked", watched).await.0,
-        201
-    );
+    let create = br#"{"format":{"kind":"json"}}"#;
+    assert_eq!(call(addr, "PUT", "/v1/streams/parked", create).await.0, 201);
     assert_eq!(
         call(addr, "PUT", "/v1/streams/parked/consumers/g", b"{}")
             .await
             .0,
         201
     );
-    assert_eq!(
-        call(
-            addr,
-            "PUT",
-            "/v1/streams/other",
-            br#"{"format":{"kind":"json"}}"#
-        )
-        .await
-        .0,
-        201
-    );
+    assert_eq!(call(addr, "PUT", "/v1/queues/qparked", b"{}").await.0, 201);
+    assert_eq!(call(addr, "PUT", "/v1/streams/other", create).await.0, 201);
     state.admission.set_max_inflight(2);
-    let khex = crate::product::watch_key_hex("w", &["/k".to_string()], &["\"z\"".to_string()]);
-    let wait = format!("/v1/streams/parked/watches/w/keys/{khex}?cursor=now&timeoutMs=3000");
     let waits = async {
         futures_util::future::join3(
             call(
@@ -325,7 +311,12 @@ async fn waiting_reads_pulls_and_watches_are_parked_and_leave_the_write_gate() {
                 "/v1/streams/parked/consumers/g:pull",
                 br#"{"waitMs":3000}"#,
             ),
-            call(addr, "GET", &wait, b""),
+            call(
+                addr,
+                "POST",
+                "/v1/queues/qparked/groups/default:claim",
+                br#"{"waitMs":3000}"#,
+            ),
         )
         .await
     };

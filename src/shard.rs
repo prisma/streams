@@ -251,16 +251,6 @@ impl TailRing {
     }
 }
 
-/// state-protocol feed: key IDs derived at append time, delivered to the
-/// stream's touch journal only after the batch is durable (H2 hook).
-/// `next_offset` is filled in by the committer once offsets are assigned so
-/// wait responses can carry the covered stream offset (delta reads).
-pub(crate) struct TouchFeed {
-    pub journal: Arc<crate::touch::TouchJournal>,
-    pub key_ids: Vec<u32>,
-    pub next_offset: u64,
-}
-
 /// Producer identities the SERVER mints for records a client did not
 /// coordinate (a seal's final append, a raw close carrying content).
 /// They live in the same durable keyspace as public ones, so the wire
@@ -345,7 +335,7 @@ pub(crate) struct AppendReq {
     /// which only the committer can tell apart. Evaluated after
     /// duplicate detection; None for ordinary appends.
     pub sealed_reject_new: Option<SealedReject>,
-    pub touch: Option<TouchFeed>,
+    pub touch: Option<[u8; 48]>,
     /// Usage counters for the STREAM identity (http-side hash), so
     /// committer-side byte accounting lands on the same row as the
     /// request/record counters.
@@ -1597,11 +1587,6 @@ impl ShardEngine {
             }
             for (resp, out) in group.effects.native_acks {
                 let _ = resp.send(out);
-            }
-            // H2: feed touch journals only after the data is durable and
-            // reader-visible, so an invalidation always finds fresh data.
-            for t in group.effects.touches {
-                t.journal.ingest(&t.key_ids, t.next_offset);
             }
         }
         dispatched

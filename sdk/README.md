@@ -1,7 +1,7 @@
 # @prisma/streams
 
 The Prisma Streams SDK: encrypted, append-only collections with routing
-keys, producer sessions, consumer groups and watches. Zero dependencies.
+keys, producer sessions and consumer groups. Zero dependencies.
 
 Prisma Streams is in public beta for Prisma Console accounts admitted to
 it. The beta is metered, not charged (see "Usage" and "Beta terms and
@@ -177,9 +177,9 @@ nor its fields show the value.
 
 A client with a `container` and a token waits for all its subscriptions
 through one multiplexed long-poll (`POST /v1/containers/{container}/live:wait`):
-every `subscribe()` past its catch-up, every consumer iterator and every
-watch subscription share one connection, and each iterator still receives
-exactly its own records, messages or events. A subscription takes part in
+every `subscribe()` past its catch-up and every consumer iterator share one
+connection, and each iterator still receives exactly its own records or
+messages. A subscription takes part in
 the wait only while its iterator asks for more, so a slow handler is never
 answered over. `new StreamsClient({ ..., liveMux: false })` waits per
 stream instead, as the client does by itself on a cell without the route.
@@ -250,7 +250,7 @@ In plain words:
   message names the recovery for that refusal, and "Producer state
   ownership" gives each: read the stream after a fence or a seal, and
   send the same value through the same producer after anything else.
-- Consumer, subscription and watch loops reconnect after transport
+- Consumer and subscription loops reconnect after transport
   failures and retryable `429`/`503` answers until you abort them; any
   other error ends them, and so does a consumer loop's failed settlement.
 
@@ -289,12 +289,11 @@ once; a subscription's request
 is not replayed either, because the subscription reconnects itself. `retry: { transport: false }` turns the
 replay off, for callers whose `fetch` failures are configuration (a wrong
 URL, a blocked origin), not a restart. Consumer (`for await`,
-`messages()`), subscription and watch loops reconnect after a transport
+`messages()`) and subscription loops reconnect after a transport
 failure or a retryable 429/503 until aborted, whatever `retry` says:
-consumer and watch loops after 1 s, doubling to at most 5 s and back to
+consumer loops after 1 s, doubling to at most 5 s and back to
 1 s after a success, subscriptions after 1 s. They surface any other error,
-and a consumer loop also surfaces a failed settlement. Aborting a watch
-subscription ends it, as it ends a subscription. Credential-provider
+and a consumer loop also surfaces a failed settlement. Credential-provider
 failures propagate unchanged. Concurrent 401 responses for the same cached
 credential share one refresh, and late responses cannot invalidate its
 successor.
@@ -326,8 +325,7 @@ to a new ID per process.
 
 A client made by `connect` keys producer state on the issuer URL, so a
 change of the service's hostname keeps every producer's sequence; a client
-made with `new StreamsClient({ url })` keys it on `url`, as before. A watch
-URL minted before a hostname change keeps the old host; mint a new one.
+made with `new StreamsClient({ url })` keys it on `url`, as before.
 
 A producer append whose fetch fails, or whose `2xx` answer cannot be read
 (not JSON, or cut off mid-body), is sent again with the same sequence and
@@ -460,24 +458,6 @@ normal `next()`/`return()` calls also reject on settlement failure. Passing a
 processing exception explicitly with `iterator.throw(error)` combines it and
 any settlement failure in an `AggregateError`.
 
-## Watches
-
-A watch turns "did anything change for customer c1?" into one long poll.
-The key and its signature are derived locally from the stream key, so
-the resulting URL can be handed to an untrusted client: it observes that
-one key and carries no credentials. Declare a watch when you create the
-stream (`watches: [{ name: "by-customer", fields: ["/customerId"] }]`).
-
-```ts
-const w = await orders.watch("by-customer", ["c1"]);
-w.url();                       // hand this to a browser
-for await (const ev of w.subscribe({ signal })) { /* refetch */ }
-```
-
-Values go in the definition's declared field order, and the count must
-match. Watch keys are derived, never guessed — see `deriveWatchKey` if
-you want the key without the URL.
-
 ## Dead-letter queues
 
 `deadLetterStream` must be a different collection under the same
@@ -578,7 +558,7 @@ The beta's limits (per container and per request) are listed at
 Plan your request rate against the free tier's 10 requests a second per
 container. Every request counts one: an append (an `appendMany` of up to
 10,000 records is one request), a read, a consumer pull, a settlement, a
-subscription's or a watch's long poll, a create. A container quiet for 5 s
+subscription's long poll, a create. A container quiet for 5 s
 can send 50 requests at once, and then 10 a second. An append that is
 read as it arrives costs 1, plus 2 for each consumer group (its pull and
 its settlement), plus 1 for each subscription waiting on the stream, all

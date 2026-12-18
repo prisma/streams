@@ -2,7 +2,7 @@
 
 use super::fixture_http::{engine_shutdown, http_rig, http_rig_with_auth_service};
 use super::fixture_requests::{PRISMA_KEY, hreq, past_the_burst, preq};
-use super::fixture_storage::{mem, skey};
+use super::fixture_storage::mem;
 
 /// MT Stage 6a (§17.3): the server-side project admission backstop on
 /// the wire. A verified project with `requests_per_sec: 2` in the
@@ -636,74 +636,6 @@ async fn queued_append_bytes_charge_and_release() {
             String::from_utf8_lossy(&b)
         );
     }
-}
-
-/// RED (review, declared quotas): capability watch WAITS occupy the
-/// project's live-subscription pool — a project cannot hold unbounded
-/// long polls through capabilities.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "subscription pool fixture; the long watch is joined after the refused second wait is observed; it must hold a pool slot concurrently"
-)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn watch_waits_occupy_the_subscription_pool() {
-    let scopes = "streams.create streams.records.append streams.records.read \
-                  streams.metadata.read streams.watches.manage";
-    let quotas = crate::project_policy::ProjectQuotas {
-        max_live_subscriptions: 1,
-        ..Default::default()
-    };
-    let (state, addr, auth) = quota_rig("ww", scopes, quotas).await;
-    let a = ("authorization", auth.as_str());
-    let ekey = ("prisma-encryption-key", PRISMA_KEY);
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/orders",
-        &[ekey, a],
-        br#"{"format":{"kind":"json"},"watches":[{"name":"by-x","fields":["/id"]}]}"#,
-    )
-    .await;
-    assert_eq!(st, 201);
-    let bref = crate::tenant::ProjectId::new("proj-q-ww")
-        .unwrap()
-        .stream_ref("orders");
-    let desc = state.registry.get(&bref).await.unwrap().unwrap();
-    let epoch = desc.epoch();
-    let khex = format!("{:016x}", 7u64);
-    let tokk = crate::crypto::touch_token(&skey(), &epoch);
-    let sk = crate::crypto::wait_sig_key(&tokk, &epoch);
-    let exp = crate::shard::now_ms() / 1000 + 120;
-    let cap = format!(
-        "proj-q-ww.{exp}.{}",
-        crate::crypto::watch_capability_sig(
-            &sk,
-            &bref,
-            &desc.stream_epoch,
-            "by-x",
-            &khex,
-            "GET",
-            exp
-        )
-    );
-    let path_long =
-        format!("/v1/streams/orders/watches/by-x/keys/{khex}?cursor=now&timeoutMs=5000&cap={cap}");
-    let path_short =
-        format!("/v1/streams/orders/watches/by-x/keys/{khex}?cursor=now&timeoutMs=100&cap={cap}");
-    // Occupy the single subscription slot with a LONG wait...
-    let long = tokio::spawn(async move { preq(addr, "GET", &path_long, &[], b"").await });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    // ...the second concurrent wait must refuse typed, not stack.
-    let (st, _, b) = preq(addr, "GET", &path_short, &[], b"").await;
-    assert_eq!(
-        st,
-        429,
-        "second capability wait must refuse when the pool is full: {st} {}",
-        String::from_utf8_lossy(&b)
-    );
-    let (st_long, _, _) = long.await.unwrap();
-    assert_eq!(st_long, 200, "the FIRST wait still completes");
-    engine_shutdown(&state).await;
 }
 
 /// RED (round-3 finding 2.2): a customer may legally name a stream

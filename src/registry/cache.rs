@@ -466,6 +466,7 @@ impl DescriptorCache {
     /// within its TTL; `None` for no slot or an emptied one. A peek claims
     /// nothing and leaves the slot's `touched` as it was, so it neither
     /// fills the cache nor moves a slot in the cap's eviction order.
+    #[cfg(test)]
     fn peek(&self, sref: &crate::tenant::TenantStreamRef) -> Option<(Option<StreamDesc>, bool)> {
         let slots = self.slots();
         let entry = slots.by_ref.get(sref)?.entry.as_ref()?;
@@ -658,6 +659,7 @@ impl Registry {
     /// stream: it neither claims, touches nor fills a slot. On one server a
     /// held entry is current, since every descriptor write empties its slot
     /// here; in a fleet an expired one may be stale.
+    #[cfg(test)]
     pub(crate) fn held_descriptor(
         &self,
         sref: &crate::tenant::TenantStreamRef,
@@ -668,6 +670,7 @@ impl Registry {
     /// One unconditional GET of `sref`'s descriptor that claims no slot and
     /// publishes nothing: its answer is the caller's alone, so an unproven
     /// caller's reads never fill the cache. `None` is the stream's absence.
+    #[cfg(test)]
     pub(crate) async fn fetch_unpublished(
         &self,
         sref: &crate::tenant::TenantStreamRef,

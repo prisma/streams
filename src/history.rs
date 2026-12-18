@@ -106,10 +106,12 @@ impl KeyMap {
         self.entries.insert(hash, entry);
     }
 
+    #[cfg(test)]
     fn get(&self, hash: &[u8; 16]) -> Option<&KeyEntry> {
         self.entries.get(hash)
     }
 
+    #[cfg(test)]
     fn remove(&mut self, hash: &[u8; 16]) {
         if let Some(gone) = self.entries.remove(hash) {
             self.by_age.remove(&gone.tick);
@@ -126,6 +128,7 @@ pub(crate) struct KeyCache {
     map: Mutex<KeyMap>,
 }
 
+#[cfg(test)]
 const KEY_TTL: Duration = Duration::from_secs(900);
 /// Cardinality bound: v2 absorption never consults this cache, so on a
 /// wide shard it is pure retention — expired entries used to return
@@ -142,10 +145,7 @@ impl KeyCache {
         map.put(hash, key, epoch);
     }
 
-    #[expect(
-        clippy::unwrap_used,
-        reason = "KeyCache::get; a poisoned key cache may hold a partially inserted key entry; recovering it could decrypt or index with a key that was never fully installed"
-    )]
+    #[cfg(test)]
     pub(crate) fn get(&self, hash: &[u8; 16]) -> Option<(StreamKey, [u8; 16])> {
         let mut map = self.map.lock().unwrap();
         let expired = map.get(hash).is_some_and(|e| e.at.elapsed() > KEY_TTL);

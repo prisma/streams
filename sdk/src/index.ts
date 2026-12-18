@@ -14,7 +14,6 @@
  *   const orders = await client.createStream("orders", {
  *     encryptionKey,
  *     format: { kind: "json" },
- *     watches: [{ name: "by-customer", fields: ["/customerId"] }],
  *   });
  *   const producer = orders.producer("checkout", { state: store });
  *   await producer.append(order, { routingKey: order.customerId });
@@ -23,7 +22,7 @@
 
 import { LiveMux, MuxUnavailable, type MuxEntry, type MuxSpec, type MuxSub } from "./live_mux.js";
 import { Queue, type QueueOptions } from "./queue.js";
-import { subtle, webCrypto } from "./webcrypto.js";
+import { webCrypto } from "./webcrypto.js";
 export * from "./queue.js";
 
 // ---------------------------------------------------------------------
@@ -51,9 +50,8 @@ export interface StreamsClientOptions {
    */
   tokenProvider?: () => string | TokenWithExpiry | Promise<string | TokenWithExpiry>;
   /**
-   * The stream's container id. Required for minting watch-observation
-   * capabilities (the capability is bound to
-   * container + stream + epoch + watch + key + method + expiry).
+   * The stream's container id (used for multiplexed `live:wait` subscriptions,
+   * container usage lookups, and producer state scoping).
    */
   container?: string;
   fetch?: typeof fetch;
@@ -115,16 +113,9 @@ export type StreamFormat =
 
 export type StreamExpiry = { idle: string } | { at: string };
 
-export interface WatchDefinition {
-  name: string;
-  /** JSON pointers, order significant. */
-  fields: string[];
-}
-
 export interface CreateStreamOptions extends StreamHandleOptions {
   format: StreamFormat;
   expiry?: StreamExpiry;
-  watches?: WatchDefinition[];
 }
 
 export interface StreamMetadata {
@@ -133,7 +124,6 @@ export interface StreamMetadata {
   createdAt?: string | number;
   sealed: boolean;
   expiry?: unknown;
-  watches?: WatchDefinition[];
 }
 
 /** A container's metered usage for one UTC month (`GET
@@ -275,13 +265,6 @@ export interface SettleResult {
   dlq: number;
   stale: number;
   backlog: number;
-}
-
-export interface WatchEvent {
-  invalidated: boolean;
-  reason?: string;
-  cursor: string;
-  streamCursor?: string;
 }
 
 export interface SealOptions<T> {
@@ -1486,8 +1469,7 @@ export class StreamsClient {
     const stream = new Stream<T>(this.ctx, name, options.encryptionKey);
     const doc: Record<string, unknown> = { format: options.format };
     if (options.expiry) doc["expiry"] = options.expiry;
-    if (options.watches) doc["watches"] = options.watches;
-    const res = await req(
+    await req(
       this.ctx,
       "PUT",
       `/v1/streams/${encName(name)}`,
@@ -1596,8 +1578,6 @@ export class Stream<T = unknown> {
   private ctx: Ctx;
   readonly name: string;
   private key: string;
-  private defsCache?: Promise<WatchDefinition[]>;
-  private epochCache?: Promise<string>;
 
   /** Refuses a key that is not printable ASCII without spaces once the
    * whitespace around it is trimmed (`invalid_encryption_key_format`). */
@@ -1935,84 +1915,6 @@ export class Stream<T = unknown> {
   /** @internal */
   _path(rest?: string): string {
     return this.path(rest);
-  }
-
-  // ---- watches (spec Stage 2 §3) ------------------------------------
-
-  /**
-   * A watch on one set of field values — `watch("by-customer", ["c1"])`,
-   * with the values in the definition's declared field order. The key
-   * and the URL signature are derived here from the stream key, so the
-   * result can be handed to a browser as a plain URL that needs no
-   * credentials and can observe nothing else.
-   */
-  async watch(name: string, values: unknown[] = []): Promise<Watch> {
-    const defs = await this._definitions();
-    const def = defs.find((d) => d.name === name);
-    if (!def) {
-      throw new StreamsError(
-        404,
-        "unknown_watch",
-        `no watch definition named ${JSON.stringify(name)} on ${this.name}`,
-        false,
-      );
-    }
-    if (values.length !== def.fields.length) {
-      throw new StreamsError(
-        400,
-        "invalid_watch_values",
-        `watch ${JSON.stringify(name)} declares ${def.fields.length} field(s) ` +
-          `(${def.fields.join(", ")}); got ${values.length} value(s)`,
-        false,
-      );
-    }
-    const keyHex = await deriveWatchKey(name, def.fields, values);
-    if (!this.ctx.container) {
-      throw new StreamsError(
-        400,
-        "container_required",
-        "watch capabilities are container-bound; set StreamsClientOptions.container",
-        false,
-      );
-    }
-    return new Watch(
-      this.ctx,
-      this,
-      name,
-      keyHex,
-      this.key,
-      await this._epoch(),
-    );
-  }
-
-  /** Definitions are immutable for one incarnation, so fetch them once. */
-  private async _definitions(): Promise<WatchDefinition[]> {
-    if (!this.defsCache) this.defsCache = this.watches();
-    return this.defsCache;
-  }
-
-  private async _epoch(): Promise<string> {
-    if (!this.epochCache) {
-      this.epochCache = this.metadata().then((m) => {
-        const e = (m as StreamMetadata & { epoch?: string }).epoch;
-        if (!e) {
-          throw new StreamsError(
-            400,
-            "no_watches",
-            `${this.name} was created without watch definitions`,
-            false,
-          );
-        }
-        return e;
-      });
-    }
-    return this.epochCache;
-  }
-
-  async watches(): Promise<WatchDefinition[]> {
-    const res = await req(this.ctx, "GET", this.path("/watches"), this.kh());
-    const body = (await res.json()) as { watches: WatchDefinition[] };
-    return body.watches;
   }
 
   // ---- lifecycle (spec Stage 8) -------------------------------------
@@ -2456,17 +2358,6 @@ export class Consumer<T> {
   }
 }
 
-// ---------------------------------------------------------------------
-// Watch-key derivation and URL signing.
-//
-// A signed observation URL is built entirely on the client, from the
-// stream key it already holds — no round trip, and the caller never
-// handles template ids, journal cursors or HMAC keys (spec Stage 2
-// §3.3/§3.5). Every step mirrors the server byte for byte:
-// `src/touch_keys.rs` for the key layouts, `src/crypto.rs` for the
-// signature chain. Changing either side alone silently stops matching,
-// so the smoke test derives a key here and asserts the server agrees.
-
 /**
  * A new stream encryption key: 32 random bytes from WebCrypto, as 43
  * characters of unpadded base64url. Create it once per stream and keep it
@@ -2478,337 +2369,4 @@ export async function generateEncryptionKey(): Promise<string> {
   let binary = "";
   for (const b of bytes) binary += String.fromCharCode(b);
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-const TE = new TextEncoder();
-
-function bytesOf(...parts: (Uint8Array | string)[]): Uint8Array {
-  const chunks = parts.map((p) => (typeof p === "string" ? TE.encode(p) : p));
-  const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
-  let at = 0;
-  for (const c of chunks) {
-    out.set(c, at);
-    at += c.length;
-  }
-  return out;
-}
-
-function b64ToBytes(b64: string): Uint8Array {
-  // The server accepts URL-safe, unpadded base64 keys; `atob` does not.
-  // Without this a key works for appends and reads and then fails only
-  // when deriving a watch URL.
-  const std = b64.replace(/-/g, "+").replace(/_/g, "/");
-  const bin = atob(std.padEnd(std.length + ((4 - (std.length % 4)) % 4), "="));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-function hexToBytes(h: string): Uint8Array {
-  const out = new Uint8Array(h.length >> 1);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
-}
-
-/**
- * WebCrypto takes a BufferSource. Handing it the backing ArrayBuffer
- * keeps this compiling across TypeScript versions, which disagree about
- * whether a Uint8Array's buffer might be shared.
- */
-function ab(b: Uint8Array): ArrayBuffer {
-  return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
-}
-
-function toHex(b: Uint8Array): string {
-  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
-}
-
-/** h64: the first 8 bytes of SHA-256, big-endian, as 16 lowercase hex. */
-async function h64Hex(buf: Uint8Array): Promise<string> {
-  const d = new Uint8Array(await (await subtle()).digest("SHA-256", ab(buf)));
-  return toHex(d.subarray(0, 8));
-}
-
-/**
- * Canonical value encoding for watch keys. Compact JSON, so "1", 1,
- * true and null are all distinct — with two rules that keep JavaScript
- * and the server byte-identical: object keys are sorted, and a whole
- * number is written without a fractional part.
- */
-export function canonicalWatchValue(v: unknown): string {
-  if (v === null || v === undefined) return "null";
-  if (typeof v === "boolean") return v ? "true" : "false";
-  if (typeof v === "number") {
-    if (!Number.isFinite(v)) throw new Error("watch values must be finite");
-    return String(v);
-  }
-  if (typeof v === "string") return JSON.stringify(v);
-  if (Array.isArray(v)) return `[${v.map(canonicalWatchValue).join(",")}]`;
-  if (typeof v === "object") {
-    const o = v as Record<string, unknown>;
-    const keys = Object.keys(o).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalWatchValue(o[k])}`).join(",")}}`;
-  }
-  throw new Error(`cannot encode ${typeof v} as a watch value`);
-}
-
-/** watchKey = h64("key\0" + templateIdBE + ("\0" + arg)*), field order as declared. */
-export async function deriveWatchKey(
-  watchName: string,
-  fields: string[],
-  values: unknown[],
-): Promise<string> {
-  const tplHex = await h64Hex(
-    bytesOf("tpl\0", watchName, "\0", fields.join("\0")),
-  );
-  const args = values.map(canonicalWatchValue).map((a) => `\0${a}`).join("");
-  return h64Hex(bytesOf("key\0", hexToBytes(tplHex), args));
-}
-
-async function hkdf32(
-  ikm: Uint8Array,
-  salt: Uint8Array,
-  info: string,
-): Promise<Uint8Array> {
-  const k = await (await subtle()).importKey("raw", ab(ikm), "HKDF", false, ["deriveBits"]);
-  const bits = await (await subtle()).deriveBits(
-    { name: "HKDF", hash: "SHA-256", salt: ab(salt), info: ab(TE.encode(info)) },
-    k,
-    256,
-  );
-  return new Uint8Array(bits);
-}
-
-/**
- * The observation capability for one watch key: an HMAC over the key,
- * under a signing key two HKDF steps below the stream key. It grants
- * observation and nothing else — no decryption, append, consumer or
- * management rights — and the server verifies it against the verifier
- * it persisted at create.
- */
-/**
- * The §2.1 canonical length-prefixed encoding, mirrored from the
- * server's tenant::encode_hash_input: every component (the domain tag
- * first) is prefixed with its 4-byte big-endian length, so component
- * boundaries can never alias.
- */
-function encodeCapabilityInput(components: (Uint8Array | string)[]): Uint8Array {
-  const parts: Uint8Array[] = [];
-  let total = 0;
-  for (const c of components) {
-    const b = typeof c === "string" ? new TextEncoder().encode(c) : c;
-    const len = new Uint8Array(4);
-    new DataView(len.buffer).setUint32(0, b.length, false);
-    parts.push(len, b);
-    total += 4 + b.length;
-  }
-  const out = new Uint8Array(total);
-  let at = 0;
-  for (const p of parts) {
-    out.set(p, at);
-    at += p.length;
-  }
-  return out;
-}
-
-async function watchCapability(
-  encryptionKeyB64: string,
-  epochHex: string,
-  container: string,
-  streamName: string,
-  watchName: string,
-  watchKeyHex: string,
-  expiresUnix: number,
-): Promise<string> {
-  const epoch = hexToBytes(epochHex);
-  const token = await hkdf32(b64ToBytes(encryptionKeyB64), epoch, "touch-capability-v1");
-  const sigKey = await hkdf32(token, epoch, "wait-sig-v1");
-  const expBytes = new Uint8Array(8);
-  new DataView(expBytes.buffer).setBigInt64(0, BigInt(expiresUnix), false);
-  const input = encodeCapabilityInput([
-    "watch-capability-v1",
-    container,
-    streamName,
-    epochHex,
-    watchName,
-    watchKeyHex,
-    "GET",
-    expBytes,
-  ]);
-  const mac = await (await subtle()).importKey(
-    "raw",
-    ab(sigKey),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const out = new Uint8Array(await (await subtle()).sign("HMAC", mac, ab(input)));
-  // Wire v2: the capability CARRIES the container so the server resolves
-  // which container's same-named stream it targets before any lookup.
-  // The signature input has always bound the container, so a swapped
-  // prefix cannot verify.
-  return `${container}.${expiresUnix}.${toHex(out.subarray(0, 16))}`;
-}
-
-// ---------------------------------------------------------------------
-// Watch observation
-
-/** §15: capabilities are SHORT-LIVED; default mint horizon. */
-const WATCH_CAP_TTL_SECS = 240;
-
-export class Watch {
-  private ctx: Ctx;
-  private stream: Stream<unknown>;
-  readonly name: string;
-  /** The derived 64-bit watch key, 16 lowercase hex. */
-  readonly key: string;
-  private encryptionKey: string;
-  private epochHex: string;
-
-  constructor(
-    ctx: Ctx,
-    stream: Stream<unknown>,
-    name: string,
-    key: string,
-    encryptionKey: string,
-    epochHex: string,
-  ) {
-    this.ctx = ctx;
-    this.stream = stream;
-    this.name = name;
-    this.key = key;
-    this.encryptionKey = encryptionKey;
-    this.epochHex = epochHex;
-  }
-
-  /**
-   * Mint a fresh observation capability for this key: bound to
-   * container + stream + epoch + watch + key + GET + expiry, valid for
-   * at most 5 minutes (server-enforced). It grants observation of
-   * this one key and nothing else — no decryption, append, consumer
-   * or management rights.
-   */
-  async capability(ttlSecs: number = WATCH_CAP_TTL_SECS): Promise<string> {
-    const exp = Math.floor(Date.now() / 1000) + Math.min(ttlSecs, 300);
-    return watchCapability(
-      this.encryptionKey,
-      this.epochHex,
-      this.ctx.container!,
-      this.stream.name,
-      this.name,
-      this.key,
-      exp,
-    );
-  }
-
-  /**
-   * An absolute observation URL carrying a FRESH short-lived
-   * capability (<=5 minutes). Safe to hand to an untrusted client —
-   * it carries no stream key and no account token, observes this one
-   * key only, and expires — but treat it as a secret while live:
-   * never log it, and prefer `capability()` with the
-   * `Authorization: Prisma-Watch` header where the client can set
-   * headers.
-   */
-  async url(options?: { cursor?: string; timeoutMs?: number }): Promise<string> {
-    return `${this.ctx.base}${await this.path(options)}`;
-  }
-
-  private async path(options?: {
-    cursor?: string;
-    timeoutMs?: number;
-  }): Promise<string> {
-    const q = new URLSearchParams();
-    q.set("cursor", options?.cursor ?? "now");
-    if (options?.timeoutMs) q.set("timeoutMs", String(options.timeoutMs));
-    q.set("cap", await this.capability());
-    return this.stream._path(
-      `/watches/${encodeURIComponent(this.name)}/keys/${this.key}?${q}`,
-    );
-  }
-
-  async wait(options?: {
-    cursor?: string;
-    timeoutMs?: number;
-    signal?: AbortSignal;
-  }): Promise<WatchEvent> {
-    // Each attempt mints its own capability: a replay after a parked wait
-    // the network dropped silently (fetch gives up on the headers minutes
-    // later) or a sleep would otherwise carry one that expired meanwhile,
-    // and the server refuses that 403 for good.
-    const res = await req(
-      this.ctx,
-      "GET",
-      () => this.path(options),
-      {},
-      undefined,
-      options?.signal,
-    );
-    return (await res.json()) as WatchEvent;
-  }
-
-  async *subscribe(options?: {
-    from?: string;
-    signal?: AbortSignal;
-  }): AsyncIterable<WatchEvent> {
-    let cursor = options?.from ?? "now";
-    let backoff = 1000;
-    // Waits go through the client's multiplexed wait (`liveMux`), proved
-    // by its token and the stream key, until the cell says it has none or
-    // refuses this stream there; then each wait mints a capability.
-    let sub: MuxSub | undefined;
-    let perStream = false;
-    try {
-    for (;;) {
-      if (options?.signal?.aborted) return;
-      let ev: WatchEvent;
-      try {
-        if (!perStream) {
-          sub ??= liveMux(this.ctx)?.open({
-            kind: "watch",
-            stream: this.stream.name,
-            key: this.encryptionKey,
-            watch: this.name,
-            watchKey: this.key,
-          });
-          if (sub === undefined) perStream = true;
-        }
-        if (sub !== undefined) {
-          sub.spec.cursor = cursor;
-          const entry = await sub.next(options?.signal);
-          const refused = entryError(entry);
-          if (refused !== undefined) throw refused;
-          ev = entry.event as WatchEvent;
-        } else {
-          // Each wait mints a fresh capability, so a reconnection after a
-          // long outage is not refused for an expired one.
-          ev = await this.wait({
-            cursor,
-            timeoutMs: 25000,
-            signal: options?.signal,
-          });
-        }
-      } catch (error) {
-        if (options?.signal?.aborted) return;
-        if (error instanceof MuxUnavailable ||
-          (error instanceof StreamsError && PER_STREAM_CODES.has(error.code))) {
-          sub?.close();
-          sub = undefined;
-          perStream = true;
-          continue;
-        }
-        if (!retryableRequestError(error)) throw error;
-        backoff = await reconnectAfter(backoff, options?.signal);
-        continue;
-      }
-      backoff = 1000;
-      cursor = ev.cursor;
-      if (ev.invalidated) yield ev;
-    }
-    } finally {
-      sub?.close();
-    }
-  }
 }

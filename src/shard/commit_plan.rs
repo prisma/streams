@@ -31,7 +31,7 @@ type ReplyEffect<T, E> = (oneshot::Sender<Result<T, E>>, Result<T, E>);
 pub(super) type RingPublication = (Arc<StreamHandle>, RingBatch);
 
 /// Effects whose truth requires the group's REMOTE durability sequence.
-/// No sender/tail/ring/touch escapes this plan before durable dispatch.
+/// No sender/tail/ring escapes this plan before durable dispatch.
 #[derive(Default)]
 pub(super) struct DurableEffects {
     pub acks: Vec<ReplyEffect<AppendAck, AppendErr>>,
@@ -41,7 +41,6 @@ pub(super) struct DurableEffects {
     /// for a stream whose only op in the group was a seal).
     pub tails: Vec<(Arc<StreamHandle>, TailFields, bool)>,
     pub ring_pub: Vec<RingPublication>,
-    pub touches: Vec<TouchFeed>,
     pub usage: Vec<(Arc<crate::usage::Counters>, u64, u64)>,
     /// The replies of the seals this group accepted (layout 6). They drop
     /// with the group: after durable dispatch has published its tails, or

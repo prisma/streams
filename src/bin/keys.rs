@@ -36,14 +36,6 @@ enum Cmd {
         #[arg(long)]
         epoch: String,
     },
-    /// Derive the touch capability token (authorizes /touch/* without
-    /// granting payload decryption).
-    DeriveTouchToken {
-        #[arg(long, env = "STREAM_KEY")]
-        key: String,
-        #[arg(long)]
-        epoch: String,
-    },
     /// Derive the per-routing-key subkey (what an SDK hands to a reader).
     DeriveSubkey {
         #[arg(long, env = "STREAM_KEY")]
@@ -86,13 +78,6 @@ fn main() -> anyhow::Result<()> {
         Cmd::Fingerprint { key, epoch } => {
             let k = crypto::StreamKey::from_b64(&key).map_err(anyhow::Error::msg)?;
             println!("{}", k.fingerprint(&parse_epoch(&epoch)?));
-        }
-        Cmd::DeriveTouchToken { key, epoch } => {
-            let k = crypto::StreamKey::from_b64(&key).map_err(anyhow::Error::msg)?;
-            println!(
-                "{}",
-                crypto::hex(&crypto::touch_token(&k, &parse_epoch(&epoch)?))
-            );
         }
         Cmd::DeriveSubkey {
             key,

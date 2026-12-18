@@ -43,9 +43,6 @@ pub(crate) enum ProductOperation {
     ConsumerDelete,
     ConsumerPull,
     ConsumerSettle,
-    WatchList,
-    WatchGet,
-    WatchWait,
     Usage,
 }
 
@@ -82,41 +79,31 @@ impl ProductOperation {
                 (Method::POST, Some("settle")) => Some(Self::ConsumerSettle),
                 _ => None,
             },
-            // The entry ignores a verb on these routes; so does the
+            // The entry ignores a verb on this route; so does the
             // operation.
-            ProductRoute::Watches { .. } => get.then_some(Self::WatchList),
-            ProductRoute::Watch { .. } => get.then_some(Self::WatchGet),
-            ProductRoute::WatchWait { .. } => get.then_some(Self::WatchWait),
             ProductRoute::Usage { .. } => get.then_some(Self::Usage),
         }
     }
 
     /// The §6.1 scope a request demands: its named operation's. `None` when
     /// it names no operation, because the entry refuses it by route after
-    /// the gate has authenticated it and checked its prefix, and for the
-    /// watch wait.
+    /// the gate has authenticated it and checked its prefix.
     pub(crate) fn demanded_scope(
         route: &ProductRoute,
         verb: Option<&str>,
         method: &Method,
     ) -> Option<Scope> {
-        Self::resolve(route, verb, method).and_then(Self::scope)
+        Self::resolve(route, verb, method).map(Self::scope)
     }
 
-    /// §6.1. Scopes that depend on the body (watch definitions on create, a
-    /// DLQ link on a consumer) are checked where the body is parsed. `None`
-    /// only for the watch wait: its handler verifies a §15 capability or the
-    /// stream key. The gate prefix-checks a bearer-authenticated wait; a
-    /// capability carrier skips the gate and is bound to its stream by the
-    /// capability's signature.
-    fn scope(self) -> Option<Scope> {
-        Some(match self {
+    /// §6.1. Scopes that depend on the body (such as a DLQ link on a
+    /// consumer) are checked where the body is parsed.
+    fn scope(self) -> Scope {
+        match self {
             Self::Create => Scope::Create,
             // Reading a consumer's config/positions is stream metadata;
             // changing it is configuration.
-            Self::Metadata | Self::ConsumerGet | Self::WatchList | Self::WatchGet => {
-                Scope::MetadataRead
-            }
+            Self::Metadata | Self::ConsumerGet => Scope::MetadataRead,
             Self::Delete | Self::Seal => Scope::LifecycleManage,
             // `:scan` pages back decrypted record bodies: a bulk record
             // read, so a metadata-only credential (which a create/monitor
@@ -129,8 +116,7 @@ impl ProductOperation {
             Self::ConsumerPull => Scope::ConsumersPull,
             Self::ConsumerSettle => Scope::ConsumersSettle,
             Self::Usage => Scope::UsageRead,
-            Self::WatchWait => return None,
-        })
+        }
     }
 }
 

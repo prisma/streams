@@ -515,14 +515,6 @@
     {
       "category": "by-path-module",
       "count": 1,
-      "owner": "crate::watch_lookups",
-      "path": "src/dst/dst_tests.rs",
-      "reason": "Anonymous capability lookup DSTs (public-beta phase B step 15, shared-cells M2): what an unverified watch capability costs the store and which lookup budget it spends for each thing the descriptor cache holds for the stream it claims (a fresh entry decides for free, an expired one or nothing sends it to one budgeted fetch that fills nothing, a verified one is proved against the cache's own read), a stale feed and off-enforce modes spending the cell's budget alone, a spent budget answering a retryable 429; the compiler and the DST suite exercise the module.",
-      "syntax": "path = \"tests/watch_lookups.rs\""
-    },
-    {
-      "category": "by-path-module",
-      "count": 1,
       "owner": "crate::live_wait",
       "path": "src/dst/dst_tests.rs",
       "reason": "Multiplexed-wait DSTs (layout 6A package 2): one POST /v1/containers/{p}/live:wait answers whichever tail, group pull or watch is ready with what the per-stream routes deliver, pins cursors from now, wakes on exactly the stream that moved, answers empty at its deadline, shares one byte budget in request order, answers a subscription the token's grants do not cover with the per-stream refusal, parks once, meters one read operation an answer, walks a drained group never and reserves a woken one's appended bytes; the compiler and the DST suite exercise the module.",
@@ -2801,30 +2793,6 @@
       "syntax": "tokio::select"
     },
     {
-      "category": "effect",
-      "count": 2,
-      "owner": "crate::touch_close_shard_matches_route_hash_not_storage_hash",
-      "path": "src/dst/tests/watch_observation.rs",
-      "reason": "Watch routing fixture owns both parked waiter handles; each is joined after the touch that should wake it. Concurrent execution is required to park a waiter before its touch.",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::product_watch_wakes_on_matching_append",
-      "path": "src/dst/tests/watch_observation.rs",
-      "reason": "Product watch fixture owns the parked waiter handle; it is joined after the matching append. Concurrent execution is required to park the waiter before the append.",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::watch_capability_waits_occupy_project_admission",
-      "path": "src/dst/tests/watch_observation.rs",
-      "reason": "Admission ceiling fixture owns the long waiter handle; it is joined after the refused second waiter is observed. Concurrent execution is required to hold the project's admission slot.",
-      "syntax": "tokio::spawn"
-    },
-    {
       "category": "by-path-module",
       "count": 1,
       "owner": "crate::workload_generator",
@@ -3262,14 +3230,6 @@
       "owner": "crate::max_streams_is_enforced_at_create",
       "path": "src/dst/tests/quota_enforcement.rs",
       "reason": "Stream quota fixture owns the racing creation handle; it is joined before the quota verdicts are compared. Concurrent execution is required to contend for the last slot.",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::watch_waits_occupy_the_subscription_pool",
-      "path": "src/dst/tests/quota_enforcement.rs",
-      "reason": "Subscription pool fixture owns the long watch handle; it is joined after the refused second wait is observed. Concurrent execution is required to hold a pool slot.",
       "syntax": "tokio::spawn"
     },
     {
@@ -3847,22 +3807,6 @@
       "path": "src/history/bounded_discovery_tests.rs",
       "reason": "Discovery test module imports its enclosing production owner; the compiler resolves the parent exports and the fixture pins the pending capacity bound.",
       "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::TouchJournal::start",
-      "path": "src/touch.rs",
-      "reason": "Per-stream touch flusher started under the journal map lock and ended by the journal's own close; no supervisor is reachable at creation and the task owns nothing beyond its journal.",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::start_idle_sweep",
-      "path": "src/touch.rs",
-      "reason": "The touch registry's idle sweep, started with the registry and ended when the registry is dropped (it holds only a weak reference to the journal map); no supervisor is reachable where registries are built, and the task owns nothing beyond its own look at the journals.",
-      "syntax": "tokio::spawn"
     },
     {
       "category": "effect",
@@ -5538,26 +5482,10 @@
     },
     {
       "category": "macro-dsl",
-      "count": 4,
-      "owner": "crate::a_watch_pins_its_cursor_and_a_matching_append_invalidates_it",
-      "path": "src/dst/tests/live_wait.rs",
-      "reason": "Exact request documents and expected wire answers of the multiplexed wait (WIRE-MATRIX §2.24, edge changes #200-#202); serde macro output is compiled and asserted by the live_wait DST.",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
       "count": 3,
       "owner": "crate::every_subscription_is_held_to_the_tokens_grants_and_answered_its_own_refusal",
       "path": "src/dst/tests/live_wait.rs",
       "reason": "Exact request documents and expected wire answers of the multiplexed wait (WIRE-MATRIX §2.24, edge changes #200-#202); serde macro output is compiled and asserted by the live_wait DST.",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 3,
-      "owner": "crate::watch_event",
-      "path": "src/product/answers.rs",
-      "reason": "The watch wait's body (WIRE-MATRIX §2.18), one renderer for the per-stream watch wait and a multiplexed wait's watch entry (§2.24); its three shapes are pinned by dst_tests::watch_observation and dst_tests::live_wait::a_watch_pins_its_cursor_and_a_matching_append_invalidates_it.",
       "syntax": "serde_json::json"
     },
     {

@@ -61,7 +61,6 @@ OWNERS = (
     owner('rollup_storage', 'src/rollup/storage.rs', 'rollup_storage::', 'harness-lib'),
     owner('tasks', 'src/tasks.rs', 'tasks::'),
     owner('tasks_refusal', 'src/tasks/refusal.rs', 'tasks::'),
-    owner('touch', 'src/touch.rs', 'touch::'),
     owner('read_accumulator', 'src/billing/read_accumulator.rs', 'billing'),
     owner('read_spool', 'src/billing/read_spool.rs', 'billing'),
     owner('sweep_custody', 'src/billing/sweep_custody.rs', 'billing::sweep_custody:: dst_tests::runtime_sweep::'),
@@ -672,11 +671,6 @@ OWNERS = (
     owner('http_internal_routes', 'src/http/internal_routes.rs', 'security_workload:: dst_tests::seal_convergence:: dst_tests::seal_fence_receiver:: dst_tests::fleet_handoff_reads:: dst_tests::read_peer_compatibility::'),
     # F1-a's relaying sender (82a14a8f); the owner approved the row on 2026-10-02.
     owner('lifecycle_fence_relay', 'src/application/lifecycle/fence_relay.rs', 'dst_tests::seal_fence_relay:: dst_tests::seal_convergence::'),
-    # The anonymous capability surface (public-beta phase B step 15); the
-    # owner decided the row on 2026-10-12 (OWNER-DECISIONS-2 X1 (b)).
-    owner('watch', 'src/application/watch.rs',
-          'application::watch:: dst_tests::watch_lookups:: dst_tests::watch_observation:: '
-          'dst_tests::watch_admission:: dst_tests::shared_cell_hostile:: dst_tests::live_wait::'),
     # The denial journal, the other anonymous surface (phase B step 14(a));
     # the owner decided the row on 2026-10-12 (OWNER-DECISIONS-2 X1 (b)).
     owner('audit', 'src/audit.rs',
@@ -751,7 +745,7 @@ OWNERS = (
           'dst_tests::product_descriptor_reads:: dst_tests::security_modes::'),
     owner('product_answers', 'src/product/answers.rs',
           'product::answers:: dst_tests::product_lifecycle:: dst_tests::consumer_product:: '
-          'dst_tests::watch_observation:: dst_tests::live_wait::'),
+          'dst_tests::live_wait::'),
     owner('billing', 'src/billing.rs', 'billing'),
     # The storage clock left src/billing.rs (no line headroom) for its own
     # module; the row keeps it under mutation selection with billing's filter.

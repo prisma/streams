@@ -83,7 +83,6 @@ struct Fixture {
     engine: Arc<ShardEngine>,
     store: Arc<crate::dst::FaultStore>,
     usage: Arc<crate::usage::Counters>,
-    journal: Arc<crate::touch::TouchJournal>,
 }
 impl Fixture {
     async fn new(name: &str) -> Self {
@@ -125,7 +124,6 @@ impl Fixture {
             engine,
             store,
             usage: Arc::new(Default::default()),
-            journal: crate::touch::TouchJournal::start(&crate::runtime::OsEntropy),
         }
     }
     fn append(&self) -> (AppendReq, Reply) {
@@ -155,11 +153,7 @@ impl Fixture {
                 }),
                 deferred_error: None,
                 sealed_reject_new: None,
-                touch: Some(TouchFeed {
-                    journal: self.journal.clone(),
-                    key_ids: vec![3],
-                    next_offset: 0,
-                }),
+                touch: None,
                 usage: self.usage.clone(),
                 resp,
             },
@@ -386,17 +380,6 @@ async fn r17b_durable_dispatch_claim_before_retirement_keeps_its_completion() {
     assert_eq!(handle.state.lock().unwrap().durable.next, 1);
     assert!(handle.ring.lock().unwrap().bytes > 0);
     assert_eq!(fixture.usage.plaintext_bytes.load(Ordering::SeqCst), 7);
-    assert!(matches!(
-        fixture
-            .journal
-            .wait(
-                &format!("{}:0", fixture.journal.epoch),
-                vec![3],
-                Duration::from_secs(1)
-            )
-            .await,
-        crate::touch::WaitOutcome::Touched { end_offset: 1, .. }
-    ));
 }
 
 #[expect(
@@ -513,17 +496,6 @@ async fn r17b_late_successful_write_settles_without_publishing_retired_effects()
     assert_eq!(fixture.usage.plaintext_bytes.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.usage.frame_bytes.load(Ordering::SeqCst), 0);
     assert_eq!(engine.maintenance_snapshot().unabsorbed_frame_bytes, 0);
-    assert!(matches!(
-        fixture
-            .journal
-            .wait(
-                &format!("{}:0", fixture.journal.epoch),
-                vec![3],
-                Duration::ZERO
-            )
-            .await,
-        crate::touch::WaitOutcome::Timeout { end_offset: 0, .. }
-    ));
     // An unknown result is not an absence claim: a replacement recovers the
     // complete successful storage transaction, but never the old live mirrors.
     let replacement = crate::keyspace::db_builder(engine.prefix.as_str(), fixture.store.clone())

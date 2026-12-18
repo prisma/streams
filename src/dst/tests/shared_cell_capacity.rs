@@ -115,29 +115,13 @@ async fn answer(stream: &mut TcpStream) -> Option<(u16, Option<String>)> {
 /// The largest creation document a create accepts (`MAX_CONFIG_BODY`).
 const CREATE_BOUND: usize = 64 * 1024;
 
-/// A create body of exactly `len` bytes (at least about 12 KiB): 64
-/// watches of 16 field pointers padded alike, the last pointer taking the
-/// remainder, all stored in the descriptor.
+/// A create body of exactly `len` bytes, stored in the descriptor's contentType.
 fn fat_create(len: usize) -> String {
-    let doc = |pad: usize, rest: usize| {
-        let watches: Vec<String> = (0..64)
-            .map(|w| {
-                let fields: Vec<String> = (0..16)
-                    .map(|f| {
-                        let last = usize::from(w == 63 && f == 15);
-                        format!("\"/{w}-{f}-{}\"", "p".repeat(pad + last * rest))
-                    })
-                    .collect();
-                format!(r#"{{"name":"w{w}","fields":[{}]}}"#, fields.join(","))
-            })
-            .collect();
-        format!(
-            r#"{{"format":{{"kind":"json"}},"watches":[{}]}}"#,
-            watches.join(",")
-        )
-    };
-    let spare = len - doc(0, 0).len();
-    let body = doc(spare / 1024, spare % 1024);
+    let shell = r#"{"format":{"kind":"bytes","contentType":"application/octet-stream;p="}}"#;
+    let body = format!(
+        r#"{{"format":{{"kind":"bytes","contentType":"application/octet-stream;p={}"}}}}"#,
+        "p".repeat(len - shell.len())
+    );
     assert_eq!(body.len(), len);
     body
 }
@@ -227,113 +211,6 @@ async fn concurrent_uploads_share_their_projects_memory_line() {
          pressure holds {buffered} body bytes; answers {answers:?}"
     );
     assert_eq!(at_rest(|| entry.estimated_pressure_bytes()).await, 0);
-    engine_shutdown(&cell.state).await;
-}
-
-/// C9. Deleting a watched stream retires its touch journal: 32 watched
-/// streams created, appended to (which opens each incarnation's journal
-/// and its 25 ms flusher task) and deleted leave the runtime's alive task
-/// count where it was. Before: each deleted incarnation kept its journal
-/// and flusher for the life of the process (35 tasks before, 67 after),
-/// attributed to no project, and only a shard fence or move closed them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn deleted_watched_streams_leave_no_touch_journal_running() {
-    const STREAMS: usize = 32;
-    let cell = open_cell(CellSpec::open(1)).await;
-    let before = steady_tasks(&cell).await;
-    let watched = br#"{"format":{"kind":"json"},"watches":[{"name":"w","fields":["/k"]}]}"#;
-    for n in 0..STREAMS {
-        let path = format!("/v1/streams/touch-{n}");
-        assert_eq!(cell.call(0, "PUT", &path, watched).await.0, 201);
-        let record = format!(r#"{{"k":{n}}}"#);
-        let appended = cell
-            .call(0, "POST", &format!("{path}/records"), record.as_bytes())
-            .await;
-        assert_eq!(appended.0, 200);
-        assert_eq!(cell.call(0, "DELETE", &path, b"").await.0, 204);
-    }
-    let after = at_rest(alive_tasks).await;
-    assert!(
-        after <= before,
-        "{} more tasks alive after {STREAMS} watched streams were created, appended to and \
-         deleted ({before} before, {after} after)",
-        after.saturating_sub(before)
-    );
-    engine_shutdown(&cell.state).await;
-}
-
-fn alive_tasks() -> usize {
-    tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks()
-}
-
-/// The runtime's alive tasks once the engine has its steady task set:
-/// plain streams created, appended to and deleted leave no task.
-async fn steady_tasks(cell: &Cell) -> usize {
-    for n in 0..8 {
-        let warm = format!("/v1/streams/warm-{n}");
-        assert_eq!(cell.call(0, "PUT", &warm, CREATE).await.0, 201);
-        let record = format!("{warm}/records");
-        assert_eq!(cell.call(0, "POST", &record, br#"{"k":0}"#).await.0, 200);
-        assert_eq!(cell.call(0, "DELETE", &warm, b"").await.0, 204);
-    }
-    at_rest(alive_tasks).await
-}
-
-/// Puts the billing clock back however the test ends.
-struct BillingClockReset;
-
-impl Drop for BillingClockReset {
-    fn drop(&mut self) {
-        crate::billing::BILLING_CLOCK_OVERRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// C9's expiry half (owner-approved 2026-10-08, README "Shared cells Q10"
-/// (a)): an expired watched stream is closed by the tombstone walk, not
-/// deleted, and the walk's close retires its touch journal, so the
-/// journal's flusher ends there, not at a fence (which never comes on a
-/// one-shard cell) nor ten idle minutes later. 32 watched streams that
-/// expire, appended to once each, leave the alive task count where it was
-/// once one walk pass has closed them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn expired_watched_streams_leave_no_touch_journal_after_the_walk() {
-    const STREAMS: usize = 32;
-    let _clock = crate::billing::billing_clock_lock().write().await;
-    let _reset = BillingClockReset;
-    let cell = open_cell(CellSpec::open(1)).await;
-    let before = steady_tasks(&cell).await;
-    let at = chrono::DateTime::from_timestamp_millis(crate::shard::now_ms() + 60_000)
-        .unwrap()
-        .to_rfc3339();
-    let watched = format!(
-        r#"{{"format":{{"kind":"json"}},"expiry":{{"at":"{at}"}},"watches":[{{"name":"w","fields":["/k"]}}]}}"#
-    );
-    for n in 0..STREAMS {
-        let path = format!("/v1/streams/expiring-{n}");
-        assert_eq!(cell.call(0, "PUT", &path, watched.as_bytes()).await.0, 201);
-        let record = format!(r#"{{"k":{n}}}"#);
-        let appended = cell
-            .call(0, "POST", &format!("{path}/records"), record.as_bytes())
-            .await;
-        assert_eq!(appended.0, 200);
-    }
-    let opened = at_rest(alive_tasks).await;
-    assert!(
-        opened >= before + STREAMS,
-        "{opened} tasks with {STREAMS} journals open"
-    );
-    let expired = crate::shard::now_ms() + 120_000;
-    crate::billing::BILLING_CLOCK_OVERRIDE.store(expired, std::sync::atomic::Ordering::Relaxed);
-    crate::billing::tombstone_walk(&cell.state).await;
-    let after = at_rest(alive_tasks).await;
-    assert!(
-        after <= before,
-        "{} more tasks alive after {STREAMS} watched streams expired and the walk closed them \
-         ({before} before, {opened} with them open, {after} after)",
-        after.saturating_sub(before)
-    );
     engine_shutdown(&cell.state).await;
 }
 
@@ -641,7 +518,7 @@ async fn a_parked_pull_of_a_project_in_read_debt_does_not_walk_again() {
 /// held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_catalog_page_is_held_to_its_projects_memory_line_as_a_read_is() {
-    const STREAMS: usize = 60;
+    const STREAMS: usize = 70;
     let cell = open_cell(CellSpec::open(1)).await;
     let body = fat_create(CREATE_BOUND - 1024);
     for n in 0..STREAMS {

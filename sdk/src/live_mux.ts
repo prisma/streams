@@ -1,7 +1,7 @@
 /**
  * The client's multiplexed wait (`POST /v1/containers/{p}/live:wait`, layout
- * 6A package 2): every `subscribe()` tail, consumer iterator and watch
- * subscription of one client waits through one long-poll, not one each.
+ * 6A package 2): every `subscribe()` tail and consumer iterator of one client
+ * waits through one long-poll, not one each.
  *
  * A subscription takes part in a request only while its iterator waits for
  * its next answer (`next()`), so an iterator still processing what it was
@@ -26,7 +26,7 @@
 
 /** A subscription as the request names it. */
 export interface MuxSpec {
-  kind: "tail" | "group" | "watch";
+  kind: "tail" | "group";
   stream: string;
   key: string;
   cursor?: string;
@@ -34,8 +34,6 @@ export interface MuxSpec {
   group?: string;
   max?: number;
   visibilityMs?: number;
-  watch?: string;
-  watchKey?: string;
 }
 
 /** One answered subscription, as the server renders it. */
@@ -47,7 +45,6 @@ export interface MuxEntry {
   sealed?: boolean;
   backlog?: number;
   messages?: unknown[];
-  event?: unknown;
   status?: number;
   error?: { code: string; message: string; retryable: boolean; details?: unknown };
 }

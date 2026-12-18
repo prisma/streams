@@ -308,15 +308,8 @@ async fn enforce_mode_gates_the_product_surface() {
             "streams.metadata.read streams.create",
             G::All,
         ),
-        // Body-visible scopes (§6.1 Stage 5c): create WITHOUT
-        // watches.manage; consumers WITHOUT dlq.configure; and their
-        // enabled counterparts.
-        (
-            "c_watch",
-            "proj-test",
-            "streams.create streams.watches.manage",
-            G::All,
-        ),
+        // Body-visible scopes (§6.1 Stage 5c): consumers WITHOUT
+        // dlq.configure and their enabled counterpart.
         ("c_cons", "proj-test", "streams.consumers.configure", G::All),
         (
             "c_consdlq",
@@ -420,16 +413,6 @@ async fn enforce_mode_gates_the_product_surface() {
             "proj-test",
             "test-cell",
             "streams.metadata.read streams.create",
-            None
-        )
-    );
-    let t_watch = format!(
-        "Bearer {}",
-        mint(
-            "c_watch",
-            "proj-test",
-            "test-cell",
-            "streams.create streams.watches.manage",
             None
         )
     );
@@ -596,31 +579,7 @@ async fn enforce_mode_gates_the_product_surface() {
         "prefix cred must not see out-of-grant names: {names:?}"
     );
 
-    // §6.1 Stage 5c — body-visible scopes. Watch definitions ride the
-    // create body: streams.create alone must not attach them.
-    let watch_body = br#"{"format":{"kind":"json"},"watches":[{"name":"w","fields":["/id"]}]}"#;
-    let (st, _, b) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/wenf",
-        &[ekey, auth_full],
-        watch_body,
-    )
-    .await;
-    assert_eq!(st, 403, "{}", String::from_utf8_lossy(&b));
-    assert_eq!(code(&b), "missing_scope");
-    let auth_watch = ("authorization", t_watch.as_str());
-    let (st, _, b) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/wenf",
-        &[ekey, auth_watch],
-        watch_body,
-    )
-    .await;
-    assert_eq!(st, 201, "{}", String::from_utf8_lossy(&b));
-
-    // The DLQ link is body-visible too: consumers.configure authorizes
+    // §6.1 Stage 5c — body-visible scopes: consumers.configure authorizes
     // the consumer, dlq.configure authorizes the dead-letter wiring.
     let auth_cons = ("authorization", t_cons.as_str());
     let (st, _, b) = preq(
@@ -743,51 +702,16 @@ async fn enforce_mode_gates_the_product_surface() {
     assert_eq!(st, 404);
     assert_eq!(code(&b), "unknown_container");
 
-    // §15 exemption survives enforce: a watch-wait request carrying a
-    // capability is judged by the CAPABILITY (here: a forged one, so
-    // the handler refuses it) — not funneled into token auth. The same
-    // route with no capability and no token is plain 401.
-    let (st, _, b) = preq(
-        addr,
-        "GET",
+    // Retired watch capability carriers no longer bypass enforce-mode bearer auth.
+    for path in [
         "/v1/streams/enf1/watches/w/keys/deadbeef?cap=1.234",
-        &[],
-        b"",
-    )
-    .await;
-    assert_ne!(st, 401, "{}", String::from_utf8_lossy(&b));
-    let (st, _, _) = preq(
-        addr,
-        "GET",
         "/v1/streams/enf1/watches/w/keys/deadbeef",
-        &[],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 401);
-    // No existence oracle: a MISSING stream probed with a garbage
-    // capability answers exactly like an existing one — the uniform
-    // watch_unauthorized refusal, never a 404.
-    let (st, _, b) = preq(
-        addr,
-        "GET",
         "/v1/streams/enf-nosuch/watches/w/keys/deadbeefdeadbeef?cap=1.234",
-        &[],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 403, "{}", String::from_utf8_lossy(&b));
-    assert_eq!(code(&b), "watch_unauthorized");
-    let (st, _, b) = preq(
-        addr,
-        "GET",
         "/v1/streams/enf1/watches/w/keys/deadbeefdeadbeef?cap=1.234",
-        &[],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 403, "{}", String::from_utf8_lossy(&b));
-    assert_eq!(code(&b), "watch_unauthorized");
+    ] {
+        let (st, _, _) = preq(addr, "GET", path, &[], b"").await;
+        assert_eq!(st, 401, "{path}");
+    }
 
     // The cell's OWN staleness fails closed as retryable 503 — not as
     // a client credential problem.

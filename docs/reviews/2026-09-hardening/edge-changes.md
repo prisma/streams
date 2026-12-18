@@ -4267,6 +4267,21 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-11 ("3. Combined claim+ack Wire Verb -> let's do this. Is there a more generic way to do it, such that you can do a request with multiple operations... Use your judgement and implement it in the best way possible.").
 - **Check against commit:** written with the change.
 
+### #303 (this record's commit) — Retire JSON-pointer watches before MVP (`/v1/streams/{name}/watches*`, `PUT /v1/streams/{name}` `watches`, `live:wait` `watch`, and SDK `WatchHandle`)
+
+- **Program item:** Converged pre-MVP scaling & historic-key-reads plan, Part A/B bundle (owner-approved 2026-12-18: retire JSON-pointer `/watches/*` before MVP).
+- **Surface:** product (`PUT /v1/streams/{name}`, `/v1/streams/{name}/watches*`, `POST /v1/containers/{project}/live:wait`) and SDK (`@prisma/streams`).
+- **Endpoint:** `src/product.rs`, `src/product/operation.rs`, `src/product/live_wait.rs`, `src/product/live_wait/wire.rs`, `src/http.rs`, `sdk/src/index.ts`, `sdk/src/live_mux.ts`.
+- **Condition:** a stream create carrying `"watches"`, any request under `/v1/streams/{name}/watches*` (authenticated or unauthenticated / carrying `Authorization: Prisma-Watch` or `?cap=`), a `POST /v1/containers/{project}/live:wait` body carrying `kind: "watch"` (`watch` / `watchKey`), or an SDK consumer importing watch helpers.
+- **Before:** `PUT /v1/streams/{name}` accepted `"watches"` (requiring `streams.watches.manage`) and returned `watches` and `epoch` in metadata; `/v1/streams/{name}/watches`, `/watches/{w}`, and `/watches/{w}/keys/{keyHex16}` served watch definitions and self-authorizing capability waits backed by in-memory `TouchJournal`s; `live:wait` accepted `kind: "watch"`; and `@prisma/streams` exported `WatchHandle`, `stream.watch(...)`, `mintWatchCapability(...)`, `computeWatchKey(...)`, and `LiveMux.watch(...)`.
+- **After:** JSON-pointer watches and `TouchJournal` are removed before MVP (`src/application/watch.rs`, `src/touch.rs`, `src/touch_keys.rs`, `src/product/live_wait/watch.rs` deleted): `PUT /v1/streams/{name}` with `"watches"` answers `400 invalid_config`; `product_auth_gate` has no capability-carrier bypass, so unauthenticated `/v1/streams/{name}/watches*` requests answer `401 unauthorized` before body polling; authenticated `/v1/streams/{name}/watches*` requests answer `404 unknown_route` (while `watches` remains a reserved trailing name segment in `canonical_name`, answering `400 invalid_name` as a collection name); `live:wait` rejects `kind: "watch"` with `400 invalid_body`; and `@prisma/streams` removes watch types, capability minting, and `LiveMux.watch`.
+- **Retry semantics:** permanent `400`/`401`/`404` refusals (`retryable: false`).
+- **Who is affected:** pre-MVP callers or tests addressing `/watches*`, `watches` create configs, `live:wait` watch subscriptions, or SDK watch helpers (no production users; pre-MVP surface simplification).
+- **Pinning tests:** `dst::dst_tests::product_lifecycle::watches_surface_is_retired_across_create_routes_and_live_wait`, `dst::review_security::r15_bodyless_and_unauthorized_requests_never_poll_the_body`, `dst::dst_tests::live_wait::*`, and SDK test suite (`410/410` passing).
+- **Risk grade and reason:** low — owner-directed pre-MVP removal with zero external users; eliminates anonymous capability-lookup surface, append-time JSON-pointer extraction, and per-stream `TouchJournal` state.
+- **Status:** RATIFIED by owner approval (2026-12-18; provisional number #303 for Wave 2 renumbering).
+- **Check against commit:** written with the change.
+
 ### #302 (this record's commit) — Multiplexed `live:wait` tails proxy sealed ancestors on other peers (`allow_remote: true`) and answer `421 not_owner` at once when this instance does not own the live leaf
 
 - **Program item:** Converged pre-MVP scaling & historic-key-reads plan, Part A/B bundle (owner-approved 2026-12-18).

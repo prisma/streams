@@ -237,18 +237,17 @@ async fn reserved_ids_are_dropped_from_the_feed() {
     engine_shutdown(&cell.state).await;
 }
 
-/// A8 (M1): four tenants park 16 watch waits, 16 long-polls and 16
-/// consumer pulls each (192 parked against an instance bound of 64).
-/// Parked waits are not writes in flight: the victim's append and its
-/// own long-poll are admitted.
+/// A8 (M1): four tenants park 32 long-polls and 16 consumer pulls each
+/// (192 parked against an instance bound of 64). Parked waits are not
+/// writes in flight: the victim's append and its own long-poll are
+/// admitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_parked_crowd_never_sheds_the_victims_writes() {
     let cell = open_cell(CellSpec::open(5)).await;
     cell.state.admission.set_max_inflight(BOUND);
-    let watched = br#"{"format":{"kind":"json"},"watches":[{"name":"by-customer","fields":["/customerId"]}]}"#;
     for i in 0..5 {
         assert_eq!(
-            cell.call(i, "PUT", "/v1/streams/orders", watched).await.0,
+            cell.call(i, "PUT", "/v1/streams/orders", CREATE).await.0,
             201
         );
         let (st, _, _) = cell
@@ -256,16 +255,10 @@ async fn a_parked_crowd_never_sheds_the_victims_writes() {
             .await;
         assert_eq!(st, 201);
     }
-    let fields = ["/customerId".to_string()];
-    let khex = crate::product::watch_key_hex("by-customer", &fields, &["\"c42\"".to_string()]);
-    let wait =
-        format!("/v1/streams/orders/watches/by-customer/keys/{khex}?cursor=now&timeoutMs=2000");
     let pull = "/v1/streams/orders/consumers/g1:pull";
     let cell = &cell;
-    let wait = wait.as_str();
     let crowd = futures_util::future::join_all((0..4).map(|i| async move {
-        let waits = burst(cell, i, ("GET", wait, b""), 16, true);
-        let polls = burst(cell, i, ("GET", PARK, b""), 16, true);
+        let polls = burst(cell, i, ("GET", PARK, b""), 32, true);
         let pulls = burst(
             cell,
             i,
@@ -273,7 +266,7 @@ async fn a_parked_crowd_never_sheds_the_victims_writes() {
             16,
             true,
         );
-        futures_util::future::join3(waits, polls, pulls).await
+        futures_util::future::join(polls, pulls).await
     }));
     let victim = async {
         let ((append, read), (poll, _, _)) = futures_util::future::join(
@@ -428,55 +421,6 @@ async fn an_internal_token_signed_by_a_customer_key_is_refused() {
     engine_shutdown(&cell.state).await;
 }
 
-/// A10 (M5): under enforce, a watch observation that carries a
-/// capability must verify it. A garbage capability naming project B,
-/// plus B's stream key and no token, is refused with the carriers'
-/// uniform `403 watch_unauthorized`: a key never substitutes for both a
-/// principal and a verified capability. The same key beside B's token,
-/// and B's verified capability with no key and no token, still observe.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_capability_carrier_with_only_a_key_is_refused() {
-    let cell = open_cell(CellSpec::open(2)).await;
-    let watched = br#"{"format":{"kind":"json"},"watches":[{"name":"by-customer","fields":["/customerId"]}]}"#;
-    assert_eq!(cell.call(1, "PUT", "/v1/streams/w", watched).await.0, 201);
-    let fields = ["/customerId".to_string()];
-    let khex = crate::product::watch_key_hex("by-customer", &fields, &["\"c42\"".to_string()]);
-    let base = format!("/v1/streams/w/watches/by-customer/keys/{khex}?cursor=now&timeoutMs=100");
-    let garbage = format!("{base}&cap={}.garbage", project(1));
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let (st, _, b) = preq(cell.addr, "GET", &garbage, &key, b"").await;
-    let refusal: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
-    assert_eq!(
-        (st, error_code(&b), refusal["error"]["message"].as_str()),
-        (
-            403,
-            Some("watch_unauthorized".to_string()),
-            Some(
-                "a valid observation capability or Prisma-Encryption-Key is required; \
-                 under enforce the key observes only beside a verified token"
-            )
-        ),
-        "key-only carrier: {}",
-        String::from_utf8_lossy(&b)
-    );
-    let (st, _, b) = cell.call(1, "GET", &base, b"").await;
-    assert_eq!(
-        st,
-        200,
-        "the key beside B's token: {}",
-        String::from_utf8_lossy(&b)
-    );
-    let verified = format!("{base}&cap={}", capability(&cell, 1, &khex).await);
-    let (st, _, b) = preq(cell.addr, "GET", &verified, &[], b"").await;
-    assert_eq!(
-        st,
-        200,
-        "B's verified capability: {}",
-        String::from_utf8_lossy(&b)
-    );
-    engine_shutdown(&cell.state).await;
-}
-
 /// A7 (H2): two hostile tenants grind stream names onto the shard that
 /// holds the victim's `orders` and each append 600 bytes, pushing it
 /// past its unsealed-bytes line (1 KiB here, every sealer off). The
@@ -605,136 +549,6 @@ async fn an_anonymous_denial_flood_never_drops_the_victims_denial() {
     assert_eq!(aggregates, [malformed], "the flood's aggregate");
     assert_eq!(anonymous.len(), 1, "the aggregate and no single event");
     assert_eq!(events.len(), 2, "no gap marker, nothing else");
-    engine_shutdown(&cell.state).await;
-}
-
-/// A11 (M2): an anonymous flood of capability lookups naming the victim's
-/// project (garbage signatures, distinct names) spends no budget the
-/// victim needs. A capability checked against the descriptor the cell
-/// holds costs no lookup; only a store fetch spends the claimed project's
-/// budget (20 a second, 40 at most) and the cell's (100 a second, 200 at
-/// most), both refilled on real time; a spent budget answers `429
-/// watch_lookup_busy`. The flood runs in rounds of 256 concurrent lookups,
-/// each followed by one 100 ms victim watch; every victim watch, before and
-/// through 40 rounds, must answer, and the first round fetches exactly the
-/// project's fresh budget.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_capability_flood_never_starves_the_victims_watch() {
-    let cell = open_cell(CellSpec::open(2)).await;
-    let watched = br#"{"format":{"kind":"json"},"watches":[{"name":"by-customer","fields":["/customerId"]}]}"#;
-    assert_eq!(cell.call(1, "PUT", "/v1/streams/w", watched).await.0, 201);
-    let fields = ["/customerId".to_string()];
-    let khex = crate::product::watch_key_hex("by-customer", &fields, &["\"c42\"".to_string()]);
-    let cap = capability(&cell, 1, &khex).await;
-    let path =
-        format!("/v1/streams/w/watches/by-customer/keys/{khex}?cursor=now&timeoutMs=100&cap={cap}");
-    for round in 0..=40 {
-        let (st, _, b) = preq(cell.addr, "GET", &path, &[], b"").await;
-        let shown = String::from_utf8_lossy(&b);
-        assert_eq!(
-            st, 200,
-            "the victim's capability watch after {round} rounds: {shown}"
-        );
-        let split = garbage_round(&cell, &project(1), &khex, round).await;
-        if round == 0 {
-            assert_project_budget(split);
-        }
-    }
-    engine_shutdown(&cell.state).await;
-}
-
-/// 256 concurrent anonymous lookups with garbage capabilities that name
-/// `claimed`, each on a distinct name; every one is refused, `403
-/// watch_unauthorized` once its store lookup verified nothing or `429
-/// watch_lookup_busy` (`Retry-After: 1`) once the budgets are spent. How
-/// many of each, and the seconds the round took.
-async fn garbage_round(
-    cell: &Cell,
-    claimed: &str,
-    khex: &str,
-    round: usize,
-) -> (usize, usize, std::time::Duration) {
-    let started = std::time::Instant::now();
-    let lookups = (0..256).map(|j| {
-        let path = format!(
-            "/v1/streams/n{round}-{j}/watches/by-customer/keys/{khex}?timeoutMs=1&cap={claimed}.1.x"
-        );
-        async move {
-            let (status, headers, body) = preq(cell.addr, "GET", &path, &[], b"").await;
-            (
-                status,
-                error_code(&body),
-                headers.get("retry-after").cloned(),
-            )
-        }
-    });
-    let answers = futures_util::future::join_all(lookups).await;
-    let refused = (403, Some("watch_unauthorized".to_string()), None);
-    let busy = (429, Some("watch_lookup_busy".to_string()), Some("1".into()));
-    let forbidden = answers.iter().filter(|a| **a == refused).count();
-    let spent = answers.iter().filter(|a| **a == busy).count();
-    assert_eq!(forbidden + spent, 256, "garbage capabilities: {answers:?}");
-    (forbidden, spent, started.elapsed())
-}
-
-/// A served project's fresh budgets in one round: its burst of 40 lookups
-/// and what 20 a second refills meanwhile answer `403`, the rest `429`.
-fn assert_project_budget((fetched, spent, took): (usize, usize, std::time::Duration)) {
-    let refilled = usize::try_from((20 * took.as_millis()).div_ceil(1000)).unwrap();
-    assert!(
-        (40..=40 + refilled).contains(&fetched) && fetched + spent == 256,
-        "{fetched} fetched and {spent} refused busy in {took:?} by fresh budgets"
-    );
-}
-
-/// A watch key for the legs whose capabilities never verify.
-const GARBAGE_KEY: &str = "00000000000000c4";
-
-/// A11 (M2): unverified capability lookups never claim, touch or fill the
-/// shared descriptor cache. A round of 256 garbage capabilities naming a
-/// served project on distinct names leaves the cache holding exactly the
-/// slots it held, so a flood neither evicts tenants' entries nor makes
-/// its own names resident.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn unverified_capability_lookups_never_fill_the_descriptor_cache() {
-    let cell = open_cell(CellSpec::open(2)).await;
-    assert_eq!(cell.call(1, "PUT", "/v1/streams/w", CREATE).await.0, 201);
-    let slots = cell.state.registry.cache_len();
-    assert_project_budget(garbage_round(&cell, &project(1), GARBAGE_KEY, 0).await);
-    assert_eq!(
-        cell.state.registry.cache_len(),
-        slots,
-        "descriptor cache slots after 256 unverified lookups"
-    );
-    engine_shutdown(&cell.state).await;
-}
-
-/// A11 (M2): under enforce, a capability naming a project the cell does
-/// not serve is refused before any descriptor read, so a flood of
-/// invented project ids costs the store nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_capability_naming_an_unserved_project_reads_no_descriptor() {
-    let trace = TraceStore::verbatim(mem());
-    let cell = open_cell(CellSpec {
-        store: trace.clone(),
-        ..CellSpec::open(2)
-    })
-    .await;
-    let unserved = project(2);
-    let hex: String = unserved.bytes().map(|b| format!("{b:02x}")).collect();
-    let root = format!("registry/v5/containers/{hex}/");
-    let (refused, spent, _) = garbage_round(&cell, &unserved, GARBAGE_KEY, 0).await;
-    assert_eq!(
-        (refused, spent),
-        (256, 0),
-        "an unserved claim spends no budget"
-    );
-    let reads = trace
-        .events()
-        .into_iter()
-        .filter(|event| event.op == StoreOp::Get && event.path.starts_with(&root))
-        .count();
-    assert_eq!(reads, 0, "descriptor GETs under {root}");
     engine_shutdown(&cell.state).await;
 }
 
@@ -888,26 +702,6 @@ fn registry_weight(trace: &TraceStore, i: usize, after: u64) -> u64 {
             _ => 0,
         })
         .sum()
-}
-
-/// A valid two-minute observation capability for project `i`'s `w`.
-async fn capability(cell: &Cell, i: usize, khex: &str) -> String {
-    let sref = ProjectId::new(&project(i)).unwrap().stream_ref("w");
-    let desc = cell.state.registry.get(&sref).await.unwrap().unwrap();
-    let epoch = desc.epoch();
-    let key = crate::crypto::StreamKey::from_b64(PRISMA_KEY).unwrap();
-    let signing = crate::crypto::wait_sig_key(&crate::crypto::touch_token(&key, &epoch), &epoch);
-    let exp = crate::shard::now_ms() / 1000 + 120;
-    let sig = crate::crypto::watch_capability_sig(
-        &signing,
-        &sref,
-        &desc.stream_epoch,
-        "by-customer",
-        khex,
-        "GET",
-        exp,
-    );
-    format!("{}.{exp}.{sig}", project(i))
 }
 
 /// Over the shed line an append is refused before its body is buffered

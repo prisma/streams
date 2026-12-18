@@ -633,20 +633,6 @@
     {
       "category": "by-path-module",
       "count": 1,
-      "owner": "crate::watch_admission",
-      "path": "src/dst/dst_tests.rs",
-      "syntax": "path = \"tests/watch_admission.rs\""
-    },
-    {
-      "category": "by-path-module",
-      "count": 1,
-      "owner": "crate::watch_observation",
-      "path": "src/dst/dst_tests.rs",
-      "syntax": "path = \"tests/watch_observation.rs\""
-    },
-    {
-      "category": "by-path-module",
-      "count": 1,
       "owner": "crate::tests",
       "path": "src/dst/fault_store.rs",
       "syntax": "path = \"tests/fault_substrate.rs\""
@@ -1087,13 +1073,6 @@
     },
     {
       "category": "effect",
-      "count": 1,
-      "owner": "crate::watch_waits_occupy_the_subscription_pool",
-      "path": "src/dst/tests/quota_enforcement.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
       "count": 3,
       "owner": "crate::a_applied_read_and_long_poll_serve_the_tail_before_durability",
       "path": "src/dst/tests/reads_applied.rs",
@@ -1277,27 +1256,6 @@
     {
       "category": "effect",
       "count": 1,
-      "owner": "crate::product_watch_wakes_on_matching_append",
-      "path": "src/dst/tests/watch_observation.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 2,
-      "owner": "crate::touch_close_shard_matches_route_hash_not_storage_hash",
-      "path": "src/dst/tests/watch_observation.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::watch_capability_waits_occupy_project_admission",
-      "path": "src/dst/tests/watch_observation.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
       "owner": "crate::concurrent_begins_with_reverse_finishes_resolve_every_event_exactly_once",
       "path": "src/dst/trace_store_tests/concurrency.rs",
       "syntax": "std::thread::scope"
@@ -1370,13 +1328,6 @@
       "count": 1,
       "owner": "crate::TaskSupervisor::launch_shutdown",
       "path": "src/tasks/shutdown.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::TouchJournal::start",
-      "path": "src/touch.rs",
       "syntax": "tokio::spawn"
     },
     {
@@ -2571,7 +2522,7 @@
     },
     {
       "category": "macro-dsl",
-      "count": 4,
+      "count": 3,
       "owner": "crate::metadata_response",
       "path": "src/product.rs",
       "syntax": "serde_json::json"
@@ -2594,20 +2545,6 @@
       "category": "macro-dsl",
       "count": 1,
       "owner": "crate::product_seal_only",
-      "path": "src/product.rs",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::product_watches_list",
-      "path": "src/product.rs",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::watch_def_json",
       "path": "src/product.rs",
       "syntax": "serde_json::json"
     },
@@ -2910,13 +2847,6 @@
       "count": 1,
       "owner": "crate",
       "path": "src/application/read_wire_tests.rs",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate::tests",
-      "path": "src/application/watch.rs",
       "syntax": "compiler-resolved import; syntax cannot infer exports"
     },
     {
@@ -3386,13 +3316,6 @@
       "count": 1,
       "owner": "crate::tests",
       "path": "src/telemetry_batch.rs",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate::tests",
-      "path": "src/touch_keys.rs",
       "syntax": "compiler-resolved import; syntax cannot infer exports"
     },
     {

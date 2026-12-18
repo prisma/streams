@@ -32,7 +32,6 @@
 //! rest: a tail with more to read answers `upToDate: false` and is ready
 //! again at once.
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -48,7 +47,6 @@ use super::AppState;
 use super::{auth_failure_response, enforce_customer, perr, project_admission, with_product_cors};
 use crate::admission::live_units::UnitRefusal;
 use crate::application::consumer::ConsumerAccess;
-use crate::application::watch::{Observation, WatchAccess};
 use crate::auth::RequestPrincipal;
 use crate::registry::StreamDesc;
 use crate::tenant::{ProjectId, Scope};
@@ -56,7 +54,6 @@ use crate::tenant::{ProjectId, Scope};
 mod cursor_memo;
 mod group;
 mod tail;
-mod watch;
 mod wire;
 
 /// The route's path, for the router and for the admission controller's
@@ -122,7 +119,7 @@ async fn entry(
 /// serve it.
 async fn admitted(state: &Arc<AppState>, project: String, req: axum::extract::Request) -> Response {
     let headers = req.headers().clone();
-    super::shadow_observe_request(state, req.uri().path(), req.method(), "", &headers);
+    super::shadow_observe_request(state, &headers);
     let principal = match authority(state, &headers) {
         Ok(principal) => principal,
         Err(refusal) => return *refusal,
@@ -273,29 +270,21 @@ struct Serve<'a> {
 }
 
 /// A resolved subscription.
-enum Kind<'a> {
-    Tail(tail::Tail),
+enum Kind {
+    Tail(Box<tail::Tail>),
     Group(group::Group),
-    Watch(watch::Watch<'a>, Option<Result<Observation, Refusal>>),
 }
 
-struct Slot<'a> {
+struct Slot {
     index: usize,
-    kind: Kind<'a>,
+    kind: Kind,
 }
 
 /// One answered subscription.
 enum Answer {
     Tail(Box<tail::TailAnswer>),
     Group(group::GroupAnswer),
-    Watch(serde_json::Value),
     Error(u16, serde_json::Value),
-}
-
-/// What woke a waiting request.
-enum Woken {
-    Signal,
-    Watch(usize, Result<Observation, Refusal>),
 }
 
 impl<'a> Serve<'a> {
@@ -316,7 +305,7 @@ impl<'a> Serve<'a> {
         }
         let first_tail = slots.iter().find_map(|slot| match &slot.kind {
             Kind::Tail(t) => Some(t.descriptor().clone()),
-            Kind::Group(_) | Kind::Watch(..) => None,
+            Kind::Group(_) => None,
         });
         for slot in &mut slots {
             if let Kind::Tail(t) = &mut slot.kind {
@@ -334,15 +323,14 @@ impl<'a> Serve<'a> {
                 break;
             }
             crate::admission::park::release_read();
-            self.wait(&mut slots).await;
+            self.wait(&slots).await;
         }
         drop(parked);
-        self.watch_cursors(&mut slots, &mut answers).await;
         self.render(&ids, answers, first_tail.as_ref())
     }
 
     /// Resolve one subscription; `Err` is its answer.
-    async fn prepare(&self, sub: wire::Sub) -> Result<Kind<'a>, Refusal> {
+    async fn prepare(&self, sub: wire::Sub) -> Result<Kind, Refusal> {
         let name = super::canonical_name(&sub.stream).map_err(Box::new)?;
         // mt-lint: allow(stream-ref-construction): the multiplexed wait's ingress — each subscription names its stream in the body, resolved here once under the request's verified project, as the product entry resolves its path
         let sref = self.project.stream_ref(&name);
@@ -354,21 +342,12 @@ impl<'a> Serve<'a> {
                         .map_err(|e| Box::new(auth_failure_response(&e)))?;
                 }
                 let tail = tail::Tail::prepare(self.state, &sref, spec);
-                Ok(Kind::Tail(tail.await?))
+                Ok(Kind::Tail(Box::new(tail.await?)))
             }
             wire::Spec::Group(spec) => {
                 let access = self.access();
                 let group = group::Group::prepare(self.state, &access, sref, spec);
                 Ok(Kind::Group(group.await?))
-            }
-            wire::Spec::Watch(spec) => {
-                let access = match self.principal {
-                    Some(p) => WatchAccess::AdmittedAccount(p),
-                    None => WatchAccess::Deployment,
-                };
-                let service = watch::service(self.state);
-                let watch = watch::Watch::prepare(&service, &sref, spec, access);
-                Ok(Kind::Watch(watch.await?, None))
             }
         }
     }
@@ -384,7 +363,7 @@ impl<'a> Serve<'a> {
     /// parked request first takes back what its ready tails appended (no
     /// room by the deadline: its tails stay unanswered, as a woken
     /// long-poll's do).
-    async fn act(&self, slots: &mut Vec<Slot<'a>>, answers: &mut [Option<Answer>]) {
+    async fn act(&self, slots: &mut Vec<Slot>, answers: &mut [Option<Answer>]) {
         let deadline = self.deadline;
         let ready_tails = slots
             .iter()
@@ -395,7 +374,7 @@ impl<'a> Serve<'a> {
                 .iter()
                 .filter_map(|slot| match &slot.kind {
                     Kind::Tail(t) if t.ready() => Some(t.appended()),
-                    Kind::Tail(_) | Kind::Group(_) | Kind::Watch(..) => None,
+                    Kind::Tail(_) | Kind::Group(_) => None,
                 })
                 .try_fold(0u64, |sum, measured| measured.map(|m| sum + m));
             crate::admission::park::resume_at_most(deadline, || appended).await
@@ -406,7 +385,6 @@ impl<'a> Serve<'a> {
                 Kind::Tail(t) if t.elsewhere() => Some(unwatchable()),
                 Kind::Tail(t) if tails_room && t.ready() => self.read(t, share).await,
                 Kind::Group(g) if g.ready() => self.walk(g, deadline).await,
-                Kind::Watch(w, outcome) => self.observed(w, outcome).await,
                 Kind::Tail(_) | Kind::Group(_) => None,
             };
             if answer.is_some() {
@@ -451,69 +429,21 @@ impl<'a> Serve<'a> {
         answer
     }
 
-    /// A watch's answer: a wait that touched or resynchronised, a refusal,
-    /// or, for a watch from `now`, the journal's cursor at once.
-    async fn observed(
-        &self,
-        w: &watch::Watch<'a>,
-        outcome: &mut Option<Result<Observation, Refusal>>,
-    ) -> Option<Answer> {
-        let observed = match outcome.take() {
-            Some(observed) => observed,
-            None if w.immediate() => w.observe(&watch::service(self.state), Duration::ZERO).await,
-            None => return None,
-        };
-        match observed {
-            Ok(o) if watch::ready(&o) || w.immediate() => {
-                Some(Answer::Watch(super::watch_event(o)))
-            }
-            Ok(_) => None,
-            Err(refusal) => Some(error_answer(refusal).await),
-        }
-    }
-
-    /// Wait until a watched stream moves, a lease expires, a watch answers
-    /// or the deadline passes. Every notification is registered before the
-    /// subscriptions are looked at again, so none between is missed.
-    async fn wait(&self, slots: &mut [Slot<'a>]) {
+    /// Wait until a watched stream moves, a lease expires or the deadline
+    /// passes. Every notification is registered before the subscriptions are
+    /// looked at again, so none between is missed.
+    async fn wait(&self, slots: &[Slot]) {
         let deadline = self.deadline;
-        let service = watch::service(self.state);
-        let woken = {
-            let mut wakes = FuturesUnordered::new();
-            for (i, slot) in slots.iter().enumerate() {
-                wakes_of(&mut wakes, i, slot, &service, deadline);
-            }
-            if slots.iter().any(Slot::ready) {
-                return;
-            }
-            tokio::select! {
-                woken = wakes.next() => woken,
-                () = tokio::time::sleep_until(deadline) => None,
-            }
-        };
-        if let Some(Woken::Watch(i, observed)) = woken
-            && let Kind::Watch(_, outcome) = &mut slots[i].kind
-        {
-            *outcome = Some(observed);
+        let mut wakes = FuturesUnordered::new();
+        for slot in slots {
+            wakes_of(&mut wakes, slot, deadline);
         }
-    }
-
-    /// At the end, every watch still waiting is answered with the journal's
-    /// cursor now, as a per-stream wait's timeout is.
-    async fn watch_cursors(&self, slots: &mut [Slot<'a>], answers: &mut [Option<Answer>]) {
-        let service = watch::service(self.state);
-        for slot in slots.iter_mut() {
-            let Kind::Watch(w, outcome) = &mut slot.kind else {
-                continue;
-            };
-            let observed = match outcome.take() {
-                Some(o) => o,
-                None => w.observe(&service, Duration::ZERO).await,
-            };
-            answers[slot.index] = Some(match observed {
-                Ok(o) => Answer::Watch(super::watch_event(o)),
-                Err(refusal) => error_answer(refusal).await,
-            });
+        if slots.iter().any(Slot::ready) {
+            return;
+        }
+        tokio::select! {
+            _ = wakes.next() => {}
+            () = tokio::time::sleep_until(deadline) => {}
         }
     }
 
@@ -567,33 +497,24 @@ impl<'a> Serve<'a> {
     }
 }
 
-impl Slot<'_> {
+impl Slot {
     /// Whether the subscription may answer without waiting.
     fn ready(&self) -> bool {
         match &self.kind {
             Kind::Tail(t) => t.ready(),
             Kind::Group(g) => g.ready(),
-            Kind::Watch(_, outcome) => outcome.is_some(),
         }
     }
 }
 
-type Wake<'w> = std::pin::Pin<Box<dyn Future<Output = Woken> + Send + 'w>>;
+type Wake<'w> = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'w>>;
 
-/// Register what wakes `slot`: its tail's commit notification, its group's
-/// segment notifications and earliest lease deadline, or its watch's
-/// observation until the deadline.
-fn wakes_of<'w>(
-    wakes: &mut FuturesUnordered<Wake<'w>>,
-    i: usize,
-    slot: &'w Slot<'_>,
-    service: &'w crate::application::watch::WatchService,
-    deadline: Instant,
-) {
+/// Register what wakes `slot`: its tail's commit notification or its group's
+/// segment notifications and earliest lease deadline.
+fn wakes_of<'w>(wakes: &mut FuturesUnordered<Wake<'w>>, slot: &'w Slot, deadline: Instant) {
     let signal = |notified: tokio::sync::futures::Notified<'w>| -> Wake<'w> {
         Box::pin(async move {
             notified.await;
-            Woken::Signal
         })
     };
     match &slot.kind {
@@ -602,7 +523,6 @@ fn wakes_of<'w>(
             if let Some(at) = t.poll_at() {
                 wakes.push(Box::pin(async move {
                     tokio::time::sleep_until(at.min(deadline)).await;
-                    Woken::Signal
                 }));
             }
         }
@@ -611,17 +531,9 @@ fn wakes_of<'w>(
             if let Some(at) = g.lease_deadline() {
                 wakes.push(Box::pin(async move {
                     tokio::time::sleep_until(at.min(deadline)).await;
-                    Woken::Signal
                 }));
             }
         }
-        Kind::Watch(w, None) => {
-            let left = deadline.saturating_duration_since(Instant::now());
-            wakes.push(Box::pin(async move {
-                Woken::Watch(i, w.observe(service, left).await)
-            }));
-        }
-        Kind::Watch(_, Some(_)) => {}
     }
 }
 
@@ -648,7 +560,6 @@ impl<'a> Entry<'a> {
                 backlog: g.backlog,
                 messages: g.messages,
             },
-            Answer::Watch(event) => Entry::Watch { id, event },
             Answer::Error(status, error) => Entry::Error { id, status, error },
         }
     }
@@ -669,10 +580,6 @@ enum Entry<'a> {
         id: &'a str,
         backlog: u64,
         messages: Box<RawValue>,
-    },
-    Watch {
-        id: &'a str,
-        event: serde_json::Value,
     },
     Error {
         id: &'a str,

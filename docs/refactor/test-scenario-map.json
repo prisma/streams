@@ -2188,19 +2188,14 @@
     "status": "Existing",
     "tests": [
       {
-        "name": "touch_close_shard_matches_route_hash_not_storage_hash",
-        "file": "src/dst/tests/watch_observation.rs",
-        "line": 31
-      },
-      {
-        "name": "product_watch_wakes_on_matching_append",
-        "file": "src/dst/tests/watch_observation.rs",
-        "line": 210
+        "name": "watches_surface_is_retired_across_create_routes_and_live_wait",
+        "file": "src/dst/tests/product_lifecycle.rs",
+        "line": 877
       }
     ],
     "mapped": true,
-    "coverage": "partial",
-    "note": "Wakes ride post-durability acker ingest ('TouchFeed -> post-durability acker ingest', ~9770) and 9736 asserts no spurious wake before fence; the explicit 'pause durability, waiter must not wake' hold is not driven."
+    "coverage": "full",
+    "note": "Retired before MVP (edge change #303): watch creation configs, /v1/streams/{name}/watches* routes, capability-carrier auth bypass, and live:wait watch subscriptions are rejected."
   },
   {
     "id": "WAT-002",
@@ -2208,14 +2203,14 @@
     "status": "Existing/strengthen",
     "tests": [
       {
-        "name": "touch_close_shard_matches_route_hash_not_storage_hash",
-        "file": "src/dst/tests/watch_observation.rs",
-        "line": 31
+        "name": "watches_surface_is_retired_across_create_routes_and_live_wait",
+        "file": "src/dst/tests/product_lifecycle.rs",
+        "line": 877
       }
     ],
     "mapped": true,
     "coverage": "full",
-    "note": "Stale cursor resolves as explicit resync (Stale) or proven-change invalidation."
+    "note": "Retired before MVP (edge change #303): watch creation configs, /v1/streams/{name}/watches* routes, capability-carrier auth bypass, and live:wait watch subscriptions are rejected."
   },
   {
     "id": "WAT-003",
@@ -2223,13 +2218,14 @@
     "status": "Existing",
     "tests": [
       {
-        "name": "watch_urls_verify_on_a_process_that_never_saw_the_key",
-        "file": "src/dst/tests/watch_observation.rs",
-        "line": 422
+        "name": "watches_surface_is_retired_across_create_routes_and_live_wait",
+        "file": "src/dst/tests/product_lifecycle.rs",
+        "line": 877
       }
     ],
     "mapped": true,
-    "coverage": "full"
+    "coverage": "full",
+    "note": "Retired before MVP (edge change #303): watch creation configs, /v1/streams/{name}/watches* routes, capability-carrier auth bypass, and live:wait watch subscriptions are rejected."
   },
   {
     "id": "WAT-004",
@@ -2237,13 +2233,14 @@
     "status": "Existing",
     "tests": [
       {
-        "name": "only_the_exact_signed_watch_route_skips_the_token",
-        "file": "src/dst/tests/security_routes.rs",
-        "line": 160
+        "name": "watches_surface_is_retired_across_create_routes_and_live_wait",
+        "file": "src/dst/tests/product_lifecycle.rs",
+        "line": 877
       }
     ],
     "mapped": true,
-    "coverage": "full"
+    "coverage": "full",
+    "note": "Retired before MVP (edge change #303): watch creation configs, /v1/streams/{name}/watches* routes, capability-carrier auth bypass, and live:wait watch subscriptions are rejected."
   },
   {
     "id": "WAT-005",
@@ -2251,7 +2248,7 @@
     "status": "L1-now",
     "tests": [],
     "mapped": false,
-    "note": "GAP: no watch-definition-across-split test (SSE/livefeed lineage is covered; watches are not)."
+    "note": "Retired before MVP (edge change #303): JSON-pointer watches removed."
   },
   {
     "id": "WAT-006",
@@ -2259,7 +2256,7 @@
     "status": "L1-now",
     "tests": [],
     "mapped": false,
-    "note": "GAP: no delete/recreate-during-parked-watch-update test."
+    "note": "Retired before MVP (edge change #303): JSON-pointer watches removed."
   },
   {
     "id": "SEC-001",
@@ -2272,9 +2269,9 @@
         "line": 448
       },
       {
-        "name": "only_the_exact_signed_watch_route_skips_the_token",
-        "file": "src/dst/tests/security_routes.rs",
-        "line": 160
+        "name": "watches_surface_is_retired_across_create_routes_and_live_wait",
+        "file": "src/dst/tests/product_lifecycle.rs",
+        "line": 877
       },
       {
         "name": "negative_matrix_tokens",
@@ -2302,7 +2299,7 @@
       }
     ],
     "mapped": true,
-    "note": "Actual Body::poll_frame sentinel across raw and product paths: unauthorized mutation requests, valid bodyless reads, signed watch access and expired watch tokens must not poll. Poll count stays zero; response status is checked. This is the body-poll mechanism, not a payload-allocation proxy.",
+    "note": "Actual Body::poll_frame sentinel across raw and product paths: unauthorized mutation requests and valid bodyless reads must not poll (retired watch routes refuse unauthenticated callers 401 before body polling). Poll count stays zero; response status is checked. This is the body-poll mechanism, not a payload-allocation proxy.",
     "coverage": "full"
   },
   {
