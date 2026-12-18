@@ -451,6 +451,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::cross_shard_scaling",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "End-to-end cross-shard single-stream scaling and Layout 9 multi-server historic keyed-read DSTs (edge change #308 lifting #119): proves 1-shard -> stream split -> bit-0 separation -> HotEntity clear -> S4 shard split -> 2-server lanes/consumers/live:wait tail proxy, and multi-server Layout 9 postings lookup with zero hseg/ GETs for absent keys; compiler and DST suite exercise the module.",
+      "syntax": "path = \"tests/cross_shard_scaling.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::fixture_cell",
       "path": "src/dst/dst_tests.rs",
       "reason": "The shared-cell rig (shared-cells PLAN section 4.1, Layer A): one enforce-mode cell serving many projects that reuse every name, routing key, producer, consumer group and encryption key, with each project's exact append ledger, its feeds and its journal reader; the shared-cell scale, lifecycle and hostile modules use it; compiler and the full DST suite exercise the module.",
@@ -677,7 +685,7 @@
       "count": 1,
       "owner": "crate::scaler_split_gate",
       "path": "src/dst/dst_tests.rs",
-      "reason": "The split gate's scenarios (the owner's decision of 2026-10-07, NEXT-WORK section 14.6, edge change #119): on a ring of two active servers over one store the controller declines the scaler's split, the stream stays one segment and its next append past the per-stream bucket is refused 429; on a ring of one it declines too, so the grown ring leaves the whole stream on its owner; with no fleet ring (fleet off) the same split commits. Removed or inverted by the split package; compiler and the full DST suite exercise the module.",
+      "reason": "Fleet stream-split scaling and segment-budget scenarios (edge change #308 lifting #119, edge change #144 (d)): on a ring of one or two active servers the controller commits the scaler's split and separates children across servers with independent per-segment rate buckets; with no fleet ring the split commits; the 192-segment resident map budget still declines splits past the cap; compiler and the full DST suite exercise the module.",
       "syntax": "path = \"tests/scaler_split_gate.rs\""
     },
     {

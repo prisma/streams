@@ -1,22 +1,20 @@
-//! The split gate (the owner's decision of 2026-10-07, NEXT-WORK §14.6;
-//! edge change #119): while the server runs in a fleet, that is once the
-//! fleet loop has published a ring of any size, the scaler's controller
-//! declines every split. A hot stream stays one segment on its owner and
-//! meets its per-stream limit with a 429. A split would put the high child
-//! on another shard, which is another server's now or once the ring grows,
-//! where consumer pulls, producer lanes, watches and merges do not follow it
-//! yet. A server with no fleet ring (fleet off) still splits.
+//! Fleet stream-split scaling and segment budget (edge change #308 lifting
+//! #119; edge change #144 (d)): with cross-server lanes (A1), consumer groups
+//! (A2/A3), merge heat probes (A5), per-segment rate limits (A6), lineage
+//! archive pages (A7), bit-d placement / HotEntity (#301), live:wait tail
+//! proxy (#302), and watch retirement (#303) landed, the scaler's controller
+//! splits hot streams on a fleet ring of any size.
 //!
 //! Each instance has two one-bit shards over the shared store. The stream's
 //! shard is `inst-a`'s and the other is `inst-b`'s while `inst-b` is active,
-//! so the split's high child would be `inst-b`'s.
+//! so a split's high child lands on `inst-b` and receives its own per-segment
+//! rate bucket.
 //!
-//! The segment budget (edge change #144, the owner's call 2 of 2026-10-13)
-//! gates a split on any server: once a map's segments plus its live ones
-//! plus two would pass 192, the split is declined in its phase A, so an
-//! incarnation splits at most 63 times.
+//! The segment budget (edge change #144 (d), amended by #304) still gates a
+//! split on any server: once a map's resident segments plus its live ones plus
+//! two would pass 192, the split is declined in phase A.
 use super::fixture_http::{HttpRig, HttpRigOptions, http_rig_build};
-use super::fixture_requests::{hreq, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, preq};
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::mem;
 use crate::scaler3::controller::{Controller, Decision, PassReport};
@@ -94,9 +92,11 @@ fn feed_heat(state: &crate::http::AppState, desc: &crate::registry::StreamDesc) 
 /// Create the stream on `rig`, spend its bucket with one ten-byte append,
 /// and heat it until the scaler's second hot evaluation decides the split.
 async fn hot_stream(rig: &HttpRig) -> Decision {
-    assert_eq!(hreq(rig.addr, "PUT", PATH, &TEXT, b"").await.0, 201);
-    let appended = hreq(rig.addr, "POST", PATH, &TEXT, b"0123456789").await;
-    assert_eq!(appended.0, 204, "the first ten bytes fit the bucket");
+    create_json_stream(rig.addr, NAME).await;
+    let rec_path = format!("/v1/streams/{NAME}/records");
+    let hdrs = [("prisma-encryption-key", PRISMA_KEY)];
+    let appended = preq(rig.addr, "POST", &rec_path, &hdrs, br#"{"a":"12"}"#).await;
+    assert_eq!(appended.0, 200, "the first ten bytes fit the bucket");
     let sref = rig.state.deployment.raw_adapter_sref(NAME);
     let desc = rig.state.registry.get(&sref).await.unwrap().unwrap();
     feed_heat(&rig.state, &desc);
@@ -158,12 +158,20 @@ fn splits_committed(state: &crate::http::AppState) -> usize {
         .count()
 }
 
-/// On a ring of two active servers the controller declines the scaler's
-/// split: the stream keeps its one segment and no split is committed, and
-/// once its bucket is spent its next append is refused 429 with the bytes
-/// limit's code and nothing of it is stored. The other server holds nothing.
+/// A routing key whose point lies above `SPLIT_AT` (in the split's high child).
+fn high_key() -> String {
+    (0u32..)
+        .map(|n| format!("hk-{n}"))
+        .find(|k| crate::registry::StreamDesc::key_point(k) >= SPLIT_AT)
+        .unwrap()
+}
+
+/// On a ring of two active servers the controller commits the scaler's split:
+/// the parent is sealed, both children are live across `inst-a` and `inst-b`,
+/// and the high child on `inst-b` admits its own full per-segment bucket past
+/// `inst-a`'s spent root limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_hot_stream_on_a_two_server_ring_never_splits_and_meets_its_limit() {
+async fn a_hot_stream_on_a_two_server_ring_splits_across_both_servers_and_scales_past_one_limit() {
     let store = mem();
     let a = instance(store.clone(), "inst-a", 1).await;
     let b = instance(store, "inst-b", 2).await;
@@ -173,24 +181,49 @@ async fn a_hot_stream_on_a_two_server_ring_never_splits_and_meets_its_limit() {
     let report = one_pass(&a.state, split).await;
     assert_eq!(
         (report.attempted, report.completed, report.deferred),
-        (1, 0, 0),
-        "the controller declines the split on a two-server ring, and keeps no debt"
+        (1, 1, 0),
+        "the controller commits the split on a two-server ring"
     );
-    assert_eq!(segments(&a.state).await, None, "the stream stays unsplit");
-    assert_eq!(splits_committed(&a.state), 0);
-    let (status, headers, body) = hreq(a.addr, "POST", PATH, &TEXT, b"x").await;
+    assert_eq!(
+        segments(&a.state).await,
+        Some(vec![(0, false), (1, true), (2, true)])
+    );
+    assert_eq!(splits_committed(&a.state), 1);
+    assert_eq!(
+        live_owners(&a.state).await,
+        vec!["inst-a".to_owned(), "inst-b".to_owned()],
+        "the low child stays on inst-a and the high child moves to inst-b"
+    );
+    let hk = high_key();
+    let rec_path = format!("/v1/streams/{NAME}/records");
+    let hdrs = [
+        ("prisma-encryption-key", PRISMA_KEY),
+        ("prisma-routing-key", hk.as_str()),
+    ];
+    let (status, _, body) = preq(b.addr, "POST", &rec_path, &hdrs, br#"{"b":"34"}"#).await;
+    assert_eq!(
+        status,
+        200,
+        "high child on inst-b gets its own fresh 10-byte bucket: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let (status, headers, body) = preq(b.addr, "POST", &rec_path, &hdrs, b"1").await;
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         (status, headers.get("retry-after").map(String::as_str)),
         (429, Some("1"))
     );
-    assert_eq!(body["error"]["code"], "limit_bytes_per_sec", "{body}");
-    let (status, _, stored) = hreq(a.addr, "GET", &format!("{PATH}?offset=-1"), &[], b"").await;
-    assert_eq!((status, stored.as_slice()), (200, &b"0123456789"[..]));
     assert_eq!(
-        b.state.shards.open_count(),
-        0,
-        "inst-b serves nothing of it"
+        (
+            body["error"]["code"].as_str(),
+            body["error"]["retryable"].as_bool()
+        ),
+        (Some("rate_limited"), Some(true)),
+        "{body}"
+    );
+    assert!(
+        b.state.shards.open_count() >= 1,
+        "inst-b serves the high child"
     );
     b.shutdown().await;
     a.shutdown().await;
@@ -220,12 +253,11 @@ async fn live_owners(state: &crate::http::AppState) -> Vec<String> {
         .collect()
 }
 
-/// On a ring of one active server (a fleet of one, as an autoscaled fleet
-/// idles, a peer drains or goes dark) the controller declines the split
-/// too: a child on the other shard would be another server's once the ring
-/// grows. When `inst-b` joins, the whole stream is still `inst-a`'s.
+/// On a ring of one active server the controller commits the split and places
+/// the high child on the other shard; when `inst-b` joins the ring, the two
+/// live children automatically separate across `inst-a` and `inst-b`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_hot_stream_on_a_one_server_ring_never_splits_so_a_grown_ring_keeps_it_on_its_owner() {
+async fn a_hot_stream_on_a_one_server_ring_splits_and_separates_when_the_ring_grows() {
     let store = mem();
     let a = instance(store.clone(), "inst-a", 1).await;
     let b = instance(store, "inst-b", 2).await;
@@ -240,11 +272,14 @@ async fn a_hot_stream_on_a_one_server_ring_never_splits_so_a_grown_ring_keeps_it
             (report.attempted, report.completed, report.deferred),
             live_owners(&a.state).await
         ),
-        ((1, 0, 0), vec!["inst-a".to_owned()]),
-        "the controller declines the split on a one-server ring and keeps no debt, so the grown ring leaves the whole stream on its owner"
+        ((1, 1, 0), vec!["inst-a".to_owned(), "inst-b".to_owned()]),
+        "the controller splits on a one-server ring and the grown ring separates both children"
     );
-    assert_eq!(segments(&a.state).await, None, "the stream stays unsplit");
-    assert_eq!(splits_committed(&a.state), 0);
+    assert_eq!(
+        segments(&a.state).await,
+        Some(vec![(0, false), (1, true), (2, true)])
+    );
+    assert_eq!(splits_committed(&a.state), 1);
     b.shutdown().await;
     a.shutdown().await;
 }

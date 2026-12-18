@@ -53,16 +53,15 @@ Pravega's two-minute-rate style):
   default-on for per-key streams; total-order streams CANNOT split — a
   single total order is definitionally one segment, enforced at create).
   There is no cap on the number of segments.
-- Gate (edge change #119, the owner's decision of 2026-10-07): while the
-  server runs in a fleet (its fleet loop has published a ring, of any
-  size), the controller declines every split (`Controller::declines`,
-  `src/scaler3/controller.rs`). The high child lands on another shard,
-  which is another server's now or once the ring grows, and a child on
-  another server is not yet served correctly there: consumer pulls,
-  producer lanes, watches and merges do not follow it. The stream stays
-  one segment on its owner and meets its per-stream limits with `429`.
-  Merges are not gated, and fleet off splits. The split package
-  (`docs/reviews/2026-09-hardening/NEXT-WORK.md` §14.6) lifts the gate.
+- Gate (edge change #119, lifted by edge change #308 on 2026-12-18): the
+  interim fleet-mode split gate (`Controller::declines`) has been removed
+  after landing cross-server producer/`Stream-Seq` lanes (A1, #305),
+  cross-server consumer groups and DLQ relay (A2/A3, #306), cross-server merge
+  heat probes (A5, #307), per-segment rate admission (A6, #300), batched
+  lineage archive pages (A7, #304), bit-`d` placement and cut-separable
+  `Hold::HotEntity` (#301), `live:wait` tail ancestor proxying (#302), and
+  watch retirement (#303). Hot partitioned streams now split autonomously
+  across shards and servers in fleet mode.
 
 Mechanics (all steps CAS-guarded, crash-resumable; the scaler is the only
 writer of segmap.json):

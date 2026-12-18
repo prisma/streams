@@ -4275,6 +4275,25 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-11 ("3. Combined claim+ack Wire Verb -> let's do this. Is there a more generic way to do it, such that you can do a request with multiple operations... Use your judgement and implement it in the best way possible.").
 - **Check against commit:** written with the change.
 
+### #308 (this record's commit) — Lift the fleet stream-split gate (reverses #119): hot partitioned streams split autonomously across shards and servers in fleet mode
+
+- **Program item:** Converged pre-MVP cross-shard single-stream scaling & fast historic routing-key reads program (NEXT-WORK §14.6; owner-approved 2026-12-18).
+- **Surface:** raw and product HTTP in fleet mode (any ring size): autonomous segment splits by `scaler3::controller::Controller`, per-segment ingest ceilings (`#300`), and multi-server routing of split streams.
+- **Endpoint:** `src/scaler3/controller.rs` (`Controller::execute`; removes `Controller::declines`), `src/shard_directory.rs` (`ring_published` scoped to `#[cfg(test)]`).
+- **Condition:** a hot partitioned stream evaluated past the split threshold on a server running in fleet mode (a published fleet ring of one or more members).
+- **Before:** `Controller::declines` declined every `Decision::Split` whenever `ShardDirectory::ring_published()` was true (edge change `#119`), so a hot stream in a fleet stayed one segment on its owner and met `429 limit_*_per_sec` instead of scaling across shards/servers.
+- **After:** `Controller::declines` is removed now that all cross-server blockers have landed: A7 lineage archive pages (`#304`), A1 cross-server producer/`Stream-Seq` lanes (`#305`), A2+A3 cross-server consumer groups & DLQ relay (`#306`), A5 cross-server merge heat probes (`#307`), A6 per-segment rate admission (`#300`), deterministic bit-`d` child placement & cut-separable `Hold::HotEntity` (`#301`), `live:wait` tail ancestor proxy (`#302`), JSON-pointer watch retirement (`#303`), and Layout 9 checked postings & entity-scoped run locators (`#296`). Hot streams split autonomously on a ring of one or more servers, scale ingest capacity across shards/servers, and preserve per-routing-key total order across splits and shard scale-out. The 192-segment resident map budget (`#144 (d)`, bounded on resident segments by `#304`) remains in effect.
+- **Retry semantics:** unchanged; clients hitting a split boundary receive replayable `409`/`410` or transparent forwarding (`#235`, `#250`), and producer retries across a split on another server return the parent's duplicate with origin `seg_id` (`#305`).
+- **Who is affected:** partitioned streams running in multi-server or autoscaled fleets: they now scale horizontally across shards and servers instead of saturating a single segment's limit.
+- **Pinning tests:**
+  - `dst::dst_tests::scaler_split_gate::a_hot_stream_on_a_two_server_ring_splits_across_both_servers_and_scales_past_one_limit` (red before: `left: (1, 0, 0) right: (1, 1, 0)`).
+  - `dst::dst_tests::scaler_split_gate::a_hot_stream_on_a_one_server_ring_splits_and_separates_when_the_ring_grows` (red before: `left: ((1, 0, 0), ["inst-a"]) right: ((1, 1, 0), ["inst-a", "inst-b"])`).
+  - `dst::dst_tests::cross_shard_scaling::single_stream_on_one_shard_scales_across_two_servers_with_lanes_consumers_and_tails` (1-shard `""` -> autonomous stream split -> bit-0 separation -> `HotEntity` clear -> real S4 shard split `"" -> "0", "1"` -> 2-server A1 producer dedup + A2 consumer group + `live:wait` tail proxy; red before: `left: (1, 0, 0) right: (1, 1, 0)`).
+  - `dst::dst_tests::cross_shard_scaling::historic_keyed_read_across_two_servers_with_layout9_postings_skips_absent_keys` (multi-server PPG-WAL-style Layout 9 postings lookup spanning both servers with `0` `hseg/` data GETs for absent keys; red before: `left: (1, 0, 0) right: (1, 1, 0)`).
+- **Risk grade and reason:** medium — enables autonomous cross-server stream splits in fleet mode, backed by all Part A/B unit tests, cross-server DSTs, and end-to-end 1-shard -> 2-server and Layout 9 multi-server DSTs.
+- **Status:** RATIFIED by owner approval (2026-12-18: Part A/B pre-MVP scaling & historic-key-reads bundle).
+- **Check against commit:** written with the change.
+
 ### #307 (this record's commit) — A merge is decided from each segment's heat at its own owner: a hot sibling on another server is never merged, an idle one is, and two warm siblings stay apart
 
 - **Program item:** Part A of the cross-shard single-stream scaling program (A5, the merge heat probe), the owner's instruction of 2026-12-18.

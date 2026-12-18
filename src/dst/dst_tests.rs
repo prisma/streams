@@ -564,6 +564,8 @@ mod weighted_shares;
 #[path = "tests/shared_cell_weighted.rs"]
 mod shared_cell_weighted;
 
+#[path = "tests/cross_shard_scaling.rs"]
+mod cross_shard_scaling;
 #[path = "tests/layout8_ranges.rs"]
 mod layout8_ranges;
 #[path = "tests/shard_ownership.rs"]

@@ -369,11 +369,8 @@ impl ShardDirectory {
         true
     }
 
-    /// Whether the fleet loop has published a ring, of any size: this
-    /// server coordinates with a fleet, so a route the topology mints may
-    /// land on a shard another server owns, now or once the ring grows.
-    /// Fleet off (and a fleet server before its first complete pass)
-    /// publishes none.
+    /// Whether the fleet loop has published a ring of any size.
+    #[cfg(test)]
     pub(crate) fn ring_published(&self) -> bool {
         !self.inner.ownership.ring_active().is_empty()
     }

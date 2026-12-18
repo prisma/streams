@@ -2076,11 +2076,11 @@
     "scenarios": []
   },
   {
-    "name": "a_hot_stream_on_a_one_server_ring_never_splits_so_a_grown_ring_keeps_it_on_its_owner",
+    "name": "a_hot_stream_on_a_one_server_ring_splits_and_separates_when_the_ring_grows",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b8f62827ced74bfae255aaa5a8036c449b39a567e710128724104540f37a36a5",
+    "function_sha256": "ecbc2413df85ee7a1718c7720118671fa1a979d0d011180e0fb4403ff699a12f",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/scaler_split_gate.rs",
@@ -2098,11 +2098,11 @@
     "scenarios": []
   },
   {
-    "name": "a_hot_stream_on_a_two_server_ring_never_splits_and_meets_its_limit",
+    "name": "a_hot_stream_on_a_two_server_ring_splits_across_both_servers_and_scales_past_one_limit",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "dc96f1604741c214295766fec0870a965de16a3da75c6c3fc6ac296ab33f11d2",
+    "function_sha256": "863c6f3fe086fbbbc13b41cfb0521dc7ba2d7db1bc444870c460ed329f0b1acd",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/scaler_split_gate.rs",
@@ -9360,6 +9360,17 @@
     "scenarios": []
   },
   {
+    "name": "historic_keyed_read_across_two_servers_with_layout9_postings_skips_absent_keys",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "e0805af43749ec42127e99b47eae0280a504b0405c1c7798eff22850d5f8dd08",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/cross_shard_scaling.rs",
+    "scenarios": []
+  },
+  {
     "name": "history_reads_keep_key_checks_and_delete_recreate_isolation",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -13313,6 +13324,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/runtime_isolation.rs",
+    "scenarios": []
+  },
+  {
+    "name": "single_stream_on_one_shard_scales_across_two_servers_with_lanes_consumers_and_tails",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "88a727f88db34587ff9498a4400c7117c861692cebe75c0c3822bee20d35f114",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/cross_shard_scaling.rs",
     "scenarios": []
   },
   {
