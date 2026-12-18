@@ -39,8 +39,6 @@ export const TREE_FILES = [
   "deploy/composer/streams/entry.ts",
   "deploy/composer/streams/env.ts",
   "deploy/app-server/supervise.ts",
-  "deploy/app-server/feeds.ts",
-  "deploy/app-server/downloader.ts",
   "deploy/cell-admin/profile.ts",
   "deploy/cell-admin/errors.ts",
   "deploy/composer-issuer/package.json",

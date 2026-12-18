@@ -353,3 +353,77 @@ maybe("a shared cell admits, serves and offboards a queues container on the real
   await until("omission to reach the cell", 30, async () =>
     (await catalogAnswer(cell, token)) === "421 wrong_cell" ? true : undefined);
 }, 240_000);
+
+maybe("streams-slate polls FEEDS_S3_* directly from s3lite with NVMe cache and picks up incremental revocations", async () => {
+  const [s3Port, port] = [freePort(), freePort()];
+  const bin = resolve(BIN_DIR ?? "");
+  children.push(Bun.spawn([join(bin, "s3lite"), "--listen", `127.0.0.1:${s3Port}`, "--latency-ms", "2"],
+    { stdout: "ignore", stderr: "ignore" }));
+  const s3 = `http://127.0.0.1:${s3Port}`;
+  await until("s3lite to listen", 30, async () => ((await fetch(`${s3}/ctl/`)).status < 500 ? true : undefined));
+
+  const root = scratchDir();
+  const key = keyFile(root);
+  const creds = join(root, "s3.json");
+  const target = (bucket: string) => ({ endpoint: s3, bucket, region: "auto", accessKeyId: "e2e", secretAccessKey: "e2e" });
+  writeFileSync(creds, JSON.stringify({ ...target("ctl"), feeds: target("feeds") }), { mode: 0o600 });
+  const at = ["--state", "s3://ctl/cells/cell_s3direct", "--s3-credentials", creds];
+
+  expect((await run("init", ...at, "--cell-id", "cell_s3direct", "--deployment-project", "proj_deploy", "--key-file", key)).code).toBe(0);
+  expect((await run("admit", ...at, "--project", "proj_s3", "--workspace", "wksp_s3")).code).toBe(0);
+  const loadedState = (await (await S3Store.open("s3://ctl/cells/cell_s3direct", { control: target("ctl"), feeds: target("feeds") })).load()).state;
+  const credId = Object.entries(loadedState.credentials).find(([, c]) => c.project_id === "proj_s3" && c.role === "customer")![0];
+  const tokPath = join(root, "proj_s3.jwt");
+  expect((await run("token", ...at, "--credential", credId, "--key-file", key, "--out", tokPath)).code).toBe(0);
+  const token = readFileSync(tokPath, "utf8");
+
+  const operator = randomBytes(24).toString("hex");
+  const cacheDir = join(root, "nvme-cache");
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "",
+    HOME: process.env.HOME ?? "",
+    ...Object.fromEntries(readProfiles(DEFAULT_PROFILES)),
+    FEEDS_S3_ENDPOINT: s3,
+    FEEDS_S3_BUCKET: "feeds",
+    FEEDS_S3_REGION: "auto",
+    FEEDS_S3_KEY: "cells/cell_s3direct/feeds-bundle.json",
+    FEEDS_S3_ACCESS_KEY_ID: "e2e",
+    FEEDS_S3_SECRET_ACCESS_KEY: "e2e",
+    STREAMS_AUTH_CACHE_DIR: cacheDir,
+    STREAMS_AUTH_REFRESH_SECS: "1",
+    CELL_ID: "cell_s3direct",
+    CONTAINER_ID: "proj_deploy",
+    USAGE_STREAM_KEY: randomBytes(32).toString("base64url"),
+    AUTH_TOKEN: operator,
+  };
+  const log = join(root, "server-s3.log");
+  children.push(Bun.spawn([join(bin, "streams-slate"), "--listen", `127.0.0.1:${port}`,
+    "--s3-endpoint", s3, "--bucket", `cell-s3direct-${Date.now()}`],
+    { env, stdout: Bun.file(log), stderr: Bun.file(log) }));
+  const cell = `http://127.0.0.1:${port}`;
+  await until("direct-S3 cell to be ready", 90, async () => ((await fetch(`${cell}/health`)).ok ? true : undefined));
+
+  const debug = await (await fetch(`${cell}/v1/debug/auth`, { headers: { authorization: `Bearer ${operator}` } })).json();
+  expect([debug.feeds.jwks.keys, debug.feeds.policies.projects >= 2, debug.feeds.grants.credentials >= 2, debug.feeds.policies.stale])
+    .toEqual([1, true, true, false]);
+
+  const create = await fetch(`${cell}/v1/streams/hello`, {
+    method: "PUT",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "streams-encryption-key": KEY },
+    body: JSON.stringify({ format: { kind: "json" } }),
+  });
+  expect(create.status).toBe(201);
+
+  // Incremental revocation in S3 updates 1 of 256 grant partitions; streams-slate
+  // picks it up directly from s3lite and refuses the revoked credential with 403.
+  expect((await run("revoke", ...at, "--project", "proj_s3", "--credential", credId)).code).toBe(0);
+  await until("revocation to reach direct-S3 cell", 30, async () => {
+    const res = await fetch(`${cell}/v1/streams/after-revoke`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "streams-encryption-key": KEY },
+      body: JSON.stringify({ format: { kind: "json" } }),
+    });
+    const text = await res.text();
+    return res.status === 403 && text.includes("credential_not_active") ? true : undefined;
+  });
+}, 120_000);

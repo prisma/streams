@@ -845,6 +845,11 @@ mod validate_boundary_tests {
             ("AUTH_TOKEN", "placeholder-operator-bearer"),
             ("SLATE_S3_ENDPOINT", "http://127.0.0.1:9500"),
             ("PATH_PREFIX", "sc1/"),
+            ("FEEDS_S3_ENDPOINT", "http://127.0.0.1:9500"),
+            ("FEEDS_S3_BUCKET", "feeds"),
+            ("FEEDS_S3_KEY", "cells/sc1/feeds-bundle.json"),
+            ("FEEDS_S3_ACCESS_KEY_ID", "feeds-key"),
+            ("FEEDS_S3_SECRET_ACCESS_KEY", "feeds-secret"),
         ];
         let mut deployed = shared_cell_profile(&per_cell);
         // The deployment's own identity, which the deploy also sets.

@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 
 export interface FakeObject {
   body: string;
+  bytes: Uint8Array;
   etag: string;
 }
 
@@ -46,11 +47,17 @@ export class FakeS3 {
     return this.objects.get(`${bucket}/${key}`)?.body;
   }
 
+  raw(bucket: string, key: string): Uint8Array | undefined {
+    return this.objects.get(`${bucket}/${key}`)?.bytes;
+  }
+
   /// Write an object as another writer would, with a fresh ETag.
-  put(bucket: string, key: string, body: string): void {
+  put(bucket: string, key: string, body: string | Uint8Array): void {
     this.n += 1;
-    const etag = `"${this.n}-${createHash("md5").update(body).digest("hex")}"`;
-    this.objects.set(`${bucket}/${key}`, { body, etag });
+    const bytes = typeof body === "string" ? Buffer.from(body, "utf8") : new Uint8Array(body);
+    const text = typeof body === "string" ? body : Buffer.from(bytes).toString("utf8");
+    const etag = `"${this.n}-${createHash("md5").update(bytes).digest("hex")}"`;
+    this.objects.set(`${bucket}/${key}`, { body: text, bytes, etag });
   }
 
   private error(status: number, code: string): Response {
@@ -73,14 +80,14 @@ export class FakeS3 {
       if (this.failReads) return this.error(500, "InternalError");
       if (!obj) return this.error(404, "NoSuchKey");
       if (req.headers.get("if-none-match") === obj.etag) return new Response(null, { status: 304 });
-      return new Response(obj.body, { headers: { etag: obj.etag } });
+      return new Response(obj.bytes, { headers: { etag: obj.etag } });
     }
     if (req.method === "DELETE") {
       this.objects.delete(key);
       return new Response(null, { status: 204 });
     }
     if (req.method !== "PUT") return this.error(405, "MethodNotAllowed");
-    const body = await req.text();
+    const body = new Uint8Array(await req.arrayBuffer());
     if (this.denyWrites) return this.error(403, "AccessDenied");
     if (this.failPut?.(key)) return this.error(500, "InternalError");
     if (this.conflictOnce?.(key)) return this.error(409, "ConditionalRequestConflict");

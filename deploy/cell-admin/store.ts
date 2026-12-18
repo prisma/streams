@@ -5,8 +5,13 @@
 // change. A local directory (DirStore) also holds its `.lock` for the
 // whole command, as cell-admin always did.
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import {
+  decodePartitionedBundle,
+  type HeadManifest,
+  parseHeadManifest,
+} from "./binary";
 import { AdminError } from "./errors";
 import type { Bundle } from "./feeds";
 import {
@@ -56,11 +61,12 @@ export function parseAllowlist(text: string, where: string): Allowlist {
 
 export const allowlistText = (doc: Allowlist) => `${JSON.stringify(doc, null, 2)}\n`;
 
-/// The bundle a cell's wrapper polls, as last published.
+/// The bundle a cell polls, as last published (head manifest + decoded Bundle).
 export interface PublishedBundle {
   version: number;
   etag: string;
   bundle: Bundle;
+  manifest: HeadManifest;
 }
 
 export interface StateStore {
@@ -82,7 +88,12 @@ export interface StateStore {
   /// is null (refused with a Conflict when one exists). Returns its ETag.
   save(state: CellState, etag: string | null): Promise<string>;
   readBundle(): Promise<PublishedBundle | null>;
-  /// Replace the bundle if it still has `etag`, or create it when null.
+  /// Store one content-addressed object under `objects/<sha>` before publishing
+  /// the head manifest that references it.
+  putFeedObject(sha: string, bytes: Uint8Array): Promise<void>;
+  /// Read one content-addressed object under `objects/<sha>`, or null if absent.
+  getFeedObject(sha: string): Promise<Uint8Array | null>;
+  /// Replace the head manifest if it still has `etag`, or create it when null.
   publishBundle(text: string, etag: string | null): Promise<string>;
   /// The denylist named by the loaded state (or by the one being created).
   readDenylist(): Promise<{ ids: Set<string>; etag: string | null }>;
@@ -105,17 +116,17 @@ export function auditKey(now = new Date()): string {
 
 const etagOf = (text: string) => `"${createHash("sha256").update(text).digest("hex")}"`;
 
-/// The published bundle's text as a bundle and its version, or a refusal.
-export function parsePublished(text: string, etag: string, where: string): PublishedBundle {
-  let bundle: Bundle;
-  try {
-    bundle = JSON.parse(text) as Bundle;
-  } catch {
-    throw new AdminError(`${where} is not JSON`);
-  }
-  const version = bundle?.keys?.feed_version;
-  if (!Number.isSafeInteger(version)) throw new AdminError(`${where} carries no keys.feed_version`);
-  return { version, etag, bundle };
+/// Parse a published head manifest and decode its referenced objects into a
+/// full `Bundle` for unversioned-change checks and version comparison.
+export async function readPublishedManifest(
+  text: string,
+  etag: string,
+  where: string,
+  getObject: (sha: string) => Promise<Uint8Array | null>,
+): Promise<PublishedBundle> {
+  const manifest = parseHeadManifest(text, where);
+  const bundle = await decodePartitionedBundle(manifest, getObject, where);
+  return { version: manifest.feed_version, etag, bundle, manifest };
 }
 
 function readText(path: string): string | null {
@@ -188,7 +199,23 @@ export class DirStore implements StateStore {
 
   async readBundle(): Promise<PublishedBundle | null> {
     const text = readText(this.bundlePath);
-    return text === null ? null : parsePublished(text, etagOf(text), this.bundlePath);
+    if (text === null) return null;
+    return readPublishedManifest(text, etagOf(text), this.bundlePath, (sha) => this.getFeedObject(sha));
+  }
+
+  async putFeedObject(sha: string, bytes: Uint8Array): Promise<void> {
+    const dir = join(this.dir, "objects");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const dst = join(dir, sha);
+    if (existsSync(dst)) return;
+    const tmp = join(dir, `.${sha}.${randomBytes(4).toString("hex")}.tmp`);
+    writeFileSync(tmp, bytes, { mode: 0o600 });
+    renameSync(tmp, dst);
+  }
+
+  async getFeedObject(sha: string): Promise<Uint8Array | null> {
+    const path = join(this.dir, "objects", sha);
+    return existsSync(path) ? new Uint8Array(readFileSync(path)) : null;
   }
 
   async publishBundle(text: string, etag: string | null): Promise<string> {

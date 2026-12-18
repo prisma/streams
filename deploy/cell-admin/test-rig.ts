@@ -9,6 +9,7 @@ import { createPublicKey, generateKeyPairSync, randomBytes, verify } from "node:
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { decodePartitionedBundleSync, parseHeadManifest } from "./binary";
 import { main } from "./cell-admin";
 import { FakeS3 } from "./fake-s3";
 import type { Bundle } from "./feeds";
@@ -220,7 +221,19 @@ export function customerOnly(b: Bundle): Bundle {
     grants: { ...b.grants, credentials: b.grants.credentials.filter(mine) },
   };
 }
-export const readBundle = (where: string): Bundle => JSON.parse(readBundleText(where));
+export function readBundle(where: string): Bundle {
+  const manifest = parseHeadManifest(readBundleText(where), where);
+  const s = s3Of(where);
+  return decodePartitionedBundleSync(
+    manifest,
+    (sha) => {
+      if (s) return fakeS3().raw(s.feeds, `cells/${s.cell}/objects/${sha}`) ?? null;
+      const p = join(where, "objects", sha);
+      return existsSync(p) ? new Uint8Array(readFileSync(p)) : null;
+    },
+    where,
+  );
+}
 
 export interface Cell {
   root: string;

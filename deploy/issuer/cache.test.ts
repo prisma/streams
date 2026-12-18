@@ -1,7 +1,8 @@
 // The issuer's copy of the state (public-beta issuer triage B2.4).
 // Run with `bun test ./deploy/issuer`.
 import { afterEach, describe, expect, test } from "bun:test";
-import { bundleOf, bundleText } from "../cell-admin/feeds";
+import { compilePartitionedBundle } from "../cell-admin/binary";
+import { bundleOf } from "../cell-admin/feeds";
 import { cleanup, readBundle, readBundleText, readState, readStateText, writeStateText } from "../cell-admin/test-rig";
 import { boot } from "./boot";
 import { MAX_AGE_MS, StateCache } from "./cache";
@@ -94,7 +95,7 @@ describe("the bundle repair", () => {
     expect(readBundle(cell.state).keys.feed_version).toBe(1);
     await cache.refresh();
     const state = readState(cell.state);
-    expect(readBundleText(cell.state)).toBe(bundleText(bundleOf(state)));
+    expect(readBundleText(cell.state)).toBe(compilePartitionedBundle(state.cell.cell_id, bundleOf(state)).manifestText);
     expect((readBundle(cell.state).grants.credentials as { credential_id: string }[]).map((c) => c.credential_id))
       .toContain(id);
     expect([cache.publishedVersion, state.feed_version]).toEqual([3, 3]);
@@ -119,7 +120,9 @@ describe("the bundle repair", () => {
     fakeS3().denyWrites = true;
     await cache.refresh();
     expect(readBundle(cell.state).keys.feed_version).toBe(1);
-    expect(log.at(-1)).toMatch(/^republishing the bundle at feed_version 3 failed: PUT s3:\/\/.*feeds-bundle.json answered 403 AccessDenied$/);
+    expect(log.at(-1)).toMatch(
+      /^republishing the bundle at feed_version 3 failed: PUT s3:\/\/.*(feeds-bundle\.json|objects\/[0-9a-f]{64}) answered 403 AccessDenied$/,
+    );
     fakeS3().denyWrites = false;
     await cache.refresh();
     expect(stateReads().at(-1)?.status).toBe(304);

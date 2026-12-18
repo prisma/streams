@@ -241,7 +241,8 @@ Reader moves checked in every family:
 - **NEITHER:** every name in this class is one of these (the full per-family
   lists are in the evidence `report.md`, for R3):
   - supervisor names: `SERVER_BINARY_S3_KEY`, `BIN_S3_*`, `KEEP_AWAKE`,
-    `RESOLV_OVERRIDE`, `FEEDS_S3_KEY`;
+    `RESOLV_OVERRIDE` (`FEEDS_S3_*` and `STREAMS_AUTH_CACHE_DIR` moved to direct
+    `streams-slate` server configuration in edge change #295);
   - `PORT`;
   - generator or load-balancer names that reach the server through the
     project merge: `BENCH_*`, `S3_*`, `STREAMS`, `STREAM_KEY`,

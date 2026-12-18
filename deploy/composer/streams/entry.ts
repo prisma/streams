@@ -26,12 +26,10 @@
 //      on a scratch cell, exactly as deploy/app-server/index.ts holds it;
 //   7. CPU_LOG_SECS's `cpu sample:` lines and RESOLV_OVERRIDE, as that
 //      wrapper does;
-//   8. the auth-feed bundle from the feeds bucket (FEEDS_S3_*) into the
-//      directory the profiles' STREAMS_AUTH_*_FILE name, then kept current
-//      by the feed poller;
-//   9. streams-slate on 0.0.0.0:$PORT under the wrapper's supervisor, with
-//      the child environment and nothing else.
-// Any refusal before step 9 is logged with its reason, and $PORT then
+//   8. streams-slate on 0.0.0.0:$PORT under the wrapper's supervisor, with
+//      the child environment (including FEEDS_S3_* which streams-slate polls
+//      directly into its local NVMe partition cache) and nothing else.
+// Any refusal before step 8 is logged with its reason, and $PORT then
 // answers every request with the wrapper's generic 500 (supervise.ts),
 // never the reason: $PORT is customer-reachable. A refused cell holds no
 // keep-awake guard.
@@ -43,11 +41,9 @@
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { cpus, tmpdir, totalmem } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { KeepAwakeGuard } from "@prisma/compute";
-import { downloadFile } from "../../app-server/downloader.ts";
-import { FeedPoller, materialize, s3BundleFetcher } from "../../app-server/feeds.ts";
 import { policyFor, superviseBinary } from "../../app-server/supervise.ts";
 import { buildChildEnv, type ChildEnv, PROFILES } from "./env.ts";
 import service from "./service.ts";
@@ -166,7 +162,7 @@ function resolvConf(value: string): string {
   return servers.map((s) => `nameserver ${s}\n`).join("");
 }
 
-type Prepared = ChildEnv & { sha: string; bin: string; feedsDir: string; resolv: string | null };
+type Prepared = ChildEnv & { sha: string; bin: string; resolv: string | null };
 
 /// Steps 1-5: everything that can refuse before anything starts.
 function prepare(): Prepared {
@@ -182,13 +178,8 @@ function prepare(): Prepared {
     port: PORT,
   });
   if ("refused" in built) throw new Refuse(`${built.refused}: ${built.message}`);
-  const feedsDir = dirname(built.env.STREAMS_AUTH_KEYS_FILE ?? "");
-  const files = ["KEYS", "POLICY", "GRANTS"].map((f) => built.env[`STREAMS_AUTH_${f}_FILE`]);
-  if (files.join() !== ["keys", "policies", "grants"].map((f) => join(feedsDir, `${f}.json`)).join()) {
-    throw new Refuse("the profiles' STREAMS_AUTH_{KEYS,POLICY,GRANTS}_FILE are not keys.json, policies.json and grants.json of one directory");
-  }
   const resolv = built.env.RESOLV_OVERRIDE === undefined ? null : resolvConf(built.env.RESOLV_OVERRIDE);
-  return { ...built, sha, bin, feedsDir, resolv };
+  return { ...built, sha, bin, resolv };
 }
 
 /// Step 6, as deploy/app-server/index.ts:7-17.
@@ -249,39 +240,19 @@ function applyResolv(conf: string): void {
   }
 }
 
-/// Step 8: the bundle materialized once, then polled.
-async function startFeeds(env: Record<string, string>, dir: string): Promise<void> {
-  const key = env.FEEDS_S3_KEY;
-  const bundlePath = join(tmpdir(), "feeds-bundle.json");
-  try {
-    await downloadFile(key, bundlePath, console.log, env);
-    const version = materialize(dir, readFileSync(bundlePath, "utf8"));
-    console.log(`feeds materialized: ${dir}/{keys,policies,grants}.json gen=${version}`);
-  } catch (e) {
-    throw new Refuse(`feeds bundle ${key}: ${(e as Error).message}`);
-  }
-  new FeedPoller(s3BundleFetcher(key, env), dir, console.log).start();
-}
-
 let prepared: Prepared;
 try {
   prepared = prepare();
 } catch (e) {
   await refuse(e instanceof Refuse ? e.message : `boot failed: ${(e as Error).message}`);
 }
-const { env, keepAwake, sha, bin, feedsDir, resolv } = prepared;
+const { env, keepAwake, sha, bin, resolv } = prepared;
 /// Held for the process's life: nothing releases it but a refusal below
 /// or KEEP_AWAKE_UNTIL_MS.
-const keepAwakeGuard = holdKeepAwake(keepAwake);
+const _keepAwakeGuard = holdKeepAwake(keepAwake);
 const cpuLogSecs = Number(env.CPU_LOG_SECS ?? 0);
 if (cpuLogSecs > 0) startCpuLog(cpuLogSecs);
 if (resolv !== null) applyResolv(resolv);
-try {
-  await startFeeds(env, feedsDir);
-} catch (e) {
-  keepAwakeGuard?.release();
-  await refuse(e instanceof Refuse ? e.message : `feeds failed: ${(e as Error).message}`);
-}
 console.log(`binary sha256 ${sha}`);
 console.log(`starting streams-slate on :${PORT}`);
 await superviseBinary(bin, ["--listen", `0.0.0.0:${PORT}`], env, policyFor("app-server", env));

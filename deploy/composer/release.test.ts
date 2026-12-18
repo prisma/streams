@@ -63,8 +63,6 @@ describe("stageRelease", () => {
       "bun.lock",
       "deploy/",
       "deploy/app-server/",
-      "deploy/app-server/downloader.ts",
-      "deploy/app-server/feeds.ts",
       "deploy/app-server/supervise.ts",
       "deploy/cell-admin/",
       "deploy/cell-admin/errors.ts",

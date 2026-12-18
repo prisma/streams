@@ -171,9 +171,11 @@ describe("the bundle publisher", () => {
         value: async (text: string, etag: string | null) => {
           if (!raced) {
             raced = true;
-            const winner = { ...readBundle(c.state) };
-            for (const feed of ["keys", "policies", "grants"] as const) winner[feed] = { ...winner[feed], feed_version: 2 };
-            writeFileSync(join(c.state, "feeds-bundle.json"), JSON.stringify(winner));
+            const winner = JSON.parse(readFileSync(join(c.state, "feeds-bundle.json"), "utf8"));
+            winner.feed_version = 2;
+            winner.policies.feed_version = 2;
+            winner.grants.feed_version = 2;
+            writeFileSync(join(c.state, "feeds-bundle.json"), `${JSON.stringify(winner)}\n`);
           }
           return store.publishBundle(text, etag);
         },

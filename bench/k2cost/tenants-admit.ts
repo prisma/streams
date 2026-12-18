@@ -46,8 +46,15 @@
 // mode). Rerun it after an admission to publish that admission.
 
 import { S3Client } from "bun";
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import {
+  decodePartitionedBundleSync,
+  emptyGrantSha,
+  emptyPolicySha,
+  PARTITION_COUNT,
+  parseHeadManifest,
+} from "../../deploy/cell-admin/binary.ts";
 import { main as cellAdmin } from "../../deploy/cell-admin/cell-admin.ts";
 import { admitMany } from "../../deploy/cell-admin/commands.ts";
 import { loadChecked } from "../../deploy/cell-admin/publish.ts";
@@ -182,16 +189,27 @@ export const FEED_NAMES = ["keys", "policies", "grants"] as const;
  * atomically (tmp + rename), refused before any is written when the bundle
  * lacks one; the keys feed's version. */
 export function writeFeeds(stateDir: string, outDir: string): number {
-  const bundle = JSON.parse(readFileSync(join(resolve(stateDir), BUNDLE_FILE), "utf8")) as Record<string, unknown>;
-  const missing = FEED_NAMES.filter((f) => typeof bundle[f] !== "object" || bundle[f] === null);
+  const dir = resolve(stateDir);
+  const rawText = readFileSync(join(dir, BUNDLE_FILE), "utf8");
+  const raw = JSON.parse(rawText) as Record<string, unknown>;
+  const missing = (["policies", "grants"] as const).filter((f) => typeof raw[f] !== "object" || raw[f] === null);
   if (missing.length) throw new Error(`${stateDir}'s ${BUNDLE_FILE} has no ${missing.join(", ")} feed`);
+  const manifest = parseHeadManifest(rawText, join(dir, BUNDLE_FILE));
+  const bundle = decodePartitionedBundleSync(
+    manifest,
+    (sha) => {
+      const p = join(dir, "objects", sha);
+      return existsSync(p) ? new Uint8Array(readFileSync(p)) : null;
+    },
+    join(dir, BUNDLE_FILE),
+  );
   mkdirSync(outDir, { recursive: true });
   for (const name of FEED_NAMES) {
     const path = join(outDir, `${name}.json`);
     writeFileSync(`${path}.tmp`, JSON.stringify(bundle[name]));
     renameSync(`${path}.tmp`, path);
   }
-  return (bundle.keys as { feed_version: number }).feed_version;
+  return bundle.keys.feed_version;
 }
 
 // ---------------------------------------------------------------- main
@@ -219,9 +237,22 @@ export async function main(argv: string[], say: Say = (l) => console.log(l)): Pr
   }
   if (cmd === "publish") {
     const up = uploadTarget(o)!;
-    const bundle = readFileSync(join(resolve(o.str("state")!), "feeds-bundle.json"), "utf8");
-    await putVerified(up, bundle);
-    say(`published feed_version ${JSON.parse(bundle).keys.feed_version} to ${up.key}`);
+    const stateDir = resolve(o.str("state")!);
+    const bundleText = readFileSync(join(stateDir, "feeds-bundle.json"), "utf8");
+    const manifest = parseHeadManifest(bundleText, join(stateDir, "feeds-bundle.json"));
+    const slash = up.key.lastIndexOf("/");
+    const objPrefix = slash >= 0 ? `${up.key.slice(0, slash)}/objects` : "objects";
+    const shas = new Set<string>([manifest.keys_sha256]);
+    for (let p = 0; p < PARTITION_COUNT; p++) {
+      if (manifest.policies.partitions[p] !== emptyPolicySha(p)) shas.add(manifest.policies.partitions[p]!);
+      if (manifest.grants.partitions[p] !== emptyGrantSha(p)) shas.add(manifest.grants.partitions[p]!);
+    }
+    for (const sha of shas) {
+      const bytes = readFileSync(join(stateDir, "objects", sha));
+      await up.client.write(`${objPrefix}/${sha}`, bytes);
+    }
+    await putVerified(up, bundleText);
+    say(`published feed_version ${manifest.feed_version} to ${up.key}`);
     return 0;
   }
   if (cmd === "feeds") {

@@ -31,7 +31,7 @@ import {
   Conflict,
   type PublishedBundle,
   parseAllowlist,
-  parsePublished,
+  readPublishedManifest,
   type StateStore,
 } from "./store";
 import { checkCustody } from "./tokens";
@@ -111,7 +111,7 @@ class S3Object {
     this.where = `s3://${target.bucket}/${key}`;
   }
 
-  private async send(method: "GET" | "PUT" | "DELETE", headers: Record<string, string>, body?: string) {
+  private async send(method: "GET" | "PUT" | "DELETE", headers: Record<string, string>, body?: string | Uint8Array) {
     try {
       return await fetch(this.file.presign({ method, expiresIn: 60 }), {
         method,
@@ -123,6 +123,19 @@ class S3Object {
       const why = (e as Error).name === "TimeoutError" ? "timed out" : "unreachable";
       throw new StoreUnavailable(`${method} ${this.where}: the store is ${why}`);
     }
+  }
+
+  async getBytes(): Promise<Uint8Array | null> {
+    const res = await this.send("GET", {});
+    if (res.status === 404) return null;
+    if (!res.ok) throw await failure(res, `GET ${this.where}`);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  async putBytes(bytes: Uint8Array): Promise<void> {
+    const res = await this.send("PUT", { "content-type": "application/octet-stream" }, bytes);
+    if (!res.ok) throw await failure(res, `PUT ${this.where}`);
+    await res.arrayBuffer().catch(() => undefined);
   }
 
   /// The object, or null when there is none; with `ifNoneMatch`,
@@ -222,15 +235,16 @@ export class S3Store implements StateStore {
   private readonly allowlist: S3Object;
 
   private readonly control: S3Client;
+  private readonly feeds: S3Client;
 
   private constructor(
     private readonly targets: { control: S3Target; feeds: S3Target },
     private readonly cellId: string,
   ) {
     this.control = clientOf(targets.control);
-    const feeds = clientOf(targets.feeds);
+    this.feeds = clientOf(targets.feeds);
     this.state = new S3Object(this.control, targets.control, `cells/${cellId}/${STATE_FILE}`);
-    this.bundle = new S3Object(feeds, targets.feeds, `cells/${cellId}/${BUNDLE_FILE}`);
+    this.bundle = new S3Object(this.feeds, targets.feeds, `cells/${cellId}/${BUNDLE_FILE}`);
     this.denylist = new S3Object(this.control, targets.control, "denylist.txt");
     this.allowlist = new S3Object(this.control, targets.control, "beta/allowlist.json");
     [this.statePath, this.bundlePath] = [this.state.where, this.bundle.where];
@@ -286,7 +300,16 @@ export class S3Store implements StateStore {
 
   async readBundle(): Promise<PublishedBundle | null> {
     const got = await this.bundle.get();
-    return got === null ? null : parsePublished(got.text, got.etag, this.bundlePath);
+    if (got === null) return null;
+    return readPublishedManifest(got.text, got.etag, this.bundlePath, (sha) => this.getFeedObject(sha));
+  }
+
+  async putFeedObject(sha: string, bytes: Uint8Array): Promise<void> {
+    await new S3Object(this.feeds, this.targets.feeds, `cells/${this.cellId}/objects/${sha}`).putBytes(bytes);
+  }
+
+  async getFeedObject(sha: string): Promise<Uint8Array | null> {
+    return new S3Object(this.feeds, this.targets.feeds, `cells/${this.cellId}/objects/${sha}`).getBytes();
   }
 
   publishBundle(text: string, etag: string | null): Promise<string> {

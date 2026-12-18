@@ -1,8 +1,14 @@
 // One state change, end to end: read, refuse a stale restore, change,
 // commit by compare-and-swap, publish the bundle the new state implies.
 // The CLI and the issuer make every change through `mutate`.
+import {
+  compilePartitionedBundle,
+  decodeScopeBits,
+  encodeScopeBits,
+  normalizePrefixSet,
+} from "./binary";
 import { AdminError, notYet } from "./errors";
-import { type Bundle, bundleOf, bundleText } from "./feeds";
+import { type Bundle, bundleOf } from "./feeds";
 import type { CellState } from "./state";
 import { auditKey, Conflict, type PublishedBundle, type StateStore } from "./store";
 
@@ -54,6 +60,14 @@ function canonical(v: unknown): string {
 
 type Entry = Record<string, unknown>;
 
+function normalizeEntryForCompare(what: string, entry: Entry): Entry {
+  if (what !== "credential") return entry;
+  const copy: Entry = { ...entry };
+  if (typeof copy.scopes === "string") copy.scopes = decodeScopeBits(encodeScopeBits(copy.scopes));
+  if (Array.isArray(copy.stream_prefixes)) copy.stream_prefixes = normalizePrefixSet(copy.stream_prefixes as string[]);
+  return copy;
+}
+
 /// The entries of `ours` that carry other content than `published` at the
 /// same version: a key under a kid the cell holds with other material, a
 /// policy at the same project_policy_version, a grant at the same
@@ -63,8 +77,9 @@ type Entry = Record<string, unknown>;
 export function unversionedChanges(published: Bundle, ours: Bundle): string[] {
   const changed: string[] = [];
   const check = (was: unknown[], now: unknown[], id: string, version: string | null, what: string) => {
-    const before = new Map((was as Entry[]).map((e) => [e[id], e]));
-    for (const e of now as Entry[]) {
+    const before = new Map((was as Entry[]).map((e) => [e[id], normalizeEntryForCompare(what, e)]));
+    for (const raw of now as Entry[]) {
+      const e = normalizeEntryForCompare(what, raw);
       const old = before.get(e[id]);
       if (!old || (version !== null && old[version] !== e[version])) continue;
       if (canonical(old) !== canonical(e)) {
@@ -91,20 +106,32 @@ function guard(published: PublishedBundle | null, state: CellState): Bundle {
   return ours;
 }
 
-/// Publishes the bundle a state implies, monotonically.
+/// Publishes the partitioned auth manifest + changed objects monotonically.
 export class BundlePublisher {
   constructor(private readonly store: StateStore) {}
 
-  /// Publish `state`'s bundle unless the published one is as new; a
-  /// concurrent publish (a lost compare-and-swap) is re-read and the
-  /// decision taken again.
+  /// Publish `state`'s partitioned auth feed unless the published manifest is
+  /// as new; uploads only changed non-empty objects before CAS-updating
+  /// `feeds-bundle.json`. A lost compare-and-swap re-reads and decides again.
   async publish(state: CellState): Promise<"published" | "current"> {
     for (let attempt = 1; ; attempt++) {
       const published = await this.store.readBundle();
       if (published && published.version >= state.feed_version) return "current";
-      const text = bundleText(guard(published, state));
+      const ours = guard(published, state);
+      const compiled = compilePartitionedBundle(state.cell.cell_id, ours);
+      const existingShas = new Set<string>();
+      if (published) {
+        existingShas.add(published.manifest.keys_sha256);
+        for (const s of published.manifest.policies.partitions) existingShas.add(s);
+        for (const s of published.manifest.grants.partitions) existingShas.add(s);
+      }
+      for (const [sha, bytes] of compiled.objects) {
+        if (!existingShas.has(sha)) {
+          await this.store.putFeedObject(sha, bytes);
+        }
+      }
       try {
-        await this.store.publishBundle(text, published?.etag ?? null);
+        await this.store.publishBundle(compiled.manifestText, published?.etag ?? null);
         return "published";
       } catch (e) {
         if (!(e instanceof Conflict)) throw e;

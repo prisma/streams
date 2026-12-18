@@ -118,29 +118,27 @@ beforeAll(async () => {
   entryJs = join(out, "entry.js");
 });
 
-type Release = { root: string; feeds: string; profiles: { path: string; text: string }[]; cellEnv: { path: string; text: string } };
+type Release = { root: string; profiles: { path: string; text: string }[]; cellEnv: { path: string; text: string } };
 
 /// A release directory as cut-release stages its deploy/ tree: the bundled
-/// entry and the binary in composer/streams/, release.json, the profiles
-/// (their feed files moved into the release's own scratch directory, so
-/// runs never share /tmp/feeds), and cells/<stage>.env.
+/// entry and the binary in composer/streams/, release.json, the profiles,
+/// and cells/<stage>.env.
 function stageRelease(binary: Uint8Array, releaseSha: string, stage: string, cellLines: string[]): Release {
   const root = scratchDir();
   const deploy = join(root, "deploy");
   const streams = join(deploy, "composer", "streams");
-  const feeds = join(root, "feeds");
-  for (const d of [streams, join(deploy, "profiles"), join(deploy, "cells"), feeds, join(root, "tmp")]) mkdirSync(d, { recursive: true });
+  for (const d of [streams, join(deploy, "profiles"), join(deploy, "cells"), join(root, "tmp")]) mkdirSync(d, { recursive: true });
   copyFileSync(entryJs, join(streams, "entry.js"));
   writeFileSync(join(streams, "streams-slate"), binary, { mode: 0o755 });
   writeFileSync(join(deploy, "release.json"), JSON.stringify({ tag: "e2e", server_sha256: releaseSha }));
   const profiles = ["compute-1g.env", "shared-cell.env"].map((name) => {
-    const text = readFileSync(join(DEPLOY, "profiles", name), "utf8").replaceAll("=/tmp/feeds/", `=${feeds}/`);
+    const text = readFileSync(join(DEPLOY, "profiles", name), "utf8");
     writeFileSync(join(deploy, "profiles", name), text);
     return { path: `profiles/${name}`, text };
   });
   const cellText = `${cellLines.join("\n")}\n`;
   writeFileSync(join(deploy, "cells", `${stage}.env`), cellText);
-  return { root, feeds, profiles, cellEnv: { path: `cells/${stage}.env`, text: cellText } };
+  return { root, profiles, cellEnv: { path: `cells/${stage}.env`, text: cellText } };
 }
 
 function secrets(): Record<string, string> {
@@ -312,10 +310,16 @@ describe("the Layer B rig's staging", () => {
       expect([...staged.names].sort()).toEqual(Object.keys(s).sort());
       const l = launch(staged, { ...PLATFORM, ...s, COMPOSER_INPUT: staged.input });
       // The stage, the deploy's nonce (the release's tag), the cells file,
-      // the profiles and the binary all passed: what refuses is the feeds
-      // download from the rig's s3lite, which nothing here serves.
-      await refusedWith(l, "feeds bundle cells/cell_rig/feeds-bundle.json: ", Object.values(s));
-      expect(l.out()).toContain("deploy: stage scratch, nonce rc-rig\n");
+      // the profiles and the binary all passed: the thin wrapper hands off to
+      // superviseBinary (no Bun feed download), where the fake ELF stub exits
+      // and superviseBinary serves the generic 500 on $PORT.
+      const res = await until("the supervised stub's port", 30, async () => fetch(`http://127.0.0.1:${l.port}/v1/streams`));
+      const body = await res.text();
+      await until("the wrapper handoff in the log", 10, async () => (l.out().includes("starting streams-slate on :") ? true : undefined));
+      const log = l.out();
+      expect([res.status, body]).toEqual([500, GENERIC]);
+      expect(log).toContain("deploy: stage scratch, nonce rc-rig\n");
+      expect(Object.values(s).filter((v) => log.includes(v) || body.includes(v))).toEqual([]);
       l.child.kill("SIGKILL");
     }
   }, 120_000);
@@ -405,7 +409,18 @@ describe("a good boot", () => {
     expect(["COMPACTOR_POLL_MS", "TELEMETRY_DRAIN_SECS"].map((n) => n in computed.env)).toEqual([false, false]);
     // CPU_LOG_SECS=1: the wrapper's CPU line, from /proc.
     await until("a cpu sample", 10, async () => (/^cpu sample: \{"boot_ms":/m.test(l.out()) ? true : undefined));
-    expect(readFileSync(join(r.feeds, "keys.json"), "utf8")).toContain("prisma-streams-data");
+    // streams-slate polled FEEDS_S3_KEY + objects/<sha256> directly from s3lite
+    // with zero Bun feed materialization.
+    const authDebug = await (
+      await fetch(`${origin}/v1/debug/auth`, { headers: { authorization: `Bearer ${s.STREAMS_OPERATOR_TOKEN}` } })
+    ).json();
+    expect([
+      authDebug.feeds.jwks.keys >= 1,
+      authDebug.feeds.policies.projects >= 1,
+      authDebug.feeds.grants.credentials >= 1,
+      authDebug.feeds.policies.stale,
+      authDebug.feeds.grants.stale,
+    ]).toEqual([true, true, true, false, false]);
 
     l.child.kill("SIGTERM");
     expect(await l.child.exited).toBe(0);

@@ -56,7 +56,7 @@ import type { StateStore } from "./store";
 import { openStore, publishNote } from "./stores";
 import { cellSigningKey, customerClaims, signJwt } from "./tokens";
 
-export const OPERATOR_SCOPES = "streams.catalog.read streams.lifecycle.manage streams.metadata.read";
+export const OPERATOR_SCOPES = "streams.metadata.read streams.lifecycle.manage streams.catalog.read";
 const OPERATOR_TOKEN_TTL_SECS = 1800;
 const PROBE_TOKEN_TTL_SECS = 300;
 /// The longest Retry-After a drain waits out (cell-client's default is
