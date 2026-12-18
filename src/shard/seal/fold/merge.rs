@@ -156,6 +156,7 @@ impl ShardEngine {
         fs.check_abort(super::test_hooks::FoldStep::Verified)?;
         let mut batch = WriteBatch::new();
         if let Some(built) = &built {
+            self.stage_locators(&mut batch, &built.pointer).await?;
             batch.put(
                 runindex::pointer_key(id),
                 runindex::encode_pointer(&built.pointer),
@@ -163,6 +164,9 @@ impl ShardEngine {
         }
         let inputs: Vec<ObjectId> = read.iter().map(|i| i.pointer.id).collect();
         for i in &read {
+            for f in &i.footer {
+                batch.delete(crate::spill::postings::catalog::key(f, i.pointer.id));
+            }
             batch.delete(runindex::pointer_key(i.pointer.id));
             self.stage_unreferenced(
                 &mut batch,

@@ -2,6 +2,7 @@
 //! chronological metadata. Mixed chunks alone carry a length and a seed,
 //! in object order. A CRC protects both the row and the seed boundaries.
 pub(crate) mod block;
+pub(crate) mod catalog;
 pub(crate) mod seed;
 
 use crate::crypto_page::{get_varint, put_varint};

@@ -183,6 +183,8 @@ impl ShardEngine {
     ) -> Result<PurgeOutcome, GcError> {
         let gc = self.gc_state();
         let _refs = gc.refs.lock().await;
+        // No fold can publish a locator between the Purged transition and the row sweep.
+        let _serial = self.fold_state().serial.lock().await;
         let Some(mut head) = self.head_row(&hash).await? else {
             return Ok(PurgeOutcome::NotDue);
         };

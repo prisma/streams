@@ -535,3 +535,29 @@ fn a_run_that_differs_from_its_footer_fails_whatever_its_flags() {
         );
     }
 }
+
+#[tokio::test(crate = "crate::test_rt")]
+async fn recount_reads_only_chronological_bytes_after_a_postings_prefix() {
+    use crate::spill::runindex::format;
+    let store = InMemory::new();
+    let id = ridx(1);
+    let mut w = ObjectWriter::new();
+    let e = entry(segment(1), 0, 3);
+    w.push_indexed(hash(false, 1), std::slice::from_ref(&e), 1000)
+        .unwrap();
+    let (suffix, trailer) = w.finish(0).unwrap().unwrap();
+    let mut raw = vec![0xa5; usize::try_from(format::posting_len(1000)).unwrap()];
+    let off = raw.len() as u64;
+    raw.extend_from_slice(&suffix);
+    let len = raw.len() as u64;
+    let path = runindex::run_index_path(ROOT, id);
+    store
+        .put(&object_store::path::Path::from(path.as_str()), raw.into())
+        .await
+        .unwrap();
+    let object = super::boundaries(&store, path, (id, len)).await.unwrap();
+    let share = super::read_share(&store, &object, 0, 0..1).await.unwrap();
+    assert_eq!(share.base, off);
+    assert_eq!(share.bytes.len() as u64, trailer.footer_off - off);
+    assert_eq!(format::decode_run(&share.bytes).unwrap(), [e]);
+}

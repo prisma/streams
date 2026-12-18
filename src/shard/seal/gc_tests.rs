@@ -868,14 +868,14 @@ async fn a_reclaim_runs_in_bounded_batches_and_resumes_after_a_failed_one() {
     let chunks = rig.engine.live_chunks(hash).await.unwrap().len() as u64;
     assert_eq!(chunks, 10);
     rig.engine.request_purge(hash, 0).await.unwrap();
-    // The second reclaim batch fails (its outcome known: nothing written).
+    // One locator sweep, then the second reclaim batch fails without writing.
     rig.engine
         .layout
         .seal
         .fold
         .hooks
         .fail_nth_batch
-        .store(2, Ordering::Relaxed);
+        .store(3, Ordering::Relaxed);
     let first = rig.engine.purge_stream(hash).await;
     assert!(
         first.is_err(),

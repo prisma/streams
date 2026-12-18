@@ -56,10 +56,31 @@ impl ShardEngine {
         path: &str,
         range: std::ops::Range<u64>,
     ) -> Result<Bytes, RangeReadError> {
+        self.index_range_with_retries(path, range, || true).await
+    }
+    pub(super) async fn index_range_with_retries(
+        &self,
+        path: &str,
+        range: std::ops::Range<u64>,
+        mut retry: impl FnMut() -> bool,
+    ) -> Result<Bytes, RangeReadError> {
         let at = object_store::path::Path::from(path);
         let mut attempt = 0;
         loop {
             attempt += 1;
+            #[cfg(test)]
+            {
+                self.layout
+                    .seal
+                    .hooks
+                    .index_gets
+                    .fetch_add(1, Ordering::Relaxed);
+                self.layout
+                    .seal
+                    .hooks
+                    .index_bytes
+                    .fetch_add(range.end - range.start, Ordering::Relaxed);
+            }
             match self.data_store.get_range(&at, range.clone()).await {
                 Ok(body) if body.len() as u64 == range.end - range.start => return Ok(body),
                 Ok(body) => {
@@ -73,7 +94,7 @@ impl ShardEngine {
                         "run-index object {path} not found"
                     ))));
                 }
-                Err(e) if attempt < GET_ATTEMPTS => {
+                Err(e) if attempt < GET_ATTEMPTS && retry() => {
                     tracing::debug!("run-index GET {path} {range:?} failed, retrying: {e}");
                     tokio::time::sleep(Duration::from_millis(5 << attempt)).await;
                 }
@@ -147,7 +168,15 @@ impl ShardEngine {
         p: &Pointer,
         f: &FooterEntry,
     ) -> Result<Arc<Vec<DirEntry>>, RangeReadError> {
-        let path = self.run_index_path(p.id);
+        self.fetch_located_run(p.id, f, || true).await
+    }
+    pub(super) async fn fetch_located_run(
+        &self,
+        id: crate::spill::object::ObjectId,
+        f: &FooterEntry,
+        retry: impl FnMut() -> bool,
+    ) -> Result<Arc<Vec<DirEntry>>, RangeReadError> {
+        let path = self.run_index_path(id);
         let key = self.layout.seal.fold.cache_scope.key(&path);
         if let Some(IndexValue::Run(run)) = index_cache().get(&key, f.run_off) {
             return Ok(run);
@@ -159,7 +188,7 @@ impl ShardEngine {
             .run_gets
             .fetch_add(1, Ordering::Relaxed);
         let body = self
-            .get_index_range(&path, f.run_off..f.run_off + u64::from(f.run_len))
+            .index_range_with_retries(&path, f.run_off..f.run_off + u64::from(f.run_len), retry)
             .await?;
         let entries = format::decode_run(&body)
             .ok_or_else(|| corrupt(&format!("{path}: run at {}", f.run_off)))?;

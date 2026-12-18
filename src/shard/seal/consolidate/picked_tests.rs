@@ -59,3 +59,57 @@ async fn a_job_still_applies_only_to_exactly_its_chunks() {
     }
     rig.engine.begin_close();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_consolidated_mixed_chunk_rebuilds_its_postings() {
+    use crate::shard::seal::gc_tests::whole_chunks;
+    use crate::shard::seal::tests::{ReadAt, append_lane, merged};
+    let rig = gc_rig("keyed-consolidation").await;
+    let hash = [44; 16];
+    let engine = &rig.engine;
+    for i in 0..8 {
+        append_lane(engine, hash, "one", vec![Bytes::from(vec![i])]).await;
+        append_lane(engine, hash, "two", vec![Bytes::from_static(b"other")]).await;
+        engine
+            .seal_once(crate::shard::seal::Trigger::Requested)
+            .await
+            .unwrap();
+    }
+    engine.fold_once().await.unwrap();
+    let chunks = whole_chunks(&rig, hash).await;
+    let permit = crate::spill::budget::consolidation_permits()
+        .acquire()
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .consolidate_one(Job {
+                hash,
+                chunks,
+                _permit: permit
+            })
+            .await
+            .unwrap()
+    );
+    assert_eq!(engine.collect().await.unwrap(), 8);
+    for pass in 0..2 {
+        if pass == 1 {
+            engine.fold_once().await.unwrap();
+            engine.merge_once().await.unwrap().unwrap();
+        }
+        let at = ReadAt {
+            from: 0,
+            selector: Some("one"),
+            max_bytes: 1 << 20,
+        };
+        let page = merged(engine, hash, at, crate::shard::Deliver::Durable)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.recs.iter().map(|r| r.off).collect::<Vec<_>>(),
+            [0, 2, 4, 6, 8, 10, 12, 14]
+        );
+        assert_eq!(page.last, Some(15));
+    }
+    engine.begin_close();
+}

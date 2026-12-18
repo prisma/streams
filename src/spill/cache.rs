@@ -256,6 +256,7 @@ pub(crate) fn evict_object(scope: &EngineScope, path: &str) {
 /// A cached run-index footer or run (decoded).
 #[derive(Clone, PartialEq)]
 pub(crate) enum IndexValue {
+    Postings(Bytes),
     Footer(std::sync::Arc<Vec<super::runindex::format::FooterEntry>>),
     Run(std::sync::Arc<Vec<super::directory::DirEntry>>),
 }

@@ -373,9 +373,8 @@ async fn a_keyed_skip_stops_at_the_window_end_inside_its_chunk() {
     rig.engine.begin_close();
 }
 
-/// A chunk of more keys than a summary names gets a bloom; a key the bloom
-/// wrongly admits costs one GET that serves nothing, and its offsets are
-/// still consumed.
+/// Even when both the bloom and the salted fingerprint collide, check
+/// the actual page key. A bloom hit alone no longer costs a GET.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_bloom_false_positive_costs_one_get_that_serves_nothing() {
     let rig = rig_with("bloom", manual(), 0, Duration::from_millis(2)).await;
@@ -409,6 +408,7 @@ async fn a_bloom_false_positive_costs_one_get_that_serves_nothing() {
         .expect("a 10-bit-per-key bloom admits some absent key");
     let counters = &rig.engine.layout.seal.counters;
     let (gets, misses) = (get(&counters.sealed_gets), get(&counters.summary_misses));
+    super::amplification_tests::force_seed_collision(&rig, hash, &entries[0], &probe);
     let at = ReadAt {
         from: 0,
         selector: Some(&probe),

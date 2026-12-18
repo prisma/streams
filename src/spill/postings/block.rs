@@ -18,10 +18,20 @@ pub(crate) struct Fence {
     pub(crate) first: (Fingerprint, u64),
     pub(crate) last: (Fingerprint, u64),
 }
-impl Fence {
-    pub(crate) fn overlaps(self, fp: Fingerprint, offsets: Range<u64>) -> bool {
-        self.first < (fp, offsets.end) && self.last >= (fp, offsets.start)
-    }
+pub(crate) fn seek(
+    index: &[Fence],
+    fp: Fingerprint,
+    offsets: Range<u64>,
+) -> impl DoubleEndedIterator<Item = (u32, Fence)> + '_ {
+    let first = index.partition_point(|f| f.last < (fp, offsets.start));
+    let end = index.partition_point(|f| f.first < (fp, offsets.end));
+    index
+        .iter()
+        .copied()
+        .enumerate()
+        .take(end)
+        .skip(first)
+        .filter_map(|(i, f)| Some((u32::try_from(i).ok()?, f)))
 }
 
 pub(crate) fn blocks(count: u32) -> u32 {
@@ -146,12 +156,13 @@ mod tests {
             blocks.push(encode(rows, &mut dir).ok_or("encode")?);
         }
         let index = fences(&dir).ok_or("dir")?;
-        let matches = || {
-            index
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.overlaps(fp, 380..800))
-        };
+        let matches = || super::seek(&index, fp, 380..800);
+        assert_eq!(
+            super::seek(&index, fp, 384..768)
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>(),
+            [1]
+        );
         assert_eq!(matches().map(|(i, _)| i).collect::<Vec<_>>(), [0, 1, 2]);
         assert_eq!(
             matches().rev().map(|(i, _)| i).collect::<Vec<_>>(),

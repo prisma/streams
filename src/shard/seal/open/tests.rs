@@ -317,13 +317,13 @@ async fn seeded(prefix: &str) -> Arc<dyn ObjectStore> {
     stop(&engine).await;
     let compacted: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let db = log(compacted.clone(), &path, true).await;
-    for chunk in rows.chunks(1_024) {
-        let mut batch = slatedb::WriteBatch::new();
-        for (key, value) in chunk {
-            batch.put(key, value);
-        }
-        db.write(batch).await.unwrap();
+    // Include all locator rows. A single atomic write keeps SlateDB from
+    // freezing the memtable partway through this compacted-leaf fixture.
+    let mut batch = slatedb::WriteBatch::new();
+    for (key, value) in rows {
+        batch.put(key, value);
     }
+    db.write(batch).await.unwrap();
     db.flush_with_options(slatedb::config::FlushOptions {
         flush_type: slatedb::config::FlushType::MemTable,
     })

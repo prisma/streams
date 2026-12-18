@@ -27,6 +27,8 @@ pub(crate) mod split_rules;
 
 /// The stream-state family byte, after the stream's hash.
 pub(crate) const STREAM: u8 = b'S';
+/// Stream-family subtag for a folded run locator.
+pub(crate) const LOCATOR: u8 = b'J';
 /// The queue family byte, after the queue's hash.
 pub(crate) const QUEUE_TAG: u8 = b'Q';
 /// The usage month finals' family byte, after the stream's hash: its own

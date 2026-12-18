@@ -352,6 +352,56 @@ async fn a_crash_after_the_copys_put_leaves_an_orphan_the_sweep_deletes() {
     rig.engine.begin_close();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn keyed_history_survives_cleaning_refolding_collection_and_purge() {
+    use crate::shard::seal::tests::{ReadAt, append_lane, merged};
+    let rig = clean_rig("keyed-relocation").await;
+    let engine = &rig.engine;
+    for n in 0..4u8 {
+        append_lane(engine, LEDGER, "keep", vec![Bytes::from(vec![n])]).await;
+        append_lane(engine, LEDGER, "other", vec![Bytes::from_static(b"skip")]).await;
+        append_lane(engine, DEAD, "keep", vec![noise(u64::from(n), 4096)]).await;
+        engine
+            .seal_once(crate::shard::seal::Trigger::Requested)
+            .await
+            .unwrap();
+    }
+    engine.fold_once().await.unwrap();
+    purge_now(engine, DEAD).await;
+    let prefix = crate::spill::postings::catalog::prefix(&DEAD);
+    for round in 0..3 {
+        if round == 1 {
+            assert_eq!(engine.clean_pass().await.unwrap().released, 4);
+            assert_eq!(engine.collect().await.unwrap(), 4);
+        }
+        if round == 2 {
+            engine.fold_once().await.unwrap();
+            engine.merge_once().await.unwrap().unwrap();
+            engine.collect().await.unwrap();
+        }
+        let mut rows = engine.db.scan_prefix(&prefix[..], ..).await.unwrap();
+        assert!(
+            rows.next().await.unwrap().is_none(),
+            "a purge survives refolding"
+        );
+        let at = ReadAt {
+            from: 0,
+            selector: Some("keep"),
+            max_bytes: 1 << 20,
+        };
+        let page = merged(engine, LEDGER, at, Deliver::Durable).await.unwrap();
+        assert_eq!(
+            page.recs
+                .iter()
+                .map(|r| (r.off, r.payload[0]))
+                .collect::<Vec<_>>(),
+            [(0, 0), (2, 1), (4, 2), (6, 3)]
+        );
+        assert_eq!(page.last, Some(7));
+    }
+    engine.begin_close();
+}
+
 /// A restart after the commit: the copy's entries come back from its `'K'`
 /// row and win their spans; the old objects' `'G'` rows are collected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]

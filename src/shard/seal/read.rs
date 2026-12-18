@@ -27,7 +27,7 @@
 //! ends the read short (an honest partial, never consumed).
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -44,6 +44,7 @@ use crate::spill::object::{self, CHUNK_CRC_LEN, CHUNK_HEADER_LEN, DIR_ENTRY_LEN}
 use crate::spill::pending::PendingPage;
 use crate::spill::runindex::tiling::{Span, tile};
 
+mod keyed;
 #[cfg(test)]
 mod plan_tests;
 
@@ -227,9 +228,14 @@ impl ShardEngine {
         sp.counters.sealed_reads.fetch_add(1, Ordering::Relaxed);
         // Every object this read may fetch stays stored until it ends.
         let _pin = self.gc_state().pin();
-        let candidates = self.sealed_candidates(hash, scan, key_filter).await?;
-        let (steps, gap) = plan_steps(&sp.counters, &candidates.list, scan, key_filter);
-        self.refuse_index_gap(hash, gap, candidates.complete)?;
+        let steps = if let Some(key) = key_filter {
+            self.keyed_steps(hash, scan, key).await?
+        } else {
+            let candidates = self.sealed_candidates(hash, scan, None).await?;
+            let (steps, gap) = plan_steps(&sp.counters, &candidates.list, scan, None);
+            self.refuse_index_gap(hash, gap, candidates.complete)?;
+            steps
+        };
         if steps.is_empty() && scan.max_bytes != 0 {
             // A seal publishes its chunks before its commit moves the
             // boundary, and the open rebuilds them before any read: a window
@@ -241,10 +247,14 @@ impl ShardEngine {
             .into());
         }
         let steps = within_read_memory(steps).await?;
+        let retries = key_filter.map(|_| {
+            let planned = steps.iter().filter(|s| matches!(s, Step::Fetch(_))).count();
+            AtomicUsize::new(keyed::MAX_DATA.saturating_sub(planned))
+        });
         let gets: Vec<_> = steps
             .iter()
             .filter_map(|step| match step {
-                Step::Fetch(plan) => Some(self.fetch_chunk(plan)),
+                Step::Fetch(plan) => Some(self.fetch_chunk(plan, retries.as_ref())),
                 Step::Skip(_) => None,
             })
             .collect();
@@ -424,7 +434,11 @@ impl ShardEngine {
     /// A plan's bytes: from the chunk cache when it holds the whole chunk or
     /// the plan's exact single-anchor slice, else one ranged GET (whole chunks
     /// and single-anchor slices within `CHUNK_CACHE_MAX_ITEM` are then cached).
-    async fn fetch_chunk(&self, plan: &Plan) -> Result<Bytes, RangeReadError> {
+    async fn fetch_chunk(
+        &self,
+        plan: &Plan,
+        retries: Option<&AtomicUsize>,
+    ) -> Result<Bytes, RangeReadError> {
         let path =
             crate::spill::object_path(&self.object_root(plan.entry.object.home), plan.entry.object);
         let key = self.layout.seal.fold.cache_scope.key(&path);
@@ -450,7 +464,7 @@ impl ShardEngine {
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(slice);
         }
-        let body = self.get_chunk(plan).await?;
+        let body = self.get_chunk(plan, retries).await?;
         if (plan.whole || plan.single_anchor) && body.len() as u64 <= CHUNK_CACHE_MAX_ITEM {
             // The cache's own copy: over HTTP the body is a slice of the
             // connection's read buffer, whose whole 8 KiB the slice would pin.
@@ -467,7 +481,11 @@ impl ShardEngine {
 
     /// One ranged GET, retried on a transient error; a 404 is retryable for
     /// the caller (the directory holds the chunk).
-    async fn get_chunk(&self, plan: &Plan) -> Result<Bytes, RangeReadError> {
+    async fn get_chunk(
+        &self,
+        plan: &Plan,
+        retries: Option<&AtomicUsize>,
+    ) -> Result<Bytes, RangeReadError> {
         let sp = &self.layout.seal;
         let path =
             crate::spill::object_path(&self.object_root(plan.entry.object.home), plan.entry.object);
@@ -498,7 +516,7 @@ impl ShardEngine {
                         plan.entry.first, plan.entry.last
                     ))));
                 }
-                Err(e) if attempt < GET_ATTEMPTS => {
+                Err(e) if attempt < GET_ATTEMPTS && retries.is_none_or(reserve_retry) => {
                     tracing::debug!("sealed-range GET {path} {range:?} failed, retrying: {e}");
                     tokio::time::sleep(Duration::from_millis(5 << attempt)).await;
                 }
@@ -510,6 +528,11 @@ impl ShardEngine {
             }
         }
     }
+}
+
+fn reserve_retry(left: &AtomicUsize) -> bool {
+    left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_ok()
 }
 
 impl Plan {

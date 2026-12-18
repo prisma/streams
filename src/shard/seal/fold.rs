@@ -128,7 +128,7 @@ pub(crate) type RunSet = Arc<BTreeMap<ObjectId, Pointer>>;
 pub(crate) struct FoldState {
     settings: Mutex<Option<FoldSettings>>,
     /// One fold or merge at a time.
-    serial: tokio::sync::Mutex<()>,
+    pub(super) serial: tokio::sync::Mutex<()>,
     set: RwLock<RunSet>,
     /// Orphan rows not yet folded, by the consolidation that wrote them.
     unfolded_orphans: Mutex<BTreeMap<ObjectId, Orphans>>,
@@ -293,7 +293,7 @@ struct Built {
 }
 
 impl ShardEngine {
-    fn fold_state(&self) -> &FoldState {
+    pub(super) fn fold_state(&self) -> &FoldState {
         &self.layout.seal.fold
     }
 
@@ -405,6 +405,7 @@ impl ShardEngine {
         // (F5)
         let mut batch = WriteBatch::new();
         if let Some(built) = &built {
+            self.stage_locators(&mut batch, &built.pointer).await?;
             batch.put(
                 runindex::pointer_key(id),
                 runindex::encode_pointer(&built.pointer),
@@ -543,7 +544,29 @@ impl ShardEngine {
         tracing::error!(shard = %self.prefix, key = %crate::crypto::hex(key), "skipped a {kind} row that does not decode");
     }
 
-    /// F3 and F4: PUT the object, then read its trailer and footer back.
+    /// Publish under the same serial lock and batch as the pointer.
+    async fn stage_locators(&self, batch: &mut WriteBatch, p: &Pointer) -> Result<(), FoldError> {
+        let footer = self
+            .fetch_footer(p)
+            .await
+            .map_err(|e| FoldError::Verify(format!("{e:?}")))?;
+        let mut base = 0;
+        for f in footer.iter() {
+            let (key, value) = crate::spill::postings::catalog::encode(p, f, base);
+            base += format::posting_len(f.posting_count);
+            if self.gc_state().heads_exist()
+                && self
+                    .purged_stream(&f.hash)
+                    .await
+                    .map_err(|e| FoldError::Store(e.to_string()))?
+            {
+                continue;
+            }
+            batch.put(key, value);
+        }
+        Ok(())
+    }
+
     async fn put_verified(&self, built: &mut Built) -> Result<(), FoldError> {
         let fs = self.fold_state();
         #[cfg(test)]

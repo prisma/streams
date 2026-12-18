@@ -95,6 +95,188 @@ async fn a_sealed_read_fetches_at_most_an_anchor_span_beyond_its_pages() {
     rig.engine.begin_close();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn hot_postings_resume_exactly_after_the_sixty_fourth_range() {
+    use super::tests::append_lane;
+    use bytes::Bytes;
+    let rig = super::gc_tests::gc_rig("hot-postings").await;
+    let hash = [97; 16];
+    for i in 0..140 {
+        let key = if i % 2 == 0 { "wanted" } else { "other" };
+        append_lane(&rig.engine, hash, key, vec![Bytes::from_static(b"v")]).await;
+    }
+    rig.engine.seal_once(Trigger::Requested).await.unwrap();
+    rig.engine.fold_once().await.unwrap();
+    let gets = &rig.engine.layout.seal.counters.sealed_gets;
+    for (from, last, expected) in [(0, 126, 64), (127, 139, 6)] {
+        let before = get(gets);
+        let at = ReadAt {
+            from,
+            selector: Some("wanted"),
+            max_bytes: 1 << 20,
+        };
+        let page = merged(&rig.engine, hash, at, Deliver::Durable)
+            .await
+            .unwrap();
+        assert_eq!(get(gets) - before, expected);
+        assert_eq!(page.last, Some(last));
+        assert_eq!(page.completed, last == 139);
+        assert_eq!(
+            page.recs.iter().map(|r| r.off).collect::<Vec<_>>(),
+            (from..=last).filter(|n| n % 2 == 0).collect::<Vec<_>>()
+        );
+    }
+    rig.engine.begin_close();
+}
+
+fn tenant_in(prefix: &str) -> [u8; 16] {
+    use crate::crypto::{RouteHash, SegmentHash};
+    use crate::tenant::{CanonicalStreamName, ProjectId, TenantStreamRef};
+    let range = crate::keyspace::range::Range::of(prefix);
+    (1..200)
+        .map(|i| {
+            let name = CanonicalStreamName::new("events").unwrap();
+            let tenant =
+                TenantStreamRef::new(ProjectId::new(&format!("project-{i}")).unwrap(), name);
+            crate::keyspace::entity_hash(
+                &RouteHash::for_stream(&tenant),
+                &SegmentHash::for_stream(&tenant, "00000000000000000000000000000001"),
+            )
+        })
+        .find(|h| range.contains(*h))
+        .unwrap()
+        .bytes()
+}
+
+async fn locator_rows(db: &slatedb::Db, hash: [u8; 16]) -> Vec<(bytes::Bytes, bytes::Bytes)> {
+    let prefix = crate::spill::postings::catalog::prefix(&hash);
+    let mut rows = db.scan_prefix(&prefix[..], ..).await.unwrap();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        assert!(crate::spill::postings::catalog::decode(hash, &row.key, &row.value).is_some());
+        out.push((row.key, row.value));
+    }
+    out
+}
+
+async fn projected_child(
+    rig: &super::tests::Rig,
+    prefix: &str,
+    hash: [u8; 16],
+    other: [u8; 16],
+) -> slatedb::CloneSourceSpec {
+    use crate::topology::split::key_bounds;
+    use slatedb::config::{CheckpointOptions, CheckpointScope};
+    let cp = rig
+        .engine
+        .db
+        .create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+        .await
+        .unwrap();
+    let source = slatedb::CloneSourceSpec::with_checkpoint(rig.path.clone(), cp.id)
+        .with_projection_range(key_bounds(prefix));
+    let path = format!("{}-child-{prefix}", rig.path);
+    slatedb::admin::AdminBuilder::new(path.as_str(), rig.store.clone())
+        .build()
+        .create_clone_builder_from_source(source)
+        .build()
+        .await
+        .unwrap();
+    let db = crate::keyspace::db_builder(path.as_str(), rig.store.clone())
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(
+        locator_rows(&db, hash).await,
+        locator_rows(&rig.engine.db, hash).await
+    );
+    assert!(locator_rows(&db, other).await.is_empty());
+    let cp = db
+        .create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    slatedb::CloneSourceSpec::with_checkpoint(path, cp.id).with_projection_range(key_bounds(prefix))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn same_pk_in_two_tenants_survives_projected_children_and_union_clone() {
+    use super::tests::append_lane;
+    use bytes::Bytes;
+    let rig = super::gc_tests::gc_rig("catalog-projection").await;
+    let (a, b) = (tenant_in("0"), tenant_in("1"));
+    for (hash, value) in [(a, b"A"), (b, b"B")] {
+        append_lane(&rig.engine, hash, "pk=42", vec![Bytes::from_static(value)]).await;
+        append_lane(
+            &rig.engine,
+            hash,
+            "different",
+            vec![Bytes::from_static(b"x")],
+        )
+        .await;
+    }
+    rig.engine.seal_once(Trigger::Requested).await.unwrap();
+    rig.engine.fold_once().await.unwrap();
+    for (hash, value) in [(a, b"A"), (b, b"B"), (a, b"A")] {
+        let at = ReadAt {
+            from: 0,
+            selector: Some("pk=42"),
+            max_bytes: 1024,
+        };
+        let page = merged(&rig.engine, hash, at, Deliver::Durable)
+            .await
+            .unwrap();
+        assert_eq!(page.recs.len(), 1);
+        assert_eq!(page.recs.iter().next().unwrap().payload.as_ref(), value);
+        assert_eq!(locator_rows(&rig.engine.db, hash).await.len(), 1);
+    }
+    let low = projected_child(&rig, "0", a, b).await;
+    let high = projected_child(&rig, "1", b, a).await;
+    let path = format!("{}-union", rig.path);
+    slatedb::admin::AdminBuilder::new(path.as_str(), rig.store.clone())
+        .build()
+        .create_clone_builder_from_source(low)
+        .with_source(high)
+        .build()
+        .await
+        .unwrap();
+    let db = crate::keyspace::db_builder(path.as_str(), rig.store.clone())
+        .build()
+        .await
+        .unwrap();
+    for hash in [a, b] {
+        assert_eq!(
+            locator_rows(&db, hash).await,
+            locator_rows(&rig.engine.db, hash).await
+        );
+    }
+    db.close().await.unwrap();
+    rig.engine.begin_close();
+}
+
+pub(super) fn force_seed_collision(
+    rig: &super::tests::Rig,
+    hash: [u8; 16],
+    entry: &crate::spill::directory::DirEntry,
+    key: &str,
+) {
+    use crate::spill::postings::{
+        Seeded,
+        seed::{Seed, fingerprint},
+    };
+    let mut d = rig.engine.layout.seal.directory.write().unwrap();
+    let mut raw = d.seed(entry).unwrap().bytes().to_vec();
+    raw[..5].copy_from_slice(&fingerprint(&hash, key));
+    let seed = Seed::checked(bytes::Bytes::from(raw), entry).unwrap();
+    d.insert(
+        hash,
+        Seeded {
+            entry: entry.clone(),
+            seed,
+        },
+    );
+}
+
 /// **HIS-017.** One stream sealed one page a chunk, 300 chunks, read without
 /// a ring and with every GET parked: exactly eight are in flight at once;
 /// released, the read fetches 256 chunks and serves their 256 records, and
@@ -200,5 +382,179 @@ async fn a_keyed_page_reaches_a_match_fifty_thousand_offsets_ahead() {
     );
     assert_eq!(page.last, Some(51_000));
     assert!(page.completed);
+    rig.engine.begin_close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_fold_publishes_an_entity_scoped_locator() {
+    use super::tests::append_lane;
+    use bytes::Bytes;
+    let rig = rig_with("locator", manual(), 0, Duration::from_millis(2)).await;
+    let hash = [3; 16];
+    append_lane(&rig.engine, hash, "k", vec![Bytes::from_static(b"1")]).await;
+    rig.engine.seal_once(Trigger::Requested).await.unwrap();
+    rig.engine.fold_once().await.unwrap();
+    let mut prefix = crate::keyspace::stream_row(&hash, 1);
+    prefix.push(b'J');
+    let mut rows = rig.engine.db.scan_prefix(&prefix[..], ..).await.unwrap();
+    let mut count = 0;
+    while rows.next().await.unwrap().is_some() {
+        count += 1;
+    }
+    assert_eq!(count, 1, "one locator for a folded run");
+    rig.engine.begin_close();
+}
+
+const HITS: [u64; 3] = [17, 50_042, 100_003];
+
+/// Build real encrypted pages in batches, avoiding a hundred thousand
+/// committer round trips. Publish their K rows and use the production fold.
+async fn historic_run(rig: &super::tests::Rig, hash: [u8; 16], start: u64) {
+    use crate::spill::test_pages::keyed_page;
+    use crate::spill::{directory, object, postings};
+    use object_store::{ObjectStoreExt, PutPayload};
+    let mut inputs = Vec::new();
+    for i in 0..5 {
+        let first = start + i * 5100;
+        let pages = (first..first + 5100)
+            .map(|off| {
+                let key = if HITS.contains(&off) {
+                    "pk=42".to_string()
+                } else {
+                    format!("other-{}", off % 500)
+                };
+                keyed_page(&hash, &key, off, &[off.to_be_bytes().to_vec()], 7)
+            })
+            .collect();
+        inputs.push(object::ChunkInput {
+            hash,
+            first,
+            max_ts: 7,
+            pages,
+        });
+    }
+    let summaries: Vec<_> = inputs
+        .iter()
+        .map(|c| postings::Summary::of(c).unwrap())
+        .collect();
+    let object = object::encode(&inputs).unwrap();
+    let claim = rig.engine.claim_object();
+    let id = claim.id;
+    let path = crate::spill::object_path(&rig.engine.object_root(id.home), id);
+    rig.store
+        .put(
+            &object_store::path::Path::from(path),
+            object.parts.iter().cloned().collect::<PutPayload>(),
+        )
+        .await
+        .unwrap();
+    let rows: Vec<_> = object.chunks.iter().zip(&summaries).collect();
+    let mut batch = slatedb::WriteBatch::new();
+    batch.put(directory::directory_key(id), postings::encode(&rows));
+    rig.engine.write_index_batch(batch).await.unwrap();
+    let report = rig.engine.fold_once().await.unwrap();
+    assert_eq!(report.entries, 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn three_matches_in_102000_mixed_pages_fetch_only_their_three_ranges() {
+    let rig = super::gc_tests::gc_rig("historic-key").await;
+    let hash = [78; 16];
+    for i in 0..4 {
+        historic_run(&rig, hash, i * 25_500).await;
+    }
+    let handle = rig.engine.stream_handle(hash).await.unwrap();
+    {
+        let mut state = handle.state.lock().unwrap();
+        state.applied.next = 102_000;
+        state.applied.absorbed = 102_000;
+        state.durable.next = 102_000;
+        state.durable.absorbed = 102_000;
+    }
+    check_historic_hits(&rig, hash).await;
+    while let Some(result) = rig.engine.merge_once().await {
+        result.unwrap();
+    }
+    assert_eq!(rig.engine.layout.seal.fold.set().len(), 1);
+    check_historic_hits(&rig, hash).await;
+    rig.engine.begin_close();
+}
+
+async fn check_historic_hits(rig: &super::tests::Rig, hash: [u8; 16]) {
+    let sp = &rig.engine.layout.seal;
+    for selector in ["absent", "pk=42"] {
+        let data = get(&sp.counters.sealed_gets);
+        let bytes = get(&sp.hooks.get_bytes);
+        let index = get(&sp.hooks.index_gets);
+        let ib = get(&sp.hooks.index_bytes);
+        let page = merged(
+            &rig.engine,
+            hash,
+            ReadAt {
+                from: 0,
+                selector: Some(selector),
+                max_bytes: 1 << 20,
+            },
+            Deliver::Durable,
+        )
+        .await
+        .unwrap();
+        let want = if selector == "absent" {
+            &[][..]
+        } else {
+            &HITS[..]
+        };
+        let got: Vec<_> = page
+            .recs
+            .iter()
+            .map(|r| {
+                assert_eq!(r.payload.as_ref(), r.off.to_be_bytes());
+                r.off
+            })
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(page.last, Some(101_999));
+        assert!(page.completed);
+        assert_eq!(get(&sp.counters.sealed_gets) - data, want.len() as u64);
+        assert!(get(&sp.hooks.get_bytes) - bytes <= 512 * want.len() as u64);
+        assert!(get(&sp.hooks.index_gets) - index <= 12);
+        assert!(get(&sp.hooks.index_bytes) - ib <= 80 << 10);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_keyed_page_stops_before_a_partial_run_at_the_index_budget() {
+    use super::tests::append_lane;
+    use bytes::Bytes;
+    let rig = super::gc_tests::gc_rig("budget-postings").await;
+    let hash = [56; 16];
+    for _ in 0..24 {
+        for key in ["wanted", "other"] {
+            append_lane(&rig.engine, hash, key, vec![Bytes::from_static(b"v")]).await;
+        }
+        rig.engine.seal_once(Trigger::Requested).await.unwrap();
+        rig.engine.fold_once().await.unwrap();
+    }
+    let hooks = &rig.engine.layout.seal.hooks;
+    for (from, last) in [(0, 41), (42, 47)] {
+        let before = get(&hooks.index_gets);
+        let bytes = get(&hooks.index_bytes);
+        let at = ReadAt {
+            from,
+            selector: Some("wanted"),
+            max_bytes: 1 << 20,
+        };
+        let page = merged(&rig.engine, hash, at, Deliver::Durable)
+            .await
+            .unwrap();
+        assert!(get(&hooks.index_gets) - before <= 64);
+        assert!(get(&hooks.index_bytes) - bytes <= 1 << 20);
+        assert_eq!(page.last, Some(last));
+        assert_eq!(page.completed, last == 47);
+        assert_eq!(
+            page.recs.iter().map(|r| r.off).collect::<Vec<_>>(),
+            (from..=last).step_by(2).collect::<Vec<_>>()
+        );
+    }
     rig.engine.begin_close();
 }
