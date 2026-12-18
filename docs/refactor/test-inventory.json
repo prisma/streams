@@ -6235,6 +6235,17 @@
     ]
   },
   {
+    "name": "a_stream_splits_children_separate_on_the_next_cut_and_spread_across_all_shards",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "303898a7d36211c87b30048b5878d5bdf843e1fde17a60449625dcd7ece3ca05",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/topology_doubling.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_stream_that_has_split_63_times_declines_its_next_split_and_keeps_its_map",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -6499,6 +6510,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/queue_split.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_two_segment_hot_stream_on_one_shard_is_cut_separable_and_splits_the_shard",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "293fa41ffb95ec7e15df2bfeaab6f34a15df13ae510b747870338dae84701afe",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/topology_doubling.rs",
     "scenarios": []
   },
   {

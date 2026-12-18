@@ -32,20 +32,33 @@ pub(crate) struct ShardLoad {
     #[serde(default)]
     pub handle_max_resident: u64,
     /// The part of `appends_per_s` the shard's busiest stream carried over the last beat: one
-    /// entity's share of the appends axis, which a split cannot relieve (`hot_entity`).
+    /// entity's share of the appends axis (`hot_entity`).
     #[serde(default)]
     pub top_stream_appends_per_s: u64,
+    /// The part of `appends_per_s` carried by the quieter side of the shard's next split cut
+    /// (`bit(prefix.len())`) over the last beat: `min(child_0, child_1)`, 0 at depth 24 or on a
+    /// non-bit label (`hot_entity`).
+    #[serde(default)]
+    pub lesser_child_appends_per_s: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Share {
+    top: u64,
+    lesser: u64,
+    all: u64,
 }
 
 /// Each owned shard's resident streams' applied tails at the last beat, and so how much of the
-/// shard's appends its busiest stream carried since the beat before (rev 4 §4.3's hot entity).
+/// shard's appends its busiest stream and its next cut's quieter child carried since the beat
+/// before (rev 4 §4.3's hot entity, amended by #301).
 #[derive(Debug, Default)]
 pub(super) struct TopStreams {
     // mt-lint: allow(name-keyed-map): shard prefix -> its resident streams' tails, not stream identity
     tails: BTreeMap<String, HashMap<[u8; 16], u64>>,
-    /// By shard: the busiest stream's growth over the last beat, and every stream's.
+    /// By shard: the busiest stream's growth, the quieter cut side's growth, and every stream's.
     // mt-lint: allow(name-keyed-map): shard prefix -> its busiest stream's share, not stream identity
-    shares: BTreeMap<String, (u64, u64)>,
+    shares: BTreeMap<String, Share>,
 }
 
 impl TopStreams {
@@ -56,7 +69,7 @@ impl TopStreams {
         let mut shares = BTreeMap::new();
         for (prefix, engine) in engines {
             let now: HashMap<[u8; 16], u64> = engine.applied_tails().into_iter().collect();
-            shares.insert(prefix.clone(), share(self.tails.get(prefix), &now));
+            shares.insert(prefix.clone(), share(prefix, self.tails.get(prefix), &now));
             tails.insert(prefix.clone(), now);
         }
         (self.tails, self.shares) = (tails, shares);
@@ -64,31 +77,61 @@ impl TopStreams {
 
     /// The part of `appends_per_s` the busiest stream of `prefix` carried over the last beat.
     fn top_of(&self, prefix: &str, appends_per_s: u64) -> u64 {
-        match self.shares.get(prefix) {
-            Some(&(top, all)) if all > 0 => {
-                let part = u128::from(appends_per_s) * u128::from(top) / u128::from(all);
-                u64::try_from(part).unwrap_or(u64::MAX)
-            }
-            _ => 0,
-        }
+        self.shares
+            .get(prefix)
+            .map_or(0, |s| scale(s.top, s.all, appends_per_s))
+    }
+
+    /// The part of `appends_per_s` the quieter side of `prefix`'s next split cut carried.
+    fn lesser_of(&self, prefix: &str, appends_per_s: u64) -> u64 {
+        self.shares
+            .get(prefix)
+            .map_or(0, |s| scale(s.lesser, s.all, appends_per_s))
     }
 }
 
-/// The busiest stream's growth from `before` to `now`, and every stream's. A stream not in
-/// `before` has no measured growth; with no `before` nothing is measured.
-fn share(before: Option<&HashMap<[u8; 16], u64>>, now: &HashMap<[u8; 16], u64>) -> (u64, u64) {
+fn scale(part: u64, all: u64, appends_per_s: u64) -> u64 {
+    if all == 0 {
+        return 0;
+    }
+    let scaled = u128::from(appends_per_s) * u128::from(part) / u128::from(all);
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+fn cut_bit(prefix: &str) -> Option<usize> {
+    crate::keyspace::range::Range::parse(prefix)?;
+    (prefix.len() < crate::keyspace::ROUTE_PREFIX_BITS).then_some(prefix.len())
+}
+
+/// The busiest stream's growth, the quieter side of `prefix`'s next cut (`bit(prefix.len())`),
+/// and every stream's growth from `before` to `now`. A stream not in `before` has no measured
+/// growth; with no `before` nothing is measured.
+fn share(
+    prefix: &str,
+    before: Option<&HashMap<[u8; 16], u64>>,
+    now: &HashMap<[u8; 16], u64>,
+) -> Share {
     let Some(before) = before else {
-        return (0, 0);
+        return Share::default();
     };
-    let (mut top, mut all) = (0_u64, 0_u64);
+    let cut = cut_bit(prefix);
+    let (mut top, mut all, mut children) = (0_u64, 0_u64, [0_u64; 2]);
     for (hash, next) in now {
         if let Some(previous) = before.get(hash) {
             let grew = next.saturating_sub(*previous);
             top = top.max(grew);
             all = all.saturating_add(grew);
+            if let Some(d) = cut {
+                let side = usize::from((hash[d / 8] >> (7 - (d % 8))) & 1);
+                children[side] = children[side].saturating_add(grew);
+            }
         }
     }
-    (top, all)
+    Share {
+        top,
+        lesser: children[0].min(children[1]),
+        all,
+    }
 }
 
 /// What `groups` committed in the `window_ms` before `now_ms`: records and bytes per second,
@@ -146,6 +189,7 @@ pub(super) fn of_engines(
                 resident_streams: engine.resident_streams_peak() as u64,
                 handle_max_resident: handle_max_resident as u64,
                 top_stream_appends_per_s: top.top_of(prefix, appends_per_s),
+                lesser_child_appends_per_s: top.lesser_of(prefix, appends_per_s),
             }
         })
         .collect()
@@ -153,7 +197,7 @@ pub(super) fn of_engines(
 
 #[cfg(test)]
 mod tests {
-    use super::{GroupTiming, ShardLoad, TIMING_RING, TopStreams, of_engines, rates, share};
+    use super::{GroupTiming, ShardLoad, Share, TIMING_RING, TopStreams, of_engines, rates, share};
     use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
 
@@ -199,24 +243,53 @@ mod tests {
         );
     }
 
-    /// The busiest stream's growth over the beat against every stream's: a stream new since
-    /// the last beat, and a first beat, measure nothing.
+    /// The busiest stream's growth and the next cut's quieter child over the beat against every
+    /// stream's: a stream new since the last beat, a 24-bit leaf, and a first beat measure nothing.
     #[test]
     fn a_shards_busiest_stream_is_measured_by_its_tails_growth() {
         let tails = |pairs: &[(u8, u64)]| -> HashMap<[u8; 16], u64> {
             pairs.iter().map(|&(id, next)| ([id; 16], next)).collect()
         };
-        let before = tails(&[(1, 100), (2, 50), (3, 10)]);
-        let now = tails(&[(1, 160), (2, 70), (3, 10), (4, 900)]);
-        assert_eq!(share(Some(&before), &now), (60, 80));
-        assert_eq!(share(None, &now), (0, 0));
+        let before = tails(&[(0x20, 100), (0xA0, 50), (0x10, 10)]);
+        let now = tails(&[(0x20, 160), (0xA0, 70), (0x10, 10), (0xC0, 900)]);
+        assert_eq!(
+            share("", Some(&before), &now),
+            Share {
+                top: 60,
+                lesser: 20,
+                all: 80
+            }
+        );
+        assert_eq!(share("", None, &now), Share::default());
+        let deepest = "0".repeat(crate::keyspace::ROUTE_PREFIX_BITS);
+        assert_eq!(
+            share(&deepest, Some(&before), &now),
+            Share {
+                top: 60,
+                lesser: 0,
+                all: 80
+            }
+        );
         let top = TopStreams {
             tails: BTreeMap::new(),
-            shares: BTreeMap::from([("0".to_owned(), (60, 80)), ("1".to_owned(), (0, 0))]),
+            shares: BTreeMap::from([
+                (
+                    "0".to_owned(),
+                    Share {
+                        top: 60,
+                        lesser: 20,
+                        all: 80,
+                    },
+                ),
+                ("1".to_owned(), Share::default()),
+            ]),
         };
         assert_eq!(top.top_of("0", 200), 150, "three quarters of 200");
+        assert_eq!(top.lesser_of("0", 200), 50, "one quarter of 200");
         assert_eq!(top.top_of("1", 200), 0, "nothing measured");
+        assert_eq!(top.lesser_of("1", 200), 0, "nothing measured");
         assert_eq!(top.top_of("10", 200), 0, "a shard not observed");
+        assert_eq!(top.lesser_of("10", 200), 0, "a shard not observed");
     }
 
     #[test]
@@ -264,7 +337,14 @@ mod tests {
         ]);
         let top = TopStreams {
             tails: BTreeMap::new(),
-            shares: BTreeMap::from([("01".to_owned(), (1, 4))]),
+            shares: BTreeMap::from([(
+                "01".to_owned(),
+                Share {
+                    top: 1,
+                    lesser: 1,
+                    all: 4,
+                },
+            )]),
         };
         let loads = of_engines(&[("01".to_owned(), engine)], 9, NOW, 15_000, &top);
         let load = ShardLoad {
@@ -275,6 +355,7 @@ mod tests {
             resident_streams: 0,
             handle_max_resident: 9,
             top_stream_appends_per_s: 50,
+            lesser_child_appends_per_s: 50,
         };
         assert_eq!(loads, [load]);
     }

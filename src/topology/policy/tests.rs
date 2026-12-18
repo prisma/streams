@@ -29,7 +29,7 @@ pub(super) fn usage(used: u64) -> Usage {
     Usage {
         used,
         safe: 100,
-        top_entity: 0,
+        ..Usage::default()
     }
 }
 
@@ -273,7 +273,7 @@ fn the_most_loaded_axis_is_the_one_that_counts() {
         Usage {
             used: 70_000,
             safe: 100_000,
-            top_entity: 0,
+            ..Usage::default()
         },
     );
     let mut policy = Policy::default();
@@ -295,7 +295,7 @@ fn an_axis_with_no_measured_capacity_is_no_constraint() {
         Usage {
             used: 50,
             safe: 0,
-            top_entity: 0,
+            ..Usage::default()
         },
     );
     let mut policy = Policy::default();
@@ -322,6 +322,7 @@ fn one_entity_carrying_half_of_the_binding_axis_holds_the_split() {
                 used: 80,
                 safe: 100,
                 top_entity: top,
+                lesser_child: 0,
             },
         );
         view.leaves[2].load.insert(
@@ -330,6 +331,7 @@ fn one_entity_carrying_half_of_the_binding_axis_holds_the_split() {
                 used: 30,
                 safe: 100,
                 top_entity: 30,
+                lesser_child: 0,
             },
         );
         let mut policy = Policy::default();
@@ -354,6 +356,7 @@ fn a_hot_entity_on_an_axis_that_does_not_bind_does_not_hold_the_split() {
             used: 72,
             safe: 100,
             top_entity: 72,
+            lesser_child: 0,
         },
     );
     view.leaves[2].load.insert(
@@ -362,6 +365,7 @@ fn a_hot_entity_on_an_axis_that_does_not_bind_does_not_hold_the_split() {
             used: 80,
             safe: 100,
             top_entity: 1,
+            lesser_child: 0,
         },
     );
     let mut policy = Policy::default();
@@ -690,7 +694,7 @@ fn a_shard_whose_resident_handles_reach_its_cap_splits_on_the_emergency_line() {
         Usage {
             used: 8_192,
             safe: 8_192,
-            top_entity: 0,
+            ..Usage::default()
         },
     );
     let mut policy = Policy::default();
@@ -901,6 +905,7 @@ fn a_hot_leaf_the_fleet_axis_marks_is_held() {
             used: 10,
             safe: 100,
             top_entity: 5,
+            lesser_child: 0,
         },
     );
     view.split_demand = 1;
@@ -925,6 +930,7 @@ fn an_unmeasured_axis_never_binds_and_an_idle_leaf_is_not_hot() {
         used,
         safe,
         top_entity,
+        lesser_child: 0,
     };
     let load = BTreeMap::from([
         (Axis::Appends, used(50, 100, 0)),
@@ -945,7 +951,7 @@ fn an_unmeasured_axis_does_not_keep_a_pair_from_being_quiet() {
     let unmeasured = Usage {
         used: 5,
         safe: 0,
-        top_entity: 0,
+        ..Usage::default()
     };
     let b = BTreeMap::from([(Axis::Streams, unmeasured)]);
     assert!(super::quiet(&a, &b, 50));

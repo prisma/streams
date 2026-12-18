@@ -318,6 +318,7 @@
     "topology_model": 34,
     "topology_ops": 35,
     "topology_policy": 246,
+    "topology_policy_hot_entity": 24,
     "topology_policy_latch": 25,
     "topology_policy_loop": 60,
     "topology_policy_loop_backoff": 17,

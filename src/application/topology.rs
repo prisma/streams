@@ -442,9 +442,8 @@ async fn resume_incarnation(
                 );
                 return None;
             };
-            let parent_prefix = crate::registry::shard_for_hash(&prefixes, &low_route);
             let mint = child_hash(stream, epoch);
-            let high_route = high_child_route(stream, child_id, &prefixes, &parent_prefix, &mint);
+            let high_route = high_child_route(stream, child_id, &prefixes, &low_route, &mint);
             let children = [(map.next_seg_id, low_route), (child_id, high_route)];
             if mints_sentinel(&children, &mint) {
                 return None;
@@ -583,32 +582,45 @@ async fn resume_merge(
     .await
 }
 
-/// The route of a split's high child `child_id`: the first salted candidate whose entity hash
-/// (`mint`) is not the sentinel's (S3a-DESIGN §1, F12: a split takes its next salt) on a shard
-/// other than the parent's `parent_prefix`, or the first on a single-shard topology.
-/// Deterministic, so every CAS retry draws the same.
+/// Bit `d` (0-indexed from the MSB of byte 0) of a 16-byte route hash.
+fn route_bit(route: &[u8; 16], d: usize) -> u8 {
+    (route[d / 8] >> (7 - (d % 8))) & 1
+}
+
+/// The route of a split's high child `child_id`: the first salted candidate in `0..64` whose
+/// entity hash (`mint`) is not the sentinel's (S3a-DESIGN §1, F12), that lands on a shard other
+/// than `low_route`'s parent shard when `prefixes.len() >= 2` (preserving salted spread across all
+/// shards), and whose bit `d = parent_prefix.len()` (`d < 24`) differs from `low_route`'s bit `d`
+/// (including `d = 0` on a 1-shard cell) so the parent shard's next split cut separates the two
+/// children. Deterministic, so every CAS retry draws the same.
 fn high_child_route(
     stream: &crate::tenant::TenantStreamRef,
     child_id: u32,
     prefixes: &[String],
-    parent_prefix: &str,
+    low_route: &[u8; 16],
     mint: impl Fn(u32, [u8; 16]) -> crate::keyspace::EntityHash,
 ) -> [u8; 16] {
-    let mut high_route = [0u8; 16];
-    for salt in 0u32..16 {
+    let parent_prefix = crate::registry::shard_for_hash(prefixes, low_route);
+    let cut = parent_prefix.len();
+    let mut fallback = [0u8; 16];
+    for salt in 0u32..64 {
         // Contract r1: route-child-v1 + project + name + child_segment_id + salt — the layout-4
         // domain-separated construction (was the "\0segroute\0" delimiter string).
-        high_route = crate::crypto::RouteHash::for_child(stream, child_id, &salt.to_be_bytes()).0;
+        let high_route =
+            crate::crypto::RouteHash::for_child(stream, child_id, &salt.to_be_bytes()).0;
         if mint(child_id, high_route).is_sentinel() {
             continue;
         }
-        if prefixes.len() < 2
-            || crate::registry::shard_for_hash(prefixes, &high_route) != parent_prefix
-        {
-            break;
+        fallback = high_route;
+        let leaves_parent = prefixes.len() < 2
+            || crate::registry::shard_for_hash(prefixes, &high_route) != parent_prefix;
+        let crosses_cut = cut >= crate::keyspace::ROUTE_PREFIX_BITS
+            || route_bit(&high_route, cut) != route_bit(low_route, cut);
+        if leaves_parent && crosses_cut {
+            return high_route;
         }
     }
-    high_route
+    fallback
 }
 
 /// Whether a segment the change would mint, `(seg_id, route)`, would have the sentinel's entity hash
@@ -655,7 +667,7 @@ mod sentinel_tests {
     }
 
     /// A split whose high child's salted route would mint the sentinel's entity hash takes the next
-    /// salt (the third mint site, creation's re-draw, is `creation`'s
+    /// qualifying salt (the third mint site, creation's re-draw, is `creation`'s
     /// `an_entity_hash_in_the_sentinel_space_is_refused`).
     #[test]
     fn a_split_takes_its_next_salt_past_the_sentinel() {
@@ -669,10 +681,16 @@ mod sentinel_tests {
         let salted =
             |salt: u32| crate::crypto::RouteHash::for_child(&stream, 2, &salt.to_be_bytes()).0;
         let real = super::child_hash(&stream, "00112233445566778899aabbccddeeff");
+        let mut low = [0u8; 16];
+        low[0] = !salted(0)[0];
         assert_eq!(
-            super::high_child_route(&stream, 2, &[], "", &real),
+            super::high_child_route(&stream, 2, &[], &low, &real),
             salted(0)
         );
+        let next = (1..64)
+            .map(salted)
+            .find(|r| super::route_bit(r, 0) != super::route_bit(&low, 0))
+            .unwrap();
         let first_is_sentinel = |id, route| {
             if route == salted(0) {
                 ff
@@ -680,12 +698,13 @@ mod sentinel_tests {
                 real(id, route)
             }
         };
-        let route = super::high_child_route(&stream, 2, &[], "", first_is_sentinel);
-        assert_eq!(route, salted(1), "the next salt");
+        let route = super::high_child_route(&stream, 2, &[], &low, first_is_sentinel);
+        assert_eq!(route, next, "the next non-sentinel salt across bit 0");
     }
 
-    /// On two shards or more a split's high child takes the first salt that lands on a shard other
-    /// than its parent's; on one shard, the first salt.
+    /// On one shard a split's high child takes the first salt in `0..64` whose bit 0 differs from
+    /// `low_route`'s bit 0; on two or more shards it takes the first salt that lands on another
+    /// shard AND differs at bit `d = parent_prefix.len()` (`d < 24`).
     #[test]
     fn a_split_puts_its_high_child_on_another_shard() {
         let stream = crate::tenant::ProjectId::new("proj-test")
@@ -694,13 +713,27 @@ mod sentinel_tests {
         let salted =
             |salt: u32| crate::crypto::RouteHash::for_child(&stream, 2, &salt.to_be_bytes()).0;
         let real = super::child_hash(&stream, "00112233445566778899aabbccddeeff");
+        let low = crate::crypto::RouteHash::for_stream(&stream).0;
+        let one_prefixes = [String::new()];
+        let want_one = (0..64)
+            .map(salted)
+            .find(|r| super::route_bit(r, 0) != super::route_bit(&low, 0))
+            .unwrap();
+        let one = super::high_child_route(&stream, 2, &one_prefixes, &low, &real);
+        assert_eq!(one, want_one, "one shard: first salt separating bit 0");
+        assert_ne!(super::route_bit(&one, 0), super::route_bit(&low, 0));
+
         let prefixes = ["0".to_string(), "1".to_string()];
         let shard = |route: &[u8; 16]| crate::registry::shard_for_hash(&prefixes, route);
-        let parent = shard(&salted(0));
-        let other = (1..16).map(salted).find(|r| shard(r) != parent).unwrap();
-        let two = super::high_child_route(&stream, 2, &prefixes, &parent, &real);
-        assert_eq!(two, other, "the first salt off the parent's shard");
-        let one = super::high_child_route(&stream, 2, &prefixes[..1], &parent, &real);
-        assert_eq!(one, salted(0), "one shard: the first salt");
+        let parent = shard(&low);
+        let want_two = (0..64)
+            .map(salted)
+            .find(|r| shard(r) != parent && super::route_bit(r, 1) != super::route_bit(&low, 1))
+            .unwrap();
+        let two = super::high_child_route(&stream, 2, &prefixes, &low, &real);
+        assert_eq!(
+            two, want_two,
+            "two shards: off parent shard and separating bit 1"
+        );
     }
 }

@@ -258,6 +258,7 @@ OWNERS = (
     # A doubling splits only this member's own leaves (the lead's ruling L1): its units and its DST.
     owner('topology_policy', 'src/topology/policy.rs', 'topology::policy:: dst_tests::topology_arrival:: '
           'dst_tests::topology_doubling:: dst_tests::topology_rise::'),
+    owner('topology_policy_hot_entity', 'src/topology/policy/hot_entity.rs', 'topology::policy::'),
     owner('topology_policy_latch', 'src/topology/policy/latch.rs', 'topology::policy::'),
     owner('topology_policy_reason', 'src/topology/policy/reason.rs',
           'topology::policy::reason dst_tests::topology_policy::'),

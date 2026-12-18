@@ -18,14 +18,15 @@ pub(crate) enum Axis {
     Committer,
 }
 
-/// A leaf's use of one axis against the axis's measured safe capacity, and the largest share
-/// any one stream or queue carries of that use. An axis with no measured capacity is no
-/// constraint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A leaf's use of one axis against the axis's measured safe capacity, the largest share any one
+/// stream or queue carries of that use, and the quieter side of the leaf's next split cut. An axis
+/// with no measured capacity is no constraint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Usage {
     pub used: u64,
     pub safe: u64,
     pub top_entity: u64,
+    pub lesser_child: u64,
 }
 
 /// One leaf of the cell's topology as the tick sees it.
@@ -834,17 +835,7 @@ fn over_one(u: &Usage, pct: u64) -> bool {
     u.safe > 0 && u128::from(u.used) * 100 >= u128::from(pct) * u128::from(u.safe)
 }
 
-/// The binding axis: the measured one most used against its capacity.
-fn binding(load: &BTreeMap<Axis, Usage>) -> Option<&Usage> {
-    load.values().filter(|u| u.safe > 0).max_by(|a, b| {
-        (u128::from(a.used) * u128::from(b.safe)).cmp(&(u128::from(b.used) * u128::from(a.safe)))
-    })
-}
-
-/// Whether one entity carries half or more of the binding axis.
-fn hot(load: &BTreeMap<Axis, Usage>) -> bool {
-    binding(load).is_some_and(|u| u.used > 0 && u128::from(u.top_entity) * 2 >= u128::from(u.used))
-}
+use hot_entity::{binding, hot};
 
 /// `a` against `b` by readiness: the more used on its binding axis first, then the deeper,
 /// then by prefix.
@@ -951,6 +942,7 @@ fn deepest_first(leaves: &[Leaf]) -> Vec<String> {
     prefixes
 }
 
+mod hot_entity;
 mod latch;
 mod reason;
 

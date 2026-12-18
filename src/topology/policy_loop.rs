@@ -516,6 +516,7 @@ fn load(appends_ceiling: u64, beat: &Heartbeat, prefix: &str) -> BTreeMap<Axis, 
         used,
         safe,
         top_entity: 0,
+        lesser_child: 0,
     };
     BTreeMap::from([
         (
@@ -524,6 +525,7 @@ fn load(appends_ceiling: u64, beat: &Heartbeat, prefix: &str) -> BTreeMap<Axis, 
                 used: shard.appends_per_s,
                 safe: appends_ceiling,
                 top_entity: shard.top_stream_appends_per_s,
+                lesser_child: shard.lesser_child_appends_per_s,
             },
         ),
         (
@@ -936,19 +938,20 @@ mod tests {
     /// committer against 100%; nothing for a prefix the beat does not report.
     #[test]
     fn a_leafs_load_is_its_owners_report_for_its_prefix() {
-        let loads = r#","shard_loads":[{"prefix":"00","appends_per_s":1},{"prefix":"01","appends_per_s":7,"committer_busy_pct":30,"resident_streams":5,"handle_max_resident":9,"top_stream_appends_per_s":4}]"#;
+        let loads = r#","shard_loads":[{"prefix":"00","appends_per_s":1},{"prefix":"01","appends_per_s":7,"committer_busy_pct":30,"resident_streams":5,"handle_max_resident":9,"top_stream_appends_per_s":4,"lesser_child_appends_per_s":3}]"#;
         let beat = beat("a", NOW, 0.0, loads);
-        let usage = |used: u64, safe: u64, top_entity: u64| Usage {
+        let usage = |used: u64, safe: u64, top_entity: u64, lesser_child: u64| Usage {
             used,
             safe,
             top_entity,
+            lesser_child,
         };
         assert_eq!(
             load(100, &beat, "01"),
             std::collections::BTreeMap::from([
-                (Axis::Appends, usage(7, 100, 4)),
-                (Axis::Streams, usage(5, 9, 0)),
-                (Axis::Committer, usage(30, 100, 0)),
+                (Axis::Appends, usage(7, 100, 4, 3)),
+                (Axis::Streams, usage(5, 9, 0, 0)),
+                (Axis::Committer, usage(30, 100, 0, 0)),
             ])
         );
         assert!(load(100, &beat, "1").is_empty(), "an unreported prefix");

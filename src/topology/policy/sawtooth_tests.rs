@@ -32,7 +32,7 @@ fn cell_at(pct: u64) -> View {
             Usage {
                 used,
                 safe: 8_192,
-                top_entity: 0,
+                ..Usage::default()
             },
         )]),
         arrived_ms: None,
@@ -111,7 +111,7 @@ fn six_leaf_cell(pct: u64, live: u32) -> View {
             Usage {
                 used,
                 safe: 8_192,
-                top_entity: 0,
+                ..Usage::default()
             },
         )]),
         arrived_ms: None,
@@ -195,7 +195,7 @@ fn solo_ask_instance_latches_sustained_minority_leaves_across_join() {
             Usage {
                 used: 2_080,
                 safe: 8_192,
-                top_entity: 0,
+                ..Usage::default()
             },
         )]),
         arrived_ms: None,
@@ -210,7 +210,7 @@ fn solo_ask_instance_latches_sustained_minority_leaves_across_join() {
             Usage {
                 used: 2_080,
                 safe: 8_192,
-                top_entity: 0,
+                ..Usage::default()
             },
         )]),
         arrived_ms: None,

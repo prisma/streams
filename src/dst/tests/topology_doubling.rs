@@ -270,3 +270,239 @@ async fn a_doubling_queue_of_a_peers_quiet_leaf_does_not_starve_the_doublers_own
     );
     shut([a, b]).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_stream_splits_children_separate_on_the_next_cut_and_spread_across_all_shards() {
+    use super::fixture_http::{HttpRigOptions, http_rig_build};
+    use super::fixture_requests::{PRISMA_KEY, preq};
+
+    let key = [("prisma-encryption-key", PRISMA_KEY)];
+    let one = http_rig_build(
+        mem(),
+        RigRuntime::incarnation(71),
+        HttpRigOptions {
+            prefixes: vec![String::new()],
+            ..Default::default()
+        },
+    )
+    .await;
+    for i in 0..16 {
+        let name = format!("cut1-{i}");
+        assert_eq!(
+            preq(
+                one.addr,
+                "PUT",
+                &format!("/v1/streams/{name}"),
+                &key,
+                br#"{"format":{"kind":"json"}}"#
+            )
+            .await
+            .0,
+            201
+        );
+        let sref = one.state.deployment.raw_adapter_sref(&name);
+        assert!(crate::scaler3::execute_split(&one.state, &sref, 0, 0x8000_0000_0000_0000).await);
+        one.state.registry.invalidate(&sref);
+        let d = one.state.registry.get(&sref).await.unwrap().unwrap();
+        let low = d.segment_route_by_id(1).unwrap();
+        let high = d.segment_route_by_id(2).unwrap();
+        assert_ne!(
+            (low[0] >> 7) & 1,
+            (high[0] >> 7) & 1,
+            "1-shard split of {name} must separate children across bit 0"
+        );
+    }
+    engine_shutdown(&one.state).await;
+
+    let eight_prefixes: Vec<String> = (0..8).map(|n| format!("{n:03b}")).collect();
+    let eight = http_rig_build(
+        mem(),
+        RigRuntime::incarnation(72),
+        HttpRigOptions {
+            prefixes: eight_prefixes.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut chosen = std::collections::BTreeSet::new();
+    for i in 0..32 {
+        let name = format!("cut8-{i}");
+        assert_eq!(
+            preq(
+                eight.addr,
+                "PUT",
+                &format!("/v1/streams/{name}"),
+                &key,
+                br#"{"format":{"kind":"json"}}"#
+            )
+            .await
+            .0,
+            201
+        );
+        let sref = eight.state.deployment.raw_adapter_sref(&name);
+        assert!(crate::scaler3::execute_split(&eight.state, &sref, 0, 0x8000_0000_0000_0000).await);
+        eight.state.registry.invalidate(&sref);
+        let d = eight.state.registry.get(&sref).await.unwrap().unwrap();
+        let low = d.segment_route_by_id(1).unwrap();
+        let high = d.segment_route_by_id(2).unwrap();
+        let low_shard = crate::registry::shard_for_hash(&eight_prefixes, &low);
+        let high_shard = crate::registry::shard_for_hash(&eight_prefixes, &high);
+        assert_ne!(
+            low_shard, high_shard,
+            "{name} high child must leave parent shard"
+        );
+        assert_ne!(
+            (low[0] >> 4) & 1,
+            (high[0] >> 4) & 1,
+            "8-shard split of {name} must separate children across bit d=3"
+        );
+        chosen.insert(high_shard);
+    }
+    assert!(
+        chosen.len() >= 6,
+        "high child routes must spread across shards rather than bouncing between 2: {chosen:?}"
+    );
+    engine_shutdown(&eight.state).await;
+}
+
+async fn drive_two_segment_load(
+    addr: std::net::SocketAddr,
+    low_rk: &str,
+    high_rk: &str,
+    stop: &AtomicBool,
+) {
+    use super::fixture_requests::{PRISMA_KEY, preq};
+
+    let mut turn = 0usize;
+    while !stop.load(Ordering::Relaxed) {
+        let rk = [low_rk, low_rk, low_rk, high_rk, high_rk][turn % 5];
+        let hdrs = [
+            ("prisma-encryption-key", PRISMA_KEY),
+            ("prisma-routing-key", rk),
+        ];
+        let _ = preq(
+            addr,
+            "POST",
+            "/v1/streams/hot-two/records",
+            &hdrs,
+            br#"{"n":1}"#,
+        )
+        .await;
+        turn += 1;
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+}
+
+async fn wait_for_split_or_hot_hold(
+    fleet: &Arc<dyn ObjectStore>,
+    state: &crate::http::AppState,
+    stop: &AtomicBool,
+) -> serde_json::Value {
+    use super::topology_policy::{document, leaves};
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut last = serde_json::Value::Null;
+    while tokio::time::Instant::now() < deadline {
+        last = document(fleet, "streams-1").await;
+        if leaves(state).len() >= 2 || last["topology_decision"] == "hold=hot_entity" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    last
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_two_segment_hot_stream_on_one_shard_is_cut_separable_and_splits_the_shard() {
+    use super::fixture_requests::{PRISMA_KEY, preq};
+    use super::topology_policy::{document, leaves, policy_rig, split_double};
+
+    let fleet = seeded().await;
+    let (rig, asked) = policy_rig(
+        fleet.clone(),
+        |cli| {
+            cli.fleet_max = 1;
+            lines(cli);
+        },
+        split_double,
+    )
+    .await;
+    let key = [("prisma-encryption-key", PRISMA_KEY)];
+    let (code, _, _) = preq(
+        rig.addr,
+        "PUT",
+        "/v1/streams/hot-two",
+        &key,
+        br#"{"format":{"kind":"json"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201);
+    let sref = rig.state.deployment.raw_adapter_sref("hot-two");
+    assert!(crate::scaler3::execute_split(&rig.state, &sref, 0, 0x8000_0000_0000_0000).await);
+    rig.state.registry.invalidate(&sref);
+    let split_desc = rig.state.registry.get(&sref).await.unwrap().unwrap();
+    let find_rk = |high: bool| {
+        (0..)
+            .map(|n| format!("rk-{high}-{n}"))
+            .find(|k| (crate::registry::StreamDesc::key_point(k) >= 0x8000_0000_0000_0000) == high)
+            .unwrap()
+    };
+    let (low_rk, high_rk) = (find_rk(false), find_rk(true));
+    // Seed both resident segment handles before the baseline beat so TopStreams tracks both
+    // tails from the first loaded window, then drive a 60/40 key split so top_entity >= 50%
+    // while lesser_child carries ~40% (>= 20%) across bit 0.
+    for rk in [&low_rk, &high_rk] {
+        let hdrs = [
+            ("prisma-encryption-key", PRISMA_KEY),
+            ("prisma-routing-key", rk.as_str()),
+        ];
+        let (c, _, _) = preq(
+            rig.addr,
+            "POST",
+            "/v1/streams/hot-two/records",
+            &hdrs,
+            br#"{"n":0}"#,
+        )
+        .await;
+        assert_eq!(c, 200);
+    }
+    let seeded_ts = document(&fleet, "streams-1").await["ts_ms"]
+        .as_i64()
+        .unwrap_or(0);
+    while document(&fleet, "streams-1").await["ts_ms"]
+        .as_i64()
+        .unwrap_or(0)
+        <= seeded_ts
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let stop = AtomicBool::new(false);
+    let ((), beat) = futures_util::future::join(
+        drive_two_segment_load(rig.addr, &low_rk, &high_rk, &stop),
+        wait_for_split_or_hot_hold(&fleet, &rig.state, &stop),
+    )
+    .await;
+    assert_eq!(
+        leaves(&rig.state),
+        ["0", "1"],
+        "2-segment hot stream on 1 shard must split instead of deadlocking at hot_entity: {beat}"
+    );
+    assert_eq!(*asked.lock().unwrap(), [""]);
+    assert!(
+        beat["shard_loads"][0]["lesser_child_appends_per_s"].as_u64() > Some(0),
+        "beat must report lesser_child_appends_per_s > 0: {beat}"
+    );
+    let halves = ["0".to_string(), "1".to_string()];
+    let s1 =
+        crate::registry::shard_for_hash(&halves, &split_desc.resolve_segment(&low_rk).shard_route);
+    let s2 =
+        crate::registry::shard_for_hash(&halves, &split_desc.resolve_segment(&high_rk).shard_route);
+    assert_ne!(
+        s1, s2,
+        "the two live segments must separate across child shards 0 and 1"
+    );
+    let report = rig.tasks.shutdown(Duration::from_secs(3)).await;
+    assert!(report.aborted.is_empty(), "{report:?}");
+    engine_shutdown(&rig.state).await;
+}
