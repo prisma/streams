@@ -53,11 +53,38 @@ struct CredHw {
 }
 
 #[derive(Debug)]
-struct FeedReadGate(Arc<tokio::sync::Semaphore>);
+pub(crate) struct FeedReadGate {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    grants_first: std::sync::atomic::AtomicBool,
+}
 
-impl Default for FeedReadGate {
+impl FeedReadGate {
+    fn new() -> Self {
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            grants_first: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn semaphore(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.semaphore)
+    }
+
+    pub(crate) fn grants_first(&self) -> bool {
+        self.grants_first.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_grants_first(&self, value: bool) {
+        self.grants_first.store(value, Ordering::Release);
+    }
+}
+
+#[derive(Debug)]
+struct FeedReadSlot(Arc<FeedReadGate>);
+
+impl Default for FeedReadSlot {
     fn default() -> Self {
-        Self(Arc::new(tokio::sync::Semaphore::new(1)))
+        Self(Arc::new(FeedReadGate::new()))
     }
 }
 
@@ -93,7 +120,7 @@ pub(super) struct HighWater {
     grant_file_sha: Option<([u8; 32], u64)>,
     /// Serializes blocking feed file parses so a timed-out parse cannot
     /// overlap in memory with a subsequent pass or sibling feed.
-    feed_read_gate: FeedReadGate,
+    feed_read_gate: FeedReadSlot,
 }
 
 #[derive(Clone, Debug)]
@@ -557,14 +584,14 @@ impl AuthService {
         self.gen_tx.send_replace(generation);
     }
 
-    /// Single-permit semaphore serializing blocking feed file reads for this
+    /// Single-permit gate serializing blocking feed file reads for this
     /// service so an abandoned slow parse cannot overlap with the next pass
-    /// or the sibling feed.
-    pub(crate) fn feed_read_gate(&self) -> Arc<tokio::sync::Semaphore> {
+    /// or the sibling feed, while tracking sibling priority across timeouts.
+    pub(crate) fn feed_read_gate(&self) -> Arc<FeedReadGate> {
         self.high_water
             .lock()
             .map(|hw| Arc::clone(&hw.feed_read_gate.0))
-            .unwrap_or_else(|_| Arc::new(tokio::sync::Semaphore::new(1)))
+            .unwrap_or_else(|_| Arc::new(FeedReadGate::new()))
     }
 
     /// SHA-256 of the file currently backing the published policy snapshot,

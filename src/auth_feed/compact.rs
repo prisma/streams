@@ -90,6 +90,14 @@ pub(super) fn read_grant_file_if_changed(
     read_file_if_changed(path, last_digest, |r| read_grants(r))
 }
 
+/// Keeps the gate permit alive until `value` is dropped (Rust drops struct
+/// fields in declaration order), so an abandoned slow snapshot is fully freed
+/// before a subsequent parse can start.
+struct GuardedValue<T> {
+    value: T,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
 async fn run_guarded_blocking<T: Send + 'static>(
     gate: Arc<tokio::sync::Semaphore>,
     read: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
@@ -97,11 +105,14 @@ async fn run_guarded_blocking<T: Send + 'static>(
     let permit = gate
         .try_acquire_owned()
         .map_err(|_| anyhow::anyhow!("auth feed read already in flight"))?;
-    run_blocking(move || {
-        let _permit = permit;
-        read()
+    let guarded = run_blocking(move || {
+        read().map(|value| GuardedValue {
+            value,
+            _permit: permit,
+        })
     })
-    .await
+    .await?;
+    Ok(guarded.value)
 }
 
 #[async_trait::async_trait]
@@ -157,19 +168,15 @@ impl GrantSource for FileGrantSource {
     }
 }
 
-/// Refreshes policies and grants sequentially so a large tenant cell does not
-/// build two full replacement maps in memory at the same time, and skips
-/// reparsing when a file source confirms its bytes on disk are unchanged.
-pub(super) async fn refresh_policies_and_grants(
+async fn refresh_policies_feed(
     auth: &AuthService,
     policies: &dyn PolicySource,
-    grants: &dyn GrantSource,
-) -> (RefreshOutcome, RefreshOutcome) {
-    let gate = auth.feed_read_gate();
+    gate: Arc<tokio::sync::Semaphore>,
+) -> RefreshOutcome {
     let p_sha = auth.policies_file_digest();
-    let p = refresh_source(
+    refresh_source(
         "policies",
-        policies.fetch_if_changed_guarded(p_sha, Arc::clone(&gate)),
+        policies.fetch_if_changed_guarded(p_sha, gate),
         |fetched, fetched_at_unix| match fetched {
             Fetched::Snapshot(s) => auth
                 .publish_policies(PolicySnapshot {
@@ -194,9 +201,16 @@ pub(super) async fn refresh_policies_and_grants(
                 }),
         },
     )
-    .await;
+    .await
+}
+
+async fn refresh_grants_feed(
+    auth: &AuthService,
+    grants: &dyn GrantSource,
+    gate: Arc<tokio::sync::Semaphore>,
+) -> RefreshOutcome {
     let g_sha = auth.grants_file_digest();
-    let g = refresh_source(
+    refresh_source(
         "grants",
         grants.fetch_if_changed_guarded(g_sha, gate),
         |fetched, fetched_at_unix| match fetched {
@@ -223,7 +237,34 @@ pub(super) async fn refresh_policies_and_grants(
                 }),
         },
     )
-    .await;
+    .await
+}
+
+/// Refreshes policies and grants sequentially so a large tenant cell does not
+/// build two full replacement maps in memory at the same time, skips reparsing
+/// when a file source confirms its bytes on disk are unchanged, and yields
+/// first-turn priority to the sibling feed after a timeout so one slow feed
+/// cannot starve the other across ticks.
+pub(super) async fn refresh_policies_and_grants(
+    auth: &AuthService,
+    policies: &dyn PolicySource,
+    grants: &dyn GrantSource,
+) -> (RefreshOutcome, RefreshOutcome) {
+    let gate = auth.feed_read_gate();
+    let grants_first = gate.grants_first();
+    let (p, g) = if grants_first {
+        let g = refresh_grants_feed(auth, grants, gate.semaphore()).await;
+        let p = refresh_policies_feed(auth, policies, gate.semaphore()).await;
+        (p, g)
+    } else {
+        let p = refresh_policies_feed(auth, policies, gate.semaphore()).await;
+        let g = refresh_grants_feed(auth, grants, gate.semaphore()).await;
+        (p, g)
+    };
+    let first = if grants_first { g } else { p };
+    if first == RefreshOutcome::TimedOut {
+        gate.set_grants_first(!grants_first);
+    }
     (p, g)
 }
 
@@ -575,7 +616,11 @@ mod tests {
         let (ps, gs) = (FilePolicySource(pp), FileGrantSource(gp));
         let svc = AuthService::new(AuthMode::Shadow, "issuer".into(), "cell").unwrap();
 
-        let held = svc.feed_read_gate().try_acquire_owned().unwrap();
+        let held = svc
+            .feed_read_gate()
+            .semaphore()
+            .try_acquire_owned()
+            .unwrap();
         assert_eq!(
             refresh_policies_and_grants(&svc, &ps, &gs).await,
             (RefreshOutcome::Unavailable, RefreshOutcome::Unavailable)
@@ -592,5 +637,174 @@ mod tests {
             (RefreshOutcome::Published, RefreshOutcome::Published)
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    struct BlockedDrop {
+        dropping: std::sync::Arc<tokio::sync::Notify>,
+        release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Drop for BlockedDrop {
+        fn drop(&mut self) {
+            self.dropping.notify_one();
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                rx.recv().expect("release blocked destructor");
+            }
+        }
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn permit_stays_held_until_abandoned_result_destructor_finishes() {
+        use std::sync::{Arc, Mutex};
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let dropping = Arc::new(tokio::sync::Notify::new());
+        let (read_tx, read_rx) = std::sync::mpsc::channel::<()>();
+        let (drop_tx, drop_rx) = std::sync::mpsc::channel::<()>();
+
+        let dropping1 = Arc::clone(&dropping);
+        let first = super::run_guarded_blocking(Arc::clone(&gate), move || {
+            read_rx.recv().expect("unblock read");
+            Ok(BlockedDrop {
+                dropping: dropping1,
+                release: Mutex::new(Some(drop_rx)),
+            })
+        });
+        let timed_out = tokio::time::timeout(std::time::Duration::from_millis(20), first).await;
+        assert!(timed_out.is_err(), "first call should time out");
+
+        // Let `read()` return `Ok(BlockedDrop)` so Tokio drops the abandoned value.
+        read_tx.send(()).expect("let abandoned read finish");
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropping.notified())
+            .await
+            .expect("abandoned result destructor must run");
+
+        // While the abandoned snapshot's destructor is still running, the gate
+        // permit must remain held so a sibling parse cannot overlap in memory.
+        let overlapped = gate.try_acquire();
+        drop_tx.send(()).expect("finish blocked destructor");
+        assert!(
+            overlapped.is_err(),
+            "permit was released before abandoned result destructor finished"
+        );
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            gate.clone().acquire_owned(),
+        )
+        .await
+        .expect("permit must release once destructor finishes")
+        .unwrap();
+        drop(permit);
+    }
+
+    struct ToggleSource {
+        hang: std::sync::atomic::AtomicBool,
+        held: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PolicySource for ToggleSource {
+        async fn fetch(&self) -> anyhow::Result<PolicySnapshot> {
+            Ok(PolicySnapshot {
+                feed_version: 1,
+                ..PolicySnapshot::empty()
+            })
+        }
+
+        async fn fetch_if_changed_guarded(
+            &self,
+            _last_digest: Option<[u8; 32]>,
+            gate: std::sync::Arc<tokio::sync::Semaphore>,
+        ) -> anyhow::Result<Fetched<PolicySnapshot>> {
+            let permit = gate
+                .try_acquire_owned()
+                .map_err(|_| anyhow::anyhow!("auth feed read already in flight"))?;
+            if self.hang.load(std::sync::atomic::Ordering::SeqCst) {
+                *self.held.lock().unwrap() = Some(permit);
+                return std::future::pending().await;
+            }
+            drop(permit);
+            Ok(Fetched::Snapshot(PolicySnapshot {
+                feed_version: 1,
+                ..PolicySnapshot::empty()
+            }))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl GrantSource for ToggleSource {
+        async fn fetch(&self) -> anyhow::Result<GrantSnapshot> {
+            Ok(GrantSnapshot {
+                feed_version: 1,
+                ..GrantSnapshot::empty()
+            })
+        }
+
+        async fn fetch_if_changed_guarded(
+            &self,
+            _last_digest: Option<[u8; 32]>,
+            gate: std::sync::Arc<tokio::sync::Semaphore>,
+        ) -> anyhow::Result<Fetched<GrantSnapshot>> {
+            let permit = gate
+                .try_acquire_owned()
+                .map_err(|_| anyhow::anyhow!("auth feed read already in flight"))?;
+            if self.hang.load(std::sync::atomic::Ordering::SeqCst) {
+                *self.held.lock().unwrap() = Some(permit);
+                return std::future::pending().await;
+            }
+            drop(permit);
+            Ok(Fetched::Snapshot(GrantSnapshot {
+                feed_version: 1,
+                ..GrantSnapshot::empty()
+            }))
+        }
+    }
+
+    #[tokio::test(start_paused = true, crate = "crate::test_rt")]
+    async fn repeated_timeout_on_one_feed_does_not_starve_sibling_feed() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let svc = AuthService::new(AuthMode::Shadow, "issuer".into(), "cell").unwrap();
+        let policies = ToggleSource {
+            hang: AtomicBool::new(true),
+            held: Mutex::new(None),
+        };
+        let grants = ToggleSource {
+            hang: AtomicBool::new(false),
+            held: Mutex::new(None),
+        };
+
+        // Pass 1: policies runs first, times out while holding the permit; grants sees Unavailable.
+        assert_eq!(
+            refresh_policies_and_grants(&svc, &policies, &grants).await,
+            (RefreshOutcome::TimedOut, RefreshOutcome::Unavailable)
+        );
+        // Simulate abandoned policy parse finishing before the next refresh tick.
+        drop(policies.held.lock().unwrap().take());
+
+        // Pass 2: grants must now run first and publish instead of being starved.
+        assert_eq!(
+            refresh_policies_and_grants(&svc, &policies, &grants).await,
+            (RefreshOutcome::TimedOut, RefreshOutcome::Published)
+        );
+        drop(policies.held.lock().unwrap().take());
+
+        // Symmetry: flip which feed hangs; once grants times out first, pass 4
+        // must give policies priority so policies is not starved either.
+        policies.hang.store(false, Ordering::SeqCst);
+        grants.hang.store(true, Ordering::SeqCst);
+        assert_eq!(
+            refresh_policies_and_grants(&svc, &policies, &grants).await,
+            (RefreshOutcome::Unavailable, RefreshOutcome::TimedOut)
+        );
+        drop(grants.held.lock().unwrap().take());
+        assert_eq!(
+            refresh_policies_and_grants(&svc, &policies, &grants).await,
+            (RefreshOutcome::Published, RefreshOutcome::TimedOut)
+        );
+        drop(grants.held.lock().unwrap().take());
     }
 }
