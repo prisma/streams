@@ -41,20 +41,35 @@ impl Write for ShaSink<'_> {
 struct HashingReader<R> {
     inner: R,
     hasher: sha2::Sha256,
+    #[cfg(test)]
+    updates: usize,
 }
 
 impl<R: Read> Read for HashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.hasher.update(&buf[..n]);
+        #[cfg(test)]
+        {
+            self.updates += 1;
+        }
         Ok(n)
     }
+}
+
+fn buffered_hashing_reader<R: Read>(inner: R) -> BufReader<HashingReader<R>> {
+    BufReader::new(HashingReader {
+        inner,
+        hasher: sha2::Sha256::new(),
+        #[cfg(test)]
+        updates: 0,
+    })
 }
 
 fn read_file_if_changed<T>(
     path: &Path,
     last_digest: Option<[u8; 32]>,
-    parse: fn(&mut HashingReader<BufReader<std::fs::File>>) -> anyhow::Result<T>,
+    parse: fn(&mut BufReader<HashingReader<std::fs::File>>) -> anyhow::Result<T>,
 ) -> anyhow::Result<Fetched<T>> {
     let mut file = std::fs::File::open(path)?;
     if let Some(expected) = last_digest {
@@ -66,13 +81,10 @@ fn read_file_if_changed<T>(
         }
         file.seek(SeekFrom::Start(0))?;
     }
-    let mut reader = HashingReader {
-        inner: BufReader::new(file),
-        hasher: sha2::Sha256::new(),
-    };
+    let mut reader = buffered_hashing_reader(file);
     let snapshot = parse(&mut reader)?;
     std::io::copy(&mut reader, &mut std::io::sink())?;
-    let digest: [u8; 32] = reader.hasher.finalize().into();
+    let digest: [u8; 32] = reader.into_inner().hasher.finalize().into();
     Ok(Fetched::WithDigest(digest, snapshot))
 }
 
@@ -806,5 +818,35 @@ mod tests {
             (RefreshOutcome::Published, RefreshOutcome::TimedOut)
         );
         drop(grants.held.lock().unwrap().take());
+    }
+
+    #[test]
+    fn hashing_reader_hashes_in_buffered_chunks_not_byte_by_byte() {
+        use sha2::Digest;
+
+        let items: Vec<String> = (0..32)
+            .map(|i| {
+                format!(
+                    r#"{{"container_id":"proj_{i:04}","cell_id":"cell","policy_version":1,"generation":1,"kind":"streams","status":"active","quotas":{{}}}}"#
+                )
+            })
+            .collect();
+        let body = format!(r#"{{"feed_version":1,"containers":[{}]}}"#, items.join(",")) + "   \n";
+        assert!(body.len() > 2_048);
+
+        let mut reader = super::buffered_hashing_reader(std::io::Cursor::new(body.as_bytes()));
+        let snap = super::read_policies(&mut reader).unwrap();
+        std::io::copy(&mut reader, &mut std::io::sink()).unwrap();
+        let inner = reader.into_inner();
+        let digest: [u8; 32] = inner.hasher.finalize().into();
+        let expected: [u8; 32] = sha2::Sha256::digest(body.as_bytes()).into();
+        assert_eq!(snap.projects.len(), 32);
+        assert_eq!(digest, expected);
+        assert!(
+            inner.updates <= 4,
+            "SHA-256 hashing must run per buffer refill, not byte-by-byte (got {} updates for {} bytes)",
+            inner.updates,
+            body.len()
+        );
     }
 }
