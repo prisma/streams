@@ -62,7 +62,7 @@ const now = Math.floor(Date.now() / 1000);
 const head = b64u(JSON.stringify({ alg: "EdDSA", typ: "JWT", kid }));
 const body = b64u(JSON.stringify({ iss: "https://auth.prisma.io", aud: "prisma-streams-internal",
   sub: "ramp-fleet", cell_id: "ramp-cell",
-  operations: ["telemetry-append", "segment-read", "segment-close", "seal-fence"],
+  operations: ["telemetry-append", "segment-read", "segment-close", "seal-fence", "segment-lanes"],
   nbf: now - 60, exp: now + 12 * 3600 }));
 const sig = b64u(sign(null, Buffer.from(head + "." + body), privateKey));
 fs.writeFileSync(dir + "/workload.jwt", head + "." + body + "." + sig, { mode: 0o644 });

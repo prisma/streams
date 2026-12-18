@@ -32,8 +32,10 @@ use std::sync::{Mutex, PoisonError};
 
 use bytes::Bytes;
 
-/// The index cache's budget.
-pub(crate) const INDEX_CACHE_BYTES: u64 = 32 << 20;
+/// The index cache's budget: 32 MiB less the lane cache's 4 MiB
+/// (`shard::ShardEngine::LANE_CACHE_BYTES`), carved from it so the budget
+/// lines' sum is unchanged (`budget::INDEX_AND_READ_BYTES`).
+pub(crate) const INDEX_CACHE_BYTES: u64 = 28 << 20;
 /// The largest value the index cache keeps. A footer has one entry per
 /// stream in its object, and every sealed read consults it.
 pub(crate) const INDEX_CACHE_MAX_ITEM: u64 = INDEX_CACHE_BYTES / 2;

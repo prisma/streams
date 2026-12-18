@@ -389,6 +389,8 @@ mod seal_recovery;
 
 #[path = "tests/security_audit.rs"]
 mod security_audit;
+#[path = "tests/segment_lanes.rs"]
+mod segment_lanes;
 
 #[path = "tests/security_isolation.rs"]
 mod security_isolation;

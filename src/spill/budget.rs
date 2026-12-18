@@ -7,6 +7,7 @@
 //! | Seal directories (all shards) | `PROCESS_DIRECTORY_BYTES` | a fold of the largest directory once the sum passes it, and of any shard past `DIRECTORY_FOLD_BYTES` |
 //! | Index cache (run-index footers, runs) | `cache::INDEX_CACHE_BYTES`, with one footer fetch in flight (`footer_permit`) | LRU eviction |
 //! | Chunk cache (whole sealed chunks) | `cache::CHUNK_CACHE_BYTES` | LRU eviction |
+//! | Lane cache (durable and sealed-predecessor dedupe lanes) | `ShardEngine::LANE_CACHE_BYTES` | LRU eviction |
 //! | Merges (input objects and output) | `MERGE_BUFFER_BYTES` | one merge at a time per process, inputs within half of it |
 //! | Consolidations in flight | `CONSOLIDATION_BYTES` | a process-wide byte semaphore |
 //!
@@ -27,6 +28,7 @@ pub(crate) const CONSOLIDATION_BYTES: u64 = 8 << 20;
 #[cfg(test)]
 pub(crate) const INDEX_AND_READ_BYTES: u64 = PROCESS_DIRECTORY_BYTES
     + super::cache::INDEX_CACHE_BYTES
+    + crate::shard::ShardEngine::LANE_CACHE_BYTES
     + super::cache::CHUNK_CACHE_BYTES
     + MERGE_BUFFER_BYTES
     + CONSOLIDATION_BYTES;

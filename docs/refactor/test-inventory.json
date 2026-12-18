@@ -3716,6 +3716,17 @@
     "scenarios": []
   },
   {
+    "name": "a_producer_retry_after_a_split_onto_another_server_is_the_parents_duplicate",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "a2636a3ee6e5530ecf4890b947ecdfa2d63b8e3985da1faa5f7c4676daf48774",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/segment_lanes.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_product_append_answers_json_that_is_never_cached",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -4473,6 +4484,17 @@
     "scenarios": [
       "SEL-010"
     ]
+  },
+  {
+    "name": "a_regressed_stream_seq_is_refused_across_a_split_onto_another_server",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "ce3b5748d413e951081d7344eeb69d96b0206de33b3a9c84c63bb486f074152d",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/segment_lanes.rs",
+    "scenarios": []
   },
   {
     "name": "a_relay_the_skewed_owner_refuses_is_reported_not_counted_as_landed",
@@ -6243,6 +6265,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_ring.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_streams_lanes_leave_its_handle_once_durable",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "5e6c971d197c21971d78e200fcd33bdf060fa3dc7fc9ae4b2693e001072946fe",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/segment_lanes.rs",
     "scenarios": []
   },
   {

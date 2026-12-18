@@ -4,6 +4,7 @@ mod admission;
 mod close;
 mod content;
 mod contract;
+mod predecessor;
 mod route;
 mod submit;
 use crate::application::read_keys::{cached_subkey, fingerprint_matches};
@@ -15,6 +16,7 @@ pub(crate) use contract::{
     AppendCode, AppendCommand, AppendFailure, AppendKey, AppendOutcome, AppendResult,
     AuthorizedAppend, FailureClass, parse_producer, product_request_hash,
 };
+pub(crate) use predecessor::WireLanes;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 const APPEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -361,7 +363,8 @@ async fn execute_once(
             .retry(1));
         }
     };
-    let producer_lineage = route::producer_lineage(&desc, seg);
+    let lanes =
+        predecessor::seed(state, &desc, seg, command, close_plan.producer.as_ref()).await?;
     if !close_only && deferred.is_none() {
         state
             .scaler
@@ -388,7 +391,7 @@ async fn execute_once(
         usage: usage_c,
         routing_key,
         key_hash: seg.key_hash.0,
-        producer_lineage,
+        producer_lineage: Vec::new(),
         key_version: kv,
         subkey,
         ts_hint_ms: command.ts_hint_ms,
@@ -425,7 +428,7 @@ async fn execute_once(
     )
     .await?;
     match outcome {
-        Ok(ack) => Ok(crate::application::append::AppendOutcome {
+        Ok(ack) => Ok(lanes.outcome(seg.seg_id, ack, |seg_id, ack| AppendOutcome {
             seg_id,
             materialized: desc.segments.is_some(),
             next_offset: ack.next_offset,
@@ -435,7 +438,7 @@ async fn execute_once(
             producer: ack.producer.filter(|_| !close_plan.synthetic_producer),
             appended_records,
             descriptor: desc,
-        }),
+        })),
         Err(error) => Err(AppendFailure::from_commit(
             seg_id,
             desc.segments.is_some(),

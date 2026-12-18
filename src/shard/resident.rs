@@ -134,6 +134,9 @@ pub(crate) struct HotRows {
     /// Native queue committed state, active deliveries, and range rows.
     /// Boxed so ordinary stream handles do not pay for `NativeHot` inline.
     native: HotRow<Box<NativeHot>>,
+    /// The lanes pinned on this handle until their groups are durable
+    /// (`lane_rows::lane_cache`).
+    pub(super) lanes: super::lane_rows::lane_cache::Lanes,
 }
 
 impl HotRows {

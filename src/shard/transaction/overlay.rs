@@ -161,6 +161,16 @@ impl StreamOverlay {
         for (kh, v) in &self.producer.seqs {
             st.seqs.insert(*kh, v.clone());
         }
+        // The group's lanes stay on the handle until it is durable; the
+        // lanes of groups durable by now leave it for the lane cache.
+        let applied = super::super::lane_rows::lane_cache::Applied {
+            identity: self.handle.hash,
+            producers: &self.producer.rows,
+            seqs: &self.producer.seqs,
+            next: self.fields.next,
+            advanced: self.fields.next != self.base.next,
+        };
+        st.lanes_applied(&applied, super::super::lane_rows::lane_cache::lane_cache());
         if let Some(q) = &self.queue.state {
             st.queue = (*q).clone();
         }

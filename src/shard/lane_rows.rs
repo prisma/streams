@@ -6,7 +6,7 @@
 
 /// One producer's committed state: epoch, seq, commit offset and the
 /// request hash of its last accepted request.
-pub(super) type ProducerRow = (u64, u64, u64, [u8; 16]);
+pub(crate) type ProducerRow = (u64, u64, u64, [u8; 16]);
 
 /// Producer rows hold epoch, seq, commit offset, and the 16-byte request hash
 /// (40 bytes exact). Any other width is corruption.
@@ -42,4 +42,156 @@ pub(super) fn encode_producer_row(row: ProducerRow) -> Vec<u8> {
 pub(super) fn decode_seq_row(raw: &[u8]) -> Result<String, slatedb::Error> {
     String::from_utf8(raw.to_vec())
         .map_err(|_| slatedb::Error::data("invalid persisted Stream-Seq row encoding".into()))
+}
+
+/// Bounded lane memory: pinned lanes on the handle and the process's lane
+/// cache. Declared here because `src/shard.rs` is at its line ceiling.
+#[path = "lane_cache.rs"]
+pub(crate) mod lane_cache;
+
+use lane_cache::{Known, LaneId, LaneKey, LaneRow, lane_cache as cache};
+
+/// A segment's lane rows as a caller outside the shard names them: its
+/// producer row and its Stream-Seq text.
+pub(crate) type Lanes = (Option<ProducerRow>, Option<String>);
+
+/// What a handle's cache knows of a sealed segment's lanes.
+pub(crate) struct KnownLanes {
+    pub producer: Known<ProducerRow>,
+    pub seq: Known<String>,
+}
+
+impl super::ShardEngine {
+    /// The process's lane cache budget, as the memory budget lines count
+    /// it (`spill::budget`).
+    #[cfg(test)]
+    pub(crate) const LANE_CACHE_BYTES: u64 = lane_cache::LANE_CACHE_BYTES;
+
+    /// The lane rows segment `identity` itself holds for routing key
+    /// `key_hash`, as this engine's store has them: its row of producer
+    /// `producer` and, when `seq`, its Stream-Seq row. A segment's own
+    /// rows only: a caller walking a key's chain asks each segment's owner.
+    pub(crate) async fn stored_lanes(
+        &self,
+        identity: &[u8; 16],
+        key_hash: &[u8; 16],
+        producer: Option<&str>,
+        seq: bool,
+    ) -> Result<Lanes, slatedb::Error> {
+        use super::rows::{producer_key, seq_key};
+        let producer = match producer {
+            Some(id) => match self.db.get(producer_key(identity, key_hash, id)).await? {
+                Some(raw) => Some(decode_producer_row(&raw)?),
+                None => None,
+            },
+            None => None,
+        };
+        let seq = match seq {
+            true => self.db.get(seq_key(identity, key_hash)).await?,
+            false => None,
+        };
+        let seq = seq.map(|raw| decode_seq_row(&raw)).transpose()?;
+        Ok((producer, seq))
+    }
+}
+
+impl super::StreamHandle {
+    /// Whether this handle holds, for the committer, the producer lane and
+    /// the Stream-Seq lane of routing key `key_hash` that a request names,
+    /// seeding each from the lane cache when its durable row is cached.
+    /// A lane the request does not name counts as held. A poisoned state
+    /// holds nothing: the committer refuses the request itself.
+    pub(crate) fn lanes_held(
+        &self,
+        key_hash: [u8; 16],
+        producer: Option<&str>,
+        seq: bool,
+    ) -> (bool, bool) {
+        let Ok(mut st) = self.state.lock() else {
+            return (false, false);
+        };
+        st.release_durable_lanes(self.hash, cache());
+        let mut held = |lane: LaneId| st.lane_held(self.hash, key_hash, &lane, cache());
+        let producer = producer.is_none_or(|id| held(LaneId::Producer(id.into())));
+        (producer, !seq || held(LaneId::Seq))
+    }
+
+    /// Seed rows for the request's lanes that the handle does not hold: a
+    /// held row is the committer's own and wins.
+    pub(crate) fn seed_lanes(
+        &self,
+        key_hash: [u8; 16],
+        producer: Option<(&str, ProducerRow)>,
+        seq: Option<String>,
+    ) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        if let Some((id, row)) = producer {
+            let lane = LaneId::Producer(id.into());
+            st.seed_lane(key_hash, &lane, LaneRow::Producer(row));
+        }
+        if let Some(seq) = seq {
+            st.seed_lane(key_hash, &LaneId::Seq, LaneRow::Seq(seq));
+        }
+    }
+
+    fn sealed_key(&self, identity: [u8; 16], key_hash: [u8; 16], lane: LaneId) -> Option<LaneKey> {
+        let mut st = self.state.lock().ok()?;
+        Some(LaneKey {
+            scope: st.hot.lanes.scope(),
+            identity,
+            key_hash,
+            lane,
+        })
+    }
+
+    /// What this handle's cache knows of sealed predecessor `identity`'s
+    /// lanes for `key_hash`. A lane the caller does not name is `Absent`.
+    pub(crate) fn known_sealed_lanes(
+        &self,
+        identity: [u8; 16],
+        key_hash: [u8; 16],
+        producer: Option<&str>,
+        seq: bool,
+    ) -> KnownLanes {
+        let known = |lane: LaneId| match self.sealed_key(identity, key_hash, lane) {
+            Some(key) => cache().get(&key),
+            None => Known::Unknown,
+        };
+        let producer = match producer.map(|id| known(LaneId::Producer(id.into()))) {
+            Some(Known::Row(LaneRow::Producer(row))) => Known::Row(row),
+            Some(Known::Unknown) => Known::Unknown,
+            Some(Known::Row(LaneRow::Seq(_)) | Known::Absent) | None => Known::Absent,
+        };
+        let seq = match seq.then(|| known(LaneId::Seq)) {
+            Some(Known::Row(LaneRow::Seq(seq))) => Known::Row(seq),
+            Some(Known::Unknown) => Known::Unknown,
+            Some(Known::Row(LaneRow::Producer(_)) | Known::Absent) | None => Known::Absent,
+        };
+        KnownLanes { producer, seq }
+    }
+
+    /// Remember what sealed predecessor `identity` holds for `key_hash`:
+    /// its row of producer `producer.0`, and, when `seq_asked`, its
+    /// Stream-Seq row; each as the row or its absence. A sealed segment's
+    /// rows never change, so what is remembered is never stale.
+    pub(crate) fn remember_sealed_lanes(
+        &self,
+        identity: [u8; 16],
+        key_hash: [u8; 16],
+        producer: Option<(&str, Option<ProducerRow>)>,
+        seq: Option<&Option<String>>,
+    ) {
+        if let Some((id, row)) = producer
+            && let Some(key) = self.sealed_key(identity, key_hash, LaneId::Producer(id.into()))
+        {
+            cache().put(key, row.map(LaneRow::Producer));
+        }
+        if let Some(seq) = seq
+            && let Some(key) = self.sealed_key(identity, key_hash, LaneId::Seq)
+        {
+            cache().put(key, seq.clone().map(LaneRow::Seq));
+        }
+    }
 }

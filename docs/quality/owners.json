@@ -5091,6 +5091,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::segment_lanes",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "Cross-server lane DSTs (A1): on two instances over one store a producer's retry of a request its key's parent committed is the parent's duplicate at a split child on the other instance (parent segment and offset, no offset consumed) and its next sequence has no gap, a regressed Stream-Seq is refused there, and a stream's lanes leave its handle once durable; the compiler and the DST suite exercise the module.",
+      "syntax": "path = \"tests/segment_lanes.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::security_usage",
       "path": "src/dst/dst_tests.rs",
       "reason": "Usage-route authorization scenarios; a ?streamId= is served only for an incarnation of the URL's name, under a prefix grant and an every-name grant, over real HTTP against an enforce-mode rig with a rollup; compiled and executed with DST.",
@@ -5983,6 +5991,30 @@
       "path": "src/spill/budget.rs",
       "reason": "Pages held by read-triggered consolidations in flight, process-wide in KiB permits (spill::budget::CONSOLIDATION_BYTES, REVIEW-6A F15 budget line); a read that cannot take its permits offers nothing.",
       "syntax": "tokio :: sync :: Semaphore"
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
+      "owner": "crate::lane_cache",
+      "path": "src/shard/lane_rows.rs",
+      "reason": "The bounded lane memory (A1: lanes pinned on a handle until durable, and the process's lane cache) is a shard module beside the lane rows it holds; it is declared from this sibling by path because src/shard.rs is at its line ceiling and feeds five formal receipts. The compiler, its own tests and the cross-server lane DSTs exercise it.",
+      "syntax": "path = \"lane_cache.rs\""
+    },
+    {
+      "category": "global",
+      "count": 1,
+      "owner": "crate::lane_cache::CACHE",
+      "path": "src/shard/lane_cache.rs",
+      "reason": "The process's lane cache (ShardEngine::LANE_CACHE_BYTES, a spill::budget line carved from the index cache): one byte budget for the process, because every shard's handles share the memory it bounds; values are dedupe rows the store also holds, keyed by a per-handle scope, and any entry may be dropped at any time.",
+      "syntax": "std :: sync :: LazyLock < LaneCache >"
+    },
+    {
+      "category": "global",
+      "count": 1,
+      "owner": "crate::<Pinned as Default>::default::SCOPES",
+      "path": "src/shard/lane_cache.rs",
+      "reason": "The next lane-cache scope of the process: each resident stream handle takes one at construction so its keys in the process-wide lane cache never meet another handle's, even for the same segment identity on another store or after a reload; a counter, no runtime or tenant state.",
+      "syntax": "AtomicU64"
     },
     {
       "category": "global",

@@ -41,6 +41,9 @@ pub(crate) enum InternalOperation {
     QueueCursor,
     ConsumerSweep,
     TelemetryAppend,
+    /// A sealed segment's dedupe lanes, read by the owner of a successor
+    /// segment (`segment_lanes`).
+    SegmentLanes,
 }
 
 impl InternalOperation {
@@ -56,6 +59,7 @@ impl InternalOperation {
             Self::QueueCursor => "queue-cursor",
             Self::ConsumerSweep => "consumer-sweep",
             Self::TelemetryAppend => "telemetry-append",
+            Self::SegmentLanes => "segment-lanes",
         }
     }
 }
@@ -105,7 +109,13 @@ pub(super) fn table() -> Router<Arc<AppState>> {
             "/v1/internal/telemetry-append/{*name}",
             post(super::telemetry_append::internal_telemetry_append),
         )
+        .route(
+            "/v1/internal/segment-lanes/{*name}",
+            get(segment_lanes::segment_lanes),
+        )
 }
+
+mod segment_lanes;
 
 /// `?fence_to=`: the takeover's reserved generation. Required.
 #[derive(Deserialize)]

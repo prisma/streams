@@ -22,6 +22,8 @@ pub(crate) mod read_scan;
 
 mod read_lineage;
 
+pub(crate) mod lineage;
+
 pub(crate) mod read_budget;
 mod read_wire;
 

@@ -391,6 +391,9 @@ OWNERS = (
     owner('record', 'src/shard/record.rs', 'shard::'),
     owner('record_pages', 'src/shard/record/pages.rs', 'shard::'),
     owner('lane_rows', 'src/shard/lane_rows.rs', 'shard::'),
+    # Bounded lane memory (A1): pinned lanes, the lane cache and its seeds.
+    owner('lane_cache', 'src/shard/lane_cache.rs',
+          'shard::lane_rows::lane_cache:: dst_tests::segment_lanes:: dst_tests::producer_protocol::'),
     owner('maintenance_row', 'src/shard/maintenance_row.rs', 'shard::'),
     owner('shard_open_index', 'src/shard/open_index.rs',
           'shard::open_index:: shard::seal::lifecycle_tests:: dst_tests::layout8_ranges:: '
@@ -679,6 +682,9 @@ OWNERS = (
           'dst_tests::runtime_engine_lifecycle::r17a_each_required_engine_exit_changes_real_health_and_readyz '
           'dst_tests::shard_ownership::a_fleet_instance_is_unready_until_its_first_view'),
     owner('http_close_identity', 'src/http/close_identity.rs', 'http::close_identity:: dst_tests::seal_fencing:: dst_tests::seal_coordination:: dst_tests::security_seal::'),
+    # The sealed-lanes peer read (A1).
+    owner('http_segment_lanes', 'src/http/internal_routes/segment_lanes.rs',
+          'dst_tests::segment_lanes::'),
     owner('http_internal_routes', 'src/http/internal_routes.rs', 'security_workload:: dst_tests::seal_convergence:: dst_tests::seal_fence_receiver:: dst_tests::fleet_handoff_reads:: dst_tests::read_peer_compatibility::'),
     # F1-a's relaying sender (82a14a8f); the owner approved the row on 2026-10-02.
     owner('lifecycle_fence_relay', 'src/application/lifecycle/fence_relay.rs', 'dst_tests::seal_fence_relay:: dst_tests::seal_convergence::'),

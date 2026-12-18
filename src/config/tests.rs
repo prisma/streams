@@ -496,9 +496,10 @@ fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
     assert_eq!(
         (
             crate::spill::cache::INDEX_CACHE_BYTES / MIB,
+            crate::shard::ShardEngine::LANE_CACHE_BYTES / MIB,
             crate::spill::cache::CHUNK_CACHE_BYTES / MIB,
         ),
-        (32, 8)
+        (28, 4, 8)
     );
     let lines = [
         crate::spill::budget::INDEX_AND_READ_BYTES / MIB,
