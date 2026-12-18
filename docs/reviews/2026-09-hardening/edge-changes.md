@@ -4267,6 +4267,21 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-11 ("3. Combined claim+ack Wire Verb -> let's do this. Is there a more generic way to do it, such that you can do a request with multiple operations... Use your judgement and implement it in the best way possible.").
 - **Check against commit:** written with the change.
 
+### #302 (this record's commit) — Multiplexed `live:wait` tails proxy sealed ancestors on other peers (`allow_remote: true`) and answer `421 not_owner` at once when this instance does not own the live leaf
+
+- **Program item:** Converged pre-MVP scaling & historic-key-reads plan, Part A/B bundle (owner-approved 2026-12-18).
+- **Surface:** product (`POST /v1/containers/{project}/live:wait` tail subscriptions).
+- **Endpoint:** `src/product/live_wait/tail.rs` (`Tail::read`), `src/product/live_wait.rs` (`Serve::act`).
+- **Condition:** a `live:wait` tail subscription on a split stream whose live leaf is owned by this instance while its cursor starts in a sealed ancestor owned by another instance, or a `live:wait` tail sent to an instance that does not own the stream's live leaf.
+- **Before:** `Tail::read` ran `ReadCommand` with `allow_remote: false`, so a tail catching up from a sealed ancestor on another peer bounced per-subscription `409 not_stream_owner` even on the live child's owner; and an initial `t.arm()` returning `Placed::Elsewhere` left `t.ready() == false` so `Serve::act` skipped the slot and waited out `waitMs` before answering `{"results": []}`.
+- **After:** `Serve::act` answers `421 not_owner` immediately whenever `t.elsewhere()` holds (preserving local live-leaf ownership), and `Tail::read` runs `ReadCommand` with `allow_remote: true` so the live child's owner drains remote sealed ancestors over `/v1/internal/segment-read` (`params.internal = true`, metered zero on the peer and metered once by `Serve::render` on the live child's owner).
+- **Retry semantics:** `421 not_owner` remains retryable and is now answered without waiting out `waitMs`; split-stream tails on the live child's owner advance across remote sealed ancestors without `409` bounces.
+- **Who is affected:** multiplexed `live:wait` tail subscribers catching up across cross-server stream splits or reaching a non-owning instance.
+- **Pinning tests:** `dst::dst_tests::live_wait::a_tail_on_the_live_childs_owner_drains_a_sealed_ancestor_on_another_peer_and_meters_once` and the full `dst_tests::live_wait::` suite.
+- **Risk grade and reason:** low — reuses the existing authenticated `/v1/internal/segment-read` relay already used by per-stream reads while keeping live-leaf wake ownership strictly local.
+- **Status:** RATIFIED by owner approval (2026-12-18; provisional number #302 for Wave 2 renumbering).
+- **Check against commit:** written with the change.
+
 ### #301 (this record's commit) — Stream splits separate children across bit `d = parent_prefix.len()` while preserving multi-shard salted spread, and `Hold::HotEntity` releases cut-separable shards (`lesser_child_appends_per_s`)
 
 - **Program item:** Converged pre-MVP scaling & historic-key-reads plan, Part A/B bundle amending #261 (owner-approved 2026-12-18).

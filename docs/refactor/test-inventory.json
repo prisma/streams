@@ -6374,6 +6374,17 @@
     "scenarios": []
   },
   {
+    "name": "a_tail_on_the_live_childs_owner_drains_a_sealed_ancestor_on_another_peer_and_meters_once",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "3e5fc099ceda2cc3af94667af6b0d3679ac53af97b1af2ba2d3302648142b6e2",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/live_wait.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_tail_polling_through_a_seal_window_releases_its_reservation_between_polls",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

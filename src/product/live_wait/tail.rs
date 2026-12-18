@@ -264,7 +264,7 @@ impl Tail {
             visibility: Deliver::Durable,
             max_bytes: budget,
             tail_max_bytes: budget,
-            allow_remote: false,
+            allow_remote: true,
             refresh: true,
         };
         let binding = CursorBinding::of(&self.desc, self.epoch, &self.key, &self.routing_key);

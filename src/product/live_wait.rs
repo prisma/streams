@@ -403,6 +403,7 @@ impl<'a> Serve<'a> {
         let share = (self.max_bytes / ready_tails.max(1)).max(wire::MIN_MAX_BYTES);
         for slot in slots.iter_mut() {
             let answer = match &mut slot.kind {
+                Kind::Tail(t) if t.elsewhere() => Some(unwatchable()),
                 Kind::Tail(t) if tails_room && t.ready() => self.read(t, share).await,
                 Kind::Group(g) if g.ready() => self.walk(g, deadline).await,
                 Kind::Watch(w, outcome) => self.observed(w, outcome).await,

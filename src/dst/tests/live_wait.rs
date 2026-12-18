@@ -1,14 +1,4 @@
-//! The multiplexed wait (layout 6A package 2, `POST
-//! /v1/containers/{p}/live:wait`): one long-poll answers whichever of a
-//! client's tails, group pulls and watches is ready, with exactly what the
-//! per-stream routes would deliver. It answers every subscription from
-//! `now` at once with a pinned cursor; wakes on exactly the stream that
-//! moved; answers empty at its deadline; answers every ready subscription
-//! in request order within one shared byte budget; answers a subscription
-//! the token's grants do not cover with the per-stream route's own refusal
-//! and serves the rest; parks once however many streams it watches;
-//! meters one read operation an answer; walks a drained group never and a
-//! woken one within what was appended.
+//! Multiplexed wait (`POST /v1/containers/{p}/live:wait`, layout 6A package 2).
 
 use super::fixture_auth::{auth_rig, rig_bearer};
 use super::fixture_http::{engine_shutdown, http_rig};
@@ -929,4 +919,77 @@ async fn append_batch(addr: SocketAddr, name: &str, n: usize, pad: usize) {
     )
     .await;
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+}
+
+/// A tail on the live child's owner proxies a sealed ancestor on another peer
+/// via `/v1/internal/segment-read` (metered once here, zero on the peer), while
+/// an instance that does not own the live leaf answers `421 not_owner` at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_tail_on_the_live_childs_owner_drains_a_sealed_ancestor_on_another_peer_and_meters_once()
+{
+    use super::fixture_http::{http_rig_owner, http_rig_owner_at};
+    use super::fixture_livefeed::split_and_await;
+    use super::fixture_runtime::RigRuntime;
+
+    let store = mem();
+    let (a, addr_a) = http_rig_owner(store.clone(), "inst-a").await;
+    let (b, addr_b) = http_rig_owner_at(store, "inst-b", RigRuntime::incarnation(1)).await;
+    let val = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+    let high_rk = (0..)
+        .map(|n| format!("high-{n}"))
+        .find(|k| crate::registry::StreamDesc::key_point(k) >= 0x8000_0000_0000_0000)
+        .unwrap();
+    create(addr_a, "split-tail", br#"{"format":{"kind":"json"}}"#).await;
+    append(addr_a, "split-tail", &high_rk, &val(r#"{"gen":0}"#)).await;
+    split_and_await(&a, "split-tail", 0).await;
+    let sref = b.deployment.raw_adapter_sref("split-tail");
+    b.registry.invalidate(&sref);
+    let desc = b.registry.get(&sref).await.unwrap().unwrap();
+    let parent = b.shards.prefix_for(&desc.segment_route_by_id(0).unwrap());
+    let child = b
+        .shards
+        .prefix_for(&desc.resolve_segment(&high_rk).shard_route);
+    assert_ne!(parent, child);
+    for st in [&a, &b] {
+        st.ownership
+            .set_ring_active(vec!["inst-a".into(), "inst-b".into()]);
+        for p in st.shards.prefixes().to_vec() {
+            let to = ["inst-b", "inst-a"][usize::from(p == parent)];
+            st.ownership.set_override(&p, to);
+        }
+    }
+    a.peer.set_peer("inst-b", &format!("http://{addr_b}"));
+    b.peer.set_peer("inst-a", &format!("http://{addr_a}"));
+    append(addr_b, "split-tail", &high_rk, &val(r#"{"gen":2}"#)).await;
+
+    let sub = |cur: &str| {
+        val(&format!(
+            r#"{{"waitMs":1000,"subs":[{{"id":"t","kind":"tail","stream":"split-tail","key":"{PRISMA_KEY}","routingKey":"{high_rk}","cursor":"{cur}"}}]}}"#
+        ))
+    };
+    let (mut cur, mut got, mut calls) = ("beginning".to_string(), Vec::new(), 0u64);
+    for _ in 0..6 {
+        let (st, ans, _) = live_wait(addr_b, project(&b), &[], &sub(&cur)).await;
+        calls += 1;
+        assert_eq!(st, 200, "{ans}");
+        let e = entry(&ans, "t");
+        assert!(e["error"].is_null(), "expected proxied drain: {ans}");
+        got.extend(e["records"].as_array().unwrap().iter().cloned());
+        cur = e["cursor"].as_str().unwrap().to_string();
+        if e["upToDate"] == Value::Bool(true) {
+            break;
+        }
+    }
+    assert_eq!(got, vec![val(r#"{"gen":0}"#), val(r#"{"gen":2}"#)]);
+    let tup =
+        |c: crate::billing::RowDelta| (c.read_operations, c.read_records, c.read_payload_bytes);
+    assert_eq!(tup(counts(&a, "split-tail").await), (0, 0, 0));
+    assert_eq!(tup(counts(&b, "split-tail").await), (calls, 2, 18));
+    let (st_a, ans_a, took_a) = live_wait(addr_a, project(&a), &[], &sub("beginning")).await;
+    let ea = entry(&ans_a, "t");
+    assert_eq!((st_a, ea["status"].as_u64()), (200, Some(421)), "{ans_a}");
+    assert_eq!(ea["error"]["code"].as_str(), Some("not_owner"));
+    assert!(took_a < Duration::from_millis(500), "waited {took_a:?}");
+    engine_shutdown(&a).await;
+    engine_shutdown(&b).await;
 }
