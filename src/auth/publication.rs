@@ -15,6 +15,8 @@
 //! must not resurrect removed entries at lower versions — recorded as the
 //! feed contract.
 
+pub(crate) mod digest;
+
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -127,150 +129,31 @@ fn feed_fp(debug: impl std::fmt::Debug) -> [u8; 32] {
     h.finalize().into()
 }
 
-fn hash_str(h: &mut sha2::Sha256, s: &str) {
-    use sha2::Digest;
-    h.update((s.len() as u64).to_le_bytes());
-    h.update(s.as_bytes());
-}
-
-fn hash_quotas(h: &mut sha2::Sha256, q: &crate::project_policy::ProjectQuotas) {
-    use sha2::Digest;
-    let crate::project_policy::ProjectQuotas {
-        requests_per_sec,
-        append_bytes_per_sec,
-        append_records_per_sec,
-        read_bytes_per_sec,
-        max_inflight_requests,
-        max_live_subscriptions,
-        max_streams,
-        queued_append_bytes,
-        max_stored_bytes,
-        request_weight,
-        byte_weight,
-    } = *q;
-    for v in [
-        requests_per_sec,
-        append_bytes_per_sec,
-        append_records_per_sec,
-        read_bytes_per_sec,
-        max_inflight_requests,
-        max_live_subscriptions,
-        max_streams,
-        queued_append_bytes,
-        max_stored_bytes,
-        request_weight,
-        byte_weight,
-    ] {
-        h.update(v.to_le_bytes());
-    }
-}
-
-fn hash_policy(h: &mut sha2::Sha256, policy: &ProjectPolicy) {
-    use crate::project_policy::{ContainerKind, ProjectStatus};
-    use sha2::Digest;
-    let ProjectPolicy {
-        project_id,
-        cell_id,
-        project_policy_version,
-        ownership_version,
-        kind,
-        status,
-        quotas,
-    } = policy;
-    hash_str(h, project_id.as_str());
-    hash_str(h, cell_id);
-    h.update(project_policy_version.to_le_bytes());
-    h.update(ownership_version.to_le_bytes());
-    let kind_tag: u8 = match kind {
-        ContainerKind::Streams => 0,
-        ContainerKind::Queues => 1,
-    };
-    let status_tag: u8 = match status {
-        ProjectStatus::Active => 0,
-        ProjectStatus::Suspended => 1,
-        ProjectStatus::Deleting => 2,
-        ProjectStatus::Deleted => 3,
-    };
-    h.update([kind_tag, status_tag]);
-    hash_quotas(h, quotas);
-}
-
-fn hash_grant(h: &mut sha2::Sha256, grant: &CredentialGrant) {
-    use crate::project_policy::CredentialStatus;
-    use crate::tenant::StreamGrant;
-    use sha2::Digest;
-    let CredentialGrant {
-        credential_id,
-        project_id,
-        grant_version,
-        status,
-        scopes,
-        grant: stream_grant,
-        expires_at,
-    } = grant;
-    hash_str(h, credential_id);
-    hash_str(h, project_id.as_str());
-    h.update(grant_version.to_le_bytes());
-    let status_tag: u8 = match status {
-        CredentialStatus::Active => 0,
-        CredentialStatus::Disabled => 1,
-        CredentialStatus::Revoked => 2,
-        CredentialStatus::Expired => 3,
-    };
-    h.update([status_tag]);
-    let scope_bits = scopes.iter().fold(0u64, |bits, s| bits | (s as u64));
-    h.update(scope_bits.to_le_bytes());
-    match stream_grant {
-        StreamGrant::All => h.update([0u8]),
-        StreamGrant::Prefixes(prefixes) => {
-            h.update([1u8]);
-            h.update((prefixes.len() as u64).to_le_bytes());
-            for prefix in prefixes.iter() {
-                hash_str(h, prefix.as_str());
-            }
-        }
-    }
-    match expires_at {
-        None => h.update([0u8]),
-        Some(ts) => {
-            h.update([1u8]);
-            h.update(ts.to_le_bytes());
-        }
-    }
-}
-
-/// Canonical digest over a map's entries sorted by key, hashed directly as
-/// length-prefixed binary fields without `core::fmt::Debug` formatting.
-fn sorted_entries_digest<K: Ord, V>(
-    entries: impl Iterator<Item = (K, V)>,
-    mut hash_value: impl FnMut(&mut sha2::Sha256, V),
-) -> [u8; 32] {
-    use sha2::Digest;
-    let mut rows: Vec<(K, V)> = entries.collect();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut h = sha2::Sha256::new();
-    h.update((rows.len() as u64).to_le_bytes());
-    for (_, value) in rows {
-        hash_value(&mut h, value);
-    }
-    h.finalize().into()
-}
-
 impl PolicySnapshot {
-    fn content_digest(&self) -> [u8; 32] {
-        sorted_entries_digest(
-            self.projects.iter().map(|(k, v)| (k.as_str(), v)),
-            hash_policy,
-        )
+    pub(crate) fn multiset_digest(&self) -> digest::MultisetDigest {
+        let mut acc = digest::MultisetDigest::empty();
+        for policy in self.projects.values() {
+            acc.add_policy(policy);
+        }
+        acc
+    }
+
+    pub(crate) fn content_digest(&self) -> [u8; 32] {
+        self.multiset_digest().finalize()
     }
 }
 
 impl GrantSnapshot {
-    fn content_digest(&self) -> [u8; 32] {
-        sorted_entries_digest(
-            self.credentials.iter().map(|(k, v)| (k.as_ref(), v)),
-            hash_grant,
-        )
+    pub(crate) fn multiset_digest(&self) -> digest::MultisetDigest {
+        let mut acc = digest::MultisetDigest::empty();
+        for grant in self.credentials.values() {
+            acc.add_grant(grant);
+        }
+        acc
+    }
+
+    pub(crate) fn content_digest(&self) -> [u8; 32] {
+        self.multiset_digest().finalize()
     }
 }
 
