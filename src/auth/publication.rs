@@ -50,6 +50,15 @@ struct CredHw {
     dead: Option<u64>,
 }
 
+#[derive(Debug)]
+struct FeedReadGate(Arc<tokio::sync::Semaphore>);
+
+impl Default for FeedReadGate {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(1)))
+    }
+}
+
 /// PROCESS-LOCAL, BOUNDED (`HIGH_WATER_MAX` FIFO). The durable
 /// security guarantee is the Control-Plane feed contract (versions
 /// only move forward; full snapshots); this table is defense in depth
@@ -80,6 +89,9 @@ pub(super) struct HighWater {
     /// currently published snapshot came directly from a file feed.
     policy_file_sha: Option<([u8; 32], u64)>,
     grant_file_sha: Option<([u8; 32], u64)>,
+    /// Serializes blocking feed file parses so a timed-out parse cannot
+    /// overlap in memory with a subsequent pass or sibling feed.
+    feed_read_gate: FeedReadGate,
 }
 
 #[derive(Clone, Debug)]
@@ -660,6 +672,16 @@ impl AuthService {
     fn published(&self) {
         let generation = self.generation.fetch_add(1, Ordering::Release) + 1;
         self.gen_tx.send_replace(generation);
+    }
+
+    /// Single-permit semaphore serializing blocking feed file reads for this
+    /// service so an abandoned slow parse cannot overlap with the next pass
+    /// or the sibling feed.
+    pub(crate) fn feed_read_gate(&self) -> Arc<tokio::sync::Semaphore> {
+        self.high_water
+            .lock()
+            .map(|hw| Arc::clone(&hw.feed_read_gate.0))
+            .unwrap_or_else(|_| Arc::new(tokio::sync::Semaphore::new(1)))
     }
 
     /// SHA-256 of the file currently backing the published policy snapshot,

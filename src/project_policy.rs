@@ -181,6 +181,14 @@ pub(crate) trait PolicySource: Send + Sync {
     ) -> anyhow::Result<Fetched<PolicySnapshot>> {
         self.fetch().await.map(Fetched::Snapshot)
     }
+
+    async fn fetch_if_changed_guarded(
+        &self,
+        last_digest: Option<[u8; 32]>,
+        _gate: Arc<tokio::sync::Semaphore>,
+    ) -> anyhow::Result<Fetched<PolicySnapshot>> {
+        self.fetch_if_changed(last_digest).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -192,5 +200,13 @@ pub(crate) trait GrantSource: Send + Sync {
         _last_digest: Option<[u8; 32]>,
     ) -> anyhow::Result<Fetched<GrantSnapshot>> {
         self.fetch().await.map(Fetched::Snapshot)
+    }
+
+    async fn fetch_if_changed_guarded(
+        &self,
+        last_digest: Option<[u8; 32]>,
+        _gate: Arc<tokio::sync::Semaphore>,
+    ) -> anyhow::Result<Fetched<GrantSnapshot>> {
+        self.fetch_if_changed(last_digest).await
     }
 }

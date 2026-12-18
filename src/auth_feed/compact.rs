@@ -90,6 +90,20 @@ pub(super) fn read_grant_file_if_changed(
     read_file_if_changed(path, last_digest, |r| read_grants(r))
 }
 
+async fn run_guarded_blocking<T: Send + 'static>(
+    gate: Arc<tokio::sync::Semaphore>,
+    read: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let permit = gate
+        .try_acquire_owned()
+        .map_err(|_| anyhow::anyhow!("auth feed read already in flight"))?;
+    run_blocking(move || {
+        let _permit = permit;
+        read()
+    })
+    .await
+}
+
 #[async_trait::async_trait]
 impl PolicySource for FilePolicySource {
     async fn fetch(&self) -> anyhow::Result<PolicySnapshot> {
@@ -103,6 +117,18 @@ impl PolicySource for FilePolicySource {
     ) -> anyhow::Result<Fetched<PolicySnapshot>> {
         let path = self.0.clone();
         run_blocking(move || read_policy_file_if_changed(&path, last_digest)).await
+    }
+
+    async fn fetch_if_changed_guarded(
+        &self,
+        last_digest: Option<[u8; 32]>,
+        gate: Arc<tokio::sync::Semaphore>,
+    ) -> anyhow::Result<Fetched<PolicySnapshot>> {
+        let path = self.0.clone();
+        run_guarded_blocking(gate, move || {
+            read_policy_file_if_changed(&path, last_digest)
+        })
+        .await
     }
 }
 
@@ -120,6 +146,15 @@ impl GrantSource for FileGrantSource {
         let path = self.0.clone();
         run_blocking(move || read_grant_file_if_changed(&path, last_digest)).await
     }
+
+    async fn fetch_if_changed_guarded(
+        &self,
+        last_digest: Option<[u8; 32]>,
+        gate: Arc<tokio::sync::Semaphore>,
+    ) -> anyhow::Result<Fetched<GrantSnapshot>> {
+        let path = self.0.clone();
+        run_guarded_blocking(gate, move || read_grant_file_if_changed(&path, last_digest)).await
+    }
 }
 
 /// Refreshes policies and grants sequentially so a large tenant cell does not
@@ -130,10 +165,11 @@ pub(super) async fn refresh_policies_and_grants(
     policies: &dyn PolicySource,
     grants: &dyn GrantSource,
 ) -> (RefreshOutcome, RefreshOutcome) {
+    let gate = auth.feed_read_gate();
     let p_sha = auth.policies_file_digest();
     let p = refresh_source(
         "policies",
-        policies.fetch_if_changed(p_sha),
+        policies.fetch_if_changed_guarded(p_sha, Arc::clone(&gate)),
         |fetched, fetched_at_unix| match fetched {
             Fetched::Snapshot(s) => auth
                 .publish_policies(PolicySnapshot {
@@ -162,7 +198,7 @@ pub(super) async fn refresh_policies_and_grants(
     let g_sha = auth.grants_file_digest();
     let g = refresh_source(
         "grants",
-        grants.fetch_if_changed(g_sha),
+        grants.fetch_if_changed_guarded(g_sha, gate),
         |fetched, fetched_at_unix| match fetched {
             Fetched::Snapshot(s) => auth
                 .publish_grants(GrantSnapshot {
@@ -452,6 +488,108 @@ mod tests {
         assert_eq!(
             refresh_policies_and_grants(&svc, &ps, &gs).await,
             (RefreshOutcome::Refused, RefreshOutcome::Refused)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn abandoned_blocking_read_blocks_overlapping_read_until_finished() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let exited = Arc::new(tokio::sync::Notify::new());
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let started = Arc::new(AtomicUsize::new(0));
+
+        let entered1 = Arc::clone(&entered);
+        let exited1 = Arc::clone(&exited);
+        let started1 = Arc::clone(&started);
+        let first = super::run_guarded_blocking(Arc::clone(&gate), move || {
+            started1.fetch_add(1, Ordering::SeqCst);
+            entered1.notify_one();
+            rx.recv().expect("test release channel");
+            exited1.notify_one();
+            Ok(42usize)
+        });
+        let timed_out = tokio::time::timeout(std::time::Duration::from_millis(20), first).await;
+        assert!(timed_out.is_err(), "first blocking read should time out");
+        // Ensure the blocking thread actually entered before probing the gate.
+        tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+            .await
+            .expect("abandoned blocking thread must enter closure");
+
+        let started2 = Arc::clone(&started);
+        let second = super::run_guarded_blocking(Arc::clone(&gate), move || {
+            started2.fetch_add(1, Ordering::SeqCst);
+            Ok(99usize)
+        })
+        .await;
+        let err = second.expect_err("overlapping read must be refused while abandoned read runs");
+        assert!(
+            err.to_string().contains("already in flight"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+
+        tx.send(()).expect("release abandoned blocking thread");
+        tokio::time::timeout(std::time::Duration::from_secs(1), exited.notified())
+            .await
+            .expect("abandoned blocking thread must exit after release");
+        // Wait briefly for the closure to drop `_permit` after `exited.notify_one()`.
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            gate.clone().acquire_owned(),
+        )
+        .await
+        .expect("gate permit must be released once abandoned blocking thread returns")
+        .unwrap();
+        drop(permit);
+
+        let third = super::run_guarded_blocking(gate, move || Ok(7usize))
+            .await
+            .expect("read after abandoned thread finishes must succeed");
+        assert_eq!(third, 7);
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn refresh_policies_and_grants_refuses_when_feed_read_gate_is_held() {
+        let dir = std::env::temp_dir().join(format!("mt-compact-gate-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pp, gp) = (dir.join("policies.json"), dir.join("grants.json"));
+        std::fs::write(
+            &pp,
+            r#"{"feed_version":1,"containers":[{"container_id":"proj_a","cell_id":"cell","policy_version":1,"generation":1,"kind":"streams","status":"active","quotas":{}}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &gp,
+            r#"{"feed_version":1,"credentials":[{"credential_id":"cred_a","container_id":"proj_a","grant_version":1,"status":"active","scopes":"streams.records.read"}]}"#,
+        )
+        .unwrap();
+        let (ps, gs) = (FilePolicySource(pp), FileGrantSource(gp));
+        let svc = AuthService::new(AuthMode::Shadow, "issuer".into(), "cell").unwrap();
+
+        let held = svc.feed_read_gate().try_acquire_owned().unwrap();
+        assert_eq!(
+            refresh_policies_and_grants(&svc, &ps, &gs).await,
+            (RefreshOutcome::Unavailable, RefreshOutcome::Unavailable)
+        );
+        drop(held);
+
+        assert_eq!(
+            refresh_policies_and_grants(&svc, &ps, &gs).await,
+            (RefreshOutcome::Published, RefreshOutcome::Published)
+        );
+        // Second pass hits the unchanged-digest fast path through the guarded methods.
+        assert_eq!(
+            refresh_policies_and_grants(&svc, &ps, &gs).await,
+            (RefreshOutcome::Published, RefreshOutcome::Published)
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
