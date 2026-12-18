@@ -224,7 +224,11 @@ fn policies_publish_through_the_ceiling_fixed_at_the_first_publication() {
     let refused = late.install_cell_ceiling(CellCeiling::shared(8, bounds));
     assert!(refused.is_err(), "an install after the first publication");
     let inflight = |s: &AuthService| {
-        s.projects.load().projects[&pid]
+        s.projects
+            .load()
+            .get(&pid)
+            .unwrap()
+            .unwrap()
             .quotas
             .max_inflight_requests
     };
@@ -375,13 +379,16 @@ fn live_entries_do_not_duplicate_into_high_water_and_grants_share_policy_project
         assert_eq!((hw.credentials.len(), hw.c_order.len()), (0, 0));
     }
     let (pols, creds) = (service.projects.load(), service.credentials.load());
-    assert!(std::ptr::eq(
-        creds.credentials[g_a.credential_id.as_ref()]
-            .project_id
-            .as_str()
-            .as_ptr(),
-        pols.projects[&p_a.project_id].project_id.as_str().as_ptr(),
-    ));
+    assert_eq!(pols.len(), 2);
+    assert_eq!(creds.len(), 2);
+    assert_eq!(
+        creds
+            .get(g_a.credential_id.as_ref())
+            .unwrap()
+            .unwrap()
+            .project_id,
+        pols.get(&p_a.project_id).unwrap().unwrap().project_id,
+    );
 
     // Omitting proj-a and cred-a tombstones only the omitted entries.
     service

@@ -16,21 +16,21 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use arc_swap::{ArcSwap, Guard};
 
+use super::partition::{PartitionedGrantSnapshot, PartitionedPolicySnapshot};
 use super::{AuthError, AuthService, JWKS_STALENESS_MAX_SECS, JwksSnapshot, feed_stale};
-use crate::project_policy::{GrantSnapshot, PolicySnapshot};
 
 /// Extracts the initial freshness timestamp carried by a published snapshot.
 pub(super) trait SnapshotStamp {
     fn fetched_at_unix(&self) -> i64;
 }
 
-impl SnapshotStamp for PolicySnapshot {
+impl SnapshotStamp for PartitionedPolicySnapshot {
     fn fetched_at_unix(&self) -> i64 {
         self.fetched_at_unix
     }
 }
 
-impl SnapshotStamp for GrantSnapshot {
+impl SnapshotStamp for PartitionedGrantSnapshot {
     fn fetched_at_unix(&self) -> i64 {
         self.fetched_at_unix
     }
@@ -94,7 +94,10 @@ impl AuthService {
     }
 
     /// The published policy snapshot, unless it is past its window.
-    pub(super) fn fresh_policies(&self, now: i64) -> Result<Guard<Arc<PolicySnapshot>>, AuthError> {
+    pub(super) fn fresh_policies(
+        &self,
+        now: i64,
+    ) -> Result<Guard<Arc<PartitionedPolicySnapshot>>, AuthError> {
         let snap = self.projects.load();
         let window = self.staleness_max_secs();
         self.refuse_stale(
@@ -107,7 +110,10 @@ impl AuthService {
     }
 
     /// The published grant snapshot, unless it is past its window.
-    pub(super) fn fresh_grants(&self, now: i64) -> Result<Guard<Arc<GrantSnapshot>>, AuthError> {
+    pub(super) fn fresh_grants(
+        &self,
+        now: i64,
+    ) -> Result<Guard<Arc<PartitionedGrantSnapshot>>, AuthError> {
         let snap = self.credentials.load();
         let window = self.staleness_max_secs();
         self.refuse_stale(
@@ -181,12 +187,12 @@ mod tests {
                 feed_version: 2,
             }),
             "policies" => {
-                let mut snap = (**svc.projects.load()).clone();
+                let mut snap = svc.projects.load().to_in_memory_snapshot();
                 snap.fetched_at_unix = policy_window;
                 svc.publish_policies(snap)
             }
             _ => {
-                let mut snap = (**svc.credentials.load()).clone();
+                let mut snap = svc.credentials.load().to_in_memory_snapshot();
                 snap.fetched_at_unix = policy_window;
                 svc.publish_grants(snap)
             }

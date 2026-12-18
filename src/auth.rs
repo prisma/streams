@@ -29,6 +29,7 @@ pub(crate) mod ceiling;
 mod extra_tests;
 mod freshness;
 mod lease;
+pub(crate) mod partition;
 mod publication;
 mod refusal;
 mod signing_key;
@@ -43,7 +44,7 @@ pub(crate) use signing_key::{JwksKey, KeyAudience, audience_shared};
 use arc_swap::ArcSwap;
 use jsonwebtoken::Algorithm;
 
-use crate::project_policy::{CredentialStatus, GrantSnapshot, PolicySnapshot, ProjectStatus};
+use crate::project_policy::{CredentialStatus, ProjectStatus};
 use crate::tenant::{CanonicalPrefix, ProjectId, Scope, ScopeSet, StreamGrant, validate_cell_id};
 
 /// §5 recommended constraints.
@@ -319,8 +320,12 @@ pub(crate) struct AuthService {
     issuer: String,
     cell_id: Arc<str>,
     jwks: ArcSwap<JwksSnapshot>,
-    projects: freshness::FeedSlot<PolicySnapshot>,
-    credentials: freshness::FeedSlot<GrantSnapshot>,
+    cache: Arc<partition::NvmeCacheStore>,
+    projects: freshness::FeedSlot<partition::PartitionedPolicySnapshot>,
+    credentials: freshness::FeedSlot<partition::PartitionedGrantSnapshot>,
+    /// Bumped on any NVMe partition read/integrity error so the Tigris poller
+    /// clears its cached ETag and re-materializes missing partitions.
+    etag_clear_seq: AtomicU64,
     /// Unknown-kid sightings since the last JWKS refresh — the
     /// refresher's rate-limited signal to fetch out of cadence (§7.1).
     pub unknown_kid_seen: AtomicU64,
@@ -373,13 +378,20 @@ impl AuthService {
     pub(crate) fn new(mode: AuthMode, issuer: String, cell_id: &str) -> anyhow::Result<Self> {
         validate_cell_id(cell_id)
             .map_err(|e| anyhow::anyhow!("invalid cell id {cell_id:?}: {e}"))?;
+        let cache = partition::NvmeCacheStore::new_ephemeral()?;
         Ok(Self {
             mode,
             issuer,
             cell_id: Arc::from(cell_id),
             jwks: ArcSwap::from_pointee(JwksSnapshot::empty()),
-            projects: freshness::FeedSlot::new(PolicySnapshot::empty()),
-            credentials: freshness::FeedSlot::new(GrantSnapshot::empty()),
+            projects: freshness::FeedSlot::new(partition::PartitionedPolicySnapshot::empty(
+                Arc::clone(&cache),
+            )),
+            credentials: freshness::FeedSlot::new(partition::PartitionedGrantSnapshot::empty(
+                Arc::clone(&cache),
+            )),
+            cache,
+            etag_clear_seq: AtomicU64::new(0),
             unknown_kid_seen: AtomicU64::new(0),
             kid_wakeup: tokio::sync::Notify::new(),
             last_kid_wake_ms: std::sync::atomic::AtomicI64::new(0),
@@ -508,7 +520,7 @@ impl AuthService {
         // §7.1 fail-closed policy checks, all from local snapshots.
         let policies = self.fresh_policies(now)?;
         let policy = self
-            .served_policy(&policies, &project_id)
+            .served_policy(&policies, &project_id)?
             .ok_or(AuthError::WrongCell)?;
         if c.cell_id != *self.cell_id {
             return Err(AuthError::WrongCell);
@@ -521,10 +533,14 @@ impl AuthService {
         }
 
         let grants = self.fresh_grants(now)?;
-        let cred = grants
-            .credentials
-            .get(c.credential_id.as_str())
-            .ok_or(AuthError::CredentialUnknown)?;
+        let cred = match grants.get(c.credential_id.as_str()) {
+            Ok(Some(cred)) => cred,
+            Ok(None) => return Err(AuthError::CredentialUnknown),
+            Err(_) => {
+                self.on_nvme_read_error();
+                return Err(AuthError::GrantsStale);
+            }
+        };
         if cred.project_id != project_id {
             return Err(AuthError::CredentialProjectMismatch);
         }
@@ -609,9 +625,24 @@ impl AuthService {
         }
     }
 
+    /// Record a local NVMe partition read/integrity failure, bumping the ETag
+    /// clear counter and nudging the refresher so missing partitions re-hydrate.
+    pub(super) fn on_nvme_read_error(&self) {
+        self.etag_clear_seq.fetch_add(1, Ordering::Release);
+        self.request_kid_refresh();
+    }
+
     /// Whether `project` is in the CURRENT policy snapshot (`UNOWNED_METER_EVENTS`).
+    /// On local NVMe read/integrity error, return `true` (never fire false
+    /// unowned-meter alerts during transient disk faults) and wake the refresher.
     pub(crate) fn knows_project(&self, project: &crate::tenant::ProjectId) -> bool {
-        self.projects.load().projects.contains_key(project)
+        match self.projects.load().contains_key(project) {
+            Ok(present) => present,
+            Err(_) => {
+                self.on_nvme_read_error();
+                true
+            }
+        }
     }
 
     /// CURRENT status + quotas for a project — the policy a verified
@@ -622,15 +653,18 @@ impl AuthService {
     /// AND placed here. Verification, the lease and capability status ask this
     /// one question, so a policy republished for another cell cannot keep
     /// authorizing one path after another refuses it.
-    fn served_policy<'a>(
+    fn served_policy(
         &self,
-        policies: &'a PolicySnapshot,
+        policies: &partition::PartitionedPolicySnapshot,
         project: &ProjectId,
-    ) -> Option<&'a crate::project_policy::ProjectPolicy> {
-        policies
-            .projects
-            .get(project)
-            .filter(|p| p.cell_id == self.cell_id)
+    ) -> Result<Option<crate::project_policy::ProjectPolicy>, AuthError> {
+        match policies.get(project) {
+            Ok(opt) => Ok(opt.filter(|p| p.cell_id == self.cell_id)),
+            Err(_) => {
+                self.on_nvme_read_error();
+                Err(AuthError::PolicyStale)
+            }
+        }
     }
 
     /// Project status + quotas for a NON-JWT principal (watch
@@ -654,8 +688,8 @@ impl AuthService {
     > {
         let policies = self.fresh_policies(now)?;
         Ok(self
-            .served_policy(&policies, project)
-            .map(|p| (p.status, p.quotas.clone())))
+            .served_policy(&policies, project)?
+            .map(|p| (p.status, p.quotas)))
     }
 
     /// Snapshot freshness for the operator surface: whether each feed
@@ -674,16 +708,17 @@ impl AuthService {
         };
         serde_json::json!({
             "stalenessMaxSecs": self.staleness_max_secs(),
+            "nvmeReadErrors": self.cache.nvme_read_errors(),
             "jwks": { "keys": jwks.keys.len(), "ageSecs": age(jwks.fetched_at_unix) },
             "policies": {
-                "projects": policies.projects.len(),
+                "projects": policies.len(),
                 "feedVersion": policies.feed_version,
                 "reservedDropped": self.cell_ceiling().reserved_dropped(),
                 "ageSecs": age(self.projects.fetched_at()),
                 "stale": feed_stale(self.projects.fetched_at(), self.staleness_max_secs(), now),
             },
             "grants": {
-                "credentials": grants.credentials.len(),
+                "credentials": grants.len(),
                 "feedVersion": grants.feed_version,
                 "ageSecs": age(self.credentials.fetched_at()),
                 "stale": feed_stale(self.credentials.fetched_at(), self.staleness_max_secs(), now),
@@ -734,7 +769,9 @@ pub(crate) fn intersect_grants(a: &StreamGrant, b: &StreamGrant) -> StreamGrant 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project_policy::{CredentialGrant, ProjectPolicy, ProjectQuotas};
+    use crate::project_policy::{
+        CredentialGrant, GrantSnapshot, PolicySnapshot, ProjectPolicy, ProjectQuotas,
+    };
     use jsonwebtoken::{EncodingKey, Header, encode};
 
     // Test-only keypairs, checked in as fixtures (never deployed).
@@ -1028,7 +1065,7 @@ mod tests {
         );
         // Suspended project fails closed.
         {
-            let mut snap = svc.projects.load().as_ref().clone();
+            let mut snap = svc.projects.load().to_in_memory_snapshot();
             {
                 let p = snap
                     .projects
@@ -1051,7 +1088,7 @@ mod tests {
         }
         // Stale snapshots fail closed (§7.1).
         let svc = service();
-        let mut snap = svc.projects.load().as_ref().clone();
+        let mut snap = svc.projects.load().to_in_memory_snapshot();
         snap.fetched_at_unix = NOW - POLICY_STALENESS_MAX_SECS - 1;
         svc.publish_policies(snap).unwrap();
         assert_eq!(
@@ -1063,7 +1100,7 @@ mod tests {
     /// Republishes proj_456's policy as placed on `cell`, with new policy
     /// and feed versions so publication accepts it.
     pub(super) fn place_on(svc: &AuthService, cell: &str) {
-        let mut snap = (**svc.projects.load()).clone();
+        let mut snap = svc.projects.load().to_in_memory_snapshot();
         let policy = snap
             .projects
             .get_mut(&ProjectId::new("proj_456").unwrap())

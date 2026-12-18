@@ -106,8 +106,11 @@ impl AuthService {
         // established subscription must never outlive the feed truth.
         self.refuse_stale(self.projects.fetched_at(), w, now_unix, R::PolicyStale)?;
         // §8.1: absent from this cell's snapshot, or placed on another cell.
-        let Some(p) = self.served_policy(&pols, &l.project_id) else {
-            return Err(R::ProjectMissing);
+        // NVMe read/integrity errors fail closed as PolicyStale (503) + wakeup.
+        let p = match self.served_policy(&pols, &l.project_id) {
+            Ok(Some(p)) => p,
+            Ok(None) => return Err(R::ProjectMissing),
+            Err(_) => return Err(R::PolicyStale),
         };
         if p.status != crate::project_policy::ProjectStatus::Active {
             return Err(R::ProjectNotActive);
@@ -117,8 +120,13 @@ impl AuthService {
         }
         let creds = self.credentials.load();
         self.refuse_stale(self.credentials.fetched_at(), w, now_unix, R::GrantsStale)?;
-        let Some(c) = creds.credentials.get(&l.credential_id) else {
-            return Err(R::CredentialMissing);
+        let c = match creds.get(&l.credential_id) {
+            Ok(Some(c)) => c,
+            Ok(None) => return Err(R::CredentialMissing),
+            Err(_) => {
+                self.on_nvme_read_error();
+                return Err(R::GrantsStale);
+            }
         };
         if c.status != crate::project_policy::CredentialStatus::Active {
             return Err(R::CredentialInactive);
@@ -144,12 +152,17 @@ impl AuthService {
         d = d.min(feed_fresh_until(self.projects.fetched_at(), w));
         let creds = self.credentials.load();
         d = d.min(feed_fresh_until(self.credentials.fetched_at(), w));
-        if let Some(e) = creds
-            .credentials
-            .get(&l.credential_id)
-            .and_then(|c| c.expires_at)
-        {
-            d = d.min(e);
+        match creds.get(&l.credential_id) {
+            Ok(Some(c)) => {
+                if let Some(e) = c.expires_at {
+                    d = d.min(e);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.on_nvme_read_error();
+                return 0;
+            }
         }
         d
     }

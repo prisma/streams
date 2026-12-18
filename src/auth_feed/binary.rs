@@ -10,9 +10,10 @@ use std::collections::HashMap;
 use sha2::Digest;
 
 use crate::project_policy::{
-    ContainerKind, CredentialGrant, CredentialStatus, GrantSnapshot, PolicySnapshot, ProjectPolicy,
-    ProjectQuotas, ProjectStatus,
+    ContainerKind, CredentialGrant, CredentialStatus, ProjectPolicy, ProjectQuotas, ProjectStatus,
 };
+#[cfg(test)]
+use crate::project_policy::{GrantSnapshot, PolicySnapshot};
 use crate::tenant::{ScopeSet, StreamGrant};
 
 pub(crate) const PARTITION_COUNT: usize = 256;
@@ -333,7 +334,14 @@ pub(crate) fn encode_grant_partition_into(
             out.extend_from_slice(&exp.to_le_bytes());
         }
         if let StreamGrant::Prefixes(prefixes) = &g.grant {
-            let prefix_count = u16::try_from(prefixes.len())
+            let raw_refs: Vec<&str> = prefixes
+                .iter()
+                .map(crate::tenant::CanonicalPrefix::as_str)
+                .collect();
+            let canonical = crate::tenant::normalize_prefix_set(&raw_refs).map_err(|e| {
+                anyhow::anyhow!("credential {:?}: invalid prefixes: {e:?}", g.credential_id)
+            })?;
+            let prefix_count = u16::try_from(canonical.len())
                 .map_err(|_| anyhow::anyhow!("prefix count overflow"))?;
             anyhow::ensure!(
                 (1..=64).contains(&prefix_count),
@@ -341,7 +349,7 @@ pub(crate) fn encode_grant_partition_into(
                 g.credential_id,
             );
             out.extend_from_slice(&prefix_count.to_le_bytes());
-            for prefix in prefixes.iter() {
+            for prefix in &canonical {
                 push_str(out, prefix.as_str())?;
             }
         }
@@ -351,6 +359,7 @@ pub(crate) fn encode_grant_partition_into(
 
 /// Partition an in-memory `PolicySnapshot` and return its canonical RFC 6962
 /// SHA-256 Merkle root across all 256 `PSPP` v1 partitions.
+#[cfg(test)]
 pub(crate) fn policy_snapshot_merkle_root(snapshot: &PolicySnapshot) -> [u8; 32] {
     let mut buckets: [Vec<&ProjectPolicy>; PARTITION_COUNT] = std::array::from_fn(|_| Vec::new());
     for p in snapshot.projects.values() {
@@ -373,6 +382,7 @@ pub(crate) fn policy_snapshot_merkle_root(snapshot: &PolicySnapshot) -> [u8; 32]
 
 /// Partition an in-memory `GrantSnapshot` and return its canonical RFC 6962
 /// SHA-256 Merkle root across all 256 `PSGP` v1 partitions.
+#[cfg(test)]
 pub(crate) fn grant_snapshot_merkle_root(snapshot: &GrantSnapshot) -> [u8; 32] {
     let mut buckets: [Vec<&CredentialGrant>; PARTITION_COUNT] = std::array::from_fn(|_| Vec::new());
     for g in snapshot.credentials.values() {

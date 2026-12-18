@@ -37,7 +37,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::ServerConfig;
 use crate::deployment::DeploymentIdentity;
-use crate::project_policy::{PolicySnapshot, ProjectPolicy, ProjectQuotas};
+#[cfg(test)]
+use crate::project_policy::PolicySnapshot;
+use crate::project_policy::{ProjectPolicy, ProjectQuotas};
 use crate::registry::cache::REGISTRY_CACHE_MAX;
 use crate::tenant::ProjectId;
 
@@ -206,27 +208,38 @@ impl CellCeiling {
             || self.deployment_project.as_ref() == Some(&policy.project_id)
     }
 
+    /// Apply this cell's ceiling to one policy: `None` if it takes a reserved
+    /// identity, otherwise `Some` with effective quotas clamped to the ceiling.
+    pub(crate) fn apply_policy(&self, mut policy: ProjectPolicy) -> Option<ProjectPolicy> {
+        if self.reserves(&policy) {
+            tracing::warn!(project = %policy.project_id, "policy feed names a reserved container; dropped");
+            return None;
+        }
+        if self.clamps(&policy.quotas) {
+            tracing::warn!(project = %policy.project_id, request_weight = policy.quotas.request_weight,
+                byte_weight = policy.quotas.byte_weight, k = self.share_k,
+                "policy feed weight above k - 1; held to k - 1");
+        }
+        policy.quotas = self.effective(&policy.quotas);
+        Some(policy)
+    }
+
     /// The snapshot this cell publishes, and how many policies it dropped:
     /// no project that takes a reserved identity, every other one at its
     /// effective quotas.
+    #[cfg(test)]
     pub(crate) fn apply(&self, mut snapshot: PolicySnapshot) -> (PolicySnapshot, u64) {
         let mut dropped = 0;
-        snapshot.projects.retain(|project, policy| {
-            let reserved = self.reserves(policy);
-            if reserved {
-                tracing::warn!(%project, "policy feed names a reserved container; dropped");
-                dropped += 1;
+        let mut kept = std::collections::HashMap::with_capacity(snapshot.projects.len());
+        for (project, policy) in snapshot.projects.drain() {
+            match self.apply_policy(policy) {
+                Some(served) => {
+                    kept.insert(project, served);
+                }
+                None => dropped += 1,
             }
-            !reserved
-        });
-        for (project, policy) in &mut snapshot.projects {
-            if self.clamps(&policy.quotas) {
-                tracing::warn!(%project, request_weight = policy.quotas.request_weight,
-                    byte_weight = policy.quotas.byte_weight, k = self.share_k,
-                    "policy feed weight above k - 1; held to k - 1");
-            }
-            policy.quotas = self.effective(&policy.quotas);
         }
+        snapshot.projects = kept;
         (snapshot, dropped)
     }
 

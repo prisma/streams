@@ -130,6 +130,7 @@ pub(crate) struct PolicySnapshot {
 }
 
 impl PolicySnapshot {
+    #[cfg(test)]
     pub(crate) fn empty() -> Self {
         Self {
             projects: HashMap::new(),
@@ -148,6 +149,7 @@ pub(crate) struct GrantSnapshot {
 }
 
 impl GrantSnapshot {
+    #[cfg(test)]
     pub(crate) fn empty() -> Self {
         Self {
             credentials: HashMap::new(),

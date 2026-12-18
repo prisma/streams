@@ -46,6 +46,7 @@ use crate::project_policy::{
 use crate::tenant::ProjectId;
 
 pub(crate) mod binary;
+pub(crate) mod binary_index;
 mod compact;
 
 /// Verification keys, mirroring `PolicySource`/`GrantSource`.

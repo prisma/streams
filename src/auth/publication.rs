@@ -15,6 +15,8 @@
 //! must not resurrect removed entries at lower versions — recorded as the
 //! feed contract.
 
+mod partitioned;
+
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -154,12 +156,14 @@ fn feed_fp(debug: impl std::fmt::Debug) -> [u8; 32] {
     h.finalize().into()
 }
 
+#[cfg(test)]
 impl PolicySnapshot {
     pub(crate) fn content_digest(&self) -> [u8; 32] {
         crate::auth_feed::binary::policy_snapshot_merkle_root(self)
     }
 }
 
+#[cfg(test)]
 impl GrantSnapshot {
     pub(crate) fn content_digest(&self) -> [u8; 32] {
         crate::auth_feed::binary::grant_snapshot_merkle_root(self)
@@ -343,28 +347,6 @@ impl HighWater {
         );
         self.c_order.push_back(id.clone());
     }
-
-    fn update_policies(&mut self, cur: &PolicySnapshot, next: &PolicySnapshot) {
-        for pid in next.projects.keys() {
-            self.projects.remove(pid);
-        }
-        for (pid, op) in &cur.projects {
-            if !next.projects.contains_key(pid) {
-                self.tombstone_project(pid, op);
-            }
-        }
-    }
-
-    fn update_grants(&mut self, cur: &GrantSnapshot, next: &GrantSnapshot) {
-        for id in next.credentials.keys() {
-            self.credentials.remove(id);
-        }
-        for (id, oc) in &cur.credentials {
-            if !next.credentials.contains_key(id) {
-                self.tombstone_credential(id, oc);
-            }
-        }
-    }
 }
 
 impl AuthService {
@@ -467,102 +449,11 @@ impl AuthService {
     /// that takes a reserved identity (shared-cells L2), every other one at
     /// its effective quotas (H1), then the monotonic checks.
     pub(crate) fn publish_policies(&self, snapshot: PolicySnapshot) -> Result<(), &'static str> {
-        let ceiling = self.cell_ceiling();
-        let (served, dropped) = ceiling.apply(snapshot);
-        self.commit_policies(served)?;
-        ceiling.published(dropped);
-        Ok(())
-    }
-
-    fn commit_policies(&self, snapshot: PolicySnapshot) -> Result<(), &'static str> {
-        self.check_high_water_unpoisoned();
-        let Ok(mut hw) = self.high_water.lock() else {
-            return Err("high-water lock poisoned");
-        };
-        let cur = self.projects.load();
-        if snapshot.feed_version < cur.feed_version {
-            return Err("policy feed_version regressed");
-        }
-        // SR-4 + SR2 finding 2: versions are compared against the
-        // retained HIGH-WATER marks; an OMISSION from a full snapshot
-        // tombstones the entry at its last version pair (strictly
-        // newer to reintroduce); an EQUAL version pair must carry
-        // IDENTICAL content. ALL checks run before ANY mutation — a
-        // refused snapshot leaves no trace.
-        // SR3-3: the same policy generation must carry the same
-        // canonical digest — a NEW project slipped under an
-        // already-published generation is invisible to per-ID checks.
-        let digest = snapshot.content_digest();
-        if let Some((g, d)) = hw.policy_gen
-            && snapshot.feed_version == g
-            && digest != d
-        {
-            return Err("same policy generation with different content");
-        }
-        for (pid, np) in &snapshot.projects {
-            if let Some(entry) = hw.projects.get(pid) {
-                entry.check(np)?;
-            }
-            if let Some(op) = cur.projects.get(pid) {
-                check_projects_transition(op, np)?;
-            }
-        }
-        hw.update_policies(&cur, &snapshot);
-        hw.policy_gen = Some((snapshot.feed_version, digest));
-        self.projects.store(Arc::new(snapshot));
-        self.published();
-        drop(hw);
-        Ok(())
-    }
-
-    /// Share `ProjectId` `Arc<str>` allocations with the currently published
-    /// policy snapshot and publish the grant snapshot.
-    fn store_grants(&self, mut snapshot: GrantSnapshot) {
-        let cur_policies = self.projects.load();
-        for grant in snapshot.credentials.values_mut() {
-            if let Some((shared, _)) = cur_policies.projects.get_key_value(&grant.project_id) {
-                grant.project_id = shared.clone();
-            }
-        }
-        self.credentials.store(Arc::new(snapshot));
+        self.publish_policies_partitioned(snapshot)
     }
 
     pub(crate) fn publish_grants(&self, snapshot: GrantSnapshot) -> Result<(), &'static str> {
-        self.check_high_water_unpoisoned();
-        let Ok(mut hw) = self.high_water.lock() else {
-            return Err("high-water lock poisoned");
-        };
-        let cur = self.credentials.load();
-        if snapshot.feed_version < cur.feed_version {
-            return Err("grant feed_version regressed");
-        }
-        // SR-4: high-water checks survive snapshot omission — a revoked
-        // credential removed from the feed and later reintroduced
-        // Active at an old (or the same) version is refused; only a
-        // STRICTLY newer grant_version than any version it was ever
-        // seen dead at can reactivate it.
-        // SR3-3: generation digest, as for policies.
-        let digest = snapshot.content_digest();
-        if let Some((g, d)) = hw.grant_gen
-            && snapshot.feed_version == g
-            && digest != d
-        {
-            return Err("same grant generation with different content");
-        }
-        for (id, nc) in &snapshot.credentials {
-            if let Some(entry) = hw.credentials.get(id) {
-                entry.check(nc)?;
-            }
-            if let Some(oc) = cur.credentials.get(id) {
-                check_credentials_transition(oc, nc)?;
-            }
-        }
-        hw.update_grants(&cur, &snapshot);
-        hw.grant_gen = Some((snapshot.feed_version, digest));
-        self.store_grants(snapshot);
-        self.published();
-        drop(hw);
-        Ok(())
+        self.publish_grants_partitioned(snapshot)
     }
 
     /// Keep the cheap atomic generation and the retained watch value together,
