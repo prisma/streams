@@ -899,15 +899,8 @@ impl crate::config::ServerConfig {
                     self.cli.streams_auth_mode
                 ));
             }
-            if !(self.cli.streams_auth_keys_file.is_some()
-                && self.cli.streams_auth_policy_file.is_some()
-                && self.cli.streams_auth_grants_file.is_some())
-            {
-                f.err(format!(
-                    "STREAMS_AUTH_MODE={} requires STREAMS_AUTH_KEYS_FILE, \
-                     STREAMS_AUTH_POLICY_FILE and STREAMS_AUTH_GRANTS_FILE",
-                    self.cli.streams_auth_mode
-                ));
+            if let Err(e) = super::auth_feed_source::validate_auth_feed_source(&self.cli) {
+                f.err(e);
             }
             // The refresher cadence must clear the staleness window with
             // room for a failed fetch or two, or the cell oscillates into

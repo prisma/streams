@@ -21,6 +21,7 @@
 //! - [`summary`]: the explicit redacted diagnostics projection.
 
 pub(crate) mod admission_limits;
+pub(crate) mod auth_feed_source;
 pub(crate) mod cli;
 pub(crate) mod environment;
 pub(crate) mod load;

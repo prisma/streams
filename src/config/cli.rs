@@ -220,6 +220,24 @@ pub struct CliArgs {
     pub(crate) streams_auth_policy_file: Option<std::path::PathBuf>,
     #[arg(long, env = "STREAMS_AUTH_GRANTS_FILE")]
     pub(crate) streams_auth_grants_file: Option<std::path::PathBuf>,
+    /// Partitioned Tigris/S3 auth-feed manifest source (mutually exclusive
+    /// with STREAMS_AUTH_*_FILE when STREAMS_AUTH_MODE != off).
+    #[arg(long, env = "FEEDS_S3_ENDPOINT")]
+    pub(crate) feeds_s3_endpoint: Option<String>,
+    #[arg(long, env = "FEEDS_S3_BUCKET")]
+    pub(crate) feeds_s3_bucket: Option<String>,
+    #[arg(long, env = "FEEDS_S3_REGION", default_value = "auto")]
+    pub(crate) feeds_s3_region: String,
+    #[arg(long, env = "FEEDS_S3_KEY")]
+    pub(crate) feeds_s3_key: Option<String>,
+    #[arg(long, env = "FEEDS_S3_ACCESS_KEY_ID")]
+    pub(crate) feeds_s3_access_key_id: Option<String>,
+    #[arg(long, env = "FEEDS_S3_SECRET_ACCESS_KEY")]
+    pub(crate) feeds_s3_secret_access_key: Option<String>,
+    /// Local NVMe directory for content-addressed `PSPP`/`PSGP` v1 auth
+    /// partition files (defaults to `/tmp/streams-auth-cache` under S3 feeds).
+    #[arg(long, env = "STREAMS_AUTH_CACHE_DIR")]
+    pub(crate) streams_auth_cache_dir: Option<std::path::PathBuf>,
     #[arg(long, env = "STREAMS_AUTH_REFRESH_SECS", default_value_t = 30)]
     pub(crate) streams_auth_refresh_secs: u64,
     /// Pause (seconds, floored at 1) between circles of the fork-debt
@@ -588,6 +606,13 @@ impl CliArgs {
             streams_auth_keys_file: None,
             streams_auth_policy_file: None,
             streams_auth_grants_file: None,
+            feeds_s3_endpoint: None,
+            feeds_s3_bucket: None,
+            feeds_s3_region: "auto".into(),
+            feeds_s3_key: None,
+            feeds_s3_access_key_id: None,
+            feeds_s3_secret_access_key: None,
+            streams_auth_cache_dir: None,
             streams_auth_refresh_secs: 30,
             fork_debt_sweep_secs: 300,
             streams_cursor_key: None,

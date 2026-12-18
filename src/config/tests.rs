@@ -484,11 +484,10 @@ fn the_registry_retain_budget_is_an_eighth_of_the_shed_line_unless_set() {
     assert!(fixed_mb + index_mb + retain_mb + 100 <= c.cli.admit_rss_shed_mb);
 }
 
-/// Every line under the shed line on a 1 GiB cell, with 100 MiB of headroom for
-/// bursts (edge change #294): index and read structures 112 (index cache 32,
-/// chunk cache 8), retained tier 62, clean handles at 6,000 B each 94 (16,384
-/// handles), tail ring 8, usage tracker 14: 390. With the 1 GiB profile's fixed
-/// caches (80) and key cache (15): 485 <= 500 MiB shed line.
+/// Every line under the shed line on a 1 GiB cell, with 100 MiB burst headroom:
+/// index/read 112, retained 62, clean handles 94 (16,384), tail ring 8,
+/// usage tracker 14, auth page cache 12 (6+6 MiB): 402. Plus fixed caches (80)
+/// and key cache (15): 497 <= 500 MiB shed line.
 #[test]
 fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
     const MIB: u64 = 1 << 20;
@@ -507,12 +506,13 @@ fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
         (profile.cli.handle_max_resident as u64 * 6_000).div_ceil(MIB),
         profile.cli.tail_ring_bytes as u64 / MIB,
         crate::usage::TRACKER_BUDGET_MIB,
+        crate::auth::partition::AUTH_PAGE_CACHE_BYTES / MIB,
         100,
     ];
-    assert_eq!(lines, [112, 62, 94, 8, 14, 100]);
+    assert_eq!(lines, [112, 62, 94, 8, 14, 12, 100]);
     let sum: u64 = lines.iter().sum();
     let on_profile = shipped_fixed_memory_budget_bytes(&profile) / MIB;
-    assert_eq!(on_profile + sum + 15, 485);
+    assert_eq!(on_profile + sum + 15, 497);
     assert!(on_profile + sum + 15 <= profile.cli.admit_rss_shed_mb);
 }
 
@@ -689,6 +689,7 @@ const EXPECTED_CLI_SURFACE: &[(&str, &str, &str)] = &[
     ("fleet-max", "FLEET_MAX", "4"),
     ("shards-per-instance-max", "SHARDS_PER_INSTANCE_MAX", "7"),
 ];
+mod auth_feed_surface;
 mod topology_surface;
 /// The complete CLI surface, pinned: every long flag, its env name and
 /// its default. A PR that renames/rewires an option fails here first.
@@ -716,6 +717,7 @@ fn cli_surface_is_pinned() {
     let mut want: Vec<(String, String, String)> = EXPECTED_CLI_SURFACE
         .iter()
         .chain(topology_surface::EXPECTED)
+        .chain(auth_feed_surface::EXPECTED)
         .map(|(f, e, d)| (f.to_string(), e.to_string(), d.to_string()))
         .collect();
     want.sort();
