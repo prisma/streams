@@ -263,6 +263,9 @@ pub(super) async fn refresh_policies_and_grants(
     grants: &dyn GrantSource,
 ) -> (RefreshOutcome, RefreshOutcome) {
     let gate = auth.feed_read_gate();
+    if gate.semaphore().available_permits() == 0 {
+        return (RefreshOutcome::Unavailable, RefreshOutcome::Unavailable);
+    }
     let grants_first = gate.grants_first();
     let (p, g) = if grants_first {
         let g = refresh_grants_feed(auth, grants, gate.semaphore()).await;
@@ -711,6 +714,7 @@ mod tests {
 
     struct ToggleSource {
         hang: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
         held: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     }
 
@@ -728,6 +732,7 @@ mod tests {
             _last_digest: Option<[u8; 32]>,
             gate: std::sync::Arc<tokio::sync::Semaphore>,
         ) -> anyhow::Result<Fetched<PolicySnapshot>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let permit = gate
                 .try_acquire_owned()
                 .map_err(|_| anyhow::anyhow!("auth feed read already in flight"))?;
@@ -757,6 +762,7 @@ mod tests {
             _last_digest: Option<[u8; 32]>,
             gate: std::sync::Arc<tokio::sync::Semaphore>,
         ) -> anyhow::Result<Fetched<GrantSnapshot>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let permit = gate
                 .try_acquire_owned()
                 .map_err(|_| anyhow::anyhow!("auth feed read already in flight"))?;
@@ -776,16 +782,18 @@ mod tests {
     async fn repeated_timeout_on_one_feed_does_not_starve_sibling_feed() {
         use std::sync::{
             Mutex,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         };
 
         let svc = AuthService::new(AuthMode::Shadow, "issuer".into(), "cell").unwrap();
         let policies = ToggleSource {
             hang: AtomicBool::new(true),
+            calls: AtomicUsize::new(0),
             held: Mutex::new(None),
         };
         let grants = ToggleSource {
             hang: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
             held: Mutex::new(None),
         };
 
@@ -794,17 +802,33 @@ mod tests {
             refresh_policies_and_grants(&svc, &policies, &grants).await,
             (RefreshOutcome::TimedOut, RefreshOutcome::Unavailable)
         );
+        assert_eq!(policies.calls.load(Ordering::SeqCst), 1);
+
+        // Pass 2 while abandoned policy read STILL holds the permit: must return
+        // (Unavailable, Unavailable) immediately without invoking the slow sibling
+        // again (so it cannot overtake the prioritized grants feed if the permit
+        // releases mid-pass).
+        assert_eq!(
+            refresh_policies_and_grants(&svc, &policies, &grants).await,
+            (RefreshOutcome::Unavailable, RefreshOutcome::Unavailable)
+        );
+        assert_eq!(
+            policies.calls.load(Ordering::SeqCst),
+            1,
+            "slow sibling must not be invoked while gate is still busy"
+        );
+
         // Simulate abandoned policy parse finishing before the next refresh tick.
         drop(policies.held.lock().unwrap().take());
 
-        // Pass 2: grants must now run first and publish instead of being starved.
+        // Pass 3: grants must now run first and publish instead of being starved.
         assert_eq!(
             refresh_policies_and_grants(&svc, &policies, &grants).await,
             (RefreshOutcome::TimedOut, RefreshOutcome::Published)
         );
         drop(policies.held.lock().unwrap().take());
 
-        // Symmetry: flip which feed hangs; once grants times out first, pass 4
+        // Symmetry: flip which feed hangs; once grants times out first, pass 5
         // must give policies priority so policies is not starved either.
         policies.hang.store(false, Ordering::SeqCst);
         grants.hang.store(true, Ordering::SeqCst);
@@ -843,7 +867,7 @@ mod tests {
         assert_eq!(snap.projects.len(), 32);
         assert_eq!(digest, expected);
         assert!(
-            inner.updates <= 4,
+            (1..=4).contains(&inner.updates),
             "SHA-256 hashing must run per buffer refill, not byte-by-byte (got {} updates for {} bytes)",
             inner.updates,
             body.len()
