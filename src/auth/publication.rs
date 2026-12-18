@@ -401,8 +401,16 @@ impl AuthService {
         clippy::unwrap_used,
         reason = "AuthService publication; poisoned history may be partially changed; recovering could restore revoked authority"
     )]
+    fn check_high_water_unpoisoned(&self) {
+        let hw = self.high_water.lock().unwrap();
+        drop(hw);
+    }
+
     fn commit_jwks(&self, snapshot: JwksSnapshot) -> Result<(), &'static str> {
-        let mut hw = self.high_water.lock().unwrap();
+        self.check_high_water_unpoisoned();
+        let Ok(mut hw) = self.high_water.lock() else {
+            return Err("high-water lock poisoned");
+        };
         let cur = self.jwks.load();
         if snapshot.feed_version < cur.feed_version {
             return Err("jwks feed_version regressed");
@@ -484,12 +492,11 @@ impl AuthService {
         Ok(())
     }
 
-    #[expect(
-        clippy::unwrap_used,
-        reason = "AuthService publication; poisoned history may be partially changed; recovering could restore revoked authority"
-    )]
     fn commit_policies(&self, snapshot: PolicySnapshot) -> Result<(), &'static str> {
-        let mut hw = self.high_water.lock().unwrap();
+        self.check_high_water_unpoisoned();
+        let Ok(mut hw) = self.high_water.lock() else {
+            return Err("high-water lock poisoned");
+        };
         let cur = self.projects.load();
         if snapshot.feed_version < cur.feed_version {
             return Err("policy feed_version regressed");
@@ -538,12 +545,11 @@ impl AuthService {
         self.credentials.store(Arc::new(snapshot));
     }
 
-    #[expect(
-        clippy::unwrap_used,
-        reason = "AuthService publication; poisoned history may be partially changed; recovering could restore revoked authority"
-    )]
     pub(crate) fn publish_grants(&self, snapshot: GrantSnapshot) -> Result<(), &'static str> {
-        let mut hw = self.high_water.lock().unwrap();
+        self.check_high_water_unpoisoned();
+        let Ok(mut hw) = self.high_water.lock() else {
+            return Err("high-water lock poisoned");
+        };
         let cur = self.credentials.load();
         if snapshot.feed_version < cur.feed_version {
             return Err("grant feed_version regressed");
