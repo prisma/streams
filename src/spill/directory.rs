@@ -75,21 +75,27 @@ pub(crate) fn parse_directory_key(key: &[u8]) -> Option<ObjectId> {
 impl KeySummary {
     /// The summary of `chunk`'s pages, read from their clear headers.
     pub(crate) fn of(chunk: &ChunkInput) -> Result<Self, String> {
-        let mut keys = std::collections::BTreeMap::new();
-        for (last, page) in &chunk.pages {
+        Self::from_hashes(chunk.pages.iter().map(|(last, page)| {
             let page = crate::crypto_page::CheckedPage::admit(page.clone(), *last)
                 .map_err(|e| format!("a sealed page at {last}: {e:?}"))?;
-            let hash = crate::crypto::RoutingKeyHash::of(page.routing_key()).0;
-            keys.insert(halves(&hash).0, hash);
-        }
+            Ok(crate::crypto::RoutingKeyHash::of(page.routing_key()).0)
+        }))
+    }
+
+    fn from_hashes(hashes: impl Iterator<Item = Result<[u8; 16], String>>) -> Result<Self, String> {
+        let keys = hashes.collect::<Result<std::collections::BTreeSet<[u8; 16]>, _>>()?;
         if keys.len() <= MAX_SUMMARY_KEYS {
-            return Ok(Self::Keys(keys.into_keys().collect()));
+            let mut prefixes: Vec<_> = keys.iter().map(|hash| halves(hash).0).collect();
+            prefixes.dedup();
+            if prefixes.len() == keys.len() {
+                return Ok(Self::Keys(prefixes));
+            }
         }
         let len = (keys.len() * BLOOM_BITS_PER_KEY)
             .div_ceil(8)
             .clamp(1, MAX_BLOOM_BYTES);
         let mut bloom = vec![0u8; len];
-        for hash in keys.values() {
+        for hash in &keys {
             set_bits(&mut bloom, hash);
         }
         Ok(Self::Bloom(bloom))
@@ -104,6 +110,20 @@ impl KeySummary {
             Self::Bloom(bloom) => holds_bits(bloom, &hash),
         }
     }
+}
+
+#[test]
+fn bloom_keeps_both_second_halves_of_a_prefix_collision() -> Result<(), String> {
+    let hashes = (0..17u128)
+        .map(|i| (i << 64).to_be_bytes())
+        .chain([37u128.to_be_bytes()]);
+    let KeySummary::Bloom(bits) = KeySummary::from_hashes(hashes.clone().rev().map(Ok))? else {
+        return Err("expected bloom".into());
+    };
+    for hash in hashes {
+        assert!(holds_bits(&bits, &hash), "missing hash {hash:?}");
+    }
+    Ok(())
 }
 
 /// A routing key's fingerprint: the first 8 bytes of its hash (what a
