@@ -3,7 +3,7 @@
 // process, so each case runs it in a child Bun process over a scripted
 // "binary" (another Bun process) and watches it from outside.
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { App, DeathPolicy } from "./app-server/supervise";
@@ -342,3 +342,41 @@ test("a failed binary download serves the generic 500 and logs its stage, key an
     rmSync(dir, { recursive: true, force: true });
   }
 }, 45_000);
+
+test("a binary that fails to spawn (ENOEXEC) holds $PORT unhealthy with generic 500", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "spawn-fail-"));
+  const badBin = join(dir, "bad-elf");
+  writeFileSync(
+    badBin,
+    Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, ...new Array(9).fill(0), 2, 0, 0x3e, 0]), Buffer.from("stub")]),
+  );
+  chmodSync(badBin, 0o755);
+  const port = await freePort();
+  const runner = `
+    const { superviseBinary } = await import(process.env.SUPERVISE_MODULE);
+    await superviseBinary(process.env.BAD_BIN, ["--listen", "0.0.0.0:" + process.env.PORT], process.env, { onDeathAfterReady: "exit" });
+  `;
+  const proc = Bun.spawn([process.execPath, "-e", runner], {
+    env: { ...process.env, PORT: String(port), SUPERVISE_MODULE: COPIES[0], BAD_BIN: badBin },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  try {
+    const response = await diagnostic(port, 5_000);
+    expect(response?.status).toBe(500);
+    const text = await response!.text();
+    expect(text).toBe(
+      JSON.stringify({
+        error: "binary_exited",
+        message: "the service is not running; its exit is recorded in the platform log",
+      }),
+    );
+    expect(await exitWithin(proc, 300)).toBe("running");
+  } finally {
+    proc.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const log = await new Response(proc.stderr).text();
+  expect(log).toContain(`binary failed to start; holding :${port} unhealthy; details: `);
+  expect(log).toContain('"error":');
+}, 15_000);

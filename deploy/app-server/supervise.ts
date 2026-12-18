@@ -101,11 +101,40 @@ export async function superviseBinary(
   }
   const port = process.env.PORT ?? "8080";
   const started = performance.now();
-  const proc = Bun.spawn([bin, ...argv], {
-    env,
-    stdout: "inherit",
-    stderr: "pipe",
-  });
+  const holdUnhealthy = (): Promise<never> => {
+    const body = JSON.stringify({
+      error: "binary_exited",
+      message: "the service is not running; its exit is recorded in the platform log",
+    });
+    Bun.serve({
+      port: Number(port),
+      fetch: () =>
+        new Response(body, {
+          status: 500,
+          headers: { "content-type": "application/json", "cache-control": "no-store" },
+        }),
+    });
+    process.removeAllListeners("SIGTERM");
+    process.removeAllListeners("SIGINT");
+    return new Promise<never>(() => {});
+  };
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn([bin, ...argv], {
+      env,
+      stdout: "inherit",
+      stderr: "pipe",
+    });
+  } catch (err) {
+    const details = JSON.stringify({
+      binary: bin,
+      argv,
+      error: String(err),
+      hint: "spawn failed: check that the binary exists, is executable, and is x86_64",
+    });
+    console.error(`binary failed to start; holding :${port} unhealthy; details: ${details}`);
+    return holdUnhealthy();
+  }
 
   // Forward the platform's stop to the child, bounded, and remember that the
   // instance is stopping: its death is then not a failure to hold.
@@ -178,24 +207,9 @@ export async function superviseBinary(
         : "clean exit: the workload finished",
   });
   console.error(`binary exited with code ${code}; holding :${port} unhealthy; details: ${details}`);
-  const body = JSON.stringify({
-    error: "binary_exited",
-    message: "the service is not running; its exit is recorded in the platform log",
-  });
-  Bun.serve({
-    port: Number(port),
-    fetch: () =>
-      new Response(body, {
-        status: 500,
-        headers: { "content-type": "application/json", "cache-control": "no-store" },
-      }),
-  });
-
   // Never resolve: keep the instance visibly unhealthy until it is replaced
   // or stopped (a signal now ends the wrapper; there is no child left).
-  process.removeAllListeners("SIGTERM");
-  process.removeAllListeners("SIGINT");
-  return new Promise<never>(() => {});
+  return holdUnhealthy();
 }
 
 /// One TCP connect to the child's port on this host.
