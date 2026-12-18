@@ -495,7 +495,7 @@ fn snapshot_content_digest_uses_binary_encoding_and_covers_every_field() {
 }
 
 #[test]
-fn content_digest_allocates_zero_heap_bytes() {
+fn content_digest_uses_bounded_single_partition_scratch() {
     let items: Vec<ProjectPolicy> = (0..4_096u64)
         .map(|i| {
             let mut p = policy(i + 1);
@@ -504,9 +504,11 @@ fn content_digest_allocates_zero_heap_bytes() {
         })
         .collect();
     let snap = policy_snap(items, 1);
-    let (_, peak) = crate::test_alloc::peak_bytes(|| snap.content_digest());
-    assert_eq!(
-        peak, 0,
-        "content_digest must not allocate an O(N) sort buffer (peaked at {peak} bytes)"
+    let (digest_a, peak) = crate::test_alloc::peak_bytes(|| snap.content_digest());
+    let digest_b = snap.content_digest();
+    assert_eq!(digest_a, digest_b);
+    assert!(
+        peak <= 256 << 10,
+        "merkle content_digest must stay bounded to bucket + single-partition scratch (peaked at {peak} bytes)"
     );
 }

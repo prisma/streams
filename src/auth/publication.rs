@@ -15,8 +15,6 @@
 //! must not resurrect removed entries at lower versions — recorded as the
 //! feed contract.
 
-pub(crate) mod digest;
-
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -157,30 +155,14 @@ fn feed_fp(debug: impl std::fmt::Debug) -> [u8; 32] {
 }
 
 impl PolicySnapshot {
-    pub(crate) fn multiset_digest(&self) -> digest::MultisetDigest {
-        let mut acc = digest::MultisetDigest::empty();
-        for policy in self.projects.values() {
-            acc.add_policy(policy);
-        }
-        acc
-    }
-
     pub(crate) fn content_digest(&self) -> [u8; 32] {
-        self.multiset_digest().finalize()
+        crate::auth_feed::binary::policy_snapshot_merkle_root(self)
     }
 }
 
 impl GrantSnapshot {
-    pub(crate) fn multiset_digest(&self) -> digest::MultisetDigest {
-        let mut acc = digest::MultisetDigest::empty();
-        for grant in self.credentials.values() {
-            acc.add_grant(grant);
-        }
-        acc
-    }
-
     pub(crate) fn content_digest(&self) -> [u8; 32] {
-        self.multiset_digest().finalize()
+        crate::auth_feed::binary::grant_snapshot_merkle_root(self)
     }
 }
 
