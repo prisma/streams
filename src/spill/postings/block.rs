@@ -1,0 +1,167 @@
+//! A run's postings consist of fixed-stride blocks followed by a sparse
+//! directory. Each block and each directory fence has its own CRC. A
+//! directory entry contains inclusive first and last (fingerprint,offset)
+//! fences. Seeking either way includes every block sharing the boundary.
+use super::seed::{Fingerprint, Page};
+use crate::spill::crc32c::crc32c;
+use crate::spill::runindex::format::{BLOCK_PAGES, FENCE_BYTES, POSTING_BYTES};
+use std::ops::Range;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+pub(crate) struct Posting {
+    pub(crate) page: Page,
+    pub(crate) chunk: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Fence {
+    pub(crate) first: (Fingerprint, u64),
+    pub(crate) last: (Fingerprint, u64),
+}
+impl Fence {
+    pub(crate) fn overlaps(self, fp: Fingerprint, offsets: Range<u64>) -> bool {
+        self.first < (fp, offsets.end) && self.last >= (fp, offsets.start)
+    }
+}
+
+pub(crate) fn blocks(count: u32) -> u32 {
+    count.div_ceil(BLOCK_PAGES)
+}
+pub(crate) fn block_range(count: u32, n: u32) -> Range<u64> {
+    let start = u64::from(n) * (u64::from(BLOCK_PAGES) * POSTING_BYTES + 4);
+    let records = count
+        .saturating_sub(n.saturating_mul(BLOCK_PAGES))
+        .min(BLOCK_PAGES);
+    start..start + u64::from(records) * POSTING_BYTES + 4
+}
+pub(crate) fn directory_range(count: u32) -> Range<u64> {
+    let start = u64::from(count) * POSTING_BYTES + u64::from(blocks(count)) * 4;
+    start..start + u64::from(blocks(count)) * FENCE_BYTES
+}
+
+fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
+    let (v, rest) = input.split_first_chunk::<N>()?;
+    *input = rest;
+    Some(*v)
+}
+fn checked(raw: &[u8]) -> Option<&[u8]> {
+    let (body, crc) = raw.split_last_chunk::<4>()?;
+    (crc32c(body) == u32::from_le_bytes(*crc)).then_some(body)
+}
+fn bounds(rows: &[Posting]) -> Option<Fence> {
+    let first = rows.first()?.page;
+    let last = rows.last()?.page;
+    Some(Fence {
+        first: (first.fp, first.first),
+        last: (last.fp, last.last),
+    })
+}
+pub(crate) fn encode(rows: &[Posting], directory: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let f = bounds(rows)?;
+    if rows.len() > BLOCK_PAGES as usize || !rows.is_sorted() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(rows.len() * 33 + 4);
+    for Posting { page, chunk } in rows {
+        out.extend_from_slice(&page.fp);
+        out.extend_from_slice(&page.first.to_le_bytes());
+        out.extend_from_slice(&page.last.to_le_bytes());
+        out.extend_from_slice(&page.byte.to_le_bytes());
+        out.extend_from_slice(&page.len.to_le_bytes());
+        out.extend_from_slice(&chunk.to_le_bytes());
+    }
+    out.extend_from_slice(&crc32c(&out).to_le_bytes());
+    let mut fence = Vec::with_capacity(30);
+    for (fp, offset) in [f.first, f.last] {
+        fence.extend_from_slice(&fp);
+        fence.extend_from_slice(&offset.to_le_bytes());
+    }
+    directory.extend_from_slice(&fence);
+    directory.extend_from_slice(&crc32c(&fence).to_le_bytes());
+    Some(out)
+}
+
+pub(crate) fn decode(raw: &[u8], fence: Fence) -> Option<Vec<Posting>> {
+    let mut input = checked(raw)?;
+    if input.len() > BLOCK_PAGES as usize * 33 {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(input.len() / 33);
+    while !input.is_empty() {
+        let page = Page {
+            fp: take(&mut input)?,
+            first: u64::from_le_bytes(take(&mut input)?),
+            last: u64::from_le_bytes(take(&mut input)?),
+            byte: u32::from_le_bytes(take(&mut input)?),
+            len: u32::from_le_bytes(take(&mut input)?),
+        };
+        if page.first > page.last || page.len == 0 || page.byte.checked_add(page.len).is_none() {
+            return None;
+        }
+        rows.push(Posting {
+            page,
+            chunk: u32::from_le_bytes(take(&mut input)?),
+        });
+    }
+    (bounds(&rows)? == fence && rows.is_sorted()).then_some(rows)
+}
+pub(crate) fn fences(raw: &[u8]) -> Option<Vec<Fence>> {
+    let mut result = Vec::new();
+    for bytes in raw.chunks(30) {
+        let mut body = checked(bytes)?;
+        let mut read = || Some((take(&mut body)?, u64::from_le_bytes(take(&mut body)?)));
+        let f = Fence {
+            first: read()?,
+            last: read()?,
+        };
+        if f.first > f.last || result.last().is_some_and(|p: &Fence| p.last > f.first) {
+            return None;
+        }
+        result.push(f);
+    }
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK_PAGES, Page, Posting, decode, encode, fences};
+    #[test]
+    fn equal_fingerprints_seek_from_both_ends_and_reject_damaged_blocks() -> Result<(), String> {
+        let mut dir = Vec::new();
+        let fp = [4; 5];
+        let rows: Vec<_> = (0..1000)
+            .map(|i| Posting {
+                page: Page {
+                    fp,
+                    first: i,
+                    last: i,
+                    byte: 1,
+                    len: 4,
+                },
+                chunk: 0,
+            })
+            .collect();
+        let mut blocks = Vec::new();
+        for rows in rows.chunks(BLOCK_PAGES as usize) {
+            blocks.push(encode(rows, &mut dir).ok_or("encode")?);
+        }
+        let index = fences(&dir).ok_or("dir")?;
+        let matches = || {
+            index
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.overlaps(fp, 380..800))
+        };
+        assert_eq!(matches().map(|(i, _)| i).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(
+            matches().rev().map(|(i, _)| i).collect::<Vec<_>>(),
+            [2, 1, 0]
+        );
+        for (block, f) in blocks.iter_mut().zip(index) {
+            assert!(decode(block, f).is_some());
+            *block.first_mut().ok_or("empty")? ^= 1;
+            assert_eq!(decode(block, f), None);
+        }
+        Ok(())
+    }
+}

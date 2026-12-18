@@ -91,9 +91,9 @@ const GOLDEN: &str = concat!(
     "0200000000000000050000000000000009008401860702050203ac025a00030483d095ffbc310100",
     "0000000000000100050207bc055a28b004b10487d095ffbc310003a5a5a5010384024625e2d98201",
     "01010101010101010101010101010100000000000000003e00000000000000000000000c00000000",
-    "000000020000000103003acfe1090909090909090909090909090909093e00000000000000390000",
-    "00000000000000000058020000000000000200000000000077000000000000006900000002000000",
-    "040000000000000001000100759b0fa7e8ed1af04c367269",
+    "000000020000000103003acfe100000000090909090909090909090909090909093e000000000000",
+    "00390000000000000000000000580200000000000002000000000000000000007700000000000000",
+    "7100000002000000040000000000000009000100b806c39225fb9f744c397269",
 );
 
 #[test]
@@ -193,7 +193,7 @@ fn a_run_bloom_never_excludes_a_key_its_run_holds() {
         assert!(footer.may_hold(*k), "a held key {k:x} excluded");
     }
     let false_positives = (0..20_000u64)
-        .filter(|i| footer.may_hold(i ^ 0x5555))
+        .filter(|i| bloom_holds(&bloom, i ^ 0x5555))
         .count();
     assert!(
         false_positives < 400,
@@ -212,7 +212,7 @@ fn a_run_of_too_many_keys_carries_no_bloom() {
 #[test]
 fn the_trailer_is_forty_bytes_with_its_magic_last() {
     let (bytes, _) = sample();
-    assert_eq!(&bytes[bytes.len() - 4..], b"L6ri");
+    assert_eq!(&bytes[bytes.len() - 4..], b"L9ri");
     assert_eq!(TRAILER_LEN, 40);
 }
 
@@ -358,14 +358,14 @@ impl Parts {
         out.extend_from_slice(&self.footer);
         out.extend_from_slice(&t);
         out.extend_from_slice(&crc32c(&t).to_le_bytes());
-        out.extend_from_slice(b"L6ri");
+        out.extend_from_slice(b"L9ri");
         out
     }
 
     /// Footer entry `i`'s start (both sample blooms are 2 B and 0 B long).
     fn entry(&self, i: usize) -> usize {
         let first_len =
-            51 + usize::from(u16::from_le_bytes(self.footer[49..51].try_into().unwrap()));
+            55 + usize::from(u16::from_le_bytes(self.footer[49..51].try_into().unwrap()));
         i * first_len
     }
 }
@@ -483,7 +483,11 @@ fn a_run_bloom_at_its_byte_cap_decodes() {
     w.push([1; 16], &entries).unwrap();
     let (bytes, _) = w.finish(0).unwrap().unwrap();
     let (_, runs) = decode_object(&bytes).expect("a bloom of exactly the cap decodes");
-    assert_eq!(runs[0].0.bloom.len(), MAX_RUN_BLOOM_BYTES);
+    assert!(
+        runs[0].0.bloom.is_empty(),
+        "large blooms cannot enlarge the footer"
+    );
+    assert!(size_of::<super::format::FooterEntry>() <= 64);
 }
 
 /// The bloom's probe positions are part of the format: these bytes are
@@ -550,4 +554,10 @@ fn a_footer_entry_disagreeing_with_its_run_in_one_field_is_refused() {
             "a wrong {what} decoded whole"
         );
     }
+}
+
+#[test]
+fn layout_nine_runs_reserve_a_checked_posting_region() {
+    let (bytes, _) = sample();
+    assert_eq!(bytes.last_chunk::<4>(), Some(b"L9ri"));
 }

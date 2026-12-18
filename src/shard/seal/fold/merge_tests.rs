@@ -132,6 +132,9 @@ fn input(seq: u64, seals: u64, orphans: Orphans, streams: &[([u8; 16], Vec<DirEn
     let footer = format::checked_footer(&body[start..split], &trailer, crc).unwrap();
     Input {
         pointer: built.pointer,
+        path: String::new(),
+        base: 0,
+        offsets: BTreeMap::new(),
         body,
         footer,
     }
@@ -309,4 +312,62 @@ async fn a_childs_merge_keeps_only_its_own_ranges_streams() {
         "the sibling's entries are not carried"
     );
     rig.engine.begin_close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_multipart_merge_streams_postings_larger_than_the_input_cap() {
+    use super::postings::{Segment, Source};
+    use crate::spill::object::{CHUNK_CRC_LEN, CHUNK_HEADER_LEN, DIR_ENTRY_LEN};
+    use crate::spill::postings::seed::Seed;
+    let rig = rig_with("posting-merge", manual(), 0, Duration::from_millis(2)).await;
+    let engine = &rig.engine;
+    let fs = engine.fold_state();
+    fs.configure(|s| {
+        s.auto = false;
+        s.fan_in = [2, 2];
+    });
+    let hash = [32; 16];
+    let mut first = 0;
+    for count in [260_000u32, 1000] {
+        let mut e = entry(100 + first, first, first + u64::from(count) - 1);
+        e.keys = KeySummary::Keys(vec![1, 2]);
+        e.page_count = count;
+        e.chunk_len =
+            u32::try_from(CHUNK_HEADER_LEN + CHUNK_CRC_LEN + (DIR_ENTRY_LEN + 1) * count as usize)
+                .unwrap();
+        let mut bytes = Vec::new();
+        for i in 0..count {
+            bytes.extend_from_slice(&i.reverse_bits().to_be_bytes());
+            bytes.extend_from_slice(&[0, 1, 1]);
+        }
+        let seed = Seed::checked(Bytes::from(bytes), &e).unwrap();
+        let mut writer = ObjectWriter::new();
+        writer
+            .push_indexed(hash, std::slice::from_ref(&e), count)
+            .unwrap();
+        let claim = engine.claim_object();
+        let mut built = finish(claim.id, writer, 0, 1, Orphans::default())
+            .unwrap()
+            .unwrap();
+        built.segments.push(Segment {
+            count,
+            source: Source::Seeds(vec![(0, e, seed)]),
+        });
+        engine.put_verified(&mut built).await.unwrap();
+        fs.replace_set(|set| {
+            set.insert(claim.id, built.pointer);
+        });
+        first += u64::from(count);
+    }
+    let merged = engine.merge_once().await.unwrap().unwrap().unwrap();
+    assert!(merged.len > 8 << 20);
+    let footer = engine.fetch_footer(&merged).await.unwrap();
+    assert_eq!(footer[0].posting_count, 261_000);
+    assert_eq!(footer[0].run_off, format::posting_len(261_000));
+    let runs = engine.fetch_run(&merged, &footer[0]).await.unwrap();
+    assert_eq!(
+        runs.iter().map(|e| e.first).collect::<Vec<_>>(),
+        [0, 260_000]
+    );
+    engine.begin_close();
 }

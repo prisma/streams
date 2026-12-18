@@ -183,11 +183,12 @@ fn a_decoded_footer_is_charged_its_entries_and_their_blooms() {
         last: 0,
         entries: 0,
         flags: 0,
-        bloom: vec![0; bloom],
+        bloom: crate::spill::runindex::format::InlineBloom::new(&vec![0; bloom]),
+        posting_count: 0,
     };
     let per = size_of::<FooterEntry>() as u64;
     assert_eq!(footer_heap(&[]), 0);
-    assert_eq!(footer_heap(&[entry(0), entry(10)]), 2 * per + 10);
+    assert_eq!(footer_heap(&[entry(0), entry(10)]), 2 * per);
 }
 
 #[test]

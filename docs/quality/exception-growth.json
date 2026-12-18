@@ -1762,20 +1762,6 @@
       "approver": "Fable 5.1 under the owner's delegation, 2026-11-08"
     },
     {
-      "path": "fuzz/fuzz_targets/run_index.rs",
-      "owner": "crate::format",
-      "scope": "module",
-      "lint": "dead_code",
-      "metrics": {
-        "scope_lines": 424,
-        "nested_items": 66,
-        "syntax_facts": 1300,
-        "fields": 16
-      },
-      "rationale": "S3a layout 8 §3.2 and §3.4 (commits 5 and 6): a run-index entry carries its object's home as a varint ahead of epoch, so a run of a merged or split shard addresses each chunk under its writer's root, and its chunk's max_ts_ms as a varint after page_count (0 is unknown, never \"old\"), so S3b's expiry answers from the entry. Codec lines in src/spill/runindex/format.rs only: put_entry gains put_varint(home) and put_varint(e.max_ts_ms); get_entry gains home through the existing get_u32, get_varint for max_ts_ms and the literal field (scope_lines 419 -> 421 -> 424, syntax_facts 1283 -> 1292 -> 1300; fields 16 and nested_items 66 unchanged). The run_index fuzz target compiles format.rs by path under a module-wide dead_code allow (AGENTS.md §5's by-path list names the file); its encode mode draws the home from one input byte and max_ts_ms from four, so the canonical-encoding and truncation properties cover both varints. Metrics are the gate's after values, reproduced independently (S3A-ROWS-DECISION-2026-11-08 §2 and Commit 6).",
-      "approver": "Fable 5.1 under the owner's delegation, 2026-11-09"
-    },
-    {
       "path": "fuzz/fuzz_targets/seal_directory.rs",
       "owner": "crate::row",
       "scope": "module",

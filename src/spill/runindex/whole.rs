@@ -33,7 +33,7 @@ pub(crate) fn decode_object(raw: &[u8]) -> Option<(Trailer, Vec<DecodedRun>)> {
             && entries.first().map(|e| e.first) == Some(f.first)
             && entries.last().map(|e| e.last) == Some(f.last)
             && f.flags == run_flags(&entries)
-            && f.bloom == run_bloom(&entries);
+            && f.bloom == super::format::InlineBloom::new(&run_bloom(&entries));
         if !agrees {
             return None;
         }

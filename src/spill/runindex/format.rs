@@ -1,4 +1,4 @@
-//! The run-index object's codec (layout 6, DESIGN-6A §2.3): the immutable
+//! The run-index object's codec (layout 9, DESIGN-6A §2.3): the immutable
 //! per-shard object a fold writes from one fold period's seal directory
 //! rows, and a merge writes from several such objects. A leaf: it needs
 //! only the CRC-32C, the page varint and the directory's entry types, so the
@@ -8,7 +8,7 @@
 //! Layout (fixed-width integers little-endian, varints minimal LEB128):
 //!
 //! ```text
-//! object  := run* footer trailer
+//! object  := posting_region* run* footer trailer
 //! run     := count:varint entry* crc:u32           CRC-32C of the run before it
 //! entry   := epoch:varint seq:varint chunk_off:varint chunk_len:varint
 //!            first:varint (last − first):varint page_count:varint
@@ -17,12 +17,12 @@
 //!            | 0 len:varint bloom[len]              1 ≤ len ≤ MAX_BLOOM_BYTES
 //!   anchors := n:varint (page:varint (offset − first):varint byte:varint)×n
 //! footer  := (hash[16] run_off:u64 run_len:u32 first:u64 last:u64
-//!             entries:u32 flags:u8 bloom_len:u16 bloom[bloom_len])×runs
+//!             entries:u32 flags:u8 bloom_len:u16 bloom[bloom_len] posting_count:u32)×runs
 //!   flags   := bit 0 `DENSE`: the run's entries tile `first..=last` with no
 //!              gap (each starts right after the previous one's last)
 //! trailer (40 B) := footer_off:u64 footer_len:u32 runs:u32 entries:u64
 //!                   version:u16 level:u8 flags:u8 footer_crc:u32
-//!                   trailer_crc:u32 magic[4] = "L6ri"
+//!                   trailer_crc:u32 magic[4] = "L9ri"
 //! ```
 //!
 //! A run holds one stream's chunks (the seal directory's entries, each
@@ -33,7 +33,7 @@
 //! overlap where a consolidation spans part of another; readers resolve
 //! both (`super::tiling`). A keyed read may skip a dense run its bloom
 //! excludes as a whole, without a GET; a run with gaps it must fetch, since
-//! another object's chunks fill them. Runs follow each other from byte 0, sorted by
+//! another object's chunks fill them. Runs follow the posting regions, sorted by
 //! stream hash, strictly; the footer names each one with its offsets and
 //! its routing-key bloom.
 //!
@@ -54,8 +54,15 @@ use crate::spill::crc32c::crc32c;
 use crate::spill::directory::{DirEntry, KeySummary, MAX_BLOOM_BYTES, MAX_SUMMARY_KEYS};
 use crate::spill::object::{Anchor, ObjectId};
 
-pub(crate) const RUN_INDEX_MAGIC: [u8; 4] = *b"L6ri";
-pub(crate) const RUN_INDEX_VERSION: u16 = 1;
+pub(crate) const RUN_INDEX_MAGIC: [u8; 4] = *b"L9ri";
+pub(crate) const RUN_INDEX_VERSION: u16 = 9;
+pub(crate) const BLOCK_PAGES: u32 = 384;
+pub(crate) const POSTING_BYTES: u64 = 33;
+pub(crate) const FENCE_BYTES: u64 = 30;
+
+pub(crate) fn posting_len(count: u32) -> u64 {
+    u64::from(count) * POSTING_BYTES + u64::from(count.div_ceil(BLOCK_PAGES)) * (FENCE_BYTES + 4)
+}
 pub(crate) const TRAILER_LEN: usize = 40;
 /// Footer flag: the run's entries tile its span with no gap.
 pub(crate) const DENSE: u8 = 1;
@@ -69,6 +76,30 @@ pub(crate) const MAX_LEVEL: u8 = 2;
 /// What a decoder reserves at most before the bytes justify more.
 const RESERVE_CAP: u64 = 4096;
 
+/// At most nine inline bloom bytes keep each encoded and decoded entry
+/// within 64 bytes. The posting directory owns larger key populations.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct InlineBloom {
+    bytes: [u8; 9],
+    len: u8,
+}
+impl InlineBloom {
+    pub(crate) fn new(value: &[u8]) -> Self {
+        let mut out = Self::default();
+        if let Some(dst) = out.bytes.get_mut(..value.len()) {
+            dst.copy_from_slice(value);
+            out.len = u8::try_from(value.len()).unwrap_or_default();
+        }
+        out
+    }
+}
+impl std::ops::Deref for InlineBloom {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.bytes.get(..usize::from(self.len)).unwrap_or_default()
+    }
+}
+
 /// One run's footer entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FooterEntry {
@@ -79,7 +110,8 @@ pub(crate) struct FooterEntry {
     pub(crate) last: u64,
     pub(crate) entries: u32,
     pub(crate) flags: u8,
-    pub(crate) bloom: Vec<u8>,
+    pub(crate) bloom: InlineBloom,
+    pub(crate) posting_count: u32,
 }
 
 impl FooterEntry {
@@ -327,6 +359,7 @@ fn put_footer_entry(v: &mut Vec<u8>, f: &FooterEntry) {
     // A bloom is at most MAX_RUN_BLOOM_BYTES (the writer's check).
     v.extend_from_slice(&u16::try_from(f.bloom.len()).unwrap_or(0).to_le_bytes());
     v.extend_from_slice(&f.bloom);
+    v.extend_from_slice(&f.posting_count.to_le_bytes());
 }
 
 fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
@@ -347,7 +380,7 @@ fn get_footer_entry(input: &mut &[u8]) -> Option<FooterEntry> {
         return None;
     }
     let bloom_len = usize::from(u16::from_le_bytes(take(input)?));
-    if bloom_len > MAX_RUN_BLOOM_BYTES {
+    if bloom_len > 9 {
         return None;
     }
     let (bloom, rest) = input.split_at_checked(bloom_len)?;
@@ -360,7 +393,8 @@ fn get_footer_entry(input: &mut &[u8]) -> Option<FooterEntry> {
         last,
         entries,
         flags,
-        bloom: bloom.to_vec(),
+        bloom: InlineBloom::new(bloom),
+        posting_count: u32::from_le_bytes(take(input)?),
     })
 }
 
@@ -373,7 +407,7 @@ pub(crate) fn run_flags(entries: &[DirEntry]) -> u8 {
 }
 
 /// The footer's entries (its CRC already checked): runs sorted by hash,
-/// strictly, each starting where the previous one ended from byte 0, its
+/// strictly, each starting where the previous one ended after the postings, its
 /// span and entry count non-empty, and the last run ending at the
 /// trailer's `footer_off`. `None` otherwise.
 fn footer_entries(raw: &[u8], trailer: &Trailer) -> Option<Vec<FooterEntry>> {
@@ -381,8 +415,13 @@ fn footer_entries(raw: &[u8], trailer: &Trailer) -> Option<Vec<FooterEntry>> {
     let n = u64::from(trailer.runs);
     let mut out: Vec<FooterEntry> = Vec::with_capacity(usize::try_from(n.min(RESERVE_CAP)).ok()?);
     let (mut at, mut entries) = (0u64, 0u64);
+    let mut prefix = 0u64;
     for _ in 0..n {
         let f = get_footer_entry(&mut input)?;
+        if out.is_empty() {
+            at = f.run_off;
+        }
+        prefix = prefix.checked_add(posting_len(f.posting_count))?;
         let sorted = out.last().is_none_or(|prev| prev.hash < f.hash);
         let fits = f.run_off == at && f.entries > 0 && f.first <= f.last;
         if !sorted || !fits || (f.run_len as usize) <= RUN_CRC_LEN {
@@ -392,7 +431,10 @@ fn footer_entries(raw: &[u8], trailer: &Trailer) -> Option<Vec<FooterEntry>> {
         entries = entries.checked_add(u64::from(f.entries))?;
         out.push(f);
     }
-    let whole = input.is_empty() && at == trailer.footer_off && entries == trailer.entries;
+    let whole = out.first().is_some_and(|f| f.run_off == prefix)
+        && input.is_empty()
+        && at == trailer.footer_off
+        && entries == trailer.entries;
     whole.then_some(out)
 }
 
@@ -477,6 +519,15 @@ impl ObjectWriter {
 
     /// Append `hash`'s run.
     pub(crate) fn push(&mut self, hash: [u8; 16], entries: &[DirEntry]) -> Result<(), FormatError> {
+        self.push_indexed(hash, entries, 0)
+    }
+
+    pub(crate) fn push_indexed(
+        &mut self,
+        hash: [u8; 16],
+        entries: &[DirEntry],
+        posting_count: u32,
+    ) -> Result<(), FormatError> {
         if self.footer.last().is_some_and(|prev| prev.hash >= hash) {
             return Err(FormatError::HashOrder);
         }
@@ -494,7 +545,8 @@ impl ObjectWriter {
             last: last.last,
             entries: count,
             flags: run_flags(entries),
-            bloom: run_bloom(entries),
+            bloom: InlineBloom::new(&run_bloom(entries)),
+            posting_count,
         });
         self.entries += u64::from(count);
         self.ready.extend_from_slice(&run);
@@ -509,7 +561,17 @@ impl ObjectWriter {
         if self.footer.is_empty() {
             return Ok(None);
         }
-        let footer_off = self.ready.len() as u64;
+        let prefix = self
+            .footer
+            .iter()
+            .try_fold(0u64, |sum, f| sum.checked_add(posting_len(f.posting_count)))
+            .ok_or(FormatError::TooLarge)?;
+        for f in &mut self.footer {
+            f.run_off = f.run_off.checked_add(prefix).ok_or(FormatError::TooLarge)?;
+        }
+        let footer_off = prefix
+            .checked_add(self.ready.len() as u64)
+            .ok_or(FormatError::TooLarge)?;
         let mut footer = Vec::new();
         for f in &self.footer {
             put_footer_entry(&mut footer, f);
@@ -548,7 +610,7 @@ pub(crate) fn decode_object(raw: &[u8]) -> Option<(Trailer, Vec<DecodedRun>)> {
             && entries.first().map(|e| e.first) == Some(f.first)
             && entries.last().map(|e| e.last) == Some(f.last)
             && f.flags == run_flags(&entries)
-            && f.bloom == run_bloom(&entries);
+            && f.bloom == InlineBloom::new(&run_bloom(&entries));
         if !agrees {
             return None;
         }

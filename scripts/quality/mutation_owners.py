@@ -324,6 +324,8 @@ OWNERS = (
     owner('spill_directory_split', 'src/spill/directory/split.rs', 'spill::directory_tests:: shard::seal::range_tests::'),
     owner('spill_estimate', 'src/spill/estimate.rs', 'spill::estimate_tests::'),
     owner('spill_metrics', 'src/spill/metrics.rs', 'spill::estimate_tests:: spill::attribution_tests:: shard::seal::tests::flushdrop shard::seal::trigger_tests::'),
+    owner('spill_postings_block', 'src/spill/postings/block.rs', 'spill::postings:: shard::seal::fold::merge_tests:: shard::seal::amplification_tests::'),
+    owner('seal_fold_postings', 'src/shard/seal/fold/postings.rs', 'shard::seal::fold::merge_tests:: shard::seal::fold_tests:: shard::seal::amplification_tests::'),
     owner('spill_postings', 'src/spill/postings.rs', 'spill::directory_tests:: shard::seal::consolidate_tests:: shard::seal::gc_tests::'),
     owner('spill_postings_seed', 'src/spill/postings/seed.rs', 'spill::directory_tests:: shard::seal::amplification_tests::'),
     owner('spill_mod', 'src/spill/mod.rs', 'spill::'),

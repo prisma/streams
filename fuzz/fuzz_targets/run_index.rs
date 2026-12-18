@@ -26,10 +26,6 @@
 //! KANI-105's; the pointer row codec stays in `spill::runindex`.
 #[path = "../../src/spill/crc32c.rs"]
 mod crc32c;
-#[allow(
-    dead_code,
-    reason = "run-index fuzz target; compile the actual run-index codec; the writer's run counter and the pointer helpers serve the fold"
-)]
 #[path = "../../src/spill/runindex/format.rs"]
 mod format;
 #[allow(
@@ -103,18 +99,22 @@ fn check_object(raw: &[u8]) {
     };
     let mut writer = ObjectWriter::new();
     let mut agrees = true;
-    let mut at = 0u64;
+    let mut at = runs.first().map_or(0, |(f, _)| f.run_off);
+    let prefix = at;
     for (f, entries) in &runs {
-        assert_eq!(f.run_off, at, "the runs tile the object from byte 0");
+        assert_eq!(f.run_off, at, "the runs tile the chronological suffix");
         at += u64::from(f.run_len);
         assert!(format::run_ordered(entries), "a decoded run is in order");
         agrees &= f.entries as usize == entries.len()
             && entries.first().map(|e| e.first) == Some(f.first)
             && entries.last().map(|e| e.last) == Some(f.last)
             && f.flags == format::run_flags(entries)
-            && f.bloom == format::run_bloom(entries);
+            && f.bloom == format::InlineBloom::new(&format::run_bloom(entries));
+        assert_eq!(f.dense(), f.flags & format::DENSE != 0);
         assert!(
-            writer.push(f.hash, entries).is_ok(),
+            writer
+                .push_indexed(f.hash, entries, f.posting_count)
+                .is_ok(),
             "decoded runs in hash order write again"
         );
     }
@@ -132,7 +132,11 @@ fn check_object(raw: &[u8]) {
             return;
         };
         assert_eq!(written, trailer, "the trailer is written again");
-        assert_eq!(bytes, raw, "the codec is canonical");
+        assert_eq!(
+            Some(&bytes[..]),
+            usize::try_from(prefix).ok().and_then(|i| raw.get(i..)),
+            "the codec is canonical"
+        );
     }
 }
 

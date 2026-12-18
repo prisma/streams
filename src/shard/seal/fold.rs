@@ -37,7 +37,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use object_store::{PutMode, PutOptions, PutPayload};
 use slatedb::WriteBatch;
 
 use crate::native_queue::intervals::Released;
@@ -54,6 +53,7 @@ use crate::spill::runindex::{
 mod merge;
 #[cfg(test)]
 mod merge_tests;
+mod postings;
 #[cfg(test)]
 pub(crate) mod test_hooks;
 
@@ -286,6 +286,7 @@ struct Scan {
 
 /// An object ready to PUT, and what its pointer row says of it.
 struct Built {
+    segments: Vec<postings::Segment>,
     bytes: Vec<u8>,
     pointer: Pointer,
     dropped: u64,
@@ -394,10 +395,10 @@ impl ShardEngine {
             .flat_map(|(_, entries)| entries.iter().map(|(hash, _)| *hash))
             .collect();
         let reclaimed = self.reclaimed_heads(hashes).await?;
-        let built = build_fold(id, &scan, &reclaimed)?;
+        let mut built = build_fold(id, &scan, &reclaimed)?;
         // (F3), (F4)
-        if let Some(built) = &built {
-            self.put_verified(&built.bytes, &built.pointer).await?;
+        if let Some(built) = &mut built {
+            self.put_verified(built).await?;
         }
         #[cfg(test)]
         fs.check_abort(test_hooks::FoldStep::Verified)?;
@@ -543,30 +544,16 @@ impl ShardEngine {
     }
 
     /// F3 and F4: PUT the object, then read its trailer and footer back.
-    pub(crate) async fn put_verified(
-        &self,
-        bytes: &[u8],
-        pointer: &Pointer,
-    ) -> Result<(), FoldError> {
+    async fn put_verified(&self, built: &mut Built) -> Result<(), FoldError> {
         let fs = self.fold_state();
         #[cfg(test)]
         fs.before_put()?;
-        let path = object_store::path::Path::from(self.run_index_path(pointer.id));
-        self.data_store
-            .put_opts(
-                &path,
-                PutPayload::from(bytes.to_vec()),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(|e| FoldError::Store(e.to_string()))?;
+        postings::upload(self, built).await?;
+        let pointer = &built.pointer;
         fs.counters.objects.fetch_add(1, Ordering::Relaxed);
         fs.counters
             .object_bytes
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            .fetch_add(pointer.len, Ordering::Relaxed);
         #[cfg(test)]
         fs.check_abort(test_hooks::FoldStep::Put)?;
         let footer = self
@@ -738,8 +725,12 @@ fn build_fold(
     reclaimed: &Reclaimed,
 ) -> Result<Option<Built>, FoldError> {
     let mut streams: BTreeMap<[u8; 16], Vec<DirEntry>> = BTreeMap::new();
+    let mut seeds = BTreeMap::new();
     for (_, entries) in &scan.rows {
         for (hash, e) in entries {
+            if !e.seed.bytes().is_empty() {
+                seeds.insert((e.object, e.chunk_off), e.seed.clone());
+            }
             streams.entry(*hash).or_default().push(e.entry.clone());
         }
     }
@@ -748,17 +739,40 @@ fn build_fold(
         .iter()
         .fold(Orphans::default(), |a, (_, o)| a.add(*o));
     let mut writer = ObjectWriter::new();
+    let mut segments = Vec::new();
     let mut dropped = 0;
     for (hash, entries) in streams {
         let (kept, d) = kept_entries(entries, reclaimed.get(&hash));
         dropped += d;
         if !kept.is_empty() {
-            writer.push(hash, &kept).map_err(FoldError::Format)?;
+            let count = postings::count(&kept)?;
+            if count == 0 {
+                writer.push(hash, &kept).map_err(FoldError::Format)?;
+                continue;
+            }
+            writer
+                .push_indexed(hash, &kept, count)
+                .map_err(FoldError::Format)?;
+            let ordered = (0u32..)
+                .zip(kept)
+                .filter_map(|(i, e)| {
+                    let seed = seeds.remove(&(e.object, e.chunk_off))?;
+                    Some((i, e, seed))
+                })
+                .collect();
+            segments.push(postings::Segment {
+                count,
+                source: postings::Source::Seeds(ordered),
+            });
         }
     }
     let seals = scan.rows.len() as u64;
     let built = finish(id, writer, 0, seals, orphans)?;
-    Ok(built.map(|b| Built { dropped, ..b }))
+    Ok(built.map(|b| Built {
+        dropped,
+        segments,
+        ..b
+    }))
 }
 
 /// The object's last bytes and its pointer row; `None` for an object of
@@ -786,6 +800,7 @@ fn finish(
         created_ms: crate::shard::now_ms().unsigned_abs(),
     };
     Ok(Some(Built {
+        segments: Vec::new(),
         bytes,
         pointer,
         dropped: 0,

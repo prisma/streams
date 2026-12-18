@@ -27,7 +27,7 @@ pub(crate) fn decode_row_in_range(
 pub(crate) fn in_range(
     id: ObjectId,
     raw: &bytes::Bytes,
-    range: crate::keyspace::range::Range,
+    range: Range,
 ) -> Option<Vec<([u8; 16], Seeded)>> {
     let mut all = crate::spill::postings::decode(id, raw)?;
     all.retain(|(hash, _)| range.contains(EntityHash::from_stored(*hash)));

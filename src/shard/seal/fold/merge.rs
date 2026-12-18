@@ -6,7 +6,7 @@
 //! One merge, under the fold's serial lock and the process's one merge
 //! permit: the oldest eligible inputs of one level (each at most a quarter
 //! of the merge budget, together at most half; at least two) are read
-//! whole and checked, merged stream by stream (entries a consolidated chunk
+//! by chronological range, merged stream by stream (entries a consolidated chunk
 //! contains dropped), PUT and read back like a fold's object, then one
 //! batch puts the new pointer row and deletes the inputs' (WAL-flushed,
 //! durable; an error closes the engine). The same batch writes a `'G'` row
@@ -20,8 +20,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use super::postings;
 use bytes::Bytes;
-use object_store::ObjectStoreExt;
 use slatedb::WriteBatch;
 
 use super::{FoldError, FoldSettings, finish, kept_entries};
@@ -31,10 +31,13 @@ use crate::spill::object::ObjectId;
 use crate::spill::runindex::format::{self, FooterEntry, ObjectWriter};
 use crate::spill::runindex::{self, Orphans, Pointer};
 
-/// One input, read whole and checked.
+/// The chronological suffix plus the position of each posting region.
 pub(super) struct Input {
     pub(super) pointer: Pointer,
     pub(super) body: Bytes,
+    pub(super) base: u64,
+    pub(super) path: String,
+    pub(super) offsets: BTreeMap<[u8; 16], u64>,
     pub(super) footer: Vec<FooterEntry>,
 }
 
@@ -43,6 +46,15 @@ pub(super) fn merge_inputs(
     set: &BTreeMap<ObjectId, Pointer>,
     s: &FoldSettings,
 ) -> Option<Vec<Pointer>> {
+    // Large posting prefixes are streamed. Check actual retained suffix
+    // lengths against the shared budget again when reading their footers.
+    let charge = |p: &Pointer| {
+        if p.len > 8 << 20 {
+            u64::from(p.footer_len).saturating_add(p.entries.saturating_mul(64))
+        } else {
+            p.len
+        }
+    };
     let item_cap = s.merge_bytes / 4;
     for level in 0..format::MAX_LEVEL {
         let fan_in = s
@@ -53,7 +65,7 @@ pub(super) fn merge_inputs(
             .max(2);
         let eligible: Vec<&Pointer> = set
             .values()
-            .filter(|p| p.level == level && p.len <= item_cap)
+            .filter(|p| p.level == level && charge(p) <= item_cap)
             .collect();
         if eligible.len() < fan_in {
             continue;
@@ -61,10 +73,10 @@ pub(super) fn merge_inputs(
         let mut inputs = Vec::new();
         let mut total = 0u64;
         for p in eligible.into_iter().take(fan_in) {
-            if total + p.len > s.merge_bytes / 2 {
+            if total + charge(p) > s.merge_bytes / 2 {
                 break;
             }
-            total += p.len;
+            total += charge(p);
             inputs.push(p.clone());
         }
         if inputs.len() >= 2 {
@@ -115,8 +127,10 @@ impl ShardEngine {
         let fs = self.fold_state();
         let mut read = Vec::with_capacity(inputs.len());
         let range = self.range();
+        let mut left = fs.settings().merge_bytes / 2;
         for p in inputs {
-            let mut input = self.read_input(p).await?;
+            let mut input = self.read_input(p, left).await?;
+            left = left.saturating_sub(input.body.len() as u64);
             // A child carries only its range's streams of an inherited run.
             input
                 .footer
@@ -131,9 +145,12 @@ impl ShardEngine {
             .flat_map(|i| i.footer.iter().map(|f| f.hash))
             .collect();
         let reclaimed = self.reclaimed_heads(hashes).await?;
-        let built = merged(id, level, &read, &reclaimed)?;
-        if let Some(built) = &built {
-            self.put_verified(&built.bytes, &built.pointer).await?;
+        let mut built = merged(id, level, &read, &reclaimed)?;
+        for input in &mut read {
+            input.body = Bytes::new();
+        }
+        if let Some(built) = &mut built {
+            self.put_verified(built).await?;
         }
         #[cfg(test)]
         fs.check_abort(super::test_hooks::FoldStep::Verified)?;
@@ -179,38 +196,39 @@ impl ShardEngine {
         Ok(built.map(|b| b.pointer))
     }
 
-    /// An input, read whole and checked against its pointer row.
-    async fn read_input(&self, pointer: Pointer) -> Result<Input, FoldError> {
+    async fn read_input(&self, pointer: Pointer, left: u64) -> Result<Input, FoldError> {
         let path = self.run_index_path(pointer.id);
-        let body = self
-            .data_store
-            .get(&object_store::path::Path::from(path.as_str()))
+        let footer = self
+            .fetch_footer(&pointer)
             .await
-            .map_err(|e| FoldError::Store(format!("{path}: {e}")))?
-            .bytes()
-            .await
-            .map_err(|e| FoldError::Store(format!("{path}: {e}")))?;
-        let bad = |what: &str| FoldError::Verify(format!("{path}: {what}"));
-        if body.len() as u64 != pointer.len {
-            return Err(bad("length"));
+            .map_err(|e| FoldError::Verify(format!("{e:?}")))?;
+        let mut base = 0;
+        let mut offsets = BTreeMap::new();
+        for f in footer.iter() {
+            offsets.insert(f.hash, base);
+            base += format::posting_len(f.posting_count);
         }
-        let split = body.len().saturating_sub(format::TRAILER_LEN);
-        let (trailer, crc) =
-            format::decode_trailer(&body[split..]).ok_or_else(|| bad("trailer"))?;
-        let start = usize::try_from(trailer.footer_off).map_err(|_| bad("footer offset"))?;
-        let footer = body.get(start..split).ok_or_else(|| bad("footer range"))?;
-        let footer = format::checked_footer(footer, &trailer, crc).ok_or_else(|| bad("footer"))?;
+        if pointer.footer_off.saturating_sub(base) > left {
+            return Err(FoldError::Verify("merge suffix exceeds budget".into()));
+        }
+        let body = self
+            .get_index_range(&path, base..pointer.footer_off)
+            .await
+            .map_err(|e| FoldError::Store(format!("{e:?}")))?;
         Ok(Input {
             pointer,
             body,
-            footer,
+            base,
+            path,
+            offsets,
+            footer: footer.as_ref().clone(),
         })
     }
 }
 
 /// One input's run of `f`, decoded and checked against its footer entry.
 fn input_run(input: &Input, f: &FooterEntry) -> Result<Vec<DirEntry>, FoldError> {
-    let start = usize::try_from(f.run_off).unwrap_or(usize::MAX);
+    let start = usize::try_from(f.run_off.saturating_sub(input.base)).unwrap_or(usize::MAX);
     let raw = start
         .checked_add(f.run_len as usize)
         .and_then(|end| input.body.get(start..end))
@@ -241,9 +259,11 @@ pub(super) fn merged(
         }
     }
     let mut writer = ObjectWriter::new();
+    let mut segments = Vec::new();
     let mut dropped = 0;
     for (hash, runs) in streams {
         let mut entries = Vec::new();
+        let mut sources = Vec::new();
         for (i, j) in runs {
             let input = inputs
                 .get(i)
@@ -252,12 +272,54 @@ pub(super) fn merged(
                 .footer
                 .get(j)
                 .ok_or_else(|| FoldError::Verify("footer".into()))?;
-            entries.extend(input_run(input, f)?);
+            let run = input_run(input, f)?;
+            if postings::count(&run)? != f.posting_count {
+                return Err(FoldError::Verify("posting count".into()));
+            }
+            if f.posting_count != 0 {
+                let ids = run
+                    .iter()
+                    .map(|e| (e.object, e.chunk_off))
+                    .collect::<Vec<_>>();
+                sources.push((input, f, ids));
+            }
+            entries.extend(run);
         }
         let (kept, d) = kept_entries(entries, reclaimed.get(&hash));
         dropped += d;
         if !kept.is_empty() {
-            writer.push(hash, &kept).map_err(FoldError::Format)?;
+            let count = postings::count(&kept)?;
+            writer
+                .push_indexed(hash, &kept, count)
+                .map_err(FoldError::Format)?;
+            if count == 0 {
+                continue;
+            }
+            let ordinals: BTreeMap<_, _> = kept
+                .iter()
+                .zip(0u32..)
+                .map(|(e, i)| ((e.object, e.chunk_off), i))
+                .collect();
+            let mut cursors = Vec::new();
+            for (input, f, ids) in sources {
+                let remap = ids.iter().map(|key| ordinals.get(key).copied()).collect();
+                let base = *input
+                    .offsets
+                    .get(&hash)
+                    .ok_or_else(|| FoldError::Verify("posting base".into()))?;
+                cursors.push(postings::Cursor {
+                    path: input.path.clone(),
+                    base,
+                    count: f.posting_count,
+                    remap,
+                    next: 0,
+                    pending: Default::default(),
+                });
+            }
+            segments.push(postings::Segment {
+                count,
+                source: postings::Source::Runs(cursors),
+            });
         }
     }
     let seals = inputs.iter().map(|i| i.pointer.seals).sum();
@@ -265,5 +327,9 @@ pub(super) fn merged(
         .iter()
         .fold(Orphans::default(), |a, i| a.add(i.pointer.orphans));
     let built = finish(id, writer, level, seals, orphans)?;
-    Ok(built.map(|b| super::Built { dropped, ..b }))
+    Ok(built.map(|b| super::Built {
+        dropped,
+        segments,
+        ..b
+    }))
 }

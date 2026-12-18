@@ -40,10 +40,7 @@ fn run_heap(entries: &[DirEntry]) -> u64 {
 
 /// What a decoded footer holds on the heap: each entry and its bloom.
 fn footer_heap(entries: &[FooterEntry]) -> u64 {
-    entries
-        .iter()
-        .map(|e| (size_of::<FooterEntry>() + e.bloom.capacity()) as u64)
-        .sum()
+    entries.iter().map(|e| size_of_val(e) as u64).sum()
 }
 
 impl ShardEngine {
@@ -54,7 +51,7 @@ impl ShardEngine {
     }
 
     /// One ranged GET of a run-index object, retried on a transient error.
-    async fn get_index_range(
+    pub(super) async fn get_index_range(
         &self,
         path: &str,
         range: std::ops::Range<u64>,
