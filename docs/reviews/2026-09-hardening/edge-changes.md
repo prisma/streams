@@ -1,5 +1,13 @@
 # Edge changes in the September 2026 hardening program
 
+### #296 (Wave 1, Part B) — Keyed reads can cross more than 4,096 offsets
+
+- **Surface and condition** — A local stream read with a routing-key selector and a visible matching record beyond the former scan window. This also affects consumers of the same page through HTTP and SSE.
+- **Before and after** — Previously the page stopped after 4,096 logical offsets even when empty. It may now reach the match in one page. A read stops at its work limit or output budget. Record, metadata, plaintext and visibility limits still apply.
+- **Retry** — Resume from the returned scanned position, including for an empty page. A failed read advances no cursor.
+- **Risk and controls** — Medium because page boundaries and read costs change. `a_keyed_page_reaches_a_match_fifty_thousand_offsets_ahead` pins the match and scanned offset. The existing decoder paging tests pin first-record admission and continuation.
+- **Decision** — Owner approved the unclamped keyed window and work bounds on 2026-12-18.
+
 The external reviewer asked for a before/after contract record for each of the program's client-visible edge changes, grouped by risk, before giving blanket approval. This document holds those records. Each record was checked against its commit. A record whose commit did not match the recorded text is flagged in its subsection and listed under [Discrepancies](#discrepancies) at the end.
 
 Some records cover changes whose effect on clients is only indirect (fleet-internal, operator, or process behaviour). They are included so that the reviewer can see what was judged not to be client-visible, and why.

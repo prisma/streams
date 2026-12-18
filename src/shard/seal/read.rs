@@ -698,11 +698,16 @@ fn plan_steps(
     let mut steps = Vec::new();
     let (mut due, mut fetches) = (scan.from, 0usize);
     let mut budget = scan.max_bytes as u64;
+    let limit = if key_filter.is_some() {
+        64
+    } else {
+        MAX_CHUNKS_PER_READ
+    };
     let picks = tile(&spans, scan.from, scan.to, MAX_CHUNKS_LOOKED_AT);
     let tiled = picks.len() < MAX_CHUNKS_LOOKED_AT;
     let mut stopped = false;
     for pick in picks {
-        if due >= scan.to || budget == 0 || fetches >= MAX_CHUNKS_PER_READ {
+        if due >= scan.to || budget == 0 || fetches >= limit {
             stopped = true;
             break;
         }
@@ -737,8 +742,7 @@ fn plan_steps(
         fetches += 1;
         steps.push(Step::Fetch(plan));
     }
-    let gap = (!stopped && tiled && due < scan.to && budget > 0 && fetches < MAX_CHUNKS_PER_READ)
-        .then_some(due);
+    let gap = (!stopped && tiled && due < scan.to && budget > 0 && fetches < limit).then_some(due);
     (steps, gap)
 }
 

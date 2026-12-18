@@ -492,6 +492,7 @@ OWNERS = (
     owner('read_decode', 'src/application/read_decode.rs', 'dst_tests::read_reserve:: application::read'),
     owner('read_decode_tests', 'src/application/read_decode/tests.rs', 'application::read'),
     owner('read_decode_paging_tests', 'src/application/read_decode/paging_tests.rs', 'application::read'),
+    owner('read_keyed', 'src/application/read_keyed.rs', 'application::read shard::seal::amplification_tests:: shard::seal::read_tests::'),
     owner('read_keys', 'src/application/read_keys.rs', 'application::read'),
     owner('read_remote', 'src/application/read_remote.rs', 'application::read dst_tests::read_application:: dst_tests::read_page_limits:: dst_tests::fleet_handoff_reads::'),
     owner('read_remote_tests', 'src/application/read_remote_tests.rs', 'application::read'),

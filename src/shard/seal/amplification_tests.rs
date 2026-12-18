@@ -167,3 +167,38 @@ async fn a_sealed_read_has_eight_gets_in_flight_and_fetches_at_most_256_chunks()
     );
     rig.engine.begin_close();
 }
+
+/// Key filters can cross an offset desert in a single bounded read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_keyed_page_reaches_a_match_fifty_thousand_offsets_ahead() {
+    use super::tests::append_lane;
+    use bytes::Bytes;
+    let rig = rig_with("far-key", manual(), 0, Duration::from_millis(2)).await;
+    let hash = [12; 16];
+    for _ in 0..51 {
+        append_lane(
+            &rig.engine,
+            hash,
+            "other",
+            vec![Bytes::from_static(b"x"); 1000],
+        )
+        .await;
+    }
+    append_lane(&rig.engine, hash, "mine", vec![Bytes::from_static(b"hit")]).await;
+    rig.engine.seal_once(Trigger::Requested).await.unwrap();
+    let at = ReadAt {
+        from: 0,
+        selector: Some("mine"),
+        max_bytes: 1 << 20,
+    };
+    let page = merged(&rig.engine, hash, at, Deliver::Durable)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.recs.iter().map(|r| r.off).collect::<Vec<_>>(),
+        [51_000]
+    );
+    assert_eq!(page.last, Some(51_000));
+    assert!(page.completed);
+    rig.engine.begin_close();
+}

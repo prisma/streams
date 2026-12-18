@@ -18,14 +18,14 @@ pub(crate) struct Watermarks {
 /// and resource budget. Segment handles carry the validated physical identity;
 /// topology/lineage coordinators construct one plan per selected span.
 pub(crate) struct ReadPlan<'a> {
-    key: &'a StreamKey,
-    epoch: &'a [u8; 16],
-    handle: &'a Arc<StreamHandle>,
-    engine: &'a Arc<ShardEngine>,
-    range: ReadRange,
-    selector: Option<&'a str>,
-    max_bytes: usize,
-    visibility: Deliver,
+    pub(super) key: &'a StreamKey,
+    pub(super) epoch: &'a [u8; 16],
+    pub(super) handle: &'a Arc<StreamHandle>,
+    pub(super) engine: &'a Arc<ShardEngine>,
+    pub(super) range: ReadRange,
+    pub(super) selector: Option<&'a str>,
+    pub(super) max_bytes: usize,
+    pub(super) visibility: Deliver,
 }
 
 impl<'a> ReadPlan<'a> {
@@ -63,7 +63,12 @@ impl<'a> ReadPlan<'a> {
         #[cfg(test)]
         crate::failpoints::pause_read_after_resolve(&crate::crypto::hex(&self.handle.hash)).await;
         let engine = self.engine;
-        execute_segment(self).await.map_err(|error| {
+        let result = if self.selector.is_some() {
+            super::read_keyed::execute(self).await
+        } else {
+            execute_segment(self).await
+        };
+        result.map_err(|error| {
             if engine.is_closed() {
                 StorageFailure::EngineClosed(error)
             } else {
