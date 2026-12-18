@@ -15,7 +15,7 @@
 //     composer/app.ts, composer/streams/{service,entry,env}.ts
 //     composer/streams/entry.js               entry.ts bundled at the cut
 //     composer/streams/streams-slate          the commit's x86_64-musl server
-//     app-server/{supervise,feeds,downloader}.ts, cell-admin/{profile,errors}.ts
+//     app-server/supervise.ts, cell-admin/{profile,errors}.ts
 //     profiles/*.env
 // Composer keeps its working state under the root (.prisma-composer/ and
 // .alchemy/, made by a deploy), never under deploy/.

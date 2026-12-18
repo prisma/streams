@@ -99,7 +99,6 @@ PROFILE = os.path.join(F.ROOT, "deploy", "profiles", "compute-1g.env")
 # Literal backslash-n: the deploy CLI passes it through and the wrapper
 # unescapes it (deploy/app-server/index.ts, RESOLV_OVERRIDE).
 RESOLV = "nameserver 108.61.10.10\\nnameserver 8.8.8.8"
-FEEDS_DIR = "/tmp/feeds"
 # §6: STAGING §4 engine knobs except the polls; binary poll defaults.
 ENGINE = {
     "WAL_GROUP_COMMIT": "1", "FLUSH_INTERVAL_MS": "25", "WAL_POST_ACK_GATHER_MS": "6",
@@ -224,13 +223,20 @@ def cell_secrets(run: str, cell: str) -> dict:
 def ensure_feeds(run: str, cell: str, st: dict) -> str:
     sdir = F.secrets_dir(run, cell)
     bundle = os.path.join(sdir, "feeds-bundle.json")
-    if not os.path.exists(bundle):
-        subprocess.run(["node", os.path.join(F.HERE, "feeds.mjs"), "init", "--dir", sdir,
+    obj_dir = os.path.join(sdir, "objects")
+    if not os.path.exists(bundle) or not os.path.isdir(obj_dir):
+        subprocess.run(["bun", os.path.join(F.HERE, "feeds.mjs"), "init", "--dir", sdir,
                         "--cell-id", st["cell_id"], "--project", st["customer_project_id"],
                         "--credential", st["credential_id"]], check=True)
+    client, bucket = F.artifact_s3()
+    for name in sorted(os.listdir(obj_dir)):
+        if name.endswith(".tmp"):
+            continue
+        obj_key = f"k2c/{run}/{cell}/objects/{name}"
+        F.record_artifact_object(run, cell, obj_key)
+        F.put_verified(client, bucket, obj_key, open(os.path.join(obj_dir, name), "rb").read())
     key = f"k2c/{run}/{cell}/feeds.json"
     F.record_artifact_object(run, cell, key)
-    client, bucket = F.artifact_s3()
     F.put_verified(client, bucket, key, open(bundle, "rb").read())
     return key
 
@@ -244,9 +250,9 @@ def bin_s3_env() -> dict:
 
 
 def feeds_s3_env() -> dict:
-    """The bundle's bucket for app-server, which reads it by FEEDS_S3_* only:
-    ensure_feeds uploads the bundle to the artifact bucket, so the five names
-    carry bin_s3_env's values."""
+    """The feeds bucket for streams-slate, which polls FEEDS_S3_KEY directly:
+    ensure_feeds uploads the partitioned objects and head manifest to the
+    artifact bucket, so the five names carry bin_s3_env's values."""
     return {"FEEDS_S3_" + k.removeprefix("BIN_S3_"): v for k, v in bin_s3_env().items()}
 
 
@@ -266,8 +272,7 @@ def server_env(run, cell, cfg, st, sec, bins, feeds_key, i) -> dict:
         "FLEET_MIN": str(topo["fleet_min"]), "FLEET_MAX": str(topo["fleet_max"]), "FLEET_PEER_DOMAINS": "prisma.build",
         "INITIAL_SHARDS": cfg.get("INITIAL_SHARDS", "4"),
         "STREAMS_AUTH_MODE": "enforce", "STREAMS_AUTH_ISSUER": "https://auth.prisma.io",
-        "STREAMS_AUTH_KEYS_FILE": f"{FEEDS_DIR}/keys.json", "STREAMS_AUTH_POLICY_FILE": f"{FEEDS_DIR}/policies.json",
-        "STREAMS_AUTH_GRANTS_FILE": f"{FEEDS_DIR}/grants.json", "STREAMS_AUTH_REFRESH_SECS": "60",
+        "STREAMS_AUTH_REFRESH_SECS": "60",
         "FEEDS_S3_KEY": feeds_key, "FLEET_AUTH_MODE": "static",
         "BILLING_MODE": "required", "CONTAINER_ID": st["deploy_project_id"],
         "CELL_ID": st["cell_id"], "REGION": F.REGION, "CPU_LOG_SECS": CPU_LOG_SECS, **sec,

@@ -1,10 +1,11 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // MT-tenants campaign feed/token generator: N projects, one credential
-// each, one RS256 kid — written as ONE feeds bundle {keys, policies,
-// grants} (the server app splits it into the three feed FILES) plus a
-// token map [{project, token}] for awsbench's BENCH_MT mode.
+// each, one RS256 kid — compiled into a format_version=1 partitioned head
+// manifest (`feeds-bundle.json`) plus `objects/<sha256>` blobs that
+// streams-slate polls directly from FEEDS_S3_KEY, plus a token map
+// [{project, token}] for awsbench's BENCH_MT mode.
 //
-//   node bench/soak/mtgen.mjs --projects 1000 --cell mt-cell-1 \
+//   bun bench/soak/mtgen.mjs --projects 1000 --cell mt-cell-1 \
 //     --out $SOAK_HOME/mt-<run>              [--issuer https://auth.prisma.io]
 //
 // The bundle is validated against contracts/streams-platform/v1 before
@@ -13,6 +14,7 @@
 import { generateKeyPairSync, createSign, randomBytes } from "node:crypto";
 import { writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { compilePartitionedBundle } from "../../deploy/cell-admin/binary.ts";
 import { validateDocument } from "../../platform-demo/src/validate.mjs";
 
 const arg = (name, dflt) => {
@@ -95,7 +97,13 @@ const tokens = Array.from({ length: N }, (_, i) => ({
   }),
 }));
 
-writeFileSync(join(OUT, "feeds-bundle.json"), JSON.stringify(bundle));
+const compiled = compilePartitionedBundle(CELL, bundle);
+const objectsDir = join(OUT, "objects");
+mkdirSync(objectsDir, { recursive: true });
+for (const [sha, bytes] of compiled.objects) {
+  writeFileSync(join(objectsDir, sha), bytes);
+}
+writeFileSync(join(OUT, "feeds-bundle.json"), compiled.manifestText);
 writeFileSync(join(OUT, "tokens.json"), JSON.stringify(tokens));
 writeFileSync(join(OUT, "key.pem"), privateKey); // stays in SOAK_HOME, never deployed
-console.log(`mtgen: ${N} projects cell=${CELL} kid=${KID} ttl=${TOKEN_TTL_S}s -> ${OUT}`);
+console.log(`mtgen: ${N} projects cell=${CELL} kid=${KID} ttl=${TOKEN_TTL_S}s objects=${compiled.objects.size} -> ${OUT}`);

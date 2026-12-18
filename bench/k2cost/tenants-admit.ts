@@ -35,15 +35,14 @@
 // credentials come only from a 0600 JSON file {"accessKeyId",
 // "secretAccessKey"}.
 //
-// publish uploads the state's feeds-bundle.json the same way: for a rig
-// whose cell's wrapper polls FEEDS_S3_KEY (run-shared.sh).
+// publish uploads the state's partitioned objects and feeds-bundle.json the
+// same way: for a rig whose cell polls FEEDS_S3_KEY directly (run-shared.sh).
 //
-// feeds writes the bundle's three feeds into FEEDS_DIR as keys.json,
-// policies.json and grants.json, each atomically, as deploy/app-server
-// materializes them from the bundle (feeds.ts `materialize`): for a rig
-// that runs the binary natively, with no wrapper, and points its
-// STREAMS_AUTH_{KEYS,POLICY,GRANTS}_FILE there (run-local.sh's tenants
-// mode). Rerun it after an admission to publish that admission.
+// feeds reconstructs the bundle's three JSON feeds into FEEDS_DIR as keys.json,
+// policies.json and grants.json, each atomically: for a rig that runs the
+// binary natively in file mode and points STREAMS_AUTH_{KEYS,POLICY,GRANTS}_FILE
+// there (run-local.sh's tenants mode). Rerun it after an admission to publish
+// that admission.
 
 import { S3Client } from "bun";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";

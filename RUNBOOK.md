@@ -1294,18 +1294,19 @@ the r7 binary with the r7 bundle in one step, and keep campaign tools
 (`bench/k2cost/field`) on the same tree as the binary they deploy. Never
 redeploy the six-region Tigris observatory probes for it (§14).
 
-**Publishing.** A publish is an upload of `feeds-bundle.json` to the
-cell's `FEEDS_S3_KEY`. The wrapper (`deploy/app-server/feeds.ts`) polls
-it every 15 s with `If-None-Match` and rewrites the three feed files
-atomically; the server reads them at its next refresh (30 s), so an
-admission or revocation lands within about 45 s, with no restart. After
-120 s of awake time without a successful poll the wrapper deletes the
-files (`feeds deleted` in the log), and the cell refuses every request
-once its policies are 300 s stale, until a poll succeeds: an unreachable
-bundle bucket takes the cell down within about 7 minutes. A fetched bundle
-that is not JSON or lacks a feed is a failed poll (`feeds bundle refused`
-in the log) and replaces nothing, so a malformed bundle left published
-takes the cell down the same way: republish a good bundle at once.
+**Publishing.** A publish writes content-addressed partition blobs under
+`objects/<sha256>` beside the cell's `FEEDS_S3_KEY` and atomically replaces
+`feeds-bundle.json` (a `format_version: 1` head manifest naming the keys
+object SHA-256 and 256 policy / 256 grant partition digests + RFC 6962
+Merkle roots). `streams-slate` polls `FEEDS_S3_KEY` directly every
+`STREAMS_AUTH_REFRESH_SECS` (30 s default) with `If-None-Match`, fetches
+only changed partitions into its local NVMe cache (`STREAMS_AUTH_CACHE_DIR`,
+default `/tmp/streams-auth-cache`), and serves them behind a bounded 12 MiB
+RAM LRU — so an admission or revocation lands within ~30 s with no restart.
+When the feeds bucket is unreachable or a malformed manifest/object is
+published, failed polls replace nothing and the cell refuses every request
+once its feeds are 300 s stale (about 5 minutes after the last good poll),
+until a valid publish succeeds: republish a good manifest at once.
 
 **Reprofiling a shared cell.** `cell-admin init` records the digest of the
 layered profile (`compute-1g.env` under `shared-cell.env`), and `admit`,

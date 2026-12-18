@@ -100,9 +100,8 @@ MTDIR="$S/wc-$SOAK_RUN_ID"
 # it needs one project beyond the tenant population.
 MTN=$TENANTS
 [ "${WC_NOISY_FEEDS:-0}" -gt 0 ] && MTN=$((TENANTS + 1))
-node "$HERE/mtgen.mjs" --projects "$MTN" --cell "$CELL" --out "$MTDIR"
-python3 - "$MTDIR/feeds-bundle.json" "wc/$SOAK_RUN_ID/feeds.json" \
-          "$MTDIR/tokens.json"       "wc/$SOAK_RUN_ID/tokens.json" <<'PY'
+bun "$HERE/mtgen.mjs" --projects "$MTN" --cell "$CELL" --out "$MTDIR"
+python3 - "$MTDIR" "wc/$SOAK_RUN_ID" <<'PY'
 import boto3, os, sys
 S = os.environ["SOAK_HOME"]
 r = lambda f: open(os.path.join(S, f)).read().strip()
@@ -110,7 +109,14 @@ c = boto3.client("s3", endpoint_url=r("artifact-endpoint.txt"),
     aws_access_key_id=r("binid.txt"), aws_secret_access_key=r("binsec.txt"),
     region_name="auto")
 bucket = r("artifact-bucket.txt")
-for path, key in [(sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])]:
+mtdir, prefix = sys.argv[1], sys.argv[2]
+obj_dir = os.path.join(mtdir, "objects")
+for name in sorted(os.listdir(obj_dir)):
+    data = open(os.path.join(obj_dir, name), "rb").read()
+    c.put_object(Bucket=bucket, Key=f"{prefix}/objects/{name}", Body=data)
+print(f"uploaded {len(os.listdir(obj_dir))} feed objects under {prefix}/objects/")
+for path, key in [(os.path.join(mtdir, "feeds-bundle.json"), f"{prefix}/feeds.json"),
+                  (os.path.join(mtdir, "tokens.json"), f"{prefix}/tokens.json")]:
     data = open(path, "rb").read()
     c.put_object(Bucket=bucket, Key=key, Body=data)
     assert len(c.get_object(Bucket=bucket, Key=key, Range="bytes=0-15")["Body"].read()) == 16
@@ -208,9 +214,6 @@ deploy server \
   --env SLATEDB_RT_THREADS=${WC_SLATE_RT:-2} \
   --env STREAMS_AUTH_MODE=enforce \
   --env STREAMS_AUTH_ISSUER=https://auth.prisma.io \
-  --env STREAMS_AUTH_KEYS_FILE=/tmp/feeds/keys.json \
-  --env STREAMS_AUTH_POLICY_FILE=/tmp/feeds/policies.json \
-  --env STREAMS_AUTH_GRANTS_FILE=/tmp/feeds/grants.json \
   --env STREAMS_AUTH_REFRESH_SECS=60 \
   --env FEEDS_S3_KEY="wc/$SOAK_RUN_ID/feeds.json" \
   ${MEMFLAGS[@]+"${MEMFLAGS[@]}"} \

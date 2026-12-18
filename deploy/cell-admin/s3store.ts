@@ -4,14 +4,14 @@
 //   control bucket   cells/<cell_id>/cell-state.json   the state
 //                    denylist.txt                       ids never placed again, across cells
 //                    beta/allowlist.json                the workspaces that may create projects
-//   feeds bucket     cells/<cell_id>/feeds-bundle.json  what the cell's wrapper polls
+//   feeds bucket     cells/<cell_id>/feeds-bundle.json  what streams-slate polls directly
+//                    cells/<cell_id>/objects/<sha256>   immutable keys & PSPP/PSGP partitions
 //
 // Every write is conditional: `If-None-Match: *` creates, `If-Match: <etag>`
 // replaces, and a 412 (or a 409 racing write) is a Conflict the writer
 // resolves by re-reading.
 // Bun's S3 client has no conditional PUT, so each request is presigned
-// (60 s) and sent with `fetch`, the precondition as a plain header, as the
-// cell's wrapper already reads the bundle (deploy/app-server/feeds.ts).
+// (60 s) and sent with `fetch`, the precondition as a plain header.
 // Nothing proves a store honours those headers on that path, so open()
 // tests it first and refuses to run on a store that ignores them: a
 // precondition silently ignored would make every write last-writer-wins.

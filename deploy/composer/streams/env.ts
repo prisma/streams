@@ -53,6 +53,7 @@ export const CHILD_NAMES: Readonly<Record<string, Source>> = {
   FEEDS_S3_BUCKET: cell,
   FEEDS_S3_REGION: cell,
   FEEDS_S3_KEY: cell,
+  STREAMS_AUTH_CACHE_DIR: optional,
   RESOLV_OVERRIDE: optional,
   CPU_LOG_SECS: optional,
   RUST_LOG: optional,

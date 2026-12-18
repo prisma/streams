@@ -300,20 +300,19 @@ could revive a revoked credential at a version the cell already saw. The
 journal, the bookkeeping of the issuer's offboarding job (its attempts and
 next try) and the issuer's re-hashed secrets move no version: a copy taken
 before them is accepted and reverts them, so drop an older pepper only
-after backing up the state written after the re-hash. Publishing means
-uploading the bundle to `FEEDS_S3_KEY`, nothing more: the cell's wrapper
-(`deploy/app-server/feeds.ts`) polls it every 15 s with `If-None-Match`
-and rewrites the three feed files atomically when it changed, and the
-server reads them at its next 30 s refresh, so an admission or a revocation
-takes effect within about 45 s without a restart. A wrapper that cannot
-fetch the bundle for 120 s of awake time deletes the feed files, and the
-cell then refuses every request once its feeds' freshness window (300 s)
-passes, until a poll succeeds again: keep the bundle's bucket reachable.
-A published bundle that is not JSON or lacks one of its three feeds is a
-failed poll too: it replaces nothing, and left in place it deletes the feed
-files after the same 120 s, so the cell stops serving about 7 minutes after
-a bad publish. Publish only what `cell-admin` wrote, and republish a good
-bundle at once if a bad one went up.
+after backing up the state written after the re-hash. Publishing uploads
+any new content-addressed partition objects under `objects/<sha256>` beside
+`FEEDS_S3_KEY` and conditionally replaces `feeds-bundle.json` (the
+`format_version: 1` head manifest): `streams-slate` polls `FEEDS_S3_KEY`
+directly every `STREAMS_AUTH_REFRESH_SECS` (30 s default) with
+`If-None-Match`, fetches only changed partitions into its local NVMe cache
+(`STREAMS_AUTH_CACHE_DIR`), and serves them behind a bounded 12 MiB RAM LRU,
+so an admission or a revocation takes effect within ~30 s without a restart.
+When the feeds bucket cannot be reached or a malformed manifest/object is
+published, failed polls replace nothing and the cell refuses every request
+once its feeds' freshness window (300 s) passes, until a poll succeeds
+again: keep the feeds bucket reachable, publish only what `cell-admin`
+wrote, and republish a good manifest at once if a bad one went up.
 
 ## The state in buckets
 
@@ -324,7 +323,7 @@ interim token issuer keeps it too, and both write it safely at once:
 |---|---|---|
 | control | `cells/<cell id>/cell-state.json` | the state |
 | control | `denylist.txt` | ids never placed again, shared by the bucket's cells |
-| feeds | `cells/<cell id>/feeds-bundle.json` | the bundle: the object the cell's wrapper polls (its `FEEDS_S3_KEY`), so a change needs no upload |
+| feeds | `cells/<cell id>/feeds-bundle.json` | the `format_version: 1` head manifest polled directly by `streams-slate` (`FEEDS_S3_KEY`), referencing `cells/<cell id>/objects/<sha256>` |
 
 The bundle has its own bucket (the owner's question D3, answer (a)): the
 cell reads it with a read-only key and holds no key to the control

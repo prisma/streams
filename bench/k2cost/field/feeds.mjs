@@ -1,16 +1,16 @@
 #!/usr/bin/env node
 // Auth feeds and customer tokens for one K2 field cell, built the way
 // bench/soak/mtgen.mjs builds them for mt-tenants.sh: one RS256 key, one
-// customer project with one credential, written as ONE feeds bundle
-// {keys, policies, grants} that deploy/app-server materializes from
-// FEEDS_S3_KEY into the three STREAMS_AUTH_*_FILE files, and customer
-// JWTs (aud prisma-streams-data) for the generator. Differences from
-// mtgen: one project instead of N, every scope the product defines (the
+// customer project with one credential, compiled into a format_version=1
+// partitioned head manifest (`feeds-bundle.json`) plus content-addressed
+// `objects/<sha256>` blobs that streams-slate polls directly from FEEDS_S3_KEY,
+// and customer JWTs (aud prisma-streams-data) for the generator. Differences
+// from mtgen: one project instead of N, every scope the product defines (the
 // generator also pulls and settles consumer groups, deletes streams and
 // reads project usage), and the private key stays in the run's secrets
 // directory so later generators can be given fresh tokens.
 //
-//   node feeds.mjs init  --dir SECRETS --cell-id C --project P --credential K
+//   bun  feeds.mjs init  --dir SECRETS --cell-id C --project P --credential K
 //   node feeds.mjs token --dir SECRETS --cell-id C --project P --credential K
 //                        --ttl SECS --sub NAME --out FILE
 //
@@ -18,7 +18,7 @@
 // it is written. Tokens live at most 24 h (MAX_TOKEN_LIFETIME_SECS,
 // src/auth.rs), so a generator that runs longer must be redeployed.
 import { generateKeyPairSync, createPrivateKey, createSign, randomBytes } from "node:crypto";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { validateDocument } from "../../../platform-demo/src/validate.mjs";
 
@@ -84,10 +84,19 @@ if (cmd === "init") {
     const errs = validateDocument(bundle[part], JSON.parse(readFileSync(new URL(schema, SCHEMA_DIR))));
     if (errs.length) throw new Error(`${part} snapshot violates ${schema}: ${errs[0]}`);
   }
+  const { compilePartitionedBundle } = await import("../../../deploy/cell-admin/binary.ts");
+  const compiled = compilePartitionedBundle(cell, bundle);
+  const objectsDir = join(dir, "objects");
+  mkdirSync(objectsDir, { recursive: true, mode: 0o700 });
+  for (const [sha, bytes] of compiled.objects) {
+    const p = join(objectsDir, sha);
+    writeFileSync(`${p}.tmp`, bytes, { mode: 0o600 });
+    renameSync(`${p}.tmp`, p);
+  }
   secretWrite(keyPath, privateKey);
   secretWrite(kidPath, kid);
-  secretWrite(join(dir, "feeds-bundle.json"), JSON.stringify(bundle));
-  console.log(`feeds: project=${project} cell=${cell} kid=${kid}`);
+  secretWrite(join(dir, "feeds-bundle.json"), compiled.manifestText);
+  console.log(`feeds: project=${project} cell=${cell} kid=${kid} objects=${compiled.objects.size}`);
 } else if (cmd === "token") {
   const ttl = Number(arg("ttl"));
   if (!(ttl > 0 && ttl <= MAX_TTL - 120)) throw new Error(`--ttl must be in 1..${MAX_TTL - 120}`);

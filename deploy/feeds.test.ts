@@ -6,6 +6,7 @@ import { expect, test } from "bun:test";
 import {
   compilePartitionedBundle,
   decodeGrantPartition,
+  decodePartitionedBundleSync,
   decodePolicyPartition,
   decodeScopeBits,
   emptyGrantPartition,
@@ -19,6 +20,7 @@ import {
   merkleRoot,
   normalizePrefixSet,
   PARTITION_COUNT,
+  parseHeadManifest,
   partitionOf,
   type PolicyEntry,
   SCOPE_LIST,
@@ -61,6 +63,10 @@ test("partition assignment, PSPP/PSGP v1 byte lengths, and round-trip match Rust
   const pBuf = encodePolicyPartition(0x56, [policy]);
   expect(pBuf.length).toBe(78);
   expect(Buffer.from(pBuf.subarray(0, 4)).toString("ascii")).toBe("PSPP");
+  const pSha = sha256Hex(pBuf);
+  expect(pSha).toBe("98c9958e7df57460915eb3e150ebf348452176e27d5263bafaebd8c9bedff092");
+  const pLeaves = Array.from({ length: PARTITION_COUNT }, (_, p) => (p === 0x56 ? pSha : emptyPolicySha(p)));
+  expect(merkleRoot(pLeaves)).toBe("f014c9eae89cf865bdc493db69401a07745b15611818e5b400e589c2bc486e89");
   const [pDecoded] = decodePolicyPartition(0x56, pBuf);
   expect(pDecoded!.container_id).toBe("proj_456");
   expect(pDecoded!.cell_id).toBe("fra-cell-07");
@@ -82,6 +88,7 @@ test("partition assignment, PSPP/PSGP v1 byte lengths, and round-trip match Rust
   const gBuf = encodeGrantPartition(0x6d, [grant]);
   expect(gBuf.length).toBe(72);
   expect(Buffer.from(gBuf.subarray(0, 4)).toString("ascii")).toBe("PSGP");
+  expect(sha256Hex(gBuf)).toBe("937079eaab763977f9ae042cda9d6222f4411c399edc8a7783f5a1011d6efd7c");
   const [gDecoded] = decodeGrantPartition(0x6d, gBuf);
   expect(gDecoded).toEqual(grant);
 
@@ -91,6 +98,39 @@ test("partition assignment, PSPP/PSGP v1 byte lengths, and round-trip match Rust
     expect(decodeScopeBits(1 << i)).toBe(name);
   }
   expect(() => decodeScopeBits(0x2000)).toThrow("unknown scope bits");
+});
+
+test("parseHeadManifest and decodePartitionedBundleSync verify Merkle root and object digests", () => {
+  const compiled = compilePartitionedBundle("cell-1", {
+    keys: { feed_version: 1, keys: [] },
+    policies: {
+      feed_version: 1,
+      containers: [
+        {
+          container_id: "proj_456",
+          cell_id: "cell-1",
+          policy_version: 1,
+          generation: 1,
+          kind: "streams",
+          status: "active",
+          quotas: {},
+        },
+      ],
+    },
+    grants: { feed_version: 1, credentials: [] },
+  });
+  const tamperedHead = structuredClone(compiled.manifest);
+  tamperedHead.policies.merkle_root = "0".repeat(64);
+  expect(() => parseHeadManifest(JSON.stringify(tamperedHead), "test")).toThrow("merkle_root");
+
+  const partSha = compiled.manifest.policies.partitions[partitionOf("proj_456")]!;
+  expect(() =>
+    decodePartitionedBundleSync(
+      compiled.manifest,
+      (sha) => (sha === partSha ? Uint8Array.of(0xde, 0xad) : (compiled.objects.get(sha) ?? null)),
+      "test",
+    ),
+  ).toThrow("sha256 mismatch");
 });
 
 test("prefix canonicalization sorts shortest-first then UTF-8 and drops covered children", () => {

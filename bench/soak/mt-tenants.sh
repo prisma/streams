@@ -58,9 +58,8 @@ P=$(cat "$S/proj-$R.txt")
 
 # ---- 2. feeds + tokens ----------------------------------------------------
 MTDIR="$S/mt-$SOAK_RUN_ID"
-node "$HERE/mtgen.mjs" --projects "$STREAMS_N" --cell "$CELL" --out "$MTDIR"
-python3 - "$MTDIR/feeds-bundle.json" "mt/$SOAK_RUN_ID/feeds.json" \
-          "$MTDIR/tokens.json"       "mt/$SOAK_RUN_ID/tokens.json" <<'PY'
+bun "$HERE/mtgen.mjs" --projects "$STREAMS_N" --cell "$CELL" --out "$MTDIR"
+python3 - "$MTDIR" "mt/$SOAK_RUN_ID" <<'PY'
 import boto3, os, sys
 S = os.environ["SOAK_HOME"]
 r = lambda f: open(os.path.join(S, f)).read().strip()
@@ -68,7 +67,15 @@ c = boto3.client("s3", endpoint_url=r("artifact-endpoint.txt"),
     aws_access_key_id=r("binid.txt"), aws_secret_access_key=r("binsec.txt"),
     region_name="auto")
 bucket = r("artifact-bucket.txt")
-for path, key in [(sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])]:
+mtdir, prefix = sys.argv[1], sys.argv[2]
+obj_dir = os.path.join(mtdir, "objects")
+for name in sorted(os.listdir(obj_dir)):
+    data = open(os.path.join(obj_dir, name), "rb").read()
+    key = f"{prefix}/objects/{name}"
+    c.put_object(Bucket=bucket, Key=key, Body=data)
+print(f"uploaded {len(os.listdir(obj_dir))} feed objects under {prefix}/objects/")
+for path, key in [(os.path.join(mtdir, "feeds-bundle.json"), f"{prefix}/feeds.json"),
+                  (os.path.join(mtdir, "tokens.json"), f"{prefix}/tokens.json")]:
     data = open(path, "rb").read()
     c.put_object(Bucket=bucket, Key=key, Body=data)
     got = c.get_object(Bucket=bucket, Key=key, Range="bytes=0-15")["Body"].read()
@@ -133,8 +140,7 @@ SERVER_COMMON=(
   --env SERVER_BINARY_S3_KEY="bin/streams-$BIN_TAG-x64"
   --env BIN_S3_ENDPOINT=$BINEP --env BIN_S3_BUCKET=$BINBKT --env BIN_S3_REGION=auto
   --env BIN_S3_ACCESS_KEY_ID="$BINID" --env BIN_S3_SECRET_ACCESS_KEY="$BINSEC"
-  # The feeds bundle's bucket: the artifact bucket, by the only names the
-  # wrapper reads the bundle with (deploy/app-server/downloader.ts).
+  # The feeds bucket: the artifact bucket, polled directly by streams-slate.
   --env FEEDS_S3_ENDPOINT=$BINEP --env FEEDS_S3_BUCKET=$BINBKT --env FEEDS_S3_REGION=auto
   --env FEEDS_S3_ACCESS_KEY_ID="$BINID" --env FEEDS_S3_SECRET_ACCESS_KEY="$BINSEC"
   --env SLATE_S3_ENDPOINT="$(j endpoint)" --env SLATE_S3_BUCKET="$(j bucketName)"
@@ -225,9 +231,6 @@ for N in $STAGES; do
       deploy server "${SERVER_COMMON[@]}" \
         --env STREAMS_AUTH_MODE=enforce \
         --env STREAMS_AUTH_ISSUER=https://auth.prisma.io \
-        --env STREAMS_AUTH_KEYS_FILE=/tmp/feeds/keys.json \
-        --env STREAMS_AUTH_POLICY_FILE=/tmp/feeds/policies.json \
-        --env STREAMS_AUTH_GRANTS_FILE=/tmp/feeds/grants.json \
         --env STREAMS_AUTH_REFRESH_SECS=60 \
         --env FEEDS_S3_KEY="mt/$SOAK_RUN_ID/feeds.json" \
         ${MEMFLAGS[@]+"${MEMFLAGS[@]}"}

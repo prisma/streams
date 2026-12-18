@@ -575,12 +575,27 @@ export function parseHeadManifest(text: string, where: string): HeadManifest {
   if (
     !Array.isArray(doc?.policies?.partitions) ||
     doc.policies.partitions.length !== PARTITION_COUNT ||
+    typeof doc?.policies?.merkle_root !== "string" ||
     !Array.isArray(doc?.grants?.partitions) ||
-    doc.grants.partitions.length !== PARTITION_COUNT
+    doc.grants.partitions.length !== PARTITION_COUNT ||
+    typeof doc?.grants?.merkle_root !== "string"
   ) {
     throw new AdminError(`${where} does not carry 256 policy and 256 grant partitions`);
   }
+  if (merkleRoot(doc.policies.partitions) !== doc.policies.merkle_root) {
+    throw new AdminError(`${where} policies.merkle_root does not match its 256 partition hashes`);
+  }
+  if (merkleRoot(doc.grants.partitions) !== doc.grants.merkle_root) {
+    throw new AdminError(`${where} grants.merkle_root does not match its 256 partition hashes`);
+  }
   return doc;
+}
+
+function verifyObjectHash(raw: Uint8Array, expectedSha: string, label: string, where: string): void {
+  const actual = sha256Hex(raw);
+  if (actual !== expectedSha) {
+    throw new AdminError(`${where} ${label} sha256 mismatch: expected ${expectedSha}, got ${actual}`);
+  }
 }
 
 /// Reconstruct a full `Bundle` from a `HeadManifest` and an object reader.
@@ -591,6 +606,7 @@ export async function decodePartitionedBundle(
 ): Promise<Bundle> {
   const keysRaw = await readObject(manifest.keys_sha256);
   if (keysRaw === null) throw new AdminError(`${where} references missing keys object ${manifest.keys_sha256}`);
+  verifyObjectHash(keysRaw, manifest.keys_sha256, "keys object", where);
   const keys = JSON.parse(Buffer.from(keysRaw).toString("utf8")) as Bundle["keys"];
 
   const containers: PolicyEntry[] = [];
@@ -599,9 +615,10 @@ export async function decodePartitionedBundle(
     if (sha === emptyPolicySha(p)) continue;
     const raw = await readObject(sha);
     if (raw === null) throw new AdminError(`${where} references missing policy partition ${p} (${sha})`);
+    verifyObjectHash(raw, sha, `policy partition ${p}`, where);
     containers.push(...decodePolicyPartition(p, raw));
   }
-  containers.sort((a, b) => (a.container_id < b.container_id ? -1 : a.container_id > b.container_id ? 1 : 0));
+  containers.sort((a, b) => cmpUtf8(a.container_id, b.container_id));
 
   const credentials: GrantEntry[] = [];
   for (let p = 0; p < PARTITION_COUNT; p++) {
@@ -609,9 +626,10 @@ export async function decodePartitionedBundle(
     if (sha === emptyGrantSha(p)) continue;
     const raw = await readObject(sha);
     if (raw === null) throw new AdminError(`${where} references missing grant partition ${p} (${sha})`);
+    verifyObjectHash(raw, sha, `grant partition ${p}`, where);
     credentials.push(...decodeGrantPartition(p, raw));
   }
-  credentials.sort((a, b) => (a.credential_id < b.credential_id ? -1 : a.credential_id > b.credential_id ? 1 : 0));
+  credentials.sort((a, b) => cmpUtf8(a.credential_id, b.credential_id));
 
   return {
     keys,
@@ -628,6 +646,7 @@ export function decodePartitionedBundleSync(
 ): Bundle {
   const keysRaw = readObject(manifest.keys_sha256);
   if (keysRaw === null) throw new AdminError(`${where} references missing keys object ${manifest.keys_sha256}`);
+  verifyObjectHash(keysRaw, manifest.keys_sha256, "keys object", where);
   const keys = JSON.parse(Buffer.from(keysRaw).toString("utf8")) as Bundle["keys"];
 
   const containers: PolicyEntry[] = [];
@@ -636,9 +655,10 @@ export function decodePartitionedBundleSync(
     if (sha === emptyPolicySha(p)) continue;
     const raw = readObject(sha);
     if (raw === null) throw new AdminError(`${where} references missing policy partition ${p} (${sha})`);
+    verifyObjectHash(raw, sha, `policy partition ${p}`, where);
     containers.push(...decodePolicyPartition(p, raw));
   }
-  containers.sort((a, b) => (a.container_id < b.container_id ? -1 : a.container_id > b.container_id ? 1 : 0));
+  containers.sort((a, b) => cmpUtf8(a.container_id, b.container_id));
 
   const credentials: GrantEntry[] = [];
   for (let p = 0; p < PARTITION_COUNT; p++) {
@@ -646,9 +666,10 @@ export function decodePartitionedBundleSync(
     if (sha === emptyGrantSha(p)) continue;
     const raw = readObject(sha);
     if (raw === null) throw new AdminError(`${where} references missing grant partition ${p} (${sha})`);
+    verifyObjectHash(raw, sha, `grant partition ${p}`, where);
     credentials.push(...decodeGrantPartition(p, raw));
   }
-  credentials.sort((a, b) => (a.credential_id < b.credential_id ? -1 : a.credential_id > b.credential_id ? 1 : 0));
+  credentials.sort((a, b) => cmpUtf8(a.credential_id, b.credential_id));
 
   return {
     keys,
