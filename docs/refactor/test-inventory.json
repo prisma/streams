@@ -2547,6 +2547,17 @@
     "scenarios": []
   },
   {
+    "name": "a_live_wait_tail_reads_archived_lineage_from_beginning_and_from_archived_cursor",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "d8a17701c42132fd84f701a8c5793a0b4e0da204ab8144f389accec8c33536c2",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/lineage_archive.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_live_wait_tail_whose_engine_is_retired_under_its_read_answers_503",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

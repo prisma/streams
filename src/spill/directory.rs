@@ -203,6 +203,21 @@ impl Directory {
         self.seeds.get(&(e.object, e.chunk_off))
     }
 
+    /// Stage a mixed-key chunk's seed before `insert` publishes its entry.
+    pub(crate) fn stage_seed(&mut self, e: &DirEntry, seed: Seed) {
+        if seed.bytes().is_empty() {
+            return;
+        }
+        let added = u64::try_from(seed.bytes().len() + 2 * size_of::<(SeedKey, Seed)>())
+            .unwrap_or(u64::MAX);
+        if let Some(old) = self.seeds.insert((e.object, e.chunk_off), seed) {
+            let removed = u64::try_from(old.bytes().len() + 2 * size_of::<(SeedKey, Seed)>())
+                .unwrap_or(u64::MAX);
+            self.shrink(removed);
+        }
+        self.grow(added);
+    }
+
     fn grow(&mut self, added: u64) {
         self.bytes += added;
         PROCESS_BYTES.fetch_add(added, std::sync::atomic::Ordering::Relaxed);
@@ -229,7 +244,11 @@ impl Directory {
         match stream.binary_search_by_key(&key, |e| (e.last, e.object)) {
             Ok(at) => {
                 if let Some(held) = stream.get_mut(at) {
-                    let old = self.seeds.remove(&(held.object, held.chunk_off));
+                    let drop_seed =
+                        !seed.bytes().is_empty() || (held.object, held.chunk_off) != position;
+                    let old = drop_seed
+                        .then(|| self.seeds.remove(&(held.object, held.chunk_off)))
+                        .flatten();
                     replaced = entry_own_heap(held, old.as_ref());
                     *held = entry;
                 }

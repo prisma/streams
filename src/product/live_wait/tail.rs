@@ -270,7 +270,7 @@ impl Tail {
         let binding = CursorBinding::of(&self.desc, self.epoch, &self.key, &self.routing_key);
         let outcome = state
             .read_service()
-            .execute_read(command)
+            .read(command)
             .await
             .map_err(|error| Box::new(binding.failure(error)))?;
         let moved = !self.at(outcome.next);

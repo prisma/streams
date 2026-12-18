@@ -828,6 +828,25 @@ OWNERS = (
     owner('append_submit', 'src/application/append/submit.rs',
           'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'application::append:: dst_tests::append_application:: dst_tests::durability_failures:: '
           'dst_tests::persistence_faults:: dst_tests::l0_watermark:: dst_tests::split_barrier::'),
+    owner('append_predecessor', 'src/application/append/predecessor.rs',
+          'application::append:: dst_tests::segment_lanes:: dst_tests::producer_protocol::'),
+    owner('append_relay', 'src/application/append/relay.rs',
+          'application::append::relay:: dst_tests::consumer_owners::'),
+    owner('consumer_frontier', 'src/application/consumer/frontier.rs',
+          'application::consumer::frontier:: dst_tests::consumer_owners::'),
+    owner('consumer_walk', 'src/application/consumer/walk.rs',
+          'dst_tests::consumer_owners:: dst_tests::consumer_product:: dst_tests::consumer_runs:: '
+          'dst_tests::consumer_dlq::'),
+    owner('application_lineage', 'src/application/lineage.rs',
+          'application::lineage:: dst_tests::segment_lanes:: dst_tests::lineage_archive::'),
+    owner('application_peer_call', 'src/application/peer_call.rs',
+          'dst_tests::segment_lanes:: dst_tests::consumer_owners:: dst_tests::scaler_merge_probe::'),
+    owner('registry_lineage_archive', 'src/registry/lineage_archive.rs',
+          'registry::replaced::lineage_archive:: dst_tests::lineage_archive::'),
+    owner('scaler_merge_probe', 'src/scaler3/merge_probe.rs',
+          'scaler3::merge_probe:: scaler3::tests::merge:: dst_tests::scaler_merge_probe::'),
+    owner('segmap_archive', 'src/segmap/archive.rs',
+          'segmap::archive:: dst_tests::lineage_archive::'),
     # Production files under a critical prefix that the planner listed as
     # unregistered (NEXT-WORK §10): a push that changes one was refused.
     owner('read_range', 'src/application/read_range.rs',

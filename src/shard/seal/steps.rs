@@ -9,11 +9,11 @@ use object_store::{PutMode, PutOptions, PutPayload};
 use super::{SealState, Trigger};
 use crate::crypto_page::CheckedPage;
 use crate::shard::{CommitOp, ShardEngine, StreamHandle};
-use crate::spill::directory;
+use crate::spill::directory::{self, DirEntry};
 use crate::spill::gc;
 use crate::spill::object::{self, ChunkInput, ObjectError, ObjectId};
 use crate::spill::pending::PendingPage;
-use crate::spill::postings::{self, Seeded as DirEntry, Summary};
+use crate::spill::postings::{self, Seeded, Summary, seed::Seed};
 
 /// One stream's advance in a seal's commit.
 #[derive(Clone, Debug)]
@@ -123,6 +123,7 @@ struct Window {
 struct UploadedObject {
     rows: SealObjectRows,
     entries: Vec<([u8; 16], DirEntry)>,
+    seeds: Vec<(DirEntry, Seed)>,
     late: bool,
 }
 
@@ -403,17 +404,21 @@ impl ShardEngine {
         #[cfg(test)]
         sp.before_commit().await;
         // (5)
-        let entries: Vec<([u8; 16], DirEntry)> = encoded
-            .chunks
-            .iter()
-            .zip(&summaries)
-            .map(|(c, keys)| (c.entry.hash, DirEntry::of(id, c, keys)))
-            .collect();
+        let mut entries: Vec<([u8; 16], DirEntry)> = Vec::with_capacity(encoded.chunks.len());
+        let mut seeds: Vec<(DirEntry, Seed)> = Vec::new();
+        for (c, keys) in encoded.chunks.iter().zip(&summaries) {
+            let Seeded { entry, seed } = Seeded::of(id, c, keys);
+            if !seed.bytes().is_empty() {
+                seeds.push((entry.clone(), seed));
+            }
+            entries.push((c.entry.hash, entry));
+        }
         #[cfg(test)]
         let late = sp.late_directory();
         #[cfg(not(test))]
         let late = false;
         if !late {
+            self.stage_directory_seeds(&seeds);
             self.publish_directory(&entries);
         }
         #[cfg(test)]
@@ -432,6 +437,7 @@ impl ShardEngine {
                 }),
             },
             entries,
+            seeds,
             late,
         })
     }
@@ -466,9 +472,9 @@ impl ShardEngine {
             .fetch_add(report.page_bytes, Ordering::Relaxed);
         let remainder_before = sp.counters.remainder_bytes.load(Ordering::Relaxed);
         let (resp, answer) = tokio::sync::oneshot::channel();
-        let (object, entries, late) = match uploaded {
-            Some(u) => (Some(u.rows), u.entries, u.late),
-            None => (None, Vec::new(), false),
+        let (object, entries, seeds, late) = match uploaded {
+            Some(u) => (Some(u.rows), u.entries, u.seeds, u.late),
+            None => (None, Vec::new(), Vec::new(), false),
         };
         let commit = SealCommit::Seal(SealBatch {
             object,
@@ -492,6 +498,7 @@ impl ShardEngine {
         // it durable and dispatch published it: a seal returns settled.
         self.wait_sealed_durable(windows).await?;
         if late {
+            self.stage_directory_seeds(&seeds);
             self.publish_directory(&entries);
         }
         Ok(())
@@ -572,6 +579,17 @@ impl ShardEngine {
                 return Err(SealError::Closed);
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    fn stage_directory_seeds(&self, seeds: &[(DirEntry, Seed)]) {
+        if seeds.is_empty() {
+            return;
+        }
+        if let Ok(mut dir) = self.layout.seal.directory.write() {
+            for (entry, seed) in seeds {
+                dir.stage_seed(entry, seed.clone());
+            }
         }
     }
 

@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Dedupe lanes across a split onto another server (A1,
 //! `application::append::predecessor`): a routing key's producer lane and
 //! its Stream-Seq lane follow the key to a split child on another shard,

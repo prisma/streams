@@ -49,7 +49,6 @@ impl Seeded {
     }
 }
 
-#[cfg(test)]
 impl From<DirEntry> for Seeded {
     fn from(entry: DirEntry) -> Self {
         Self {

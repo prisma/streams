@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Lineage archive pages (`registry::lineage_archive`): a stream whose map
 //! churns past the old 63-split budget keeps splitting, its map holds the
 //! live width instead of its history, and every reader of that history
@@ -378,5 +379,90 @@ async fn an_archived_segment_is_a_peer_target_bound_to_its_incarnations_archive(
             assert!(body.contains("stale_target"), "{what} on {route}: {body}");
         }
     }
+    engine_shutdown(&state).await;
+}
+
+/// Drain `key` through `POST /v1/containers/{project}/live:wait` from `cursor`
+/// until `upToDate`, returning each record's `n`.
+async fn live_wait_tail_ns(
+    addr: Addr,
+    project: &str,
+    name: &str,
+    key: &str,
+    mut cursor: String,
+) -> Vec<i64> {
+    let mut got = Vec::new();
+    for _ in 0..200 {
+        let body = format!(
+            r#"{{"waitMs":500,"subs":[{{"id":"t","kind":"tail","stream":"{name}","key":"{PRISMA_KEY}","routingKey":"{key}","cursor":"{cursor}"}}]}}"#
+        );
+        let (st, _, raw) = preq(
+            addr,
+            "POST",
+            &format!("/v1/containers/{project}/live:wait"),
+            &[],
+            body.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+        let ans: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let entry = &ans["results"][0];
+        assert_eq!(entry["id"], "t", "expected tail result: {ans}");
+        assert!(entry["error"].is_null(), "{ans}");
+        got.extend(
+            entry["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["n"].as_i64().unwrap()),
+        );
+        cursor = entry["cursor"].as_str().unwrap().to_string();
+        if entry["upToDate"] == serde_json::Value::Bool(true) {
+            return got;
+        }
+    }
+    panic!("live:wait tail of {name}/{key} never caught up");
+}
+
+/// A `live:wait` tail on a stream with archived lineage reads through
+/// `ReadService::read`: starting from `"beginning"` returns every archived
+/// record instead of silently skipping archived pages, and resuming from a
+/// cursor inside an archived segment drains from that exact point forward.
+///
+/// Red before `Tail::read` switched from `execute_read` to `read`:
+/// starting from `"beginning"` skipped all 64 archived segments and returned
+/// only the resident tail `[43, 44]` instead of `0..=44`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_live_wait_tail_reads_archived_lineage_from_beginning_and_from_archived_cursor() {
+    let _l = gap_lock().lock().await;
+    let (state, addr) = http_rig(mem()).await;
+    create_json_stream(addr, "tail-arc").await;
+    let sref = state.deployment.raw_adapter_sref("tail-arc");
+    let post = |n: usize| async move {
+        let body = format!("{{\"n\":{n}}}");
+        post_record(addr, "tail-arc", Some("ka"), body.as_bytes()).await;
+    };
+    let mut early_cursor = None;
+    for n in 0..22 {
+        post(2 * n).await;
+        round(&state, &sref, n, || post(2 * n + 1)).await;
+        if n == 5 {
+            early_cursor = Some(caught_up_cursor(addr, "tail-arc", "ka").await);
+        }
+    }
+    post(44).await;
+    let desc = stored(&state, &sref).await;
+    assert_eq!(desc.archive_pages().len(), 1);
+    assert!(
+        desc.segments.as_ref().unwrap().get(3 * 6).is_none(),
+        "round 5's merge child is archived"
+    );
+    let project = state.deployment.deployment_tenant().as_str().to_string();
+    let from_beginning =
+        live_wait_tail_ns(addr, &project, "tail-arc", "ka", "beginning".into()).await;
+    assert_eq!(from_beginning, (0..=44).collect::<Vec<i64>>());
+    let from_archived =
+        live_wait_tail_ns(addr, &project, "tail-arc", "ka", early_cursor.unwrap()).await;
+    assert_eq!(from_archived, (12..=44).collect::<Vec<i64>>());
     engine_shutdown(&state).await;
 }

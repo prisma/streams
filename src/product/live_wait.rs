@@ -272,7 +272,7 @@ struct Serve<'a> {
 /// A resolved subscription.
 enum Kind {
     Tail(Box<tail::Tail>),
-    Group(group::Group),
+    Group(Box<group::Group>),
 }
 
 struct Slot {
@@ -347,7 +347,7 @@ impl<'a> Serve<'a> {
             wire::Spec::Group(spec) => {
                 let access = self.access();
                 let group = group::Group::prepare(self.state, &access, sref, spec);
-                Ok(Kind::Group(group.await?))
+                Ok(Kind::Group(Box::new(group.await?)))
             }
         }
     }
@@ -531,7 +531,6 @@ fn wakes_of<'w>(wakes: &mut FuturesUnordered<Wake<'w>>, slot: &'w Slot, deadline
             for foreign in g.foreign_wakes(deadline) {
                 wakes.push(Box::pin(async move {
                     foreign.await;
-                    Woken::Signal
                 }));
             }
             if let Some(at) = g.lease_deadline() {

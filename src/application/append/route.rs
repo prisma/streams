@@ -44,18 +44,3 @@ pub(super) async fn resolve_segment(
         .map_err(AppendFailure::from_resolve)?;
     Ok(RoutedSegment { seg, engine })
 }
-
-pub(super) fn producer_lineage(desc: &StreamDesc, seg: &SegRoute) -> Vec<[u8; 16]> {
-    match &desc.segments {
-        Some(map) if map.segments.len() > 1 => {
-            // Nearest first: the committer stops at the first row it finds.
-            map.lineage()
-                .into_iter()
-                .rev()
-                .filter(|sg| sg.seg_id != seg.seg_id && sg.contains(seg.point) && !sg.is_live())
-                .map(|sg| desc.dynamic_segment_identity(sg.seg_id))
-                .collect()
-        }
-        _ => Vec::new(),
-    }
-}

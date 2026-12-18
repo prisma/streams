@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! The merge heat probe across servers (A5, `scaler3::merge_probe`): a
 //! merge is proposed by the owner of the pair's low segment and decided
 //! from each segment's heat at its own owner. Two instances over one

@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Consumer groups across segment owners (A2 and A3,
 //! `application::consumer::walk`): a consumer's record lives with its
 //! stream's root route, and its home instance walks the consumer's
