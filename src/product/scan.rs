@@ -143,7 +143,7 @@ pub(super) async fn product_scan(
     };
     let outcome = match state
         .read_service()
-        .execute_scan(crate::application::read_scan::ScanCommand {
+        .scan(crate::application::read_scan::ScanCommand {
             descriptor: desc.clone(),
             key: skey.clone(),
             cursor: sc,

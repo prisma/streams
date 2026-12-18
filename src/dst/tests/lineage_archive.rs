@@ -1,0 +1,382 @@
+//! Lineage archive pages (`registry::lineage_archive`): a stream whose map
+//! churns past the old 63-split budget keeps splitting, its map holds the
+//! live width instead of its history, and every reader of that history
+//! (keyed reads from the beginning and from a cursor inside an archived
+//! segment, the collection scan, the tombstone walk and the closure-debt
+//! settlement) still reaches every archived segment.
+
+use super::fixture_auth::{auth_rig, mint_token, rig_append, rig_create};
+use super::fixture_failpoints::gap_lock;
+use super::fixture_http::{engine_shutdown, http_rig};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, post_record, preq};
+use super::fixture_storage::mem;
+use std::sync::Arc;
+use std::time::Duration;
+
+type State = Arc<crate::http::AppState>;
+type Addr = std::net::SocketAddr;
+
+const MID: u64 = 0x8000_0000_0000_0000;
+
+async fn stored(
+    state: &State,
+    sref: &crate::tenant::TenantStreamRef,
+) -> crate::registry::StreamDesc {
+    state.registry.invalidate(sref);
+    state.registry.get(sref).await.unwrap().unwrap()
+}
+
+/// The one live segment of a stream between two rounds.
+async fn live_segment(state: &State, sref: &crate::tenant::TenantStreamRef) -> u32 {
+    let desc = stored(state, sref).await;
+    let Some(map) = desc.segments.as_ref() else {
+        return 0;
+    };
+    let live: Vec<u32> = map.live().map(|s| s.seg_id).collect();
+    assert_eq!(live.len(), 1, "one live segment between rounds");
+    live[0]
+}
+
+/// One round: split the live segment at the middle, let `between` append
+/// to the children, and merge them back. Three segments seal, one is live.
+async fn round<F: std::future::Future<Output = ()>>(
+    state: &State,
+    sref: &crate::tenant::TenantStreamRef,
+    n: usize,
+    between: impl FnOnce() -> F,
+) {
+    let parent = live_segment(state, sref).await;
+    assert!(
+        crate::scaler3::execute_split(state, sref, parent, MID).await,
+        "split {n} was declined"
+    );
+    between().await;
+    let desc = stored(state, sref).await;
+    let map = desc.segments.as_ref().unwrap();
+    let children: Vec<u32> = map.live().map(|s| s.seg_id).collect();
+    assert_eq!(children.len(), 2);
+    assert!(
+        crate::scaler3::execute_merge(state, sref, children[0], children[1]).await,
+        "merge {n} was declined"
+    );
+}
+
+/// Every record of `key` from `cursor` on, paged, as its `n` values.
+async fn keyed_ns(addr: Addr, name: &str, key: &str, mut cursor: String) -> Vec<i64> {
+    let mut ns = Vec::new();
+    for _ in 0..600 {
+        let path = format!("/v1/streams/{name}/records?routingKey={key}&cursor={cursor}");
+        let headers = [("prisma-encryption-key", PRISMA_KEY)];
+        let (st, h, b) = preq(addr, "GET", &path, &headers, b"").await;
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+        let recs: Vec<serde_json::Value> = serde_json::from_slice(&b).unwrap();
+        ns.extend(recs.iter().map(|r| r["n"].as_i64().unwrap()));
+        cursor = h.get("prisma-next-cursor").unwrap().clone();
+        if h.get("prisma-up-to-date").map(String::as_str) == Some("true") {
+            return ns;
+        }
+    }
+    panic!("the keyed read of {key} never caught up");
+}
+
+/// A keyed read's cursor after everything `key` holds now.
+async fn caught_up_cursor(addr: Addr, name: &str, key: &str) -> String {
+    let mut cursor = String::from("beginning");
+    for _ in 0..600 {
+        let path = format!("/v1/streams/{name}/records?routingKey={key}&cursor={cursor}");
+        let headers = [("prisma-encryption-key", PRISMA_KEY)];
+        let (st, h, b) = preq(addr, "GET", &path, &headers, b"").await;
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+        cursor = h.get("prisma-next-cursor").unwrap().clone();
+        if h.get("prisma-up-to-date").map(String::as_str) == Some("true") {
+            return cursor;
+        }
+    }
+    panic!("the keyed read of {key} never caught up");
+}
+
+/// Every `(routingKey, n)` the collection scan returns.
+async fn scanned(addr: Addr, name: &str) -> Vec<(String, i64)> {
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..600 {
+        let path = match &cursor {
+            None => format!("/v1/streams/{name}:scan?maxBytes=4096"),
+            Some(c) => format!("/v1/streams/{name}:scan?cursor={c}&maxBytes=4096"),
+        };
+        let headers = [("prisma-encryption-key", PRISMA_KEY)];
+        let (st, h, b) = preq(addr, "GET", &path, &headers, b"").await;
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+        let items: Vec<serde_json::Value> = serde_json::from_slice(&b).unwrap();
+        for item in &items {
+            let key = item["routingKey"].as_str().unwrap().to_string();
+            seen.push((key, item["value"]["n"].as_i64().unwrap()));
+        }
+        if h.get("prisma-scan-complete").map(String::as_str) == Some("true") {
+            return seen;
+        }
+        cursor = Some(h.get("prisma-next-scan-cursor").unwrap().clone());
+    }
+    panic!("the scan never completed");
+}
+
+/// Record `n` of each of the two keys of stream `arc`.
+async fn post_pair(addr: Addr, n: usize) {
+    for key in ["ga", "gb"] {
+        let body = format!("{{\"k\":\"{key}\",\"n\":{n}}}");
+        post_record(addr, "arc", Some(key), body.as_bytes()).await;
+    }
+}
+
+/// A stream that splits and merges 66 times: past the 63 splits an
+/// incarnation's map used to have room for. Its sealed lineage leaves the
+/// map in pages, so the map holds a handful of segments, and a keyed read
+/// from the beginning, a keyed read resumed from a cursor into a segment
+/// that was archived since, and the collection scan each return every
+/// record exactly once, in each key's order.
+///
+/// Red before the archive: the map kept every segment, so the 64th split
+/// was declined at its budget ("split 63 was declined").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_stream_past_its_split_budget_archives_its_lineage_and_reads_whole() {
+    const ROUNDS: usize = 66;
+    let _l = gap_lock().lock().await;
+    let (state, addr) = http_rig(mem()).await;
+    create_json_stream(addr, "arc").await;
+    let sref = state.deployment.raw_adapter_sref("arc");
+    let mut early_cursor = None;
+    for n in 0..ROUNDS {
+        post_pair(addr, 2 * n).await;
+        round(&state, &sref, n, || post_pair(addr, 2 * n + 1)).await;
+        if n == 9 {
+            // A cursor into round 9's merge child, which is archived later.
+            early_cursor = Some(caught_up_cursor(addr, "arc", "ga").await);
+        }
+    }
+    let desc = stored(&state, &sref).await;
+    let map = desc.segments.as_ref().unwrap();
+    assert_eq!(map.next_seg_id, 1 + 3 * 66, "every transition published");
+    let pages = desc.archive_pages();
+    let archived: u32 = pages.iter().map(|page| page.record_count).sum();
+    assert_eq!(pages.len(), 3, "three batches left the map: {pages:?}");
+    assert!(
+        pages.iter().all(|page| page.record_count >= 64),
+        "{pages:?}"
+    );
+    assert_eq!(
+        u32::try_from(map.segments.len()).unwrap() + archived,
+        map.next_seg_id
+    );
+    assert!(
+        map.segments.len() < 16,
+        "the map holds the live width, not its history: {} segments",
+        map.segments.len()
+    );
+    let early_segment = 3 * 10;
+    assert!(
+        map.get(early_segment).is_none(),
+        "the cursor's segment is archived"
+    );
+
+    let all: Vec<i64> = (0..2 * 66).collect();
+    for key in ["ga", "gb"] {
+        let whole = keyed_ns(addr, "arc", key, "beginning".into()).await;
+        assert_eq!(whole, all, "{key} from the beginning, across three pages");
+    }
+    let resumed = keyed_ns(addr, "arc", "ga", early_cursor.unwrap()).await;
+    assert_eq!(resumed, all[20..], "resumed inside an archived segment");
+
+    let mut seen = scanned(addr, "arc").await;
+    assert_eq!(seen.len(), 4 * 66, "every record exactly once");
+    for key in ["ga", "gb"] {
+        let of_key = seen.iter().filter(|(k, _)| k == key).map(|(_, n)| *n);
+        assert_eq!(
+            of_key.collect::<Vec<_>>(),
+            all,
+            "{key} in order in the scan"
+        );
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 4 * 66);
+    engine_shutdown(&state).await;
+}
+
+/// A deleted incarnation's archived segments are closed by the tombstone
+/// walk like the ones its map still holds, and once the name is recreated
+/// and the replaced incarnation's closure debt settles, its archive pages
+/// are deleted with the debt.
+///
+/// Red before the walk read the archive: the gauges of the archived
+/// segments stayed open ("an archived segment kept its storage gauge").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_deleted_streams_archived_segments_are_closed_and_its_pages_removed() {
+    let _l = gap_lock().lock().await;
+    let _clock = crate::billing::billing_clock_lock().read().await;
+    let (_svc, state, addr) = auth_rig("proj-arc", &["c_arc"], None).await;
+    let bearer = mint_token("c_arc", "proj-arc", 1, 1, "arc-1", 600);
+    let project = crate::tenant::ProjectId::new("proj-arc").unwrap();
+    let sref = project.stream_ref("gone");
+    rig_create(addr, "gone", &bearer).await;
+    let append = |n: usize| {
+        let bearer = bearer.clone();
+        async move {
+            let body = format!("{{\"n\":{n}}}");
+            assert_eq!(rig_append(addr, "gone", &bearer, &body).await, 200);
+        }
+    };
+    for n in 0..22 {
+        append(2 * n).await;
+        round(&state, &sref, n, || append(2 * n + 1)).await;
+    }
+    let dead = stored(&state, &sref).await;
+    assert_eq!(dead.archive_pages().len(), 1, "one page of 64 segments");
+    let whole = {
+        let scope = crate::registry::replaced::lineage_archive::LineageScope::ALL;
+        state
+            .registry
+            .lineage_view(dead.clone(), scope)
+            .await
+            .unwrap()
+    };
+    let archived: Vec<u32> = whole
+        .segment_ids()
+        .into_iter()
+        .filter(|id| dead.segments.as_ref().unwrap().get(*id).is_none())
+        .collect();
+    assert_eq!(archived.len(), 64);
+    let engine_of = |seg_id: u32| {
+        let route = whole.segment_route_by_id(seg_id).unwrap();
+        let opened = state.shards.open(&state.shards.prefix_for(&route));
+        opened.expect("the rig owns every shard")
+    };
+    let open_bytes = || async {
+        let mut open = 0u64;
+        for seg_id in &archived {
+            let identity = whole.dynamic_segment_identity(*seg_id);
+            let meta = engine_of(*seg_id).billing_meta(identity).await;
+            open += meta.map_or(0, |m| m.owned_frame_bytes_current);
+        }
+        open
+    };
+    assert!(open_bytes().await > 0, "no archived gauge to leak");
+
+    // Terminal without a close, as a crash between the tombstone and its
+    // closes leaves it: the walk is the only closer.
+    let closed_at = crate::billing::billing_now_ms();
+    let tombstoned = state.registry.cas_update(&sref, |d| {
+        d.deleted = true;
+        d.logical_close_ms = Some(closed_at);
+        true
+    });
+    assert!(tombstoned.await.unwrap());
+    let mut open = u64::MAX;
+    for _ in 0..100 {
+        crate::billing::tombstone_walk(&state).await;
+        open = open_bytes().await;
+        if open == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(open, 0, "an archived segment kept its storage gauge");
+
+    // Recreated: the debt names the dead incarnation and its archive; the
+    // settlement closes what is left and removes the pages with the debt.
+    state.registry.invalidate(&sref);
+    rig_create(addr, "gone", &bearer).await;
+    let page = dead.archive_pages()[0].clone();
+    assert!(state.registry.lineage_page(&dead, &page).await.is_ok());
+    let mut debts = usize::MAX;
+    for _ in 0..200 {
+        crate::billing::replaced::settle_replaced(&state).await;
+        debts = state.registry.replaced_page(None, 64).await.unwrap().len();
+        if debts == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(debts, 0, "the replaced incarnation's debt settles");
+    let gone = state.registry.lineage_page(&dead, &page).await;
+    let gone = gone.unwrap_err().to_string();
+    assert!(
+        gone.contains("is missing"),
+        "the archive page outlived its debt: {gone}"
+    );
+    engine_shutdown(&state).await;
+}
+
+/// One page of segment `target` of stream `peer`, as a peer asks the owner
+/// for it on `route` (`segment-scan` or `segment-read`).
+async fn peer_page(addr: Addr, route: &str, target: &[(&'static str, String)]) -> (u16, String) {
+    let mut request = crate::peer::client()
+        .get(format!("http://{addr}/v1/internal/{route}/peer"))
+        .bearer_auth("dst-internal-token")
+        .header("streams-internal-from", "0")
+        .header("streams-internal-max-bytes", "65536")
+        .header("streams-internal-read-page", "1")
+        .header("stream-encryption-key", PRISMA_KEY);
+    for (name, value) in target {
+        request = request.header(*name, value);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    (status, response.text().await.unwrap())
+}
+
+/// An archived segment is a peer target like a resident one: the owner
+/// binds it to the incarnation's own archive and serves its page. A
+/// segment of neither the map nor the archive is refused `stale_target`,
+/// and so is an archived segment under an identity the archive does not
+/// derive: the archive never widens what a peer can name.
+///
+/// Red before the receivers read the archive: 400 `unknown_segment` for
+/// the archived segment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn an_archived_segment_is_a_peer_target_bound_to_its_incarnations_archive() {
+    let _l = gap_lock().lock().await;
+    let (state, addr) = http_rig(mem()).await;
+    create_json_stream(addr, "peer").await;
+    let sref = state.deployment.raw_adapter_sref("peer");
+    let post = |n: usize| async move {
+        let body = format!("{{\"n\":{n}}}");
+        post_record(addr, "peer", Some("k"), body.as_bytes()).await;
+    };
+    for n in 0..22 {
+        post(2 * n).await;
+        round(&state, &sref, n, || post(2 * n + 1)).await;
+    }
+    let desc = stored(&state, &sref).await;
+    assert_eq!(desc.archive_pages().len(), 1);
+    let scope = crate::registry::replaced::lineage_archive::LineageScope::ALL;
+    let whole = state.registry.lineage_view(desc.clone(), scope).await;
+    let whole = whole.unwrap();
+    // The root holds record 0 and is archived.
+    assert!(desc.segments.as_ref().unwrap().get(0).is_none());
+    use crate::application::read_remote::InternalTarget;
+    assert!(InternalTarget::of(&desc, 0).is_none(), "not in the map");
+    let target = InternalTarget::of(&whole, 0).unwrap().headers();
+    for route in ["segment-scan", "segment-read"] {
+        let (status, body) = peer_page(addr, route, &target).await;
+        assert_eq!(status, 200, "{route}: {body}");
+        let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let records = page.get("items").or_else(|| page.get("records"));
+        let records = records.and_then(|records| records.as_array());
+        assert_eq!(records.map(Vec::len), Some(1), "{route}: {body}");
+    }
+    let mut forged = target.clone();
+    forged[3].1 = crate::crypto::hex(&[7u8; 16]);
+    let mut unknown = target.clone();
+    unknown[2].1 = "900".into();
+    for (what, named) in [
+        ("a forged identity", &forged),
+        ("an unknown segment", &unknown),
+    ] {
+        for route in ["segment-scan", "segment-read"] {
+            let (status, body) = peer_page(addr, route, named).await;
+            assert_eq!(status, 409, "{what} on {route}: {body}");
+            assert!(body.contains("stale_target"), "{what} on {route}: {body}");
+        }
+    }
+    engine_shutdown(&state).await;
+}

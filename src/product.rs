@@ -2069,7 +2069,7 @@ async fn product_read(
         )
         .await;
     }
-    match state.read_service().execute_read(command).await {
+    match state.read_service().read(command).await {
         Ok(outcome) => render_product_read(&state, principal, &skey, &rk, &outcome),
         Err(error) => binding.failure(error),
     }

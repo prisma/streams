@@ -19,6 +19,12 @@ use crate::tenant::TenantStreamRef;
 /// retryable. No liveness gating here: the incarnation check that follows
 /// binds the request, and a dead descriptor whose epoch matches is still
 /// the one the sender addressed.
+///
+/// The descriptor comes back as its whole lineage view
+/// (`Registry::get_whole`): a receiver's target may be a segment the map
+/// has archived, and the target check then binds it to the incarnation's
+/// own archive exactly as it binds a resident segment to the map. A
+/// segment of neither is still refused.
 #[expect(
     clippy::result_large_err,
     reason = "internal_desc; the three receivers answer the wire response this prelude decided, unchanged; a compact error would be rendered into that same response at each call site"
@@ -27,7 +33,7 @@ pub(super) async fn internal_desc(
     registry: &Registry,
     sref: &TenantStreamRef,
 ) -> Result<StreamDesc, Response> {
-    match registry.get(sref).await {
+    match registry.get_whole(sref).await {
         Ok(Some(desc)) => Ok(desc),
         Ok(None) => Err(perr(
             StatusCode::NOT_FOUND,

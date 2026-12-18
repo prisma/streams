@@ -247,6 +247,7 @@ impl ReadService {
         }
         command.descriptor = fresh;
         command.refresh = false;
+        let command = self.with_lineage(command).await?;
         Box::pin(self.execute_read(command)).await
     }
 

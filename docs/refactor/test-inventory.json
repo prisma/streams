@@ -1101,6 +1101,17 @@
     "scenarios": []
   },
   {
+    "name": "a_deleted_streams_archived_segments_are_closed_and_its_pages_removed",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "b8ce33f0914f1366db17063fe3dea35e7b9bb876eb7fadd274a66bb2d0824da9",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/lineage_archive.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_dirty_and_a_clean_stream_footprint",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]",
@@ -6165,6 +6176,17 @@
     "scenarios": []
   },
   {
+    "name": "a_stream_past_its_split_budget_archives_its_lineage_and_reads_whole",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "6d4784b03141ccf0d0b96b5dac005c31a9331c60c2fdff2c86a9d7bb43bea079",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/lineage_archive.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_stream_seq_verdict_is_grounded_in_durable_state",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -7240,6 +7262,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/append_application.rs",
+    "scenarios": []
+  },
+  {
+    "name": "an_archived_segment_is_a_peer_target_bound_to_its_incarnations_archive",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "cdd90cf98c0f14e1e3a9eea87d25c502821b8a727307f49a5233790d1c6074e9",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/lineage_archive.rs",
     "scenarios": []
   },
   {
@@ -13291,7 +13324,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "bff821f6510a286ad5f0a31434d93b24cf29321147d99dec089c5fa8757e9933",
+    "function_sha256": "996acc05bee9b5518e3de35f07803cc33a5d229e13185a730bfd8afb275f7e5c",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_lineage.rs",
@@ -14532,7 +14565,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "308504f363185dca2b599be33b6bcfc12b8c670b0cd2e9f679cc9df1682d9af5",
+    "function_sha256": "16d3b087464cc77005fa5a288fdb0c44fa132af67ad769ad1406101ac4845404",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_lineage.rs",

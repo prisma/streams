@@ -502,6 +502,10 @@ OWNERS = (
     owner('read_keys', 'src/application/read_keys.rs', 'application::read'),
     owner('read_remote', 'src/application/read_remote.rs', 'application::read dst_tests::read_application:: dst_tests::read_page_limits:: dst_tests::fleet_handoff_reads::'),
     owner('read_remote_tests', 'src/application/read_remote_tests.rs', 'application::read'),
+    # A read over archived lineage (A7): which archived segments a read's
+    # start reaches, and the views `read` and `scan` execute over.
+    owner('read_lineage', 'src/application/read_lineage.rs',
+          'application::read_lineage:: dst_tests::lineage_archive:: dst_tests::reads_product::'),
     owner('read_continuation', 'src/application/read_continuation.rs', 'application::read dst_tests::reads_applied_history::'),
     # execute_scan has no module tests: the frozen-scan rigs reach it (the
     # r06a page assembly, o2a's retained owners and the product scans).

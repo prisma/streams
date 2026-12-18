@@ -290,6 +290,7 @@ fn longest_map(n: usize) -> crate::segmap::SegmentMap {
         sealed_next_offset: Some(u64::MAX),
     };
     crate::segmap::SegmentMap {
+        archive_pages: Vec::new(),
         version: u64::MAX,
         next_seg_id: u32::try_from(n).unwrap(),
         segments: vec![segment; n],

@@ -523,6 +523,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::lineage_archive",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "Lineage-archive DSTs (A7): a stream past its old 63-split budget keeps splitting while its sealed lineage leaves the map in archive pages, keyed reads from the beginning and from a cursor inside an archived segment and the collection scan return every record once in key order, an archived segment is a peer target bound to its incarnation's archive, and the tombstone walk and the closure-debt settlement close archived segments and remove the pages; the compiler and the DST suite exercise the module.",
+      "syntax": "path = \"tests/lineage_archive.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::parked_waits",
       "path": "src/dst/dst_tests.rs",
       "reason": "Parked-wait DSTs (shared-cells PLAN step 5, M1 and the cost review's 2.3-2.4): waiting long-polls, consumer pulls and watch waits are parked within the live pool and their project's share, leave the write gate and the fleet heartbeat, and a waiting pull walks again only on a commit, a consumer-state change or a lease deadline; the compiler and the DST suite exercise the module.",
@@ -3543,6 +3551,14 @@
       "path": "src/registry/tests.rs",
       "reason": "Registry layout-gate fixture builds one foreign-namespace descriptor document with the JSON DSL; the compiler checks its expansion and the test pins the refusal.",
       "syntax": "serde_json::json"
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
+      "owner": "crate::lineage_archive",
+      "path": "src/registry/replaced.rs",
+      "reason": "The lineage archive (A7) is a registry module that needs the registry's private store and descriptor cache; it is declared from this sibling by path because src/registry.rs is at its line ceiling, and moves beside its siblings when that file sheds a line. The compiler, its own tests and the lineage-archive DSTs exercise it.",
+      "syntax": "path = \"lineage_archive.rs\""
     },
     {
       "category": "unresolved-glob",

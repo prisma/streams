@@ -4,6 +4,22 @@ use super::fixture_auth::sr_rig;
 use super::fixture_http::engine_shutdown;
 use super::fixture_requests::{PRISMA_KEY, hreq, preq};
 
+/// A segment map as a test stages it: `segments` at `version`, with no
+/// transition pending and nothing archived.
+fn map_of(
+    version: u64,
+    next_seg_id: u32,
+    segments: Vec<crate::segmap::SegmentDesc>,
+) -> crate::segmap::SegmentMap {
+    crate::segmap::SegmentMap {
+        version,
+        next_seg_id,
+        segments,
+        pending: None,
+        archive_pages: Vec::new(),
+    }
+}
+
 /// RED (Søren review, blocker 1): a product DELETE authorized for
 /// project B must operate on B end to end. Today delete_stream loads
 /// B's descriptor and then hands delete_lifecycle the BARE NAME, which
@@ -119,10 +135,10 @@ async fn transition_append_stays_inside_the_requesting_project() {
     state
         .registry
         .cas_update(&bref, |d| {
-            d.segments = Some(crate::segmap::SegmentMap {
-                version: 1,
-                next_seg_id: 1,
-                segments: vec![crate::segmap::SegmentDesc {
+            d.segments = Some(map_of(
+                1,
+                1,
+                vec![crate::segmap::SegmentDesc {
                     seg_id: 0,
                     lo: 0,
                     hi: crate::segmap::KEYSPACE_END,
@@ -134,8 +150,7 @@ async fn transition_append_stays_inside_the_requesting_project() {
                     sealed_ms: Some(1),
                     sealed_next_offset: Some(0),
                 }],
-                pending: None,
-            });
+            ));
             true
         })
         .await
@@ -200,10 +215,10 @@ async fn stale_lineage_read_stays_inside_the_requesting_project() {
     state
         .registry
         .cas_update(&state.deployment.raw_adapter_sref("orders"), |d| {
-            d.segments = Some(crate::segmap::SegmentMap {
-                version: 1,
-                next_seg_id: 2,
-                segments: vec![crate::segmap::SegmentDesc {
+            d.segments = Some(map_of(
+                1,
+                2,
+                vec![crate::segmap::SegmentDesc {
                     seg_id: 1,
                     lo: 0,
                     hi: crate::segmap::KEYSPACE_END,
@@ -215,8 +230,7 @@ async fn stale_lineage_read_stays_inside_the_requesting_project() {
                     sealed_ms: None,
                     sealed_next_offset: None,
                 }],
-                pending: None,
-            });
+            ));
             true
         })
         .await
@@ -251,10 +265,10 @@ async fn stale_lineage_read_stays_inside_the_requesting_project() {
     state
         .registry
         .cas_update(&bref, |d| {
-            d.segments = Some(crate::segmap::SegmentMap {
-                version: 2,
-                next_seg_id: 3,
-                segments: vec![
+            d.segments = Some(map_of(
+                2,
+                3,
+                vec![
                     crate::segmap::SegmentDesc {
                         seg_id: 0,
                         lo: 0,
@@ -280,8 +294,7 @@ async fn stale_lineage_read_stays_inside_the_requesting_project() {
                         sealed_next_offset: None,
                     },
                 ],
-                pending: None,
-            });
+            ));
             true
         })
         .await

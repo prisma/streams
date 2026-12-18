@@ -21,6 +21,12 @@ use crate::tenant::TenantStreamRef;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion};
 
+/// The lineage archive is a registry module. It is declared here because
+/// `registry.rs` is at its line ceiling; it moves beside its siblings when
+/// that file next sheds a line.
+#[path = "lineage_archive.rs"]
+pub(crate) mod lineage_archive;
+
 /// The root every closure debt lives under, apart from the descriptors the
 /// catalog scans (an unknown object under the projects root fails a scan).
 const REPLACED_ROOT: &str = "registry/v5/replaced/";
@@ -43,13 +49,10 @@ impl ReplacedIncarnation {
         StreamDesc::try_from(self.descriptor.clone())
     }
 
-    /// Every segment the incarnation had.
+    /// The segments the incarnation's map held when it was replaced.
+    #[cfg(test)]
     pub(crate) fn segments(&self) -> Result<Vec<u32>, object_store::Error> {
-        let desc = self.incarnation()?;
-        Ok(desc.segments.as_ref().map_or_else(
-            || vec![0],
-            |m| m.segments.iter().map(|s| s.seg_id).collect(),
-        ))
+        Ok(self.incarnation()?.segment_ids())
     }
 }
 
@@ -83,6 +86,16 @@ fn debt_error(reason: &'static str) -> object_store::Error {
 }
 
 impl Registry {
+    /// The replaced incarnation of `debt` with every segment its map
+    /// archived attached: the whole lineage a settlement has to close.
+    pub(crate) async fn replaced_lineage(
+        &self,
+        debt: &ReplacedIncarnation,
+    ) -> Result<StreamDesc, object_store::Error> {
+        let scope = lineage_archive::LineageScope::ALL;
+        self.lineage_view(debt.incarnation()?, scope).await
+    }
+
     /// A debt and the version it was read at, or `None` when there is none.
     async fn read_debt(
         &self,
@@ -201,7 +214,12 @@ impl Registry {
             if !debt.settled.contains(&seg_id) {
                 debt.settled.push(seg_id);
             }
-            if debt.segments()?.iter().all(|s| debt.settled.contains(s)) {
+            // Every segment the incarnation had, the ones its map archived
+            // included: the debt, and with it the last record of the
+            // archive pages, goes only once each is settled.
+            let whole = self.replaced_lineage(&debt).await?;
+            if whole.segment_ids().iter().all(|s| debt.settled.contains(s)) {
+                self.delete_lineage(&whole).await?;
                 self.store.delete(&path).await?;
                 return Ok(true);
             }

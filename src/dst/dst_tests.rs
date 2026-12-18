@@ -292,6 +292,8 @@ mod livefeed_swap;
 #[path = "tests/livefeed_tail.rs"]
 mod livefeed_tail;
 
+#[path = "tests/lineage_archive.rs"]
+mod lineage_archive;
 #[path = "tests/live_wait.rs"]
 mod live_wait;
 

@@ -18,8 +18,11 @@ use std::sync::Arc;
 /// descriptor with this many segments, each at its longest JSON, stays
 /// under the catalog's 128 KiB per-descriptor guard (pinned by
 /// `shared_cell_capacity::the_largest_creatable_descriptor_with_a_full_segment_map_fits_the_catalog_guard`).
-/// It counts the segments the map holds, never the ids it has allocated,
-/// so pruning sealed segments would give the room back.
+/// It counts the segments the map holds, never the ids it has allocated:
+/// sealed segments that no live segment descends from directly leave the
+/// map in archive pages (`archive_sealed_lineage`), which gives their room
+/// back, so the budget bounds an incarnation's live width and no longer
+/// its number of splits.
 pub(crate) const SEGMENT_BUDGET: usize = 192;
 
 #[derive(Clone)]
@@ -522,18 +525,52 @@ async fn publish_transition(
                 return Mutation::Decline(false);
             }
             map.pending = None;
-            Mutation::Write(d, true)
+            // Whether the map this write publishes has an archive batch due.
+            let archive_due = map.archive_batch().is_some();
+            Mutation::Write(d, archive_due)
         })
-        .await
-        .map(|result| matches!(result, MutationResult::Applied(true)))
-        .unwrap_or(false);
-    if published {
-        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        st.scaler.retire_segments(&desc.sref(), retired);
-        st.registry.invalidate(&desc.sref());
-        SEGMENT_MAP_REFRESHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        .await;
+    let Ok(MutationResult::Applied(archive_due)) = published else {
+        return false;
+    };
+    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    st.scaler.retire_segments(&desc.sref(), retired);
+    st.registry.invalidate(&desc.sref());
+    SEGMENT_MAP_REFRESHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if archive_due {
+        archive_sealed_lineage(st, desc).await;
     }
-    published
+    true
+}
+
+/// After a transition published a map with an archive batch due: move the
+/// batch of sealed segments out of the map into its next archive page
+/// (`registry::lineage_archive`), so the map holds the live segments and
+/// their parents rather than every segment the incarnation ever had. A
+/// transition that leaves no batch due reads and writes nothing more. Best
+/// effort: a batch that does not land stays due, and the next transition
+/// cuts it.
+async fn archive_sealed_lineage(st: &TopologyService, desc: &StreamDesc) {
+    let sref = desc.sref();
+    match st.registry.archive_lineage(&sref, &desc.stream_epoch).await {
+        Ok(Some(page)) => {
+            st.registry.invalidate(&sref);
+            tracing::info!(
+                project = sref.project_id().as_str(),
+                stream = sref.name().as_str(),
+                epoch = desc.stream_epoch.as_str(),
+                page_id = page.page_id,
+                segments = page.record_count,
+                "sealed lineage archived"
+            );
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(
+            project = sref.project_id().as_str(),
+            stream = sref.name().as_str(),
+            "lineage archive batch left for the next transition: {error}"
+        ),
+    }
 }
 
 /// Merge completion: seal BOTH parents (idempotent), then publish the

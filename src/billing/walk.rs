@@ -64,6 +64,36 @@ pub(super) async fn walk_engine_budgeted(
     }
 }
 
+/// The tombstone walk's step for descriptor `d`: every segment the
+/// incarnation ever had, the ones its map archived included
+/// (`registry::lineage_archive`), so an archived segment's gauge is closed
+/// and its rows purged like a resident one's. An archive page that cannot
+/// be read is `Pass::Stop`: the walk replays the page rather than skip
+/// segments it cannot name.
+pub(super) async fn walk_lineage(state: &Arc<AppState>, d: &StreamDesc, terminal: bool) -> Pass {
+    use crate::registry::replaced::lineage_archive::LineageScope;
+    let whole = match state
+        .registry
+        .lineage_view(d.clone(), LineageScope::ALL)
+        .await
+    {
+        Ok(whole) => whole,
+        Err(error) => {
+            tracing::warn!(
+                "tombstone walk paused (lineage archive of {}): {error}",
+                d.sref()
+            );
+            return Pass::Stop;
+        }
+    };
+    for sid in whole.segment_ids() {
+        if walk_segment(state, &whole, sid, terminal).await == Pass::Stop {
+            return Pass::Stop;
+        }
+    }
+    Pass::Next
+}
+
 /// The tombstone walk's step for segment `sid` of `d`, a descriptor it
 /// found terminal (`terminal`) or else fork-retained, on the engine of the
 /// segment's shard (`close_or_retain`). A segment on another instance's

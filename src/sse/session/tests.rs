@@ -11,6 +11,7 @@ use std::time::Duration;
 fn product_cursor_names_the_actual_live_segment() {
     let mut desc = crate::sse::feed::tests::test_desc("segtest").to_persisted();
     desc.segments = Some(crate::segmap::SegmentMap {
+        archive_pages: Vec::new(),
         version: 7,
         next_seg_id: 6,
         pending: None,

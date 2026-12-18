@@ -2654,7 +2654,7 @@ async fn internal_segment_read(
         Ok(s) => s,
         Err(r) => return r,
     };
-    match state.registry.get(&sref).await {
+    match state.registry.get_whole(&sref).await {
         Ok(Some(desc)) => {
             if let Err(r) = verify_internal_target(&desc, &headers) {
                 return r;

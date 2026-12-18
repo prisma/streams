@@ -1810,19 +1810,12 @@ pub(crate) async fn tombstone_walk(state: &std::sync::Arc<crate::http::AppState>
         if !terminal && !retained {
             continue;
         }
-        let seg_ids: Vec<u32> = d
-            .segments
-            .as_ref()
-            .map(|m| m.segments.iter().map(|sg| sg.seg_id).collect())
-            .unwrap_or_else(|| vec![0]);
-        for sid in seg_ids {
-            // Foreign routes are skipped — every instance walks the same
-            // registry and closes what IT owns. A deferred segment STOPS
-            // the walk, which resumes AT THIS PAGE next sweep (R30).
-            if walk::walk_segment(state, d, sid, terminal).await == walk::Pass::Stop {
-                state.billing.set_sweep_walk_cursor(after.clone());
-                return;
-            }
+        // Foreign routes are skipped — every instance walks the same
+        // registry and closes what IT owns. A deferred segment STOPS
+        // the walk, which resumes AT THIS PAGE next sweep (R30).
+        if walk::walk_lineage(state, d, terminal).await == walk::Pass::Stop {
+            state.billing.set_sweep_walk_cursor(after.clone());
+            return;
         }
     }
     if page.exhausted || page.next_after.is_none() {

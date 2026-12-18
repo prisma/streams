@@ -47,6 +47,7 @@ fn tiled<const N: usize>() -> ([(u64, u64); N], u64) {
         "every key lies in exactly one terminal segment"
     );
     let map = SegmentMap {
+        archive_pages: Vec::new(),
         version: 1,
         next_seg_id: u32::try_from(N).unwrap_or(u32::MAX),
         segments: (0u32..).zip(ranges).map(terminal).collect(),

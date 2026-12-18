@@ -282,6 +282,26 @@ impl std::fmt::Display for LineageBuildError {
     }
 }
 
+/// The descriptor a lineage source is built over: `desc` with the archived
+/// segments of the lane's key attached (`registry::lineage_archive`), so
+/// the chain, and with it the feed's logical offsets, reaches back to the
+/// key's first span whatever the map has archived since.
+async fn whole_chain(
+    state: &crate::application::read::ReadService,
+    desc: StreamDesc,
+    rk_filter: Option<&str>,
+) -> Result<StreamDesc, LineageBuildError> {
+    use crate::registry::replaced::lineage_archive::LineageScope;
+    if desc.segments.is_none() {
+        return Err(LineageBuildError::IncompatibleTopology(
+            "lineage source needs a materialized segment map".into(),
+        ));
+    }
+    let scope = LineageScope::key(StreamDesc::key_point(rk_filter.unwrap_or("")));
+    let view = state.lineage_view(desc, scope).await;
+    view.map_err(|error| LineageBuildError::Transient(error.to_string()))
+}
+
 impl LineageSource {
     /// Build the lane's span chain from a descriptor's segment map
     /// (mirrors the keyed read's construction: segments containing the
@@ -297,11 +317,7 @@ impl LineageSource {
         epoch: [u8; 16],
         rk_filter: Option<String>,
     ) -> Result<Arc<Self>, LineageBuildError> {
-        desc.segments.as_ref().ok_or_else(|| {
-            LineageBuildError::IncompatibleTopology(
-                "lineage source needs a materialized segment map".into(),
-            )
-        })?;
+        let desc = whole_chain(&state, desc, rk_filter.as_deref()).await?;
         let topology = crate::application::read::ReadTopology::new(
             &desc,
             Some(rk_filter.as_deref().unwrap_or("")),

@@ -74,9 +74,16 @@ async fn settle_debt(state: &Arc<AppState>, entry: &DebtEntry) -> Pass {
         judge_unreplaced(state, entry, &stored).await;
         return Pass::Next;
     }
-    let Ok(segments) = entry.debt.segments() else {
-        return Pass::Next;
+    // The whole lineage: the segments the dead incarnation's map archived
+    // are closed and purged like the ones it still held.
+    let dead = match state.registry.replaced_lineage(&entry.debt).await {
+        Ok(whole) => whole,
+        Err(error) => {
+            tracing::warn!("closure-debt pass paused (lineage archive): {error}");
+            return Pass::Stop;
+        }
     };
+    let segments = dead.segment_ids();
     for sid in segments
         .into_iter()
         .filter(|s| !entry.debt.settled.contains(s))

@@ -111,6 +111,31 @@ pub(crate) struct SegmentMap {
     /// sealed identities' tails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingTransition>,
+    /// The immutable lineage archive pages of this incarnation, oldest
+    /// first (`archive`): sealed segments no live segment descends from
+    /// directly leave `segments` in batches, so the map holds the live
+    /// width and its parents, never the whole history. Absent means no
+    /// archive, exactly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archive_pages: Vec<ArchivePageRef>,
+}
+
+/// One lineage archive page as the map names it. The page is an immutable
+/// ops-bucket object (`registry::lineage_archive`) holding the archived
+/// `SegmentDesc`s; this reference is what authenticates it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct ArchivePageRef {
+    /// The page's index in `archive_pages`, and its object's name.
+    pub page_id: u32,
+    /// The lowest and highest segment id the page holds. Pages are cut
+    /// lowest id first, but a segment can become archivable after a newer
+    /// one, so two pages' ranges may overlap.
+    pub lo_seg_id: u32,
+    pub hi_seg_id: u32,
+    /// How many segment records the page holds.
+    pub record_count: u32,
+    /// The newest seal instant among them.
+    pub max_sealed_ms: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -196,6 +221,8 @@ pub(crate) enum TopologyError {
     MissingTransitionParent,
     SplitOutsideParent,
     MergeNotAdjacent,
+    /// The archive page at this index is not a page the map could have cut.
+    ArchivePage(usize),
 }
 
 impl std::fmt::Display for TopologyError {
@@ -222,6 +249,7 @@ impl std::fmt::Display for TopologyError {
             Self::MissingTransitionParent => f.write_str("transition parent is missing"),
             Self::SplitOutsideParent => f.write_str("split point is outside parent"),
             Self::MergeNotAdjacent => f.write_str("merge parents are not adjacent"),
+            Self::ArchivePage(index) => write!(f, "lineage archive page {index} is malformed"),
         }
     }
 }
@@ -242,6 +270,7 @@ impl SegmentMap {
             version: 1,
             next_seg_id: 1,
             pending: None,
+            archive_pages: Vec::new(),
             segments: vec![SegmentDesc {
                 seg_id: 0,
                 lo: 0,
@@ -341,7 +370,7 @@ impl SegmentMap {
         if let Some(pending) = &self.pending {
             pending.validate(self)?;
         }
-        Ok(())
+        self.validate_archive()
     }
 
     /// Partition invariant: live segments exactly tile [0, KEYSPACE_END).
@@ -487,6 +516,8 @@ impl SegmentMap {
         Ok(c)
     }
 }
+
+mod archive;
 
 #[cfg(test)]
 mod tests {

@@ -50,6 +50,7 @@ async fn r04_invalid_descriptors_cannot_reach_storage() {
     invalid.push(d);
     let mut d = valid.clone();
     d.segments = Some(crate::segmap::SegmentMap {
+        archive_pages: Vec::new(),
         version: 1,
         next_seg_id: 1,
         segments: vec![],

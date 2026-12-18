@@ -308,7 +308,7 @@ async fn respond_read(
             .and_then(|v| v.to_str().ok())
             == Some("1");
     let segmented = segmented(&command.descriptor);
-    match state.read_service().execute_read(command).await {
+    match state.read_service().read(command).await {
         Ok(out) if page => axum::Json(crate::application::read_remote::WireReadPage::from_outcome(
             &out,
         ))

@@ -69,6 +69,8 @@ const SLOT_BYTES: usize =
 
 pub(super) struct DescriptorCache {
     slots: Mutex<Slots>,
+    /// The loaded lineage archive pages (`replaced::lineage_archive`).
+    pub(super) lineage: super::replaced::lineage_archive::PageCache,
 }
 
 struct Slots {
@@ -186,7 +188,10 @@ pub(super) fn descriptor_heap(desc: &StreamDesc) -> usize {
                 block(s.shard_prefix.capacity()) + ids(&s.predecessors) + ids(&s.successors)
             })
             .sum();
-        block(map.segments.capacity() * segment) + lineage
+        let pages = std::mem::size_of::<crate::segmap::ArchivePageRef>();
+        block(map.segments.capacity() * segment)
+            + lineage
+            + block(map.archive_pages.capacity() * pages)
     });
     block(watches.capacity() * watch)
         + definitions
@@ -377,6 +382,7 @@ impl DescriptorCache {
                 retained: retained::Retained::new(retained::RETAIN_BYTES),
                 in_flight: HashMap::new(),
             }),
+            lineage: Default::default(),
         }
     }
 

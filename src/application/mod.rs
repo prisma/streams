@@ -20,6 +20,8 @@ pub(crate) mod queues;
 
 pub(crate) mod read_scan;
 
+mod read_lineage;
+
 pub(crate) mod read_budget;
 mod read_wire;
 
