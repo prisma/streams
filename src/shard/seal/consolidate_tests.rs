@@ -451,3 +451,31 @@ fn a_consolidation_takes_only_chunks_that_continue_as_their_entries_say() {
         assert!(consolidated_input(h, &chunks).is_err(), "{what}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn fold_stage_locators_advances_posting_base_for_second_stream() {
+    use super::Trigger;
+    use super::tests::{append_lane, manual, rig_with};
+    use crate::spill::postings::catalog;
+    use bytes::Bytes;
+    use std::time::Duration;
+
+    let rig = rig_with("fold-loc-base", manual(), 0, Duration::from_millis(2)).await;
+    let (h1, h2) = ([0x10; 16], [0x20; 16]);
+    for h in [h1, h2] {
+        for key in ["k1", "k2"] {
+            append_lane(&rig.engine, h, key, vec![Bytes::from_static(b"x")]).await;
+        }
+    }
+    rig.engine.seal_once(Trigger::Requested).await.unwrap();
+    rig.engine.fold_once().await.unwrap();
+    let p2 = catalog::prefix(&h2);
+    let mut rows = rig.engine.db.scan_prefix(&p2[..], ..).await.unwrap();
+    let row = rows.next().await.unwrap().expect("second stream locator");
+    let loc = catalog::decode(h2, &row.key, &row.value).unwrap();
+    assert!(
+        loc.base > 0,
+        "second stream posting base must advance past first stream"
+    );
+    rig.engine.begin_close();
+}

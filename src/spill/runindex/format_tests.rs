@@ -561,3 +561,34 @@ fn layout_nine_runs_reserve_a_checked_posting_region() {
     let (bytes, _) = sample();
     assert_eq!(bytes.last_chunk::<4>(), Some(b"L9ri"));
 }
+
+#[test]
+fn footer_entry_accepts_nine_byte_bloom_and_rejects_ten() {
+    let mut w = ObjectWriter::new();
+    let ks: Vec<u64> = (1..=7).collect();
+    let e = entry(1, 0, 6, KeySummary::Keys(ks));
+    w.push([0x33; 16], &[e]).unwrap();
+    let (bytes, _) = w.finish(0).unwrap().unwrap();
+    let (_, decoded) = decode_object(&bytes).unwrap();
+    assert_eq!(
+        decoded[0].0.bloom.len(),
+        9,
+        "9-byte inline bloom must decode"
+    );
+
+    // Patch bloom_len from 9 to 10 (with matching CRC and trailer) -> rejected.
+    let mut p = parts();
+    let f = p.entry(0);
+    // Offset in footer entry: hash(16) + run_off(8) + run_len(4) + first(8)
+    // + last(8) + entries(4) + flags(1) = 49.
+    let old_len = u16::from_le_bytes(p.footer[f + 49..f + 51].try_into().unwrap()) as usize;
+    p.footer[f + 49..f + 51].copy_from_slice(&10u16.to_le_bytes());
+    let extra = 10 - old_len;
+    let insert_at = f + 51 + old_len;
+    p.footer.splice(insert_at..insert_at, vec![0u8; extra]);
+    let raw = p.object(false);
+    assert!(
+        decode_object(&raw).is_none(),
+        "10-byte bloom must be refused"
+    );
+}

@@ -93,11 +93,12 @@ pub(crate) fn encode(rows: &[Posting], directory: &mut Vec<u8>) -> Option<Vec<u8
 
 pub(crate) fn decode(raw: &[u8], fence: Fence) -> Option<Vec<Posting>> {
     let mut input = checked(raw)?;
-    if input.len() > BLOCK_PAGES as usize * 33 {
+    if input.len() > BLOCK_PAGES as usize * 33 || !input.len().is_multiple_of(33) {
         return None;
     }
-    let mut rows = Vec::with_capacity(input.len() / 33);
-    while !input.is_empty() {
+    let count = input.len() / 33;
+    let mut rows = Vec::with_capacity(count);
+    for _ in 0..count {
         let page = Page {
             fp: take(&mut input)?,
             first: u64::from_le_bytes(take(&mut input)?),
@@ -168,11 +169,107 @@ mod tests {
             matches().rev().map(|(i, _)| i).collect::<Vec<_>>(),
             [2, 1, 0]
         );
+        assert_eq!(
+            super::seek(&index, fp, 383..384)
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>(),
+            [0]
+        );
         for (block, f) in blocks.iter_mut().zip(index) {
             assert!(decode(block, f).is_some());
             *block.first_mut().ok_or("empty")? ^= 1;
             assert_eq!(decode(block, f), None);
         }
         Ok(())
+    }
+
+    fn raw_block(rows: &[Posting]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for Posting { page, chunk } in rows {
+            out.extend_from_slice(&page.fp);
+            out.extend_from_slice(&page.first.to_le_bytes());
+            out.extend_from_slice(&page.last.to_le_bytes());
+            out.extend_from_slice(&page.byte.to_le_bytes());
+            out.extend_from_slice(&page.len.to_le_bytes());
+            out.extend_from_slice(&chunk.to_le_bytes());
+        }
+        out.extend_from_slice(&super::crc32c(&out).to_le_bytes());
+        out
+    }
+
+    fn raw_fence(first: ([u8; 5], u64), last: ([u8; 5], u64)) -> Vec<u8> {
+        let mut f = Vec::new();
+        for (fp, off) in [first, last] {
+            f.extend_from_slice(&fp);
+            f.extend_from_slice(&off.to_le_bytes());
+        }
+        f.extend_from_slice(&super::crc32c(&f).to_le_bytes());
+        f
+    }
+
+    #[test]
+    fn encode_decode_and_fences_enforce_every_guard() {
+        let fp = [9; 5];
+        let p = |first, last, byte, len| Posting {
+            page: Page {
+                fp,
+                first,
+                last,
+                byte,
+                len,
+            },
+            chunk: 0,
+        };
+        // encode rejects > BLOCK_PAGES sorted rows and <= BLOCK_PAGES unsorted rows.
+        let mut dir = Vec::new();
+        let too_many: Vec<_> = (0..=u64::from(BLOCK_PAGES))
+            .map(|i| p(i, i, 1, 4))
+            .collect();
+        assert!(encode(&too_many, &mut dir).is_none());
+        assert!(encode(&[p(5, 5, 1, 4), p(2, 2, 1, 4)], &mut dir).is_none());
+
+        // decode accepts valid multi-offset page (first < last) and rejects
+        // trailing junk, first > last, len == 0, byte + len overflow, wrong
+        // fence, and unsorted interior rows with matching outer fence.
+        let good = p(5, 8, 1, 4);
+        let good_fence = super::Fence {
+            first: (fp, 5),
+            last: (fp, 8),
+        };
+        assert!(decode(&raw_block(&[good]), good_fence).is_some());
+        let mut odd = vec![0u8; 34];
+        odd.extend_from_slice(&super::crc32c(&odd).to_le_bytes());
+        assert!(decode(&odd, good_fence).is_none());
+        assert!(
+            decode(
+                &raw_block(&[p(10, 5, 1, 4)]),
+                super::Fence {
+                    first: (fp, 10),
+                    last: (fp, 5)
+                }
+            )
+            .is_none()
+        );
+        assert!(decode(&raw_block(&[p(5, 8, 1, 0)]), good_fence).is_none());
+        assert!(decode(&raw_block(&[p(5, 8, u32::MAX, 4)]), good_fence).is_none());
+        let bad_fence = super::Fence {
+            first: (fp, 5),
+            last: (fp, 9),
+        };
+        assert!(decode(&raw_block(&[good]), bad_fence).is_none());
+        let unsorted = [p(0, 0, 1, 4), p(5, 5, 1, 4), p(2, 2, 1, 4)];
+        let outer = super::Fence {
+            first: (fp, 0),
+            last: (fp, 2),
+        };
+        assert!(decode(&raw_block(&unsorted), outer).is_none());
+
+        // fences accepts equal first == last and adjacent f0.last == f1.first,
+        // and rejects first > last and f0.last > f1.first.
+        let eq = [raw_fence((fp, 5), (fp, 5)), raw_fence((fp, 5), (fp, 7))].concat();
+        assert_eq!(fences(&eq).map(|v| v.len()), Some(2));
+        assert!(fences(&raw_fence((fp, 6), (fp, 5))).is_none());
+        let overlap = [raw_fence((fp, 1), (fp, 6)), raw_fence((fp, 5), (fp, 7))].concat();
+        assert!(fences(&overlap).is_none());
     }
 }

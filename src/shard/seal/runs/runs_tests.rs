@@ -243,3 +243,23 @@ async fn a_read_the_directory_tiles_alone_fetches_no_footer() {
     );
     rig.engine.begin_close();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn index_range_with_retries_charges_exact_range_length() {
+    let (rig, p, _) = folded("runs-range-len").await;
+    let path = rig.engine.run_index_path(p.id);
+    let ib = &rig.engine.layout.seal.hooks.index_bytes;
+    let before = ib.load(std::sync::atomic::Ordering::Relaxed);
+    let body = rig
+        .engine
+        .index_range_with_retries(&path, 10..25, || true)
+        .await
+        .unwrap();
+    assert_eq!(body.len(), 15);
+    assert_eq!(
+        ib.load(std::sync::atomic::Ordering::Relaxed) - before,
+        15,
+        "must record end - start, not end + start"
+    );
+    rig.engine.begin_close();
+}

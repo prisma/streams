@@ -371,3 +371,68 @@ async fn a_multipart_merge_streams_postings_larger_than_the_input_cap() {
     );
     engine.begin_close();
 }
+
+#[test]
+fn merge_inputs_charges_full_len_at_exact_eight_mib_boundary() {
+    let mut set = BTreeMap::new();
+    for seq in [1u64, 2] {
+        let (id, mut p) = pointer(seq, 0, 8 << 20);
+        p.footer_len = 64;
+        p.entries = 1;
+        set.insert(id, p);
+    }
+    let s = FoldSettings {
+        fan_in: [2, 2],
+        merge_bytes: 1000,
+        ..FoldSettings::default()
+    };
+    assert!(
+        merge_inputs(&set, &s).is_none(),
+        "len == 8 MiB uses full len, not streaming suffix charge"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn postings_sink_output_and_two_stream_merge_preserve_bases() {
+    use crate::shard::Deliver;
+    use crate::shard::seal::tests::{ReadAt, append_lane, merged as read_merged};
+    let rig = rig_with("postings-2stream", manual(), 0, Duration::from_millis(2)).await;
+    let engine = &rig.engine;
+    super::postings::test_sink_and_output_guards(engine).await;
+
+    let fs = engine.fold_state();
+    fs.configure(|s| {
+        s.auto = false;
+        s.fan_in = [2, 2];
+    });
+    let (h1, h2) = ([0x11; 16], [0x22; 16]);
+    for round in 0..2u8 {
+        for (h, key) in [(h1, "ka"), (h1, "kb"), (h2, "ka"), (h2, "kb")] {
+            append_lane(engine, h, key, vec![Bytes::from(vec![round, 7])]).await;
+        }
+        engine.seal_once(Trigger::Requested).await.unwrap();
+        engine.fold_once().await.unwrap();
+    }
+    let merged_ptr = engine.merge_once().await.unwrap().unwrap().unwrap();
+    assert_eq!(merged_ptr.runs, 2);
+    for h in [h1, h2] {
+        let page = read_merged(
+            engine,
+            h,
+            ReadAt {
+                from: 0,
+                selector: Some("kb"),
+                max_bytes: 1 << 20,
+            },
+            Deliver::Durable,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            page.recs.iter().map(|r| r.off).collect::<Vec<_>>(),
+            vec![1, 3],
+            "stream {h:?} postings must keep non-zero base across fold and merge"
+        );
+    }
+    engine.begin_close();
+}

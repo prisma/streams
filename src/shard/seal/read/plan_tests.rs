@@ -83,6 +83,14 @@ fn a_plan_reports_a_gap_only_below_the_windows_end() {
         "the byte budget is spent"
     );
     assert_eq!(
+        plan(&[chunk(0, 4), chunk(5, 9)], scan(0, 10, LEN as usize), None),
+        (vec![(true, 0, 5)], None),
+        "budget == 0 stops before the next chunk even while due < scan.to"
+    );
+    let left = std::sync::atomic::AtomicUsize::new(1);
+    assert!(super::reserve_retry(&left));
+    assert!(!super::reserve_retry(&left));
+    assert_eq!(
         plan(&[entry(0, 4, 0, Vec::new())], scan(0, 10, big), None),
         (Vec::new(), None),
         "an entry too short for its pages stops the plan"

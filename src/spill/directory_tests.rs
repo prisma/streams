@@ -485,3 +485,120 @@ fn layout_nine_seeds_are_packed_only_for_mixed_chunks() {
     corrupt[at] ^= 1;
     assert!(postings::decode(OBJECT, &Bytes::from(corrupt)).is_none());
 }
+
+#[test]
+fn directory_seed_heap_accounting_and_replace_guards() {
+    use super::directory::entry_own_heap;
+    use super::object::{CHUNK_CRC_LEN, CHUNK_HEADER_LEN, DIR_ENTRY_LEN};
+    use super::postings::Seeded;
+    use super::postings::seed::Seed;
+
+    let make_entry = |chunk_off: u64, chunk_len: u32| DirEntry {
+        object: OBJECT,
+        chunk_off,
+        chunk_len,
+        first: 0,
+        last: 0,
+        page_count: 1,
+        max_ts_ms: 0,
+        keys: KeySummary::Keys(vec![1, 2]),
+        anchors: Vec::new(),
+    };
+    let make_seed = |e: &DirEntry, pad_byte_len: u32| {
+        let mut raw = vec![1, 2, 3, 4, 5];
+        crate::crypto_page::put_varint(&mut raw, 1);
+        crate::crypto_page::put_varint(&mut raw, u64::from(pad_byte_len));
+        Seed::checked(Bytes::from(raw), e).unwrap()
+    };
+    let base_len = u32::try_from(CHUNK_HEADER_LEN + DIR_ENTRY_LEN + CHUNK_CRC_LEN).unwrap();
+    let e1 = make_entry(100, base_len + 10);
+    let e2 = make_entry(100, base_len + 200);
+    let s1 = make_seed(&e1, 10); // 7 bytes
+    let s2 = make_seed(&e2, 200); // 8 bytes (2-byte varint for 200)
+    let slot = 2 * std::mem::size_of::<((ObjectId, u64), Seed)>();
+    assert_eq!(
+        entry_own_heap(&e1, Some(&s1)),
+        (s1.bytes().len() + slot + 2 * std::mem::size_of::<u64>()) as u64
+    );
+
+    let mut dir = Directory::default();
+    dir.stage_seed(&e1, s1.clone());
+    assert_eq!(dir.bytes(), (s1.bytes().len() + slot) as u64);
+    dir.stage_seed(&e2, s2.clone());
+    assert_eq!(dir.bytes(), (s2.bytes().len() + slot) as u64);
+
+    // Insert entry with empty seed at same position -> preserves staged seed s2.
+    let hash = [0x55; 16];
+    dir.insert(hash, e2.clone());
+    assert_eq!(dir.seed(&e2).map(|s| s.bytes()), Some(s2.bytes()));
+    let after_first_insert = dir.bytes();
+    // Re-insert same (last, object) with SAME chunk_off and EMPTY seed:
+    // drop_seed == false, staged seed s2 must stay intact and bytes unchanged.
+    dir.insert(hash, e2.clone());
+    assert_eq!(dir.seed(&e2).map(|s| s.bytes()), Some(s2.bytes()));
+    assert_eq!(dir.bytes(), after_first_insert);
+
+    // Re-insert same (last, object) with SAME chunk_off and NEW non-empty seed s1:
+    // drop_seed == true, bytes update cleanly without double-counting s2.
+    dir.insert(
+        hash,
+        Seeded {
+            entry: e1.clone(),
+            seed: s1.clone(),
+        },
+    );
+    assert_eq!(dir.seed(&e1).map(|s| s.bytes()), Some(s1.bytes()));
+    assert_eq!(
+        dir.bytes(),
+        after_first_insert - s2.bytes().len() as u64 + s1.bytes().len() as u64
+    );
+
+    // Re-insert same (last, object) with DIFFERENT chunk_off and EMPTY seed:
+    // drop_seed == true, old seed at chunk_off 100 is evicted and bytes drop.
+    let e_moved = make_entry(999, base_len + 10);
+    let before_move = dir.bytes();
+    dir.insert(hash, e_moved);
+    assert!(dir.seed(&e1).is_none());
+    assert_eq!(dir.bytes(), before_move - (s1.bytes().len() + slot) as u64);
+}
+
+#[test]
+fn seed_checked_and_pages_reject_every_malformed_boundary() {
+    use super::object::{CHUNK_CRC_LEN, CHUNK_HEADER_LEN, DIR_ENTRY_LEN};
+    use super::postings::seed::Seed;
+
+    let base_len = u32::try_from(CHUNK_HEADER_LEN + DIR_ENTRY_LEN + CHUNK_CRC_LEN).unwrap();
+    let e = DirEntry {
+        object: OBJECT,
+        chunk_off: 0,
+        chunk_len: base_len + 10,
+        first: 0,
+        last: 0,
+        page_count: 1,
+        max_ts_ms: 0,
+        keys: KeySummary::Keys(vec![1, 2]),
+        anchors: Vec::new(),
+    };
+    let build = |count: u64, len: u64, extra: &[u8]| {
+        let mut raw = vec![1, 2, 3, 4, 5];
+        crate::crypto_page::put_varint(&mut raw, count);
+        crate::crypto_page::put_varint(&mut raw, len);
+        raw.extend_from_slice(extra);
+        Bytes::from(raw)
+    };
+    assert!(Seed::checked(build(1, 10, &[]), &e).is_some());
+    assert!(
+        Seed::checked(build(1, 10, &[0]), &e).is_none(),
+        "trailing byte"
+    );
+    assert!(
+        Seed::checked(build(1, 9, &[]), &e).is_none(),
+        "wrong byte end"
+    );
+    assert!(
+        Seed::checked(build(2, 10, &[]), &e).is_none(),
+        "wrong offset end"
+    );
+    assert!(Seed::checked(build(0, 10, &[]), &e).is_none(), "zero count");
+    assert!(Seed::checked(build(1, 0, &[]), &e).is_none(), "zero len");
+}

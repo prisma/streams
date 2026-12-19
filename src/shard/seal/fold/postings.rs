@@ -82,7 +82,7 @@ impl Cursor {
     }
 }
 
-const PART: usize = 8 << 20;
+const PART: usize = 8_388_608;
 struct Sink<'a> {
     engine: &'a ShardEngine,
     path: Path,
@@ -102,7 +102,7 @@ impl Sink<'_> {
                     .put_part(std::mem::take(&mut self.buf).into())
                     .await
                     .map_err(|e| store(&e))?;
-            } else if self.buf.len() == PART && !bytes.is_empty() {
+            } else if !bytes.is_empty() {
                 return Err(bad());
             }
         }
@@ -180,7 +180,9 @@ impl Output {
     }
 }
 fn number(fp: [u8; 5]) -> u64 {
-    fp.into_iter().fold(0u64, |n, b| (n << 8) | u64::from(b))
+    let mut raw = [0u8; 8];
+    raw[3..].copy_from_slice(&fp);
+    u64::from_be_bytes(raw)
 }
 
 impl Output {
@@ -214,7 +216,7 @@ impl Output {
                     })
                 })
                 .filter(|r| range.contains(&number(r.page.fp)));
-            if range.end - range.start == 1 {
+            if range.start.saturating_add(1) == range.end {
                 self.sorted(sink, pages).await?;
                 continue;
             }
@@ -275,4 +277,68 @@ pub(super) async fn upload(engine: &ShardEngine, built: &mut Built) -> Result<()
         upload.abort().await.map_err(|e| store(&e))?;
     }
     result
+}
+
+#[cfg(test)]
+pub(super) async fn test_sink_and_output_guards(engine: &ShardEngine) {
+    use crate::spill::postings::seed::Page;
+    // 1. Multipart sink buffers writes < PART instead of flushing prematurely.
+    let mp_path = Path::from("test-postings-mp");
+    let up = engine.data_store.put_multipart(&mp_path).await.unwrap();
+    let mut mp = Sink {
+        engine,
+        path: mp_path,
+        upload: Some(up),
+        buf: Vec::new(),
+    };
+    mp.write(&[0u8; 100]).await.unwrap();
+    assert_eq!(mp.buf.len(), 100, "small write must stay buffered");
+    mp.upload.as_mut().unwrap().abort().await.unwrap();
+
+    // 2. Non-multipart sink refuses overflow (> PART) and PutMode::Create
+    // refuses overwriting an existing object.
+    let sp_path = Path::from("test-postings-single");
+    let mut single = Sink {
+        engine,
+        path: sp_path.clone(),
+        upload: None,
+        buf: Vec::new(),
+    };
+    assert!(single.write(&vec![0u8; PART + 1]).await.is_err());
+    single.buf.clear();
+    single.write(b"ok").await.unwrap();
+    single.finish().await.unwrap();
+    let mut dup = Sink {
+        engine,
+        path: sp_path,
+        upload: None,
+        buf: b"overwrite".to_vec(),
+    };
+    assert!(
+        dup.finish().await.is_err(),
+        "PutMode::Create rejects overwrite"
+    );
+
+    // 3. Output::push accepts equal postings (p == row) and rejects strictly
+    // decreasing postings (p > row).
+    let mut out = Output::default();
+    let mut sink = Sink {
+        engine,
+        path: Path::from("test-postings-out"),
+        upload: None,
+        buf: Vec::new(),
+    };
+    let row = |first| Posting {
+        page: Page {
+            fp: [1; 5],
+            first,
+            last: first,
+            byte: 1,
+            len: 4,
+        },
+        chunk: 0,
+    };
+    out.push(&mut sink, row(5)).await.unwrap();
+    out.push(&mut sink, row(5)).await.unwrap();
+    assert!(out.push(&mut sink, row(4)).await.is_err());
 }

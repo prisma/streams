@@ -375,3 +375,309 @@ impl ShardEngine {
         window.plan(self, hash, scan, key)
     }
 }
+
+#[cfg(test)]
+mod test_support {
+    use super::{
+        Candidate, DirEntry, Fingerprint, IndexValue, MAX_BYTES, MAX_CHUNKS_LOOKED_AT, MAX_DATA,
+        ObjectId, Ordering, Page, Plans, RingScan, ShardEngine, Step, Window, block, catalog,
+        index_cache, seed,
+    };
+    use crate::spill::directory::KeySummary;
+    use bytes::Bytes;
+    use std::collections::BTreeMap;
+
+    fn entry(seq: u64, first: u64, last: u64, chunk_len: u32, mixed: bool) -> DirEntry {
+        DirEntry {
+            object: ObjectId {
+                home: 0,
+                epoch: 1,
+                seq,
+            },
+            chunk_off: 0,
+            chunk_len,
+            first,
+            last,
+            page_count: 1,
+            max_ts_ms: 0,
+            keys: if mixed {
+                KeySummary::Keys(vec![1, 2])
+            } else {
+                KeySummary::Keys(vec![1])
+            },
+            anchors: Vec::new(),
+        }
+    }
+
+    fn blank_window(to: u64, fp: Fingerprint) -> Window {
+        Window {
+            list: Vec::new(),
+            pages: BTreeMap::new(),
+            seeds: BTreeMap::new(),
+            to,
+            blocks: 0,
+            bytes: 0,
+            fp,
+        }
+    }
+
+    fn check_charge_hit_consume_and_mixed() {
+        let fp = [7; 5];
+        let mut w = blank_window(100, fp);
+        assert!(w.charge(MAX_BYTES), "exact MAX_BYTES must fit");
+        assert!(!w.charge(1), "1 byte over MAX_BYTES must fail");
+        let mut w2 = blank_window(100, fp);
+        assert!(w2.charge(500_000));
+        assert!(!w2.charge(600_000), "500k + 600k > 1 MiB must fail");
+
+        let good_e = entry(1, 10, 20, 100, true);
+        let pg = |first, last, byte, len| Page {
+            fp,
+            first,
+            last,
+            byte,
+            len,
+        };
+        assert!(w.hit(&good_e, pg(10, 20, 40, 60)).is_ok());
+        assert!(
+            w.hit(&entry(1, 10, 20, 100, false), pg(10, 20, 40, 60))
+                .is_err()
+        );
+        assert!(w.hit(&good_e, pg(9, 20, 40, 60)).is_err());
+        assert!(w.hit(&good_e, pg(10, 21, 40, 60)).is_err());
+        assert!(w.hit(&good_e, pg(10, 20, 41, 60)).is_err());
+
+        let mut wc = blank_window(1000, fp);
+        let run = vec![entry(1, 0, 500, 10_000, true)];
+        let rows: Vec<_> = (0..70u64)
+            .map(|i| block::Posting {
+                page: pg(i, i, 10, 10),
+                chunk: 0,
+            })
+            .collect();
+        let mut hits = 0usize;
+        assert!(wc.consume(&run, &rows, 0, &mut hits).unwrap());
+        assert_eq!(hits, MAX_DATA + 1);
+        assert_eq!(wc.to, MAX_DATA as u64);
+
+        let mut plans = Plans {
+            steps: Vec::new(),
+            due: 5,
+            budget: 1000,
+            gets: 0,
+        };
+        let e = entry(1, 0, 20, 1000, true);
+        plans.mixed(&e, [pg(4, 4, 10, 10), pg(10, 11, 20, 10)].into_iter(), 10);
+        assert!(
+            plans.steps.iter().all(|s| matches!(s, Step::Skip(_))),
+            "both out-of-window pages must be skipped"
+        );
+    }
+
+    async fn check_plan_and_run_filters(engine: &ShardEngine) {
+        let hash = [0x88; 16];
+        let fp = seed::fingerprint(&hash, "k");
+        let scan = |from, to, max_bytes| RingScan {
+            from,
+            to,
+            max_bytes,
+        };
+        let k_hash = crate::spill::directory::fingerprint("k");
+        let mut c0 = entry(1, 0, 0, 500, false);
+        c0.keys = KeySummary::Keys(vec![k_hash]);
+        let mut c1 = entry(2, 1, 1, 500, false);
+        c1.keys = KeySummary::Keys(vec![k_hash]);
+        let mut w_full = blank_window(2, fp);
+        w_full.list = vec![Candidate::Chunk(c0.clone()), Candidate::Chunk(c1)];
+        assert_eq!(
+            w_full.plan(engine, hash, scan(0, 2, 1), "k").unwrap().len(),
+            1
+        );
+
+        let mut w_eq = blank_window(1, fp);
+        w_eq.list = vec![Candidate::Chunk(c0)];
+        assert_eq!(
+            w_eq.plan(engine, hash, scan(0, 1, 10_000), "k")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let cap = MAX_CHUNKS_LOOKED_AT as u64;
+        let mut w_cap = blank_window(cap + 100, fp);
+        w_cap.list = (0..cap)
+            .map(|i| Candidate::Chunk(entry(i + 1, i, i, 100, false)))
+            .collect();
+        let steps_cap = w_cap
+            .plan(engine, hash, scan(0, cap + 100, 1 << 20), "k")
+            .unwrap();
+        assert_eq!(steps_cap.len(), MAX_CHUNKS_LOOKED_AT);
+
+        let mut anchored = entry(10, 0, 5, 1000, false);
+        anchored.keys = KeySummary::Keys(vec![k_hash]);
+        anchored.anchors = vec![crate::spill::object::Anchor {
+            page: 3,
+            offset: 3,
+            byte: 200,
+        }];
+        let mut after = entry(11, 6, 6, 100, false);
+        after.keys = KeySummary::Keys(vec![k_hash]);
+        let mut w_part = blank_window(7, fp);
+        w_part.list = vec![Candidate::Chunk(anchored), Candidate::Chunk(after)];
+        assert_eq!(
+            w_part
+                .plan(engine, hash, scan(0, 7, 300), "k")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let mut writer = crate::spill::runindex::format::ObjectWriter::new();
+        let mut runs = [
+            entry(20, 0, 0, 100, false),
+            entry(21, 1, 1, 100, false),
+            entry(22, 2, 2, 100, false),
+        ];
+        for r in &mut runs {
+            r.keys = KeySummary::Keys(vec![k_hash]);
+        }
+        writer.push_indexed(hash, &runs, 0).unwrap();
+        let id = ObjectId {
+            home: 0,
+            epoch: 1,
+            seq: 901,
+        };
+        let (bytes, _trailer) = writer.finish(0).unwrap().unwrap();
+        let (_, decoded) = crate::spill::runindex::format::decode_object(&bytes).unwrap();
+        use object_store::ObjectStoreExt;
+        engine
+            .data_store
+            .put(
+                &object_store::path::Path::from(engine.run_index_path(id)),
+                bytes.into(),
+            )
+            .await
+            .unwrap();
+        let loc = super::Locator {
+            id,
+            entry: decoded[0].0.clone(),
+            base: 0,
+        };
+        let mut w_run = blank_window(2, fp);
+        assert!(w_run.run(engine, &loc, 1, "k").await.unwrap());
+        assert_eq!(w_run.list.len(), 1);
+        assert_eq!(w_run.list[0].span().first, 1);
+    }
+
+    async fn check_range_cache_length(engine: &std::sync::Arc<ShardEngine>) {
+        let hash = [0x8A; 16];
+        for key in ["k", "other"] {
+            crate::shard::seal::tests::append_lane(
+                engine,
+                hash,
+                key,
+                vec![Bytes::from_static(b"v")],
+            )
+            .await;
+        }
+        engine
+            .seal_once(crate::shard::seal::Trigger::Requested)
+            .await
+            .unwrap();
+        engine.fold_once().await.unwrap();
+        let prefix = catalog::prefix(&hash);
+        let mut rows = engine.db.scan_prefix(&prefix[..], ..).await.unwrap();
+        let row = rows.next().await.unwrap().expect("folded locator");
+        let loc = catalog::decode(hash, &row.key, &row.value).unwrap();
+        let dir_range = block::directory_range(loc.entry.posting_count);
+        let path = engine.run_index_path(loc.id);
+        let cache_key = engine.layout.seal.fold.cache_scope.key(&path);
+        index_cache().insert(
+            &cache_key,
+            loc.base + dir_range.start,
+            IndexValue::Postings(Bytes::from_static(b"bad")),
+            3,
+        );
+        let fp = seed::fingerprint(&hash, "k");
+        let mut w_cache = blank_window(10, fp);
+        assert!(
+            w_cache
+                .range(engine, &loc, dir_range.clone(), block::fences)
+                .await
+                .unwrap()
+                .is_some(),
+            "wrong-length cache entry must be bypassed"
+        );
+        let gets_before = engine.layout.seal.hooks.index_gets.load(Ordering::Relaxed);
+        assert!(
+            w_cache
+                .range(engine, &loc, dir_range, block::fences)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            engine.layout.seal.hooks.index_gets.load(Ordering::Relaxed),
+            gets_before,
+            "matching-length cache entry must hit without GET"
+        );
+    }
+
+    async fn check_256_locators_boundary(engine: &ShardEngine) {
+        let hash = [0x89; 16];
+        let mut batch = slatedb::WriteBatch::new();
+        for i in 0..MAX_CHUNKS_LOOKED_AT as u64 {
+            let mut writer = crate::spill::runindex::format::ObjectWriter::new();
+            let mut e = entry(1000 + i, i, i, 100, false);
+            e.keys = KeySummary::Keys(vec![999]);
+            writer.push_indexed(hash, &[e], 0).unwrap();
+            let id = ObjectId {
+                home: 0,
+                epoch: 1,
+                seq: 2000 + i,
+            };
+            let (bytes, trailer) = writer.finish(0).unwrap().unwrap();
+            let (_, decoded) = crate::spill::runindex::format::decode_object(&bytes).unwrap();
+            let pointer = crate::spill::runindex::Pointer {
+                id,
+                level: 0,
+                len: bytes.len() as u64,
+                footer_off: trailer.footer_off,
+                footer_len: trailer.footer_len,
+                runs: u64::from(trailer.runs),
+                entries: trailer.entries,
+                seals: 1,
+                orphans: crate::spill::runindex::Orphans::default(),
+                created_ms: 0,
+            };
+            let (k, v) = catalog::encode(&pointer, &decoded[0].0, 0);
+            batch.put(k, v);
+        }
+        engine.db.write(batch).await.unwrap();
+        let steps = engine
+            .keyed_steps(
+                hash,
+                RingScan {
+                    from: 0,
+                    to: MAX_CHUNKS_LOOKED_AT as u64,
+                    max_bytes: 1 << 20,
+                },
+                "absent",
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(steps.last(), Some(Step::Skip(n)) if *n == MAX_CHUNKS_LOOKED_AT as u64 - 1),
+            "exact 256 locators must not be truncated by > vs >= / =="
+        );
+    }
+
+    impl ShardEngine {
+        pub(crate) async fn test_keyed_guards(self: &std::sync::Arc<Self>) {
+            check_charge_hit_consume_and_mixed();
+            check_plan_and_run_filters(self).await;
+            check_range_cache_length(self).await;
+            check_256_locators_boundary(self).await;
+        }
+    }
+}
