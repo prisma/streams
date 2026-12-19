@@ -772,5 +772,68 @@ mod sentinel_tests {
             two, want_two,
             "two shards: off parent shard and separating bit 1"
         );
+        // Pin bit extraction across byte boundaries (d = 9 -> byte 1, bit 6, mask 0x40).
+        let mut set = [0u8; 16];
+        set[1] = 0x40;
+        let mut clear = [0xFFu8; 16];
+        clear[1] = 0xBF;
+        assert_eq!(
+            (super::route_bit(&set, 9), super::route_bit(&clear, 9)),
+            (1, 0)
+        );
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn archive_sealed_lineage_moves_due_batch_out_of_descriptor() {
+        let store: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let cell = crate::tenant::CellId::new("cell-arch").unwrap();
+        let reg = std::sync::Arc::new(crate::registry::Registry::new(store, &cell));
+        let mut map = crate::segmap::SegmentMap::initial("", 1);
+        let mut live = 0;
+        for round in 0..22 {
+            let (a, b) = map
+                .split(
+                    live,
+                    crate::segmap::KEYSPACE_END / 2,
+                    3,
+                    [1; 16],
+                    [2; 16],
+                    round + 2,
+                )
+                .unwrap();
+            live = map.merge(a, b, 5, 5, [1; 16], round + 2).unwrap();
+        }
+        let mut persisted = crate::sse::feed::tests::test_desc("arch-due").to_persisted();
+        persisted.segments = Some(map);
+        let sref = persisted.project_id.stream_ref(&persisted.name);
+        reg.create(persisted).await.unwrap();
+        let desc = reg.get(&sref).await.unwrap().unwrap();
+        let ownership = crate::ownership::OwnershipService::new("inst-a");
+        let shards = crate::shard_directory::ShardDirectory::new(
+            vec![String::new()],
+            ownership,
+            crate::shard_directory::OpenTiming {
+                open_deadline: std::time::Duration::from_secs(60),
+                open_wait: std::time::Duration::from_millis(50),
+            },
+            |_| Box::new(|_, _| Box::pin(async { anyhow::bail!("unused") })),
+        );
+        let svc = super::TopologyService {
+            registry: reg.clone(),
+            shards,
+            peer: crate::peer::PeerClient::new(None, None),
+            scaler: std::sync::Arc::new(crate::scaler3::Scaler::new(
+                &crate::config::ScaleConfig::default(),
+                &crate::config::AdmissionConfig::default(),
+                std::sync::Arc::new(crate::runtime::ManualClock::at(0)),
+            )),
+            work: std::sync::Arc::new(crate::application::request_work::RequestWork::default()),
+        };
+        super::archive_sealed_lineage(&svc, &desc).await;
+        let after = reg.get(&sref).await.unwrap().unwrap();
+        let map_after = after.segments.as_ref().unwrap();
+        assert_eq!(map_after.archive_pages.len(), 1);
+        assert!(map_after.segments.len() < desc.segments.as_ref().unwrap().segments.len());
     }
 }

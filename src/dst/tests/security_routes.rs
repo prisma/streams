@@ -834,3 +834,52 @@ async fn a_served_page_is_debited_and_held_until_its_body_ends() {
     );
     engine_shutdown(&cell.state).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn shadow_observe_request_counts_only_in_shadow_mode() {
+    let shadow = std::sync::Arc::new(
+        crate::auth::AuthService::new(
+            crate::auth::AuthMode::Shadow,
+            "https://auth.prisma.io".into(),
+            "test-cell",
+        )
+        .unwrap(),
+    );
+    let rig_shadow = super::fixture_http::http_rig_build(
+        mem(),
+        super::fixture_runtime::RigRuntime::first(),
+        super::fixture_http::HttpRigOptions {
+            auth_service: Some(shadow.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let _ =
+        super::fixture_requests::preq(rig_shadow.addr, "GET", "/v1/streams/shadow-probe", &[], b"")
+            .await;
+    assert_eq!(shadow.shadow_json()["missing"], 1);
+    rig_shadow.shutdown().await;
+
+    let off = std::sync::Arc::new(
+        crate::auth::AuthService::new(
+            crate::auth::AuthMode::Off,
+            "https://auth.prisma.io".into(),
+            "test-cell",
+        )
+        .unwrap(),
+    );
+    let rig_off = super::fixture_http::http_rig_build(
+        mem(),
+        super::fixture_runtime::RigRuntime::first(),
+        super::fixture_http::HttpRigOptions {
+            auth_service: Some(off.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let _ =
+        super::fixture_requests::preq(rig_off.addr, "GET", "/v1/streams/shadow-probe", &[], b"")
+            .await;
+    assert_eq!(off.shadow_json()["missing"], 0);
+    rig_off.shutdown().await;
+}

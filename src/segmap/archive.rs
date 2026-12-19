@@ -303,6 +303,10 @@ mod tests {
         assert_eq!(refused(0, &batch[1..]), ArchiveError::NotArchivable(1));
         // A stale view's page still applies to a later map: the set only grows.
         let mut later = churned(23);
+        assert_eq!(
+            refused(0, &[batch[0].clone(), batch[0].clone()]),
+            ArchiveError::Malformed
+        );
         assert_eq!(later.evict(0, &batch).map(|page| page.record_count), Ok(64));
         assert_eq!(later.validate(), Ok(()));
     }

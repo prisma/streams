@@ -733,20 +733,29 @@ fn a_slot_is_charged_for_what_it_allocates() {
     persisted.fork_children = vec!["f1".into(), "fork-22".into()];
     let mut map = crate::segmap::SegmentMap::initial("", 1);
     map.split(0, 1 << 40, 0, [1; 16], [2; 16], 2).unwrap();
+    map.archive_pages.push(crate::segmap::ArchivePageRef {
+        page_id: 0,
+        lo_seg_id: 0,
+        hi_seg_id: 0,
+        record_count: 1,
+        max_sealed_ms: 0,
+    });
     let block = |n: usize| n.next_multiple_of(8);
     let segment = std::mem::size_of::<crate::segmap::SegmentDesc>();
+    let page_ref = std::mem::size_of::<crate::segmap::ArchivePageRef>();
     let lineage: usize = map
         .segments
         .iter()
         .map(|s| {
-            let ids = s.predecessors.capacity() + s.successors.capacity();
-            assert!(ids > 0, "a split segment has lineage");
+            assert!(s.predecessors.capacity() + s.successors.capacity() > 0);
             block(s.shard_prefix.capacity())
                 + block(4 * s.predecessors.capacity())
                 + block(4 * s.successors.capacity())
         })
         .sum();
-    let segments = block(segment * map.segments.capacity()) + lineage;
+    let segments = block(segment * map.segments.capacity())
+        + lineage
+        + block(map.archive_pages.capacity() * page_ref);
     persisted.segments = Some(map);
     let grown = CachedDesc {
         desc: Some(StreamDesc::try_from(persisted).unwrap()),

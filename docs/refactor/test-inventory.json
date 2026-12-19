@@ -13272,6 +13272,17 @@
     "scenarios": []
   },
   {
+    "name": "shadow_observe_request_counts_only_in_shadow_mode",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "8cb6015fdbb891265b5c266b618e7541e9ff45a6598b0760804e9d6da376c5ce",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/security_routes.rs",
+    "scenarios": []
+  },
+  {
     "name": "shared_cell_certification_smoke",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

@@ -625,4 +625,15 @@ mod tests {
         assert!(!second.lane_held(ID, KEY, &writer(), &cache));
         assert!(first.lane_held(ID, KEY, &writer(), &cache));
     }
+
+    #[test]
+    fn lane_cache_budget_and_known_helpers() {
+        assert_eq!(super::LANE_CACHE_BYTES, 4 * 1024 * 1024);
+        assert!(Known::<u32>::Unknown.is_unknown());
+        assert!(!Known::<u32>::Absent.is_unknown());
+        assert!(!Known::Row(7u32).is_unknown());
+        assert_eq!(Known::Row(7u32).row(), Some(7));
+        assert_eq!(Known::<u32>::Absent.row(), None);
+        assert_eq!(Known::<u32>::Unknown.row(), None);
+    }
 }

@@ -211,12 +211,16 @@ impl AppendService {
     }
 }
 
+fn is_relayable(close: bool, body_len: usize) -> bool {
+    !close && body_len <= RELAY_BODY_MAX
+}
+
 impl InternalAppend {
     /// The append, here or at the target segment's owner. A close is never
     /// relayed, nor a body over the relay's bound: those keep the local
     /// answer.
     pub(crate) async fn execute(&self, command: AppendCommand) -> AppendResult {
-        let relayable = !command.close && command.body.len() <= RELAY_BODY_MAX;
+        let relayable = is_relayable(command.close, command.body.len());
         let wire = relayable.then(|| WireAppend::of(&command));
         let (sref, key) = (command.sref.clone(), command.key.clone());
         let routing_key = command.routing_key.clone();
@@ -299,5 +303,9 @@ mod tests {
         // A gap is a conflict the committer may yet accept: never definitive.
         let gap = AppendFailure::new(FailureClass::Conflict, AppendCode::ProducerGap, "gap");
         assert!(!refused(gap).definitively_rejected());
+        assert!(super::is_relayable(false, super::RELAY_BODY_MAX));
+        assert!(!super::is_relayable(true, 0));
+        assert!(!super::is_relayable(false, super::RELAY_BODY_MAX + 1));
+        assert!(!super::is_relayable(true, super::RELAY_BODY_MAX + 1));
     }
 }

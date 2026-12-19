@@ -123,7 +123,12 @@ async fn stopped_under(
     let point = identity_hex(state, name).await;
     crate::failpoints::park_read_after_resolve(&point);
     let stopping = async {
-        wait_parked(Fp::ReadAfterResolve, &point, 1).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_parked(Fp::ReadAfterResolve, &point, 1),
+        )
+        .await
+        .expect("read parked at ReadAfterResolve");
         let engine = state.shards.open(&prefix).expect("the read's engine");
         match stop {
             Stop::Retire => retire_under(state, &prefix, &engine),

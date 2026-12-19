@@ -219,4 +219,42 @@ mod tests {
         assert_eq!(share(0.0, 0.0), 0.0);
         assert_eq!(share(0.1, 0.0), f64::INFINITY);
     }
+
+    #[test]
+    fn scaler_heat_scales_each_limit_axis_by_hot_pct() {
+        let mut policy = crate::scaler3::ScalePolicy::default();
+        policy.hot_pct = 0.5;
+        let desc = crate::sse::feed::tests::test_desc("heat-axes");
+        let seg = desc.resolve_segment("");
+        // Bytes axis only (reqs/recs huge so bytes dominates): 100 B / (200 * 0.5) = 1.0
+        for (bytes_lim, reqs_lim, recs_lim, bytes, recs) in [
+            (200.0, 1e9, 1e9, 100u32, 1u32),
+            (1e9, 20.0, 1e9, 1u32, 1u32),
+            (1e9, 1e9, 200.0, 1u32, 100u32),
+        ] {
+            let adm = crate::config::AdmissionConfig {
+                limit_bytes_per_sec: bytes_lim,
+                limit_reqs_per_sec: reqs_lim,
+                limit_recs_per_sec: recs_lim,
+                ..Default::default()
+            };
+            let clock = std::sync::Arc::new(crate::runtime::ManualClock::at(1_000));
+            let scaler = crate::scaler3::Scaler::new(&policy, &adm, clock);
+            scaler.note_append(&desc, &seg, u64::from(bytes), u64::from(recs));
+            let h = scaler.heat(&desc.sref(), &desc.stream_epoch, seg.seg_id);
+            let want = if bytes_lim < 1e8 {
+                (f64::from(bytes) / 120.0) / (bytes_lim * 0.5)
+            } else if reqs_lim < 1e8 {
+                (1.0 / 120.0) / (reqs_lim * 0.5)
+            } else {
+                (f64::from(recs) / 120.0) / (recs_lim * 0.5)
+            };
+            assert!(
+                (h.load - want).abs() < 1e-6,
+                "got {} want {} for ({bytes_lim}, {reqs_lim}, {recs_lim})",
+                h.load,
+                want
+            );
+        }
+    }
 }

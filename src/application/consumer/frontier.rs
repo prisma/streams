@@ -341,5 +341,6 @@ mod tests {
         assert_eq!(memo.held(), (10, 10 * each));
         assert!(memo.known(&name(1)).0.is_empty(), "the oldest left");
         assert_eq!(memo.known(&name(13)).0.len(), 1);
+        assert_eq!(super::FRONTIER_MEMO_BYTES, 2 * 1024 * 1024);
     }
 }

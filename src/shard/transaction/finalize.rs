@@ -95,7 +95,7 @@ impl CommitTransaction<'_> {
         }
     }
     fn has_writes(&self) -> bool {
-        self.changed || self.stats.records > 0 || self.extra_writes
+        self.changed || self.extra_writes
     }
     #[expect(
         clippy::unwrap_used,

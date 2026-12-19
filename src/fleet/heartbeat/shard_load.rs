@@ -401,4 +401,16 @@ mod tests {
         );
         assert_eq!(beat(), 0, "then the count");
     }
+
+    #[test]
+    fn share_extracts_cut_bit_across_byte_boundaries() {
+        // Depth 9 inspects byte 1 (9 / 8 = 1), bit 1 from MSB (7 - (9 % 8) = 6 -> mask 0x40).
+        let h_zero_a = [0xFF, 0xBF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let h_one = [0x00, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let h_zero_b = [0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let before = HashMap::from([(h_zero_a, 0), (h_one, 0), (h_zero_b, 0)]);
+        let now = HashMap::from([(h_zero_a, 30), (h_one, 25), (h_zero_b, 15)]);
+        let measured = super::share("000000000", Some(&before), &now);
+        assert_eq!((measured.top, measured.lesser, measured.all), (30, 25, 70));
+    }
 }

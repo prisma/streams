@@ -312,4 +312,39 @@ mod tests {
         assert_eq!(all, chain, "every span is in exactly one group");
         assert!(ids(&second.1).is_sorted());
     }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn load_older_loads_one_archive_page_then_stops() {
+        let store: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let cell = crate::tenant::CellId::new("cell-lin").unwrap();
+        let reg = crate::registry::Registry::new(store, &cell);
+        let mut map = SegmentMap::initial("", 1);
+        let mut live = 0;
+        for round in 0..22 {
+            let (a, b) = map
+                .split(live, KEYSPACE_END / 2, 3, [1; 16], [2; 16], round + 2)
+                .unwrap();
+            live = map.merge(a, b, 5, 5, [1; 16], round + 2).unwrap();
+        }
+        let mut persisted = crate::sse::feed::tests::test_desc("lin-arch").to_persisted();
+        persisted.segments = Some(map);
+        let sref = persisted.project_id.stream_ref(&persisted.name);
+        reg.create(persisted).await.unwrap();
+        let before = reg.get(&sref).await.unwrap().unwrap();
+        let page = reg
+            .archive_lineage(&sref, &before.stream_epoch)
+            .await
+            .unwrap();
+        assert!(page.is_some());
+        reg.invalidate(&sref);
+        let desc = reg.get(&sref).await.unwrap().unwrap();
+        let mut lineage = KeyLineage::of(&desc, "k");
+        assert!(!lineage.is_whole());
+        let initial_len = lineage.spans().len();
+        assert!(lineage.load_older(&reg, &desc).await.unwrap());
+        assert!(lineage.spans().len() > initial_len);
+        assert!(lineage.is_whole());
+        assert!(!lineage.load_older(&reg, &desc).await.unwrap());
+    }
 }

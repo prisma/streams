@@ -22,7 +22,7 @@ pub(super) fn binding(load: &BTreeMap<Axis, Usage>) -> Option<&Usage> {
 pub(super) fn hot(load: &BTreeMap<Axis, Usage>) -> bool {
     binding(load).is_some_and(|u| {
         let used = u128::from(u.used);
-        used > 0 && u128::from(u.top_entity) * 2 >= used && u128::from(u.lesser_child) * 5 < used
+        u128::from(u.top_entity) * 2 >= used && u128::from(u.lesser_child) * 5 < used
     })
 }
 

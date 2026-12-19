@@ -496,3 +496,37 @@ async fn r53_a_stream_seq_past_the_tail_rows_u16_leaves_the_stream_openable() {
         .await
         .unwrap();
 }
+
+#[tokio::test(crate = "crate::test_rt")]
+async fn zero_record_close_only_commit_keeps_lane_pinned_until_later_record() {
+    let fixture = Fixture::new().await;
+    let (mut close_only, reply) = fixture.append(HASH, 0, AppendFinish::Close);
+    if let CommitOp::Append(req) = &mut close_only {
+        req.entries.clear();
+        req.bytes = 0;
+        req.producer = Some(crate::shard::ProducerReq {
+            id: "p-close".into(),
+            epoch: 1,
+            seq: 0,
+            request_hash: Some([0xAB; 16]),
+        });
+    }
+    fixture.engine.commit_group(vec![close_only]).await;
+    let acked = tokio::time::timeout(Duration::from_secs(5), reply)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(acked.is_ok(), "close-only producer commit: {acked:?}");
+    let handle = fixture.engine.stream_handle(HASH).await.unwrap();
+    let pinned = handle.state.lock().unwrap().hot.lanes.pinned();
+    assert!(
+        pinned > 0,
+        "a zero-record group (next == base.next) keeps its lane pinned at durable.next == 0"
+    );
+    fixture.engine.begin_close();
+    fixture
+        .engine
+        .await_terminated(Duration::from_secs(5))
+        .await
+        .unwrap();
+}
