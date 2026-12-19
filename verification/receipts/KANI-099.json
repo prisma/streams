@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "0052c1055ba4706970c25d1e5c901c9c763bcbc437d99d0c98b1a63cb7a4bded",
+      "log_sha256": "716fcb2e5a93b9e338501f3b168783dc5a2a4ffc401d62f89c351b6d0e5ada67",
       "role": "baseline",
-      "seconds": 53.4,
+      "seconds": 49.4,
       "verdict": "pass"
     },
     {
@@ -17,27 +17,27 @@
       "covers_satisfied": 1,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "494e5e46462d71cc5ae49f9500dce663a47145aa3217bd5b8b01aee576875fcd",
+      "log_sha256": "67dabecb6f8e5b501f0420e75f8eeaa3a736a478aaf80759627e6e38ef4f0adc",
       "role": "baseline",
-      "seconds": 81.7,
+      "seconds": 41.9,
       "verdict": "pass"
     },
     {
       "check": "KANI-099/one-byte",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "f8fe76b7bf8d92d0976621f262de3c85a14157fda266a18124519f555d2e790a",
+      "log_sha256": "429680f169399c02083cbda9c88462916de330ceaa9aa71e79308692c6823218",
       "role": "baseline",
-      "seconds": 89.2,
+      "seconds": 78.3,
       "verdict": "pass"
     },
     {
       "check": "KANI-099/capped",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "0c1f70c39f4a68398b4d47c5be76b85d5db9d4ade5b938496dda76a7993d01fe",
+      "log_sha256": "bd4a94f7d60a82a053340a13f8353526f36a40040a84dbf640d8f8f0e3b24efe",
       "role": "baseline",
-      "seconds": 138.2,
+      "seconds": 195.7,
       "verdict": "pass"
     },
     {
@@ -48,7 +48,7 @@
       "failed_checks": [
         "\"a bloom admits every key it holds\""
       ],
-      "log_sha256": "784e1611299b7ddbaa12a7898f0b56aea1de2727aea9a0785511bf4e9a9b6889",
+      "log_sha256": "a564881107c6be0bcf26799107c6bed924b2ef0c3d8b70a9af29b98ab1c1a7f0",
       "mutated": {
         "src/spill/directory/row.rs": {
           "baseline": "2d715216180268030dc5271116f7098f21ff7023229e777f08193fdbf81a1a02",
@@ -56,7 +56,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 47.3,
+      "seconds": 44.7,
       "verdict": "fail"
     },
     {
@@ -67,7 +67,7 @@
       "failed_checks": [
         "\"every probe lies inside the bloom\""
       ],
-      "log_sha256": "053662657200404f87645958d146fbefe9ccebc43462c2d91b4484fa7177ed1c",
+      "log_sha256": "a5f61076316b0ea449d2be787d81b2bf73b91b26b5f56b31b307af19380a40fc",
       "mutated": {
         "src/spill/directory/row.rs": {
           "baseline": "2d715216180268030dc5271116f7098f21ff7023229e777f08193fdbf81a1a02",
@@ -75,7 +75,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 76.8,
+      "seconds": 114.6,
       "verdict": "fail"
     }
   ],
@@ -92,7 +92,7 @@
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
-      "src/spill/directory.rs": "293a27f9c4eb95c4c6d70c53e550b4e837ce49751d0faa2da75b225c88cec830",
+      "src/spill/directory.rs": "4e2180c2ebe8720c99442a67923a9d09d63054f66d65400f76c372a680eb2e07",
       "src/spill/directory/proofs.rs": "5971e838fecf0c2e5f67d927afef46e7925275fe78e2204dd1ff84ec427b6443",
       "src/spill/directory/row.rs": "2d715216180268030dc5271116f7098f21ff7023229e777f08193fdbf81a1a02",
       "verification/kani/controls/KANI-099-probe-past-the-bloom.patch": "72043ba7061860699dbf614d259f52a10cf7fcd83c1af0a194c5a22d064d58e4",
@@ -210,16 +210,16 @@
       }
     }
   },
-  "inputs_sha256": "2adf075e0c6dd7d636335b8a613d36242c17166afd9a834a024b23db361eb89b",
+  "inputs_sha256": "560909214399a9ccefad474d58405dbced83d192af811e70c614b65c55256544",
   "run_on": {
     "dirty_tree": false,
-    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
+    "revision": "61dae9bf3f24da81a9e29ac1da4f14f09820a1f3"
   },
   "schema": 2,
   "tools": {
-    "java": "21.0.13.1",
+    "java": "17.0.1",
     "kani": "0.68.0",
-    "platform": "x86_64-unknown-linux-gnu",
+    "platform": "aarch64-apple-darwin",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

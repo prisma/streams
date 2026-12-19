@@ -6,9 +6,9 @@
       "covers_satisfied": 3,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "763d97022b0c4cdf10364457288939a4b08fe3e230d3a7db0a6a503830baf744",
+      "log_sha256": "cb2561826d4af308e655714e81315888db43d5852f4d590e5a4764c5423ddb9d",
       "role": "baseline",
-      "seconds": 97.7,
+      "seconds": 43.9,
       "verdict": "pass"
     },
     {
@@ -19,15 +19,15 @@
       "failed_checks": [
         "\"a tagged operation is authorized exactly at or above the fence\""
       ],
-      "log_sha256": "43e29598f3e71d5c5dd0dd8ebf7ec6b8c284f71f0c3a954230bbe83ca5f79eca",
+      "log_sha256": "50e3b0851d3a5f1f205801f71bcb3b3a09951f610897ae96c47c41f77c7a868f",
       "mutated": {
         "src/shard/commit_plan.rs": {
-          "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
-          "control": "1337082fb61ee4f0b7dbf1d0335aebd6f8bd4fc39976583c5700e5aab88040a9"
+          "baseline": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
+          "control": "d93974a8e425dc1eb38fab59bcf4acf1c9ad219099841e74be4319b5bcd73039"
         }
       },
       "role": "negative-control",
-      "seconds": 197.8,
+      "seconds": 44.5,
       "verdict": "fail"
     },
     {
@@ -38,15 +38,15 @@
       "failed_checks": [
         "\"an untagged close is refused once a fence exists\""
       ],
-      "log_sha256": "6a793ccba08a4308c161a84611f027dcd31a815a90d4804638aa9bd2d7bb292c",
+      "log_sha256": "cf59b19d872e99986f28a32235d7a4f540cb645465b9deba34bc00d3f13a388c",
       "mutated": {
         "src/shard/commit_plan.rs": {
-          "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
-          "control": "2b53cb0c2947e3893dc7ebeb8dbbccc3d8e93d2321c8a5f7d8515e27297df313"
+          "baseline": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
+          "control": "8eca3b998cc359bad8e1f5386c7f765e81532543d91bc669aa1fe69fab4ff881"
         }
       },
       "role": "negative-control",
-      "seconds": 270.1,
+      "seconds": 40.9,
       "verdict": "fail"
     }
   ],
@@ -63,7 +63,7 @@
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
-      "src/shard/commit_plan.rs": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
+      "src/shard/commit_plan.rs": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
       "src/shard/commit_plan/proofs.rs": "8261cd8738051f9028800b24a54ad0499518c56b4114248b4ed82fff16673c12",
       "verification/kani/controls/KANI-039-fence-equality-refused.patch": "9e87e79f49ad48209ebfc4ba552b6cc100d14ff534c03760fa8a9ff75fd36d67",
       "verification/kani/controls/KANI-039-untagged-close-after-fence.patch": "620146734a28af3a7514a3f2afd7ea57ff96f40652b71f89242420f60942cdda"
@@ -180,16 +180,16 @@
       }
     }
   },
-  "inputs_sha256": "38ad62a6541c8b40251ff8001ce2dcce999e7edee56214af8cbe6c7e4e64d452",
+  "inputs_sha256": "32280ca04fc69e20b6475c7f0bdabfdc73e31979d0677a34956694bea177cc50",
   "run_on": {
     "dirty_tree": false,
-    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
+    "revision": "61dae9bf3f24da81a9e29ac1da4f14f09820a1f3"
   },
   "schema": 2,
   "tools": {
-    "java": "21.0.13.1",
+    "java": "17.0.1",
     "kani": "0.68.0",
-    "platform": "x86_64-unknown-linux-gnu",
+    "platform": "aarch64-apple-darwin",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

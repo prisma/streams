@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "ed4763d3440abc1bb700fb88f9ca7c8fe0be545c87b64ac4d76b7480ec402d26",
+      "log_sha256": "37d35e275d8f29be4f246d09a1b6b617da917f9c9ecec7627cf61e1153084ed0",
       "role": "baseline",
-      "seconds": 38.6,
+      "seconds": 42.6,
       "verdict": "pass"
     },
     {
@@ -19,15 +19,15 @@
       "failed_checks": [
         "\"the boundary moves forward from the snapshot's boundary within the log\""
       ],
-      "log_sha256": "d7991a750433dc7c9fd776094c43724a01233c2d9950a8c272d13551b9e80a24",
+      "log_sha256": "fbcbd5ad31565d1c8061794f0d79cbc825cb7130f09d53768905932488693a68",
       "mutated": {
         "src/shard/commit_plan.rs": {
-          "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
-          "control": "e2ea2f39e5bb1108f467567c72d4cb932cdb1e2403477160a85d1084571f8f1d"
+          "baseline": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
+          "control": "3acc1c29fe7ec4663bb698ecc1154a4dfaea9b9a10ddf9ef9f4cce57771d4d7d"
         }
       },
       "role": "negative-control",
-      "seconds": 245.2,
+      "seconds": 41.9,
       "verdict": "fail"
     },
     {
@@ -38,15 +38,15 @@
       "failed_checks": [
         "\"the boundary moves forward from the snapshot's boundary within the log\""
       ],
-      "log_sha256": "6a7afeb6adab3600e3fd1af94ec702c5f2d921bfbef391cee8bc668e171c6e1e",
+      "log_sha256": "24b315728832415b2e99c29865a52e7b398c34cf15558dffeab9136911f30d28",
       "mutated": {
         "src/shard/commit_plan.rs": {
-          "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
-          "control": "db871ed53728512edf9975bdfdbdd6515ee80cbfd9545ae78f3aef3c38ac2103"
+          "baseline": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
+          "control": "8ea89c8ae1248ab4ff2526456a317f2678dd6022cb01b2ea2e10b399a5441a7b"
         }
       },
       "role": "negative-control",
-      "seconds": 127.1,
+      "seconds": 41.8,
       "verdict": "fail"
     },
     {
@@ -57,15 +57,15 @@
       "failed_checks": [
         "attempt to subtract with overflow"
       ],
-      "log_sha256": "47e08a98c0990a93be119e88410538e3b8fbbb4907349cde2ddc54a649c00255",
+      "log_sha256": "26cbe15476c5b5c2b6126a2688117ea685822653f7b525ce78b62e1f0c790952",
       "mutated": {
         "src/shard/commit_plan.rs": {
-          "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
-          "control": "26bd3191f9ae7c088be4c044aff2e06bf87d449af1c6326152b7073239e2d48d"
+          "baseline": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
+          "control": "64fb9bb0bf7e803e84619fb4c7d2da01d3141ea83fffaf3a7960619961f10b60"
         }
       },
       "role": "negative-control",
-      "seconds": 92.9,
+      "seconds": 42.2,
       "verdict": "fail"
     }
   ],
@@ -82,7 +82,7 @@
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
-      "src/shard/commit_plan.rs": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
+      "src/shard/commit_plan.rs": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
       "src/shard/commit_plan/proofs.rs": "8261cd8738051f9028800b24a54ad0499518c56b4114248b4ed82fff16673c12",
       "src/shard/transaction/seal.rs": "43e60d19706bb4bf38683e433893b51cbcffc08ed558fccbb30aaa905109b924",
       "verification/kani/controls/KANI-046-seal-from-anywhere.patch": "b5aef3caa7747bffdb66b50ac1396688fb3831d7c0686edbe9234e3170f3d77f",
@@ -201,16 +201,16 @@
       }
     }
   },
-  "inputs_sha256": "1748e7ef7cfbe7ab907c29f89b013f38ae813feb3b8970951f7734a03c69f393",
+  "inputs_sha256": "f1375a364268461b8019caace5eb0e68f08fd9554379766cc134f0f77e6e112d",
   "run_on": {
     "dirty_tree": false,
-    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
+    "revision": "61dae9bf3f24da81a9e29ac1da4f14f09820a1f3"
   },
   "schema": 2,
   "tools": {
-    "java": "21.0.13.1",
+    "java": "17.0.1",
     "kani": "0.68.0",
-    "platform": "x86_64-unknown-linux-gnu",
+    "platform": "aarch64-apple-darwin",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

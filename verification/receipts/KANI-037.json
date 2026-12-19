@@ -6,9 +6,9 @@
       "covers_satisfied": 5,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "69a7b22e8a2a9c84feda8e073b54e51c097cd9bd96ca8049a3271edb8dd02212",
+      "log_sha256": "a7e3b97eea38a54c2aa9556644299643827532336f6237a84a8a92771879a54c",
       "role": "baseline",
-      "seconds": 67.1,
+      "seconds": 43.4,
       "verdict": "pass"
     },
     {
@@ -20,15 +20,15 @@
         "\"a known hash conflict at the remembered sequence is refused\"",
         "\"a duplicate is answered, not admitted or refused\""
       ],
-      "log_sha256": "a587178aa2c09b202bc34e1879deb3e0d51d2ca4bba980d95449e1163d30eead",
+      "log_sha256": "1add9fa914e5507e1ae050eb98c6516532399da0a3bbe078a150c527da8f70d3",
       "mutated": {
         "src/shard/commit_plan.rs": {
-          "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
-          "control": "8a2186808016f8a6dd0c39b8f4a7502490124e9f128f340f44d7882b80bfd6b1"
+          "baseline": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
+          "control": "ff377c31a358a1543eeaedc2d21a8cd16852fc99def0618de87f6193d27118c3"
         }
       },
       "role": "negative-control",
-      "seconds": 109.1,
+      "seconds": 113.4,
       "verdict": "fail"
     },
     {
@@ -39,15 +39,15 @@
       "failed_checks": [
         "\"a known hash conflict at the remembered sequence is refused\""
       ],
-      "log_sha256": "948b1a126423311b8828b3c3255d91adba27c2f03aa81b79ad9a1d8a3bd51a9a",
+      "log_sha256": "fd33baf2d19d3a447627d597900a1fb2436d428756aebd06c2b9c8d4471672e6",
       "mutated": {
         "src/shard/commit_plan.rs": {
-          "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
-          "control": "a3e2c7ed282450280bb4b50632b17b07bf111fe452cdf69ed04cb33b2315b3f2"
+          "baseline": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
+          "control": "0acc514976ca4683f8ac1701e84ab18e66fc2d4a1c9c41e4eaa50c0bb5bcd0a9"
         }
       },
       "role": "negative-control",
-      "seconds": 83.9,
+      "seconds": 118.5,
       "verdict": "fail"
     },
     {
@@ -58,15 +58,15 @@
       "failed_checks": [
         "\"a duplicate is answered, not admitted or refused\""
       ],
-      "log_sha256": "6c3f057392892312d44c3c0a0aea6388a7e9b968442f2d0e0c642fb4eae8ae1f",
+      "log_sha256": "c7c82191eb9875e886d4d43131833c45937eadcc9e8a0528619733eb910e2d99",
       "mutated": {
         "src/shard/commit_plan.rs": {
-          "baseline": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
-          "control": "88ea443130b2fb9ef3eebda1b88d3119764c6fca370776fe7148c021ed25771d"
+          "baseline": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
+          "control": "c7ef20d2cb497784bb5968f070aef786c7d19a361a395d3ccc5b2c7cc335617e"
         }
       },
       "role": "negative-control",
-      "seconds": 43.6,
+      "seconds": 43.4,
       "verdict": "fail"
     }
   ],
@@ -84,7 +84,7 @@
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
-      "src/shard/commit_plan.rs": "d0bafde9c9a82d5ca4cb997863e49e777947c07e7d378a677b3b5664f067e2ee",
+      "src/shard/commit_plan.rs": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
       "src/shard/commit_plan/proofs.rs": "8261cd8738051f9028800b24a54ad0499518c56b4114248b4ed82fff16673c12",
       "verification/kani/controls/KANI-037-closure-before-duplicate.patch": "8084545cac28b51625a02d68439f9e977c7e15c3e82fc7f132c7b764a659f974",
       "verification/kani/controls/KANI-037-ignore-hash-conflict.patch": "58192885768bc0f733e7d5f26300dbc30d58707f550fb6f6e6f732fee1250bf3",
@@ -202,16 +202,16 @@
       }
     }
   },
-  "inputs_sha256": "dd086918d817bd85428f3180b4c28454fe487948b392b6891499b08abc44fe7b",
+  "inputs_sha256": "478ed8e9ff8d77ad0dc0a97eb6ffa071327a6f8f650b3c11a193eec55764a131",
   "run_on": {
     "dirty_tree": false,
-    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
+    "revision": "61dae9bf3f24da81a9e29ac1da4f14f09820a1f3"
   },
   "schema": 2,
   "tools": {
-    "java": "21.0.13.1",
+    "java": "17.0.1",
     "kani": "0.68.0",
-    "platform": "x86_64-unknown-linux-gnu",
+    "platform": "aarch64-apple-darwin",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }
