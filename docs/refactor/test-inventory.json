@@ -11309,7 +11309,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "9feed2d3e3fd9f8ef00db86c7cec1f1ff0313fd701417dcabb12912e8d7330f6",
+    "function_sha256": "e0c6454339da49deb134bc441ceb5ad73d25a933072f7ab37508baf4a223b5bb",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/segment_lanes.rs",

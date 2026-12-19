@@ -484,5 +484,5 @@ async fn peer_call_post_enforces_redirect_status_hop_self_and_known_peer() {
         let err = call.post("p1", "test", &()).await.unwrap_err();
         assert!(err.contains("cannot be followed"), "{err}");
     };
-    tokio::join!(serve_mock_peer(l1, &r1), serve_mock_peer(l2, &r2), client);
+    futures_util::future::join3(serve_mock_peer(l1, &r1), serve_mock_peer(l2, &r2), client).await;
 }
