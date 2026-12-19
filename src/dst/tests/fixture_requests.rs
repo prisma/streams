@@ -71,8 +71,14 @@ async fn send_http(
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
-    s.write_all(req.as_bytes()).await.unwrap();
-    s.write_all(body).await.unwrap();
+    if body.len() <= 64 * 1024 {
+        let mut wire = req.into_bytes();
+        wire.extend_from_slice(body);
+        s.write_all(&wire).await.unwrap();
+    } else {
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.write_all(body).await.unwrap();
+    }
     let buf = response_bytes(&mut s, method, path, answer_bound(path, body)).await;
     let split = buf
         .windows(4)
