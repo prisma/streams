@@ -1,19 +1,11 @@
 use super::{AppendCode, AppendFailure, AppendService, FailureClass, fail};
 use crate::registry::{SegRoute, StreamDesc};
-use crate::shard::ShardEngine;
-use crate::shard_directory::Adoption;
-use std::sync::Arc;
-
-pub(super) struct RoutedSegment {
-    pub(super) seg: SegRoute,
-    pub(super) engine: Arc<ShardEngine>,
-}
 
 pub(super) async fn resolve_segment(
     state: &AppendService,
     desc: &mut StreamDesc,
     routing_key: &str,
-) -> Result<RoutedSegment, AppendFailure> {
+) -> Result<SegRoute, AppendFailure> {
     let sref = desc.sref();
     let mut seg = desc.resolve_segment(routing_key);
     if seg.sealed {
@@ -37,10 +29,10 @@ pub(super) async fn resolve_segment(
             .map_err(|e| e.retry(1));
         }
     }
-    let engine = state
+    state
         .shards
-        .resolve_routed(&seg.shard_route, Adoption::External)
+        .ensure_owner(&seg.shard_route)
         .await
         .map_err(AppendFailure::from_resolve)?;
-    Ok(RoutedSegment { seg, engine })
+    Ok(seg)
 }

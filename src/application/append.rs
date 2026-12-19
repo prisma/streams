@@ -341,8 +341,7 @@ async fn execute_once(
     // Admission, the autoscaler and billing all measure the stored records.
     let bytes: usize = entries.iter().map(|e| e.len()).sum();
     let routing_key = command.routing_key.clone();
-    let routed = route::resolve_segment(state, &mut desc, &routing_key).await?;
-    let seg = &routed.seg;
+    let seg = route::resolve_segment(state, &mut desc, &routing_key).await?;
     let usage_c = admission::admit_usage(
         &state.usage,
         &admission::UsageTarget {
@@ -365,11 +364,12 @@ async fn execute_once(
             .retry(1));
         }
     };
-    let lanes = predecessor::seed(state, &desc, seg, command, close_plan.producer.as_ref()).await?;
+    let lanes =
+        predecessor::seed(state, &desc, &seg, command, close_plan.producer.as_ref()).await?;
     if !close_only && deferred.is_none() {
         state
             .scaler
-            .note_append(&desc, seg, bytes as u64, entries.len() as u64);
+            .note_append(&desc, &seg, bytes as u64, entries.len() as u64);
     }
     let kv = command.key_version;
     let subkey = cached_subkey(&key, &epoch, &routing_key, kv);
@@ -417,7 +417,7 @@ async fn execute_once(
         resp: tx,
     };
     let seg_id = seg.seg_id;
-    let outcome = submit::submit(state, &desc, &routed, req, rx).await?;
+    let outcome = submit::submit(state, &desc, &seg, req, rx).await?;
 
     close::complete(
         state,

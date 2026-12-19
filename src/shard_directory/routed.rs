@@ -37,6 +37,18 @@ impl ShardDirectory {
         }
     }
 
+    /// Verify that this instance owns the shard serving `hash` without opening
+    /// or retaining its `ShardEngine` (so rate admission refuses non-owners
+    /// before debiting any bucket, while `submit` resolves the live engine
+    /// after any pre-enqueue pause or peer RPC).
+    pub(crate) async fn ensure_owner(&self, hash: &[u8; 16]) -> Result<(), ResolveError> {
+        let prefix = self.prefix_for(hash);
+        if let Some(owner) = self.owner_after_handoff(&prefix).await {
+            return Err(ResolveError::NotOwner { prefix, owner });
+        }
+        Ok(())
+    }
+
     /// The engine of the leaf `prefix`, for an operation that names it (a split's parent and
     /// children, a merge's halves). Its contract, which `resolve_routed` does not keep:
     /// - It resolves `prefix` and no other leaf: never a second resolution, so an operation is
@@ -165,5 +177,27 @@ mod tests {
             .map(|(f, w)| ((*f).to_string(), (*w).to_string()))
             .collect();
         assert_eq!(resolve_calls(), expected);
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn ensure_owner_checks_ownership_without_opening() {
+        use std::sync::atomic::Ordering;
+        let (dir, ownership, calls) =
+            super::super::directory_tests::directory("inst-a", || anyhow::bail!("unused"));
+        let hash = super::super::directory_tests::hash_in(&dir, "00");
+        ownership.set_ring_active(vec!["inst-a".into(), "inst-b".into()]);
+        ownership.set_override("00", "inst-a");
+        assert_eq!(dir.ensure_owner(&hash).await, Ok(()));
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "must not open the shard");
+
+        ownership.set_override("00", "inst-b");
+        assert_eq!(
+            dir.ensure_owner(&hash).await,
+            Err(super::ResolveError::NotOwner {
+                prefix: "00".into(),
+                owner: "inst-b".into(),
+            })
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }

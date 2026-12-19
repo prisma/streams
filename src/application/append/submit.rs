@@ -6,17 +6,23 @@ use tokio::sync::oneshot;
 pub(super) async fn submit(
     state: &AppendService,
     desc: &StreamDesc,
-    routed: &super::route::RoutedSegment,
+    seg: &SegRoute,
     req: AppendReq,
     rx: oneshot::Receiver<Result<AppendAck, AppendErr>>,
 ) -> Result<Result<AppendAck, AppendErr>, AppendFailure> {
-    let seg = &routed.seg;
-    let engine = &routed.engine;
     let hash = seg.identity;
     let sref = desc.sref();
     let name = sref.name().as_str();
     let has_entries = !req.entries.is_empty();
     let close_only = matches!(req.finish, crate::shard::AppendFinish::Close) && !has_entries;
+    let engine = match state
+        .shards
+        .resolve_routed(&seg.shard_route, crate::shard_directory::Adoption::External)
+        .await
+    {
+        Ok(e) => e,
+        Err(e) => return Err(AppendFailure::from_resolve(e)),
+    };
     #[cfg(test)]
     crate::failpoints::pause_append_after_resolve(name).await;
     // Round-13: bind this SEGMENT's durable-write pressure attribution
@@ -43,7 +49,7 @@ pub(super) async fn submit(
     // recovery must not deadlock on its own system-of-record writes.
     if !close_only && has_entries && !crate::billing::is_reserved_stream(name) {
         let limits = state.maintenance_limits();
-        if let Some(cause) = state.admission.admit_maintenance(engine, &limits) {
+        if let Some(cause) = state.admission.admit_maintenance(&engine, &limits) {
             state.admission.note_maintenance_shed();
             return fail(
                 FailureClass::Unavailable,
@@ -88,13 +94,13 @@ pub(super) async fn submit(
         // Closed by a planned move after this request resolved it (F6): nothing was written, and
         // the move's hold decides where it goes.
         if matches!(error, EnqueueError::Closed) && engine.gc_state().gate.handed_off() {
-            return held_by_a_split(state, seg, engine).await;
+            return held_by_a_split(state, seg, &engine).await;
         }
         return Err(enqueue_refused(&error));
     }
-    let answered = crate::topology::gate::parked::answered(rx, engine);
+    let answered = crate::topology::gate::parked::answered(rx, &engine);
     match tokio::time::timeout(APPEND_TIMEOUT, answered).await {
-        Ok(Ok(Err(AppendErr::Splitting))) => held_by_a_split(state, seg, engine).await,
+        Ok(Ok(Err(AppendErr::Splitting))) => held_by_a_split(state, seg, &engine).await,
         Ok(Ok(o)) => Ok(o),
         _ => fail(
             FailureClass::Timeout,
