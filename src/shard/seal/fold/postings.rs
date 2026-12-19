@@ -293,6 +293,12 @@ pub(super) async fn test_sink_and_output_guards(engine: &ShardEngine) {
     };
     mp.write(&[0u8; 100]).await.unwrap();
     assert_eq!(mp.buf.len(), 100, "small write must stay buffered");
+    mp.write(&vec![0u8; PART]).await.unwrap();
+    assert_eq!(
+        mp.buf.len(),
+        100,
+        "PART - buf.len() must flush one full PART and retain 100 trailing bytes"
+    );
     mp.upload.as_mut().unwrap().abort().await.unwrap();
 
     // 2. Non-multipart sink refuses overflow (> PART) and PutMode::Create

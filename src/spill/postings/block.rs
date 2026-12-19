@@ -237,7 +237,17 @@ mod tests {
             last: (fp, 8),
         };
         assert!(decode(&raw_block(&[good]), good_fence).is_some());
-        let mut odd = vec![0u8; 34];
+        let too_many_fence = super::Fence {
+            first: (fp, 0),
+            last: (fp, u64::from(BLOCK_PAGES)),
+        };
+        assert!(
+            decode(&raw_block(&too_many), too_many_fence).is_none(),
+            "> BLOCK_PAGES multiple-of-33 block must be refused"
+        );
+        let mut odd = raw_block(&[good]);
+        odd.truncate(odd.len() - 4);
+        odd.push(0);
         odd.extend_from_slice(&super::crc32c(&odd).to_le_bytes());
         assert!(decode(&odd, good_fence).is_none());
         assert!(
