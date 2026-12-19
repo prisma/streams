@@ -4505,7 +4505,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "89555f4bd09d94abddafb1859f044fe9c4f605a963c73f587b4ab94a0865ad75",
+    "function_sha256": "94dfb977ae13a337e8f813797ffc8606a1f44791d87a5a7ee551475f729bb417",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_controller.rs",

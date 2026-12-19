@@ -971,9 +971,12 @@ async fn a_refused_metrics_point_is_sent_again_at_the_next_drain_round() {
     state.admission.set_max_inflight(1);
     state.admission.add_inflight_for_test(2);
     crate::billing::spawn_telemetry(state.clone(), &rig.tasks);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while state.admission.snapshot().shed.inflight == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "first point shed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(ops_metrics_records(&state).await, 0, "shed");
-    assert!(state.admission.snapshot().shed.inflight >= 1);
     let shed = state.runtime.ops.last_snapshot().map(|s| s.ts_ms);
     state.admission.add_inflight_for_test(-2);
     let cleared_ms = state.protocol_clock.now().ms();
