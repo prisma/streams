@@ -358,38 +358,54 @@ async fn r06a_zero_payload_and_filtered_miss_pages_bound_record_and_scan_work() 
         let (engine, key) =
             mixed_fixture(FrameCompression::ZstdLevel1, ring, history, &records).await;
         let handle = engine.stream_handle([8; 16]).await.unwrap();
-        for selector in [None, Some("absent")] {
-            let first = read_merged(
-                &key,
-                &[9; 16],
-                &handle,
-                &engine,
-                0,
-                selector,
-                1 << 20,
-                Deliver::Durable,
-            )
-            .await
-            .unwrap();
-            assert_eq!(first.scanned_through(0), 4096);
-            assert_eq!(first.recs.len(), if selector.is_none() { 4096 } else { 0 });
-            assert!(!first.completed);
-            let second = read_merged(
-                &key,
-                &[9; 16],
-                &handle,
-                &engine,
-                4096,
-                selector,
-                1 << 20,
-                Deliver::Durable,
-            )
-            .await
-            .unwrap();
-            assert_eq!(second.scanned_through(4096), 5000);
-            assert_eq!(second.recs.len(), if selector.is_none() { 904 } else { 0 });
-            assert!(second.completed);
-        }
+        let first = read_merged(
+            &key,
+            &[9; 16],
+            &handle,
+            &engine,
+            0,
+            None,
+            1 << 20,
+            Deliver::Durable,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.scanned_through(0), 4096);
+        assert_eq!(first.recs.len(), 4096);
+        assert!(!first.completed);
+        let second = read_merged(
+            &key,
+            &[9; 16],
+            &handle,
+            &engine,
+            4096,
+            None,
+            1 << 20,
+            Deliver::Durable,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.scanned_through(4096), 5000);
+        assert_eq!(second.recs.len(), 904);
+        assert!(second.completed);
+        // Edge change #296: a keyed read is bounded by the work budget rather
+        // than the 4096-record scan window, so 5000 absent-key records finish
+        // in one pass.
+        let keyed = read_merged(
+            &key,
+            &[9; 16],
+            &handle,
+            &engine,
+            0,
+            Some("absent"),
+            1 << 20,
+            Deliver::Durable,
+        )
+        .await
+        .unwrap();
+        assert_eq!(keyed.scanned_through(0), 5000);
+        assert_eq!(keyed.recs.len(), 0);
+        assert!(keyed.completed);
         engine.begin_close();
         engine
             .await_terminated(Duration::from_secs(5))
