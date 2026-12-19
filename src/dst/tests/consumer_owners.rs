@@ -334,3 +334,459 @@ async fn a_dead_letter_copy_reaches_a_stream_another_server_owns() {
     pair.a.shutdown().await;
     pair.b.shutdown().await;
 }
+
+/// Build a stream where seg 3/4 (low half) stay live/resident while the high
+/// half churns 23 split/merge rounds to produce 1 archive page holding
+/// archived seg 5 (with `seg_id > 3`, containing one record on `high`), and
+/// one record on `low` in resident seg 3/4.
+async fn build_asymmetric_archived(
+    state: &std::sync::Arc<crate::http::AppState>,
+    addr: Addr,
+    name: &str,
+    low: &str,
+    high: &str,
+) -> StreamDesc {
+    const MID: u64 = 0x8000_0000_0000_0000;
+    create_json_stream(addr, name).await;
+    create_consumer(addr, name, "w", b"{}").await;
+    let sref = state.deployment.raw_adapter_sref(name);
+    assert!(crate::scaler3::execute_split(state, &sref, 0, MID).await);
+    // Record in archived seg 2 (seg_id 2 < resident seg 3) for non-durable check.
+    append(addr, name, high, 9).await;
+    // Split seg 1 once so seg 0's successors (1 and 2) are both sealed once
+    // seg 2 splits, leaving resident seg 3/4 ahead of archived high-half segs.
+    assert!(crate::scaler3::execute_split(state, &sref, 1, MID / 2).await);
+    append(addr, name, low, 0).await;
+    for r in 0..23 {
+        let desc = stored(state, name).await;
+        let high_live = desc
+            .segments
+            .as_ref()
+            .unwrap()
+            .live()
+            .find(|s| s.lo >= MID)
+            .unwrap()
+            .seg_id;
+        let mid_hi = MID + (MID / 2);
+        assert!(crate::scaler3::execute_split(state, &sref, high_live, mid_hi).await);
+        if r == 0 {
+            // Lands in seg 5 or 6 (archived, with seg_id > resident seg 3/4).
+            append(addr, name, high, 1).await;
+        }
+        let desc = stored(state, name).await;
+        let kids: Vec<u32> = desc
+            .segments
+            .as_ref()
+            .unwrap()
+            .live()
+            .filter(|s| s.lo >= MID)
+            .map(|s| s.seg_id)
+            .collect();
+        assert_eq!(kids.len(), 2);
+        assert!(crate::scaler3::execute_merge(state, &sref, kids[0], kids[1]).await);
+    }
+    let desc = stored(state, name).await;
+    assert_eq!(desc.archive_pages().len(), 1);
+    desc
+}
+
+/// Drain a fresh consumer `w2` through all 3 records, consolidate all live
+/// segments onto the `home` shard so no live segment remains on `other`, then
+/// verify a walk while `other` has an in-flight group sees `drained_for_good == false`
+/// on archived seg 2 (keeping `archive_done == 0`).
+async fn verify_non_durable_archive_drain(
+    state: &std::sync::Arc<crate::http::AppState>,
+    addr: Addr,
+    desc: &StreamDesc,
+    who_base: &crate::application::consumer::frontier::Consumer,
+) {
+    let sref = state.deployment.raw_adapter_sref("arcw");
+    // Merge seg 3 (home) + seg 4 (other), then merge that with the high live
+    // segment (other) so the sole remaining live segment is on `home`.
+    assert!(crate::scaler3::execute_merge(state, &sref, 3, 4).await);
+    let cur = stored(state, "arcw").await;
+    let mut live: Vec<(u64, u32)> = cur
+        .segments
+        .as_ref()
+        .unwrap()
+        .live()
+        .map(|s| (s.lo, s.seg_id))
+        .collect();
+    live.sort_by_key(|&(lo, _)| lo);
+    assert_eq!(live.len(), 2);
+    assert!(crate::scaler3::execute_merge(state, &sref, live[0].1, live[1].1).await);
+
+    create_consumer(addr, "arcw", "w2", b"{}").await;
+    let who2 = crate::application::consumer::frontier::Consumer {
+        name: "w2".into(),
+        ..who_base.clone()
+    };
+    let pull2 = || async {
+        let (st, _, raw) = preq(
+            addr,
+            "POST",
+            "/v1/streams/arcw/consumers/w2:pull",
+            &KEY,
+            br#"{"max":1}"#,
+        )
+        .await;
+        (st, serde_json::from_slice::<Value>(&raw).unwrap())
+    };
+    for _ in 0..3 {
+        let (st, p) = pull2().await;
+        assert_eq!(st, 200);
+        let tok = &delivered(&p).1[0];
+        let b = format!(r#"{{"acks":[{{"leaseToken":"{tok}"}}]}}"#);
+        let (st, _, _) = preq(
+            addr,
+            "POST",
+            "/v1/streams/arcw/consumers/w2:settle",
+            &KEY,
+            b.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200);
+    }
+    // `seg 2` lives on the `other` shard (distinct from `home`).
+    let whole = state.registry.get_whole(&sref).await.unwrap().unwrap();
+    let other_route = whole.segment_route_by_id(2).unwrap();
+    let home_route = stored(state, "arcw").await.resolve_segment("a").shard_route;
+    assert_ne!(
+        state.shards.prefix_for(&other_route),
+        state.shards.prefix_for(&home_route)
+    );
+    let engine_other = state
+        .shards
+        .resolve_routed(&other_route, crate::shard_directory::Adoption::Internal)
+        .await
+        .unwrap();
+    engine_other.test_set_in_flight(true);
+    let (st, nd) = pull2().await;
+    assert_eq!((st, delivered(&nd).0.len()), (200, 0), "{nd}");
+    assert_eq!(
+        crate::application::consumer::frontier::memo()
+            .known(&who2)
+            .1,
+        0,
+        "non-durable drain of seg 2 keeps archive open"
+    );
+    engine_other.test_set_in_flight(false);
+    let _ = desc;
+}
+
+/// Archived lineage drain: an early break on a resident segment before
+/// archived segments, a leased archived segment, and a drained-but-not-durable
+/// archived segment each keep `archive_done == 0`; once every archived segment
+/// is durably drained, `archive_done` advances and later pulls skip the
+/// archive object even if it is removed from storage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn consumer_walk_archive_drain_and_memo_skip() {
+    let _l = gap_lock().lock().await;
+    let store = mem();
+    let rig = super::fixture_http::http_rig_build(
+        store.clone(),
+        super::fixture_runtime::RigRuntime::incarnation(1),
+        super::fixture_http::HttpRigOptions {
+            prefixes: vec!["0".into(), "1".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let (state, addr) = (rig.state.clone(), rig.addr);
+    let low = (0u32..)
+        .map(|n| format!("lo{n}"))
+        .find(|k| StreamDesc::key_point(k) < 0x4000_0000_0000_0000)
+        .unwrap();
+    let high = (0u32..)
+        .map(|n| format!("hi{n}"))
+        .find(|k| {
+            let p = StreamDesc::key_point(k);
+            (0x8000_0000_0000_0000..0xC000_0000_0000_0000).contains(&p)
+        })
+        .unwrap();
+    let desc = build_asymmetric_archived(&state, addr, "arcw", &low, &high).await;
+    let sref = state.deployment.raw_adapter_sref("arcw");
+    let who = crate::application::consumer::frontier::Consumer {
+        registry: state.registry.instance(),
+        epoch: desc.epoch(),
+        generation: 1,
+        name: "w".into(),
+    };
+    let done = || crate::application::consumer::frontier::memo().known(&who).1;
+
+    // Drain seg 2 first so Pull 1 enters seg 3 (resident) with archive_open == false.
+    let (st, p0) = pull(addr, "arcw", &js(r#"{"max":1}"#)).await;
+    assert_eq!((st, delivered(&p0).0), (200, vec![(high.clone(), 9)]));
+    assert_eq!(ack(addr, "arcw", &delivered(&p0).1).await, 1);
+
+    // 1. Resident seg 3 delivers (walked.is_some() while archive_open == false):
+    // archive_done must stay 0 so archived seg 5/6 is not skipped.
+    let (st, p1) = pull(addr, "arcw", &js(r#"{"max":1}"#)).await;
+    assert_eq!((st, delivered(&p1).0), (200, vec![(low.clone(), 0)]));
+    assert_eq!(
+        done(),
+        0,
+        "early resident delivery must not mark archive done"
+    );
+    assert_eq!(ack(addr, "arcw", &delivered(&p1).1).await, 1);
+
+    // 2. Archived seg 5/6 delivers (high, 1); leave it leased so the next pull
+    // sees archived seg 5/6 idle/undrained (archive_open |= archived(seg)).
+    let (st, p2) = pull(addr, "arcw", &js(r#"{"max":1}"#)).await;
+    assert_eq!((st, delivered(&p2).0), (200, vec![(high.clone(), 1)]));
+    let (st, idle) = pull(addr, "arcw", &js(r#"{"max":1}"#)).await;
+    assert_eq!((st, delivered(&idle).0.len()), (200, 0));
+    assert_eq!(done(), 0, "leased archived segment keeps archive open");
+    assert_eq!(ack(addr, "arcw", &delivered(&p2).1).await, 1);
+
+    // 3. Durable drain completes the archive; non-durable drain via `w2` keeps it open.
+    let (st, fin) = pull(addr, "arcw", &js(r#"{"max":1}"#)).await;
+    assert_eq!((st, delivered(&fin).0.len()), (200, 0));
+    assert_eq!(done(), 1, "durable drain marks archive done");
+    verify_non_durable_archive_drain(&state, addr, &desc, &who).await;
+
+    // 4. Delete the archive page from storage and verify `w` skips loading it.
+    use futures_util::TryStreamExt;
+    use object_store::{ObjectStore, ObjectStoreExt};
+    let listed: Vec<_> = store.list(None).try_collect().await.unwrap();
+    let page_obj = listed
+        .into_iter()
+        .find(|m| m.location.as_ref().contains("lineage"))
+        .unwrap();
+    store.delete(&page_obj.location).await.unwrap();
+    state.registry.invalidate(&sref);
+    let (st, after_del) = pull(addr, "arcw", &js(r#"{"max":1}"#)).await;
+    assert_eq!((st, delivered(&after_del).0.len()), (200, 0));
+    rig.shutdown().await;
+}
+
+/// Walk accounting and fast paths: idle pulls report exact backlog, a poison
+/// settle immediately re-walks to deliver the unblocked record on the same
+/// key, and both `sealed_empty` and `known` drained foreign segments are
+/// skipped without contacting an unreachable owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn consumer_walk_backlog_poison_rewalk_and_skips() {
+    let _l = gap_lock().lock().await;
+    let pair = pair().await;
+    let (a, b) = (pair.a.addr, pair.b.addr);
+    create_json_stream(a, "walkcov").await;
+    ring(&pair, "walkcov");
+    create_consumer(a, "walkcov", "w", br#"{"maxAttempts":1}"#).await;
+
+    // 1. Two records on key "p": pull record 0, verify idle pull reports
+    // backlog == 2 (kills `backlog +=` -> `*=` and deleting `backlog`).
+    append(a, "walkcov", "p", 0).await;
+    append(a, "walkcov", "p", 1).await;
+    let (st, p0) = pull(a, "walkcov", &js(r#"{"max":1,"visibilityMs":1000}"#)).await;
+    assert_eq!((st, delivered(&p0).0), (200, vec![("p".to_string(), 0)]));
+    let (st, idle) = pull(a, "walkcov", &js(r#"{"max":1}"#)).await;
+    assert_eq!((st, idle["backlog"].as_i64()), (200, Some(2)), "{idle}");
+
+    // 2. After lease expiry, next pull settles poisoned record 0 (settled_poison == 1)
+    // and immediately re-walks to deliver record 1 in the SAME pull.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let (st, p1) = pull(a, "walkcov", &js(r#"{"max":1}"#)).await;
+    assert_eq!(
+        (st, delivered(&p1).0),
+        (200, vec![("p".to_string(), 1)]),
+        "poison settle must re-walk immediately: {p1}"
+    );
+    assert_eq!(ack(a, "walkcov", &delivered(&p1).1).await, 1);
+
+    // 3. Split seg 0 -> seg 1 (inst-a) + seg 2 (inst-b); append to seg 2;
+    // split seg 2 -> seg 3 (inst-b, empty) + seg 4 (inst-a); drain seg 2
+    // (now `known` on inst-a); merge seg 1 + seg 3 -> seg 5 on inst-a so
+    // inst-b owns only `known` seg 2 and `sealed_empty` seg 3.
+    let child = split_key_away(&pair, "walkcov", "kh").await;
+    append(b, "walkcov", "kh", 10).await;
+    let sref = pair.a.state.deployment.raw_adapter_sref("walkcov");
+    let mid = StreamDesc::key_point("kh") + 1;
+    assert!(crate::scaler3::execute_split(&pair.b.state, &sref, child.seg_id, mid).await);
+    let (st, got) = pull(a, "walkcov", &js(r#"{"max":2}"#)).await;
+    assert_eq!((st, delivered(&got).0), (200, vec![("kh".to_string(), 10)]));
+    assert_eq!(ack(a, "walkcov", &delivered(&got).1).await, 1);
+    let (st, _) = pull(a, "walkcov", &js(r#"{"max":2}"#)).await;
+    assert_eq!(st, 200);
+    assert!(crate::scaler3::execute_merge(&pair.a.state, &sref, 1, 3).await);
+
+    // Point inst-b to a dead port: pulling must skip both known seg 2 and
+    // sealed_empty seg 3 without contacting inst-b.
+    pair.a.state.peer.set_peer("inst-b", "http://127.0.0.1:1");
+    let (st, skipped) = pull(a, "walkcov", &js(r#"{"max":2}"#)).await;
+    assert_eq!((st, delivered(&skipped).0.len()), (200, 0), "{skipped}");
+    pair.a.shutdown().await;
+    pair.b.shutdown().await;
+}
+
+/// Foreign `POST /v1/internal/segment-ready` returns JSON on owner and 409 +
+/// `Streams-Replay-To` on non-owner; `shown` respects wait timeout and wakes
+/// with an incremented digest when an in-flight lease expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn pull_wait_shown_endpoint_and_lease_expiry() {
+    use crate::application::consumer_remote::{ReadyReply, ReadyRequest};
+    use crate::application::read_remote::InternalTarget;
+
+    let _l = gap_lock().lock().await;
+    let pair = pair().await;
+    let (a, b) = (pair.a.addr, pair.b.addr);
+    split_stream(&pair, "pw", async {}).await;
+    let desc = stored(&pair.a.state, "pw").await;
+    let child = desc.resolve_segment("kh");
+    let svc_b = pair.b.state.consumer_service();
+
+    let target = InternalTarget::of(&desc, child.seg_id).unwrap();
+    let req_body = serde_json::to_vec(&ReadyRequest {
+        consumer: "w".into(),
+        generation: 1,
+        wait_ms: 0,
+        seen: None,
+    })
+    .unwrap();
+    let owned = target.headers();
+    let mut hdrs: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    hdrs.push(("authorization", "Bearer dst-internal-token"));
+    hdrs.push(("content-type", "application/json"));
+    let (st, _, raw) =
+        super::fixture_requests::hreq(b, "POST", "/v1/internal/segment-ready/pw", &hdrs, &req_body)
+            .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+    let init: ReadyReply = serde_json::from_slice(&raw).unwrap();
+
+    let (st, rh, _) =
+        super::fixture_requests::hreq(a, "POST", "/v1/internal/segment-ready/pw", &hdrs, &req_body)
+            .await;
+    assert_eq!(st, 409);
+    assert_eq!(
+        rh.get("streams-replay-to").map(String::as_str),
+        Some("inst-b")
+    );
+
+    let t0 = Instant::now();
+    let waited = svc_b
+        .ready_here(
+            &desc,
+            child.seg_id,
+            ReadyRequest {
+                consumer: "w".into(),
+                generation: 1,
+                wait_ms: 250,
+                seen: Some(init),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        t0.elapsed() >= Duration::from_millis(200),
+        "{:?}",
+        t0.elapsed()
+    );
+    assert_eq!(waited.digest, init.digest);
+
+    append(b, "pw", "kh", 1).await;
+    let (st, p) = pull(a, "pw", &js(r#"{"max":1,"visibilityMs":250}"#)).await;
+    assert_eq!((st, delivered(&p).0.len()), (200, 1));
+    let leased = svc_b
+        .ready_here(
+            &desc,
+            child.seg_id,
+            ReadyRequest {
+                consumer: "w".into(),
+                generation: 1,
+                wait_ms: 0,
+                seen: None,
+            },
+        )
+        .await
+        .unwrap();
+    let t1 = Instant::now();
+    let expired = svc_b
+        .ready_here(
+            &desc,
+            child.seg_id,
+            ReadyRequest {
+                consumer: "w".into(),
+                generation: 1,
+                wait_ms: 5000,
+                seen: Some(leased),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(t1.elapsed() < Duration::from_secs(2));
+    assert_eq!(expired.digest, leased.digest.wrapping_add(1));
+
+    pair.a.shutdown().await;
+    pair.b.shutdown().await;
+}
+
+/// `Waits::ready` queries foreign owners, `PullPark::wait` returns false at a
+/// passed deadline and pauses before returning true when a peer is down, and
+/// `LineageWatch::of` returns None when a segment's shard fails without naming
+/// another owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn pull_wait_ready_pause_and_lineage_watch_error() {
+    use crate::application::consumer::frontier::Segment;
+    use crate::application::consumer::{LineageWatch, PullInput, Waiting, Waits};
+
+    let _l = gap_lock().lock().await;
+    let pair = pair().await;
+    split_stream(&pair, "pw2", async {}).await;
+    let desc = stored(&pair.a.state, "pw2").await;
+    let child = desc.resolve_segment("kh");
+    let seg = Segment {
+        seg_id: child.seg_id,
+        identity: child.identity,
+        route: child.shard_route,
+        lo: 0,
+        hi: u64::MAX,
+        sealed_end: None,
+    };
+    let svc_a = pair.a.state.consumer_service();
+    let waiting = [Waiting {
+        segment: seg,
+        owner: Some("inst-b".into()),
+    }];
+    let waits = Waits {
+        desc: &desc,
+        consumer: "w",
+        generation: 1,
+        segments: &waiting,
+    };
+    assert!(
+        waits
+            .ready(&svc_a, &waiting[0], None, Duration::from_millis(100))
+            .await
+            .is_some()
+    );
+    let park = PullInput::default().park;
+    assert!(!park.wait(&svc_a, &waits, tokio::time::Instant::now()).await);
+    pair.a.state.peer.set_peer("inst-b", "http://127.0.0.1:1");
+    let tp = Instant::now();
+    let paused = park
+        .wait(
+            &svc_a,
+            &waits,
+            tokio::time::Instant::now() + Duration::from_millis(300),
+        )
+        .await;
+    assert!(paused, "pause must return true to walk again");
+    assert!(
+        tp.elapsed() >= Duration::from_millis(40),
+        "{:?}",
+        tp.elapsed()
+    );
+
+    let root_route = desc.segment_route_by_id(0).unwrap();
+    let root_engine = pair
+        .a
+        .state
+        .shards
+        .resolve_routed(&root_route, crate::shard_directory::Adoption::Internal)
+        .await
+        .unwrap();
+    root_engine.begin_close();
+    assert!(LineageWatch::of(&svc_a, &desc).await.is_none());
+
+    pair.a.shutdown().await;
+    pair.b.shutdown().await;
+}

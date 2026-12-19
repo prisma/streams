@@ -104,6 +104,33 @@ impl super::ShardEngine {
         let seq = seq.map(|raw| decode_seq_row(&raw)).transpose()?;
         Ok((producer, seq))
     }
+
+    /// Test helper: push or clear a synthetic in-flight group (`seq = 0`) so
+    /// callers outside `mod shard` can exercise `applied_is_durable() == false`
+    /// without blocking subsequent real commits (`seq > 0`).
+    #[cfg(test)]
+    pub(crate) fn test_set_in_flight(&self, active: bool) {
+        if active {
+            self.in_flight
+                .lock()
+                .unwrap()
+                .publication()
+                .unwrap()
+                .push(super::InFlightGroup {
+                    seq: 0,
+                    written_at: std::time::Instant::now(),
+                    queue_wait_us: 0,
+                    encode_us: 0,
+                    write_us: 0,
+                    reqs: 1,
+                    records_n: 0,
+                    bytes: 0,
+                    effects: super::DurableEffects::default(),
+                });
+        } else {
+            let _ = self.in_flight.lock().unwrap().take_durable(0);
+        }
+    }
 }
 
 impl super::StreamHandle {

@@ -373,8 +373,7 @@ async fn segment_lanes_endpoint_guards_key_liveness_staleness_and_cache_refresh(
         crate::application::read_remote::InternalTarget::of(&live_desc, 0).unwrap();
     bad_target.stream_epoch[0] ^= 0xff;
     let bad_owned = bad_target.headers();
-    let mut bad_hdrs: Vec<(&str, &str)> =
-        bad_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let mut bad_hdrs: Vec<(&str, &str)> = bad_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     bad_hdrs.push(("authorization", "Bearer dst-internal-token"));
     let (status, _, body) = hreq(a, "GET", &url, &bad_hdrs, b"").await;
     assert_eq!(status, 409);

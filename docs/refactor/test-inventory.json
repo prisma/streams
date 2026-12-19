@@ -8335,6 +8335,28 @@
     "scenarios": []
   },
   {
+    "name": "consumer_walk_archive_drain_and_memo_skip",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "6752b1c7cc1acf0ccfcbe7926882f27ea5930170da3e47a58c387fcf47268a92",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_owners.rs",
+    "scenarios": []
+  },
+  {
+    "name": "consumer_walk_backlog_poison_rewalk_and_skips",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "fe9c5857407e61f28339c3c65fe7004c81269b007204545f98b108a7573d99be",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_owners.rs",
+    "scenarios": []
+  },
+  {
     "name": "corrupt_postings_fall_back_to_the_envelope",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -8686,6 +8708,17 @@
       "let s = FaultStore::uniform(inner.clone(), 3, FaultPlan::new(100, 0, 0));"
     ],
     "file": "src/dst/tests/fault_substrate.rs",
+    "scenarios": []
+  },
+  {
+    "name": "delivery_token_deadline_stale_guards_and_dlq_blocked",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "52f966e2fb61d3636de5f996b890c23d452d5896a5c109c293128d25ecb2d782",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_dlq.rs",
     "scenarios": []
   },
   {
@@ -11829,6 +11862,28 @@
     "scenarios": []
   },
   {
+    "name": "pull_wait_ready_pause_and_lineage_watch_error",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "19c7719108a8f008fe36e9626c83b0e1385a62d4087089c64904a7bc0813608b",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_owners.rs",
+    "scenarios": []
+  },
+  {
+    "name": "pull_wait_shown_endpoint_and_lease_expiry",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "538e72cf8dfb043ef78d110716bf51a3b1754bafc782c38f60512b7b9bfc5a22",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_owners.rs",
+    "scenarios": []
+  },
+  {
     "name": "put_records_byte_count",
     "attributes": [
       "#[tokio::test(crate = \"crate::test_rt\")]"
@@ -12596,6 +12651,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/live_wait.rs",
+    "scenarios": []
+  },
+  {
+    "name": "receive_local_marks_drained_and_durability_for_sealed_segment",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "ff21636d469e76974aff8aaff68b02fb16f9a2fad923bbeabef28671c62e2f61",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_dlq.rs",
     "scenarios": []
   },
   {

@@ -147,16 +147,13 @@ async fn walk_once(call: &SegmentCall<'_>, lease: Lease) -> Result<Walked, Consu
     // Whether an archived segment is still to drain: the archive is read
     // again by the next walk.
     let mut archive_open = false;
-    let archived = |segment: &Segment| {
-        !lineage.resident.is_empty() && !lineage.resident.contains(&segment.seg_id)
-    };
+    let archived = |segment: &Segment| !lineage.resident.contains(&segment.seg_id);
     let mut walked = None;
     for segment in &lineage.segments {
         if known.contains(&segment.seg_id) || segment.sealed_empty() {
             continue;
         }
         if !frontier.deliverable(segment) {
-            archive_open |= archived(segment);
             continue;
         }
         let place = place(call.state, segment).await?;
@@ -179,9 +176,7 @@ async fn walk_once(call: &SegmentCall<'_>, lease: Lease) -> Result<Walked, Consu
             break;
         }
         backlog += received.backlog;
-        if segment.sealed_end.is_none() || received.backlog > 0 {
-            frontier.hold(segment);
-        }
+        frontier.hold(segment);
         waiting.push(Waiting {
             segment: *segment,
             owner: match place {
@@ -191,7 +186,7 @@ async fn walk_once(call: &SegmentCall<'_>, lease: Lease) -> Result<Walked, Consu
         });
     }
     // A walk that stopped early has not seen the later archived segments.
-    let whole_walk = walked.is_none() && !lineage.resident.is_empty() && !archive_open;
+    let whole_walk = walked.is_none() && !archive_open;
     let archive_done = if whole_walk { lineage.pages } else { 0 };
     frontier::memo().remember(&who, &drained, archive_done);
     Ok(walked.unwrap_or(Walked::Idle { backlog, waiting }))
@@ -227,6 +222,7 @@ pub(crate) async fn pull(
         generation: record.generation,
         descriptor: desc.clone(),
     };
+    let mut settled = 0..64usize;
     loop {
         let call = SegmentCall {
             state: &state,
@@ -239,9 +235,24 @@ pub(crate) async fn pull(
         };
         let (backlog, waiting) = match walk_once(&call, lease).await? {
             Walked::Leased(received) => return Ok(outcome(received, Vec::new())),
-            Walked::Settled => continue,
+            Walked::Settled => {
+                if settled.next().is_none() {
+                    return Ok(outcome(Received::default(), Vec::new()));
+                }
+                continue;
+            }
             Walked::Idle { backlog, waiting } => (backlog, waiting),
         };
+        if deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .is_zero()
+        {
+            let empty = Received {
+                backlog,
+                ..Default::default()
+            };
+            return Ok(outcome(empty, waiting));
+        }
         let waits = Waits {
             desc: &desc,
             consumer: &consumer,

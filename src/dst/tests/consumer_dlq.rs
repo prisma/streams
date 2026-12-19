@@ -716,3 +716,160 @@ async fn a_pulled_visibility_beyond_the_lease_window_is_held_to_twelve_hours() {
     );
     engine_shutdown(&state).await;
 }
+
+/// Pulled lease tokens carry a future deadline, settle rejects tokens with a
+/// mismatched consumer generation or unknown segment id as stale, and a
+/// poisoned settle against a missing dead-letter stream reports `dlqBlocked`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn delivery_token_deadline_stale_guards_and_dlq_blocked() {
+    let (state, addr) = http_rig(mem()).await;
+    let (status, _, body) = preq(
+        addr,
+        "PUT",
+        "/v1/streams/del-cov",
+        &KEY,
+        br#"{"format":{"kind":"json"}}"#,
+    )
+    .await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    append_keyed(addr, "del-cov", "k", br#"{"n":1}"#).await;
+    let (status, _, body) = preq(
+        addr,
+        "PUT",
+        "/v1/streams/temp-dlq",
+        &KEY,
+        br#"{"format":{"kind":"json"}}"#,
+    )
+    .await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let cfg = br#"{"maxAttempts":1,"deadLetterStream":"temp-dlq"}"#;
+    let (status, _, body) =
+        preq(addr, "PUT", "/v1/streams/del-cov/consumers/work", &KEY, cfg).await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = preq(addr, "DELETE", "/v1/streams/temp-dlq", &KEY, b"").await;
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+
+    let before = crate::shard::now_ms();
+    let pulled = bounded_pull(addr, "del-cov", br#"{"visibilityMs":10000}"#).await;
+    let token = pulled["messages"][0]["leaseToken"].as_str().unwrap();
+    let sref = state.deployment.raw_adapter_sref("del-cov");
+    let desc = state.registry.get(&sref).await.unwrap().unwrap();
+    let lt = crate::product_cursor::LeaseToken::decode(
+        token,
+        &desc.project_id,
+        &super::fixture_storage::skey(),
+        &desc.epoch(),
+    )
+    .unwrap();
+    assert!(
+        lt.deadline_ms >= before + 10_000,
+        "lease token deadline must be in the future: {} vs {}",
+        lt.deadline_ms,
+        before
+    );
+
+    // Forge tokens with (a) wrong consumer_gen + valid seg_id, (b) right
+    // consumer_gen + unknown seg_id: both must be rejected as stale.
+    let mut wrong_gen = lt.clone();
+    wrong_gen.consumer_gen += 1;
+    let mut wrong_seg = lt.clone();
+    wrong_seg.msg.seg_id = 99;
+    let t_gen = wrong_gen.encode(&desc.project_id, &super::fixture_storage::skey());
+    let t_seg = wrong_seg.encode(&desc.project_id, &super::fixture_storage::skey());
+    for bad in [&t_gen, &t_seg] {
+        let body = format!(r#"{{"acks":[{{"leaseToken":"{bad}"}}]}}"#);
+        let (st, _, raw) = preq(
+            addr,
+            "POST",
+            "/v1/streams/del-cov/consumers/work:settle",
+            &KEY,
+            body.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+        let ans: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            (ans["acked"].as_i64(), ans["stale"].as_i64()),
+            (Some(0), Some(1))
+        );
+    }
+
+    // Retry a maxAttempts=1 lease whose DLQ stream does not exist: dlqBlocked == 1.
+    let body = format!(r#"{{"retries":[{{"leaseToken":"{token}"}}]}}"#);
+    let (st, _, raw) = preq(
+        addr,
+        "POST",
+        "/v1/streams/del-cov/consumers/work:settle",
+        &KEY,
+        body.as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+    let ans: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(ans["dlqBlocked"].as_i64(), Some(1), "{ans}");
+    engine_shutdown(&state).await;
+}
+
+/// `receive_local` on a drained sealed segment sets both `drained` and
+/// `drained_for_good` accurately according to engine durability.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn receive_local_marks_drained_and_durability_for_sealed_segment() {
+    let (state, addr) = http_rig(mem()).await;
+    let (status, _, body) = preq(
+        addr,
+        "PUT",
+        "/v1/streams/del-drn",
+        &KEY,
+        br#"{"format":{"kind":"json"}}"#,
+    )
+    .await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let sref = state.deployment.raw_adapter_sref("del-drn");
+    let desc = state.registry.get(&sref).await.unwrap().unwrap();
+    let seg_route = desc.resolve_segment("k");
+    let engine = state
+        .shards
+        .resolve_routed(
+            &seg_route.shard_route,
+            crate::shard_directory::Adoption::Internal,
+        )
+        .await
+        .unwrap();
+    let seg = crate::application::consumer::frontier::Segment {
+        seg_id: 0,
+        identity: seg_route.identity,
+        route: seg_route.shard_route,
+        lo: 0,
+        hi: u64::MAX,
+        sealed_end: Some(0),
+    };
+    let svc = state.consumer_service();
+    let ccfg = crate::queue::ConsumerConfig::default();
+    let skey = super::fixture_storage::skey();
+    let call = crate::application::consumer::delivery::SegmentCall {
+        state: &svc,
+        desc: &desc,
+        key: &skey,
+        epoch: desc.epoch(),
+        consumer: "work",
+        generation: 1,
+        config: &ccfg,
+    };
+    let lease = crate::application::consumer::delivery::Lease {
+        max: 1,
+        visibility_ms: 1000,
+    };
+    let durable =
+        crate::application::consumer::delivery::receive_local(&call, &engine, &seg, lease)
+            .await
+            .unwrap();
+    assert!(durable.drained && durable.drained_for_good);
+    engine.test_set_in_flight(true);
+    let inflight =
+        crate::application::consumer::delivery::receive_local(&call, &engine, &seg, lease)
+            .await
+            .unwrap();
+    assert!(inflight.drained && !inflight.drained_for_good);
+    engine.test_set_in_flight(false);
+    engine_shutdown(&state).await;
+}
