@@ -114,6 +114,11 @@ pub(super) async fn seed(
     if producer.is_none() && sequence.is_none() {
         return Ok(Lanes::default());
     }
+    // A stream that never split has one segment: its committer reads its
+    // own rows, and there is no predecessor to ask.
+    if desc.segments.is_none() {
+        return Ok(Lanes::default());
+    }
     // A segment this instance does not serve is answered by the submit.
     let resolved = state
         .shards
@@ -131,9 +136,7 @@ pub(super) async fn seed(
         producer: producer.filter(|_| !has_producer),
         seq: !has_seq,
     };
-    // A stream that never split has one segment: its committer reads its
-    // own rows, and there is no predecessor to ask.
-    if wanted.nothing() || desc.segments.is_none() {
+    if wanted.nothing() {
         return Ok(Lanes::default());
     }
     // The child's own rows win over any predecessor's.
@@ -165,8 +168,8 @@ pub(super) async fn seed(
             lanes.seeded_from = Some((span.seg_id, row));
             wanted.producer = None;
         }
-        if wanted.seq && seq.is_some() {
-            handle.seed_lanes(key_hash, None, seq);
+        if let Some(seq) = seq {
+            handle.seed_lanes(key_hash, None, Some(seq));
             wanted.seq = false;
         }
     }
@@ -263,6 +266,10 @@ impl WireLanes {
     }
 }
 
+fn can_follow_redirect(hop: usize, owner: &str, next: &str, known_peer: bool) -> bool {
+    hop == 0 && next != owner && known_peer
+}
+
 /// Ask `owner` for the rows of the sealed segment `ask` names, following at
 /// most one ownership redirect to a peer the trusted table lists.
 async fn remote_lanes(
@@ -307,7 +314,7 @@ async fn remote_lanes(
         let moved = response.headers().get("streams-replay-to");
         let moved = moved.and_then(|v| v.to_str().ok()).map(str::to_owned);
         if let (409, Some(next)) = (status, moved) {
-            if hop == 0 && next != owner && peer.has_peer(&next) {
+            if can_follow_redirect(hop, &owner, &next, peer.has_peer(&next)) {
                 owner = next;
                 continue;
             }
@@ -323,4 +330,69 @@ async fn remote_lanes(
         return lanes.rows();
     }
     Err(unresolved("two ownership redirects"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lanes, Wanted, can_follow_redirect};
+    use crate::shard::AppendAck;
+
+    fn ack(duplicate: bool, producer: Option<(u64, u64)>, last_offset: u64) -> AppendAck {
+        AppendAck {
+            next_offset: last_offset + 1,
+            last_offset,
+            duplicate,
+            closed: false,
+            producer,
+        }
+    }
+
+    #[test]
+    fn lanes_origin_remaps_only_matching_seeded_duplicate() {
+        let lanes = Lanes {
+            seeded_from: Some((0, (1, 5, 42, [0; 16]))),
+        };
+        let (seg, out) = lanes.origin(2, ack(true, Some((1, 5)), 42));
+        assert_eq!(
+            (seg, out.duplicate, out.producer, out.last_offset),
+            (0, true, Some((1, 5)), 42)
+        );
+        assert_eq!(
+            lanes.origin(2, ack(false, Some((1, 5)), 42)).0,
+            2,
+            "fresh commit belongs to child"
+        );
+        assert_eq!(
+            lanes.origin(2, ack(true, Some((1, 6)), 42)).0,
+            2,
+            "different seq belongs to child"
+        );
+        assert_eq!(
+            lanes.origin(2, ack(true, Some((1, 5)), 99)).0,
+            2,
+            "different offset belongs to child"
+        );
+    }
+
+    #[test]
+    fn wanted_and_redirect_helpers_cover_every_guard() {
+        let none = Wanted {
+            key_hash: [0; 16],
+            producer: None,
+            seq: false,
+        };
+        assert!(none.nothing());
+        assert!(
+            !Wanted {
+                producer: Some("p"),
+                ..none
+            }
+            .nothing()
+        );
+        assert!(!Wanted { seq: true, ..none }.nothing());
+        assert!(can_follow_redirect(0, "a", "b", true));
+        assert!(!can_follow_redirect(1, "a", "b", true));
+        assert!(!can_follow_redirect(0, "a", "a", true));
+        assert!(!can_follow_redirect(0, "a", "b", false));
+    }
 }

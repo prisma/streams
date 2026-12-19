@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 
 use super::super::AppState;
 use super::InternalOperation;
-use crate::application::append::{AppendCode, WireAppend, WireAppended};
+use crate::application::append::{WireAppend, WireAppended};
 
 pub(super) async fn segment_append(
     State(state): State<Arc<AppState>>,
@@ -61,7 +61,6 @@ pub(super) async fn segment_append(
     };
     let result = state.append_service().execute(command).await;
     if let Err(failure) = &result
-        && failure.code == AppendCode::NotOwner
         && let Some(owner) = &failure.owner
     {
         let mut moved = refused(StatusCode::CONFLICT, "not_ring_owner", &failure.message);

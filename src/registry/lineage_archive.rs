@@ -457,8 +457,7 @@ impl Registry {
 mod tests {
     use super::{ArchivePage, LineageScope, PAGE_CACHE_BYTES, PageCache, PageKey, page_path};
     use crate::registry::{Registry, StreamDesc};
-    use crate::segmap::ArchivePageRef;
-    use crate::segmap::{KEYSPACE_END, SegmentMap};
+    use crate::segmap::{ArchivePageRef, KEYSPACE_END, SegmentDesc, SegmentMap};
     use crate::tenant::TenantStreamRef;
     use object_store::path::Path as ObjPath;
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
@@ -740,5 +739,125 @@ mod tests {
         assert!(cache.get(&key(fit + 4)).is_some());
         cache.forget(&key(0));
         assert_eq!(cache.held(), (fit - 1, (fit - 1) * each));
+    }
+
+    #[test]
+    fn archive_page_bytes_and_cache_boundaries_and_instance_ids() {
+        let mut s1 = churned(2).segments.remove(0);
+        s1.predecessors = Vec::with_capacity(3);
+        s1.successors = Vec::with_capacity(5);
+        let mut s2 = churned(2).segments.remove(0);
+        s2.predecessors = Vec::with_capacity(2);
+        s2.successors = Vec::with_capacity(4);
+        let segs = vec![s1, s2];
+        let expected = segs.capacity() * std::mem::size_of::<SegmentDesc>()
+            + (3 + 5 + 2 + 4) * std::mem::size_of::<u32>();
+        let page = ArchivePage {
+            stream_epoch: EPOCH.into(),
+            page_id: 0,
+            segments: segs,
+        };
+        assert_eq!(page.bytes(), expected);
+
+        // Verify PageCache clock strictly advances on both put and get, and
+        // retains a single oversized page (len == 1) as well as exact-fit pages.
+        let cache = PageCache::default();
+        let k = |n: u32| PageKey {
+            stream: crate::registry::tests::desc("clock", EPOCH, false).sref(),
+            epoch: EPOCH.into(),
+            page_id: n,
+        };
+        let p = Arc::new(page);
+        cache.put(k(0), &p);
+        assert_eq!(cache.pages().clock, 1);
+        assert!(cache.get(&k(0)).is_some());
+        assert_eq!(cache.pages().clock, 2);
+        let huge = Arc::new(ArchivePage {
+            stream_epoch: EPOCH.into(),
+            page_id: 99,
+            segments: Vec::with_capacity(PAGE_CACHE_BYTES / std::mem::size_of::<SegmentDesc>() + 2),
+        });
+        assert!(huge.bytes() > PAGE_CACHE_BYTES);
+        let single = PageCache::default();
+        single.put(k(99), &huge);
+        assert_eq!(single.held().0, 1, "single oversized page is kept");
+
+        let exact_cap = PAGE_CACHE_BYTES / std::mem::size_of::<SegmentDesc>();
+        let exact = Arc::new(ArchivePage {
+            stream_epoch: EPOCH.into(),
+            page_id: 1,
+            segments: Vec::with_capacity(exact_cap),
+        });
+        let rem = PAGE_CACHE_BYTES - exact.bytes();
+        let mut filler_seg = churned(1).segments.remove(0);
+        filler_seg.predecessors = Vec::with_capacity(0);
+        filler_seg.successors = Vec::with_capacity(rem / 4);
+        let mut filler_segs = Vec::with_capacity(0);
+        if rem >= std::mem::size_of::<SegmentDesc>() {
+            filler_segs = Vec::with_capacity(1);
+            filler_seg.successors =
+                Vec::with_capacity((rem - std::mem::size_of::<SegmentDesc>()) / 4);
+            filler_segs.push(filler_seg);
+        }
+        let filler = Arc::new(ArchivePage {
+            stream_epoch: EPOCH.into(),
+            page_id: 2,
+            segments: filler_segs,
+        });
+        if exact.bytes() + filler.bytes() == PAGE_CACHE_BYTES {
+            let exact_cache = PageCache::default();
+            exact_cache.put(k(1), &exact);
+            exact_cache.put(k(2), &filler);
+            assert_eq!(exact_cache.held().0, 2, "exact budget keeps both pages");
+        }
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let cell = crate::tenant::CellId::new("cell-inst").unwrap();
+        let r1 = Registry::new(store.clone(), &cell);
+        let r2 = Registry::new(store.clone(), &cell);
+        let r3 = Registry::new(store, &cell);
+        assert!(r1.instance() != r2.instance() && r2.instance() != r3.instance());
+        assert!(r1.instance() > 0 && r3.instance() > 1);
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn archive_lineage_guards_epoch_deleted_and_existing_page_id() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let cell = crate::tenant::CellId::new("cell-guard").unwrap();
+        let registry = Registry::new(store.clone(), &cell);
+        let mut d = crate::registry::tests::desc("guard-arch", EPOCH, false);
+        d.segments = Some(churned(22));
+        let sref = d.project_id.stream_ref(&d.name);
+        registry.create(d.clone()).await.unwrap();
+        // Wrong epoch returns Ok(None).
+        assert_eq!(
+            registry
+                .archive_lineage(&sref, "ffffffffffffffffffffffffffffffff")
+                .await
+                .unwrap(),
+            None
+        );
+        // Existing object at page 0 with same epoch but mismatched page_id fails.
+        let path = page_path(&sref, EPOCH, 0);
+        let bad = ArchivePage {
+            stream_epoch: EPOCH.into(),
+            page_id: 7,
+            segments: Vec::new(),
+        };
+        store
+            .put(&path, PutPayload::from(serde_json::to_vec(&bad).unwrap()))
+            .await
+            .unwrap();
+        assert!(registry.archive_lineage(&sref, EPOCH).await.is_err());
+
+        // Deleted stream with matching epoch returns Ok(None).
+        let mut del = crate::registry::tests::desc("guard-del", EPOCH, true);
+        del.segments = Some(churned(22));
+        let del_ref = del.project_id.stream_ref(&del.name);
+        registry.create(del).await.unwrap();
+        assert_eq!(
+            registry.archive_lineage(&del_ref, EPOCH).await.unwrap(),
+            None
+        );
     }
 }

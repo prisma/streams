@@ -8061,6 +8061,17 @@
     "scenarios": []
   },
   {
+    "name": "cached_producer_lane_does_not_contact_predecessor_for_unwanted_seq",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "6ea4b4a49c2bbab62fe3cd65abfa74edd4d332e0002f82a894d3bdf26321c561",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/segment_lanes.rs",
+    "scenarios": []
+  },
+  {
     "name": "cancelled_final_preserves_claim_and_only_definitive_retry_releases_it",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -11261,6 +11272,17 @@
     "scenarios": []
   },
   {
+    "name": "peer_call_post_enforces_redirect_status_hop_self_and_known_peer",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "9feed2d3e3fd9f8ef00db86c7cec1f1ff0313fd701417dcabb12912e8d7330f6",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/segment_lanes.rs",
+    "scenarios": []
+  },
+  {
     "name": "per_project_state_is_bounded_and_released",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -13232,6 +13254,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/seal_convergence.rs",
+    "scenarios": []
+  },
+  {
+    "name": "segment_lanes_endpoint_guards_key_liveness_staleness_and_cache_refresh",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "33ae4dbff98c131ad1e72b45efdcba8df860facb611a84a5db55363111260fb2",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/segment_lanes.rs",
     "scenarios": []
   },
   {

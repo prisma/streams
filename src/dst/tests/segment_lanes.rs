@@ -287,3 +287,203 @@ async fn a_streams_lanes_leave_its_handle_once_durable() {
     assert_eq!((status, &next["duplicate"]), (200, &false.into()));
     engine_shutdown(&state).await;
 }
+
+/// Once a sealed predecessor's producer lane is cached on the child's owner,
+/// a producer-only append (with `wanted.seq == false`) answers from cache
+/// without contacting the predecessor's owner even if that peer is down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn cached_producer_lane_does_not_contact_predecessor_for_unwanted_seq() {
+    let _l = gap_lock().lock().await;
+    let pair = pair().await;
+    let (a, b) = (pair.a.addr, pair.b.addr);
+    create_json_stream(a, "cached").await;
+    ring(&pair, "cached");
+    assert_eq!(produce(a, "cached", "kh", "0", b"{\"n\":0}").await.0, 200);
+    let child = split_key_away(&pair, "cached", "kh").await;
+
+    // First retry populates the lane cache on inst-b for the sealed root.
+    let (status, first) = produce(b, "cached", "kh", "0", b"{\"n\":0}").await;
+    assert_eq!((status, &first["duplicate"]), (200, &true.into()));
+
+    // Evict the handle's in-memory producer map and point inst-b at a dead
+    // peer for inst-a so any unnecessary peer call (e.g. ask_seq = true) fails.
+    let adoption = crate::shard_directory::Adoption::Internal;
+    let engine = pair
+        .b
+        .state
+        .shards
+        .resolve_routed(&child.shard_route, adoption)
+        .await
+        .unwrap();
+    let handle = engine.stream_handle(child.identity).await.unwrap();
+    handle.state.lock().unwrap().producers.clear();
+    pair.b.state.peer.set_peer("inst-a", "http://127.0.0.1:1");
+
+    let (status, second) = produce(b, "cached", "kh", "0", b"{\"n\":0}").await;
+    assert_eq!(
+        (status, &second["duplicate"]),
+        (200, &true.into()),
+        "cached producer hit must not query dead predecessor: {second}"
+    );
+    pair.a.shutdown().await;
+    pair.b.shutdown().await;
+}
+
+/// `GET /v1/internal/segment-lanes` refuses malformed keys, live segments,
+/// and stale epochs with typed error responses, and invalidates a stale
+/// registry cache to serve a freshly sealed segment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn segment_lanes_endpoint_guards_key_liveness_staleness_and_cache_refresh() {
+    let _l = gap_lock().lock().await;
+    let pair = pair().await;
+    let a = pair.a.addr;
+    create_json_stream(a, "ep").await;
+    ring(&pair, "ep");
+    assert_eq!(produce(a, "ep", "kh", "0", b"{\"n\":0}").await.0, 200);
+    let live_desc = stored(&pair.a.state, "ep").await;
+    let key_hex = crate::crypto::hex(&live_desc.resolve_segment("kh").key_hash.0);
+    let url = format!("/v1/internal/segment-lanes/ep?key={key_hex}&producer=svc");
+    let target = crate::application::read_remote::InternalTarget::of(&live_desc, 0).unwrap();
+    let owned_headers = target.headers();
+    let mut hdrs: Vec<(&str, &str)> = owned_headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    hdrs.push(("authorization", "Bearer dst-internal-token"));
+
+    // 1. Malformed key returns 400 invalid_target.
+    let (status, _, body) = hreq(
+        a,
+        "GET",
+        "/v1/internal/segment-lanes/ep?key=nothex",
+        &hdrs,
+        b"",
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(String::from_utf8_lossy(&body).contains("invalid_target"));
+
+    // 2. Live segment returns 409 segment_live.
+    let (status, _, body) = hreq(a, "GET", &url, &hdrs, b"").await;
+    assert_eq!(status, 409);
+    assert!(String::from_utf8_lossy(&body).contains("segment_live"));
+
+    // 3. Stale epoch returns 409 stale_target (not segment_live).
+    let mut bad_target =
+        crate::application::read_remote::InternalTarget::of(&live_desc, 0).unwrap();
+    bad_target.stream_epoch[0] ^= 0xff;
+    let bad_owned = bad_target.headers();
+    let mut bad_hdrs: Vec<(&str, &str)> =
+        bad_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    bad_hdrs.push(("authorization", "Bearer dst-internal-token"));
+    let (status, _, body) = hreq(a, "GET", &url, &bad_hdrs, b"").await;
+    assert_eq!(status, 409);
+    assert!(
+        String::from_utf8_lossy(&body).contains("stale_target"),
+        "expected stale_target, got {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // 4. Warm inst-b's registry cache before inst-a splits the stream, then
+    // hand shard 0 to inst-b: inst-b must invalidate its stale cache on retry
+    // and serve the freshly sealed root.
+    let sref = pair.a.state.deployment.raw_adapter_sref("ep");
+    let _ = pair.b.state.registry.get(&sref).await.unwrap();
+    split_key_away(&pair, "ep", "kh").await;
+    let root_route = live_desc.segment_route_by_id(0).unwrap();
+    let root_prefix = pair.b.state.shards.prefix_for(&root_route);
+    pair.b.state.ownership.set_override(&root_prefix, "inst-b");
+    let (status, _, body) = hreq(pair.b.addr, "GET", &url, &hdrs, b"").await;
+    assert_eq!(
+        status,
+        200,
+        "stale cache must refresh and serve sealed root: {}",
+        String::from_utf8_lossy(&body)
+    );
+    pair.a.shutdown().await;
+    pair.b.shutdown().await;
+}
+
+/// Serve a fixed sequence of HTTP responses on `listener` without spawning.
+async fn serve_mock_peer(
+    listener: tokio::net::TcpListener,
+    replies: &[(u16, Option<&'static str>, &'static str)],
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for &(status, replay_to, body) in replies {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            break;
+        };
+        let mut buf = [0u8; 2048];
+        let _n = stream.read(&mut buf).await.unwrap_or(0);
+        let extra = replay_to
+            .map(|r| format!("streams-replay-to: {r}\r\n"))
+            .unwrap_or_default();
+        let resp = format!(
+            "HTTP/1.1 {status} OK\r\ncontent-length: {}\r\nconnection: close\r\n{extra}\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    }
+}
+
+/// `PeerCall::post` ignores `streams-replay-to` on non-409 statuses, follows
+/// exactly one redirect to a known distinct peer, and rejects second hops,
+/// self-redirects, and unknown peers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn peer_call_post_enforces_redirect_status_hop_self_and_known_peer() {
+    use crate::application::peer_call::PeerCall;
+    use crate::application::read_remote::InternalTarget;
+    use crate::peer::PeerClient;
+    use std::time::Duration;
+
+    let target = InternalTarget {
+        project_id: crate::tenant::ProjectId::new("proj").unwrap(),
+        stream_epoch: [1u8; 16],
+        seg_id: 0,
+        identity: [2u8; 16],
+    };
+    let peer = PeerClient::new(None, None);
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    peer.set_peer("p1", &format!("http://{}", l1.local_addr().unwrap()));
+    peer.set_peer("p2", &format!("http://{}", l2.local_addr().unwrap()));
+    let call = PeerCall {
+        peer: &peer,
+        target: &target,
+        key: None,
+        timeout: Duration::from_secs(5),
+    };
+    let r1 = [
+        (200, Some("p2"), "non409"),
+        (409, Some("p2"), ""),
+        (409, Some("p2"), ""),
+        (409, Some("p1"), ""),
+        (409, Some("unknown"), ""),
+    ];
+    let r2 = [(200, None, "hopped"), (409, Some("p1"), "")];
+
+    let client = async {
+        // 1. 200 with streams-replay-to must NOT redirect.
+        let (st, body) = call.post("p1", "test", &()).await.unwrap();
+        assert_eq!((st, body.as_ref()), (200, b"non409".as_slice()));
+
+        // 2. Single 409 redirect to known distinct peer succeeds.
+        let (st, body) = call.post("p1", "test", &()).await.unwrap();
+        assert_eq!((st, body.as_ref()), (200, b"hopped".as_slice()));
+
+        // 3. Second redirect (hop == 1) is rejected even to a known distinct peer.
+        let err = call.post("p1", "test", &()).await.unwrap_err();
+        assert!(err.contains("cannot be followed"), "{err}");
+
+        // 4. Self-redirect (next == owner) on hop 0 is rejected.
+        let err = call.post("p1", "test", &()).await.unwrap_err();
+        assert!(err.contains("cannot be followed"), "{err}");
+
+        // 5. Redirect to unknown peer (!has_peer) on hop 0 is rejected.
+        let err = call.post("p1", "test", &()).await.unwrap_err();
+        assert!(err.contains("cannot be followed"), "{err}");
+    };
+    tokio::join!(serve_mock_peer(l1, &r1), serve_mock_peer(l2, &r2), client);
+}

@@ -206,3 +206,99 @@ impl super::StreamHandle {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::lane_cache::Known;
+    use super::{ProducerRow, encode_producer_row};
+    use crate::shard::rows::{producer_key, seq_key};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn engine_and_handle_lane_accessors_round_trip() {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let db = Arc::new(
+            crate::keyspace::db_builder("lane-rows", store.clone())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let engine = super::super::ShardEngine::start(
+            "lane-rows".into(),
+            db,
+            store,
+            super::super::ShardConfig::default(),
+            None,
+            Default::default(),
+        );
+        assert!(engine.applied_is_durable());
+        engine
+            .in_flight
+            .lock()
+            .unwrap()
+            .publication()
+            .unwrap()
+            .push(super::super::InFlightGroup {
+                seq: 1,
+                written_at: std::time::Instant::now(),
+                queue_wait_us: 0,
+                encode_us: 0,
+                write_us: 0,
+                reqs: 1,
+                records_n: 0,
+                bytes: 0,
+                effects: super::super::DurableEffects::default(),
+            });
+        assert!(!engine.applied_is_durable());
+        let _ = engine.in_flight.lock().unwrap().take_durable(1);
+        assert!(engine.applied_is_durable());
+
+        let id = [0x21u8; 16];
+        let kh = [0x31u8; 16];
+        let row: ProducerRow = (2, 7, 19, [0x44; 16]);
+        let mut batch = slatedb::WriteBatch::new();
+        batch.put(producer_key(&id, &kh, "p1"), encode_producer_row(row));
+        batch.put(seq_key(&id, &kh), b"seq-007");
+        engine.db.write(batch).await.unwrap();
+        let stored = engine
+            .stored_lanes(&id, &kh, Some("p1"), true)
+            .await
+            .unwrap();
+        assert_eq!(stored, (Some(row), Some("seq-007".to_string())));
+
+        let handle = engine.stream_handle([0x22u8; 16]).await.unwrap();
+        assert_eq!(handle.lanes_held(kh, None, false), (true, true));
+        assert_eq!(handle.lanes_held(kh, Some("p1"), false), (false, true));
+        assert_eq!(handle.lanes_held(kh, None, true), (true, false));
+        assert_eq!(handle.lanes_held(kh, Some("p1"), true), (false, false));
+        handle.seed_lanes(kh, Some(("p1", row)), None);
+        assert_eq!(handle.lanes_held(kh, Some("p1"), true), (true, false));
+        handle.seed_lanes(kh, None, Some("seq-007".to_string()));
+        assert_eq!(handle.lanes_held(kh, Some("p1"), true), (true, true));
+
+        let prev = [0x23u8; 16];
+        assert!(
+            handle
+                .known_sealed_lanes(prev, kh, Some("p1"), true)
+                .producer
+                .is_unknown()
+        );
+        handle.remember_sealed_lanes(
+            prev,
+            kh,
+            Some(("p1", Some(row))),
+            Some(&Some("seq-007".to_string())),
+        );
+        let known = handle.known_sealed_lanes(prev, kh, Some("p1"), true);
+        assert_eq!(known.producer, Known::Row(row));
+        assert_eq!(known.seq, Known::Row("seq-007".to_string()));
+
+        engine.begin_close();
+        engine
+            .await_terminated(Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+}

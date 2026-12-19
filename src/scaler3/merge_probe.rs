@@ -222,8 +222,10 @@ mod tests {
 
     #[test]
     fn scaler_heat_scales_each_limit_axis_by_hot_pct() {
-        let mut policy = crate::scaler3::ScalePolicy::default();
-        policy.hot_pct = 0.5;
+        let policy = crate::scaler3::ScalePolicy {
+            hot_pct: 0.5,
+            ..Default::default()
+        };
         let desc = crate::sse::feed::tests::test_desc("heat-axes");
         let seg = desc.resolve_segment("");
         // Bytes axis only (reqs/recs huge so bytes dominates): 100 B / (200 * 0.5) = 1.0
