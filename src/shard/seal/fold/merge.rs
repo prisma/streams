@@ -41,20 +41,34 @@ pub(super) struct Input {
     pub(super) footer: Vec<FooterEntry>,
 }
 
-/// The inputs of the next merge, oldest first, if one is due.
+/// Pack the oldest eligible inputs of one level up to `fan_in` and
+/// `half_budget`, returning `Some` only when at least two fit.
+fn pack_level(
+    eligible: &[(&Pointer, u64)],
+    fan_in: usize,
+    half_budget: u64,
+) -> Option<Vec<Pointer>> {
+    if eligible.len() < fan_in {
+        return None;
+    }
+    let mut inputs = Vec::new();
+    let mut total = 0u64;
+    for &(p, charge) in eligible.iter().take(fan_in) {
+        if total.saturating_add(charge) > half_budget {
+            break;
+        }
+        total = total.saturating_add(charge);
+        inputs.push(p.clone());
+    }
+    (inputs.len() >= 2).then_some(inputs)
+}
+
+/// The inputs of the next merge, oldest first, by full object length.
+#[cfg(test)]
 pub(super) fn merge_inputs(
     set: &BTreeMap<ObjectId, Pointer>,
     s: &FoldSettings,
 ) -> Option<Vec<Pointer>> {
-    // Large posting prefixes are streamed. Check actual retained suffix
-    // lengths against the shared budget again when reading their footers.
-    let charge = |p: &Pointer| {
-        if p.len > 8 << 20 {
-            u64::from(p.footer_len).saturating_add(p.entries.saturating_mul(64))
-        } else {
-            p.len
-        }
-    };
     let item_cap = s.merge_bytes / 4;
     for level in 0..format::MAX_LEVEL {
         let fan_in = s
@@ -63,23 +77,12 @@ pub(super) fn merge_inputs(
             .copied()
             .unwrap_or(usize::MAX)
             .max(2);
-        let eligible: Vec<&Pointer> = set
+        let eligible: Vec<(&Pointer, u64)> = set
             .values()
-            .filter(|p| p.level == level && charge(p) <= item_cap)
+            .filter(|p| p.level == level && p.len <= item_cap)
+            .map(|p| (p, p.len))
             .collect();
-        if eligible.len() < fan_in {
-            continue;
-        }
-        let mut inputs = Vec::new();
-        let mut total = 0u64;
-        for p in eligible.into_iter().take(fan_in) {
-            if total + charge(p) > s.merge_bytes / 2 {
-                break;
-            }
-            total += charge(p);
-            inputs.push(p.clone());
-        }
-        if inputs.len() >= 2 {
+        if let Some(inputs) = pack_level(&eligible, fan_in, s.merge_bytes / 2) {
             return Some(inputs);
         }
     }
@@ -87,6 +90,50 @@ pub(super) fn merge_inputs(
 }
 
 impl ShardEngine {
+    async fn merge_charge(&self, p: &Pointer) -> Result<u64, FoldError> {
+        let footer = self
+            .fetch_footer(p)
+            .await
+            .map_err(|e| FoldError::Verify(format!("{e:?}")))?;
+        let posting_bytes: u64 = footer
+            .iter()
+            .map(|f| format::posting_len(f.posting_count))
+            .sum();
+        Ok(p.footer_off.saturating_sub(posting_bytes))
+    }
+
+    async fn select_merge_inputs(
+        &self,
+        set: &BTreeMap<ObjectId, Pointer>,
+        s: &FoldSettings,
+    ) -> Result<Option<Vec<Pointer>>, FoldError> {
+        let item_cap = s.merge_bytes / 4;
+        let half_budget = s.merge_bytes / 2;
+        for level in 0..format::MAX_LEVEL {
+            let fan_in = s
+                .fan_in
+                .get(usize::from(level))
+                .copied()
+                .unwrap_or(usize::MAX)
+                .max(2);
+            let at_level: Vec<&Pointer> = set.values().filter(|p| p.level == level).collect();
+            if at_level.len() < fan_in {
+                continue;
+            }
+            let mut eligible = Vec::new();
+            for p in at_level {
+                let charge = self.merge_charge(p).await?;
+                if charge <= item_cap {
+                    eligible.push((p, charge));
+                }
+            }
+            if let Some(inputs) = pack_level(&eligible, fan_in, half_budget) {
+                return Ok(Some(inputs));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) async fn merge_logged(self: &Arc<Self>) {
         while let Some(result) = self.merge_once().await {
             if let Err(e) = result {
@@ -106,7 +153,14 @@ impl ShardEngine {
         }
         let fs = self.fold_state();
         let _one = fs.serial.lock().await;
-        let inputs = merge_inputs(&fs.set(), &fs.settings())?;
+        let inputs = match self.select_merge_inputs(&fs.set(), &fs.settings()).await {
+            Ok(Some(inputs)) => inputs,
+            Ok(None) => return None,
+            Err(e) => {
+                fs.counters.merge_failures.fetch_add(1, Ordering::Relaxed);
+                return Some(Err(e));
+            }
+        };
         let Ok(_permit) = crate::spill::budget::merge_permit().acquire().await else {
             return None;
         };

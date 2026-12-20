@@ -436,3 +436,82 @@ async fn postings_sink_output_and_two_stream_merge_preserve_bases() {
     }
     engine.begin_close();
 }
+
+/// Bloom-heavy >8 MiB run-index objects (Astra #11): an object whose real
+/// chronological suffix exceeds `merge_bytes / 4` (even when `footer_len +
+/// entries * 64` undercounts it) must be excluded by exact suffix sizing so
+/// remaining eligible objects at the same level still merge cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn merge_excludes_oversized_bloom_suffix_and_packs_exact_suffix_within_budget() {
+    use super::postings::{Segment, Source};
+    use crate::spill::object::{CHUNK_CRC_LEN, CHUNK_HEADER_LEN, DIR_ENTRY_LEN};
+    use crate::spill::postings::seed::Seed;
+
+    let rig = rig_with("bloom-suffix-cap", manual(), 0, Duration::from_millis(2)).await;
+    let engine = &rig.engine;
+    let fs = engine.fold_state();
+    fs.configure(|s| {
+        s.auto = false;
+        s.fan_in = [2, 2];
+        s.merge_bytes = 2400; // item_cap = 600, half_budget = 1200
+    });
+    let hash = [0x44; 16];
+
+    // Object 1: >8 MiB via 260,000 postings + 4 incompressible bloom DirEntries (>1,200 B suffix).
+    let mut rng = StdRng::seed_from_u64(11);
+    let count = 260_000u32;
+    let mut e0 = entry(10, 0, u64::from(count) - 1);
+    e0.keys = KeySummary::Bloom(random_bytes(&mut rng, 256).to_vec());
+    e0.page_count = count;
+    e0.chunk_len = u32::try_from(CHUNK_HEADER_LEN + CHUNK_CRC_LEN + (DIR_ENTRY_LEN + 1) * count as usize).unwrap();
+    let mut bytes = Vec::with_capacity(count as usize * 7);
+    for i in 0..count {
+        bytes.extend_from_slice(&i.reverse_bits().to_be_bytes());
+        bytes.extend_from_slice(&[0, 1, 1]);
+    }
+    let seed = Seed::checked(Bytes::from(bytes), &e0).unwrap();
+    let mut run1 = vec![e0.clone()];
+    for k in 1..6u64 {
+        let mut ek = entry(10 + k, u64::from(count) + k, u64::from(count) + k);
+        ek.keys = KeySummary::Bloom(random_bytes(&mut rng, 256).to_vec());
+        ek.page_count = 0;
+        run1.push(ek);
+    }
+    let mut w1 = ObjectWriter::new();
+    w1.push_indexed(hash, &run1, count).unwrap();
+    let c1 = engine.claim_object();
+    let mut b1 = finish(c1.id, w1, 0, 1, Orphans::default()).unwrap().unwrap();
+    b1.segments.push(Segment { count, source: Source::Seeds(vec![(0, e0, seed)]) });
+    engine.put_verified(&mut b1).await.unwrap();
+    assert!(b1.pointer.len > 8 << 20);
+    let obj1_id = c1.id;
+    fs.replace_set(|set| { set.insert(obj1_id, b1.pointer); });
+
+    // Objects 2 & 3: small valid level-0 run-index objects; set `merge_bytes`
+    // so their exact chronological suffix equals `item_cap` (`merge_bytes / 4`).
+    let mut small_suffix = 0u64;
+    for (idx, first) in [(2u64, 500_000u64), (3, 500_010)] {
+        let e = entry(100 + idx, first, first);
+        let mut w = ObjectWriter::new();
+        w.push(hash, std::slice::from_ref(&e)).unwrap();
+        let claim = engine.claim_object();
+        let mut b = finish(claim.id, w, 0, 1, Orphans::default()).unwrap().unwrap();
+        engine.put_verified(&mut b).await.unwrap();
+        small_suffix = small_suffix.max(b.pointer.footer_off);
+        fs.replace_set(|set| { set.insert(claim.id, b.pointer); });
+    }
+    fs.configure(|s| {
+        s.merge_bytes = small_suffix * 4;
+    });
+
+    let merged = engine
+        .merge_once()
+        .await
+        .expect("objects 2 and 3 must merge even with oversized object 1 present")
+        .expect("exact suffix sizing must not fail with merge suffix exceeds budget")
+        .expect("merged pointer");
+    assert_eq!(merged.level, 1);
+    assert_eq!(merged.entries, 2);
+    assert!(fs.set().contains_key(&obj1_id), "oversized object 1 stays untouched");
+    engine.begin_close();
+}
