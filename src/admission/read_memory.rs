@@ -99,12 +99,12 @@ impl ReadMemory {
         }
     }
 
-    /// Take `bytes` if they fit, or if nothing is held.
-    fn try_take(&self, bytes: u64) -> bool {
+    /// Take `bytes` if they fit, or if nothing is held and `strict` is false.
+    fn try_take(&self, bytes: u64, strict: bool) -> bool {
         let capacity = self.capacity.load(Ordering::Relaxed);
         let mut now = self.held.load(Ordering::Relaxed);
         loop {
-            if capacity > 0 && now > 0 && now.saturating_add(bytes) > capacity {
+            if capacity > 0 && (strict || now > 0) && now.saturating_add(bytes) > capacity {
                 return false;
             }
             match self.held.compare_exchange_weak(
@@ -230,6 +230,7 @@ struct SplitTake {
     mem: u64,
     proj: u64,
     own: u64,
+    strict_mem: bool,
 }
 
 impl ReadHold {
@@ -388,6 +389,7 @@ impl ReadHold {
                     mem: b,
                     proj: b,
                     own: 0,
+                    strict_mem: false,
                 }
             },
             deadline,
@@ -441,6 +443,7 @@ impl ReadHold {
                 mem: bytes,
                 proj: bytes,
                 own: 0,
+                strict_mem: false,
             },
         )
     }
@@ -459,7 +462,7 @@ impl ReadHold {
         {
             return Err(ReadRefusal::Project);
         }
-        if req.mem == 0 || memory.try_take(req.mem) {
+        if req.mem == 0 || memory.try_take(req.mem, req.strict_mem) {
             return Ok(());
         }
         // Undone without a notification: one would wake this read's own
@@ -542,15 +545,13 @@ impl ReadHold {
             Claim::Fetched => (&self.fetched, &self.decoded),
             Claim::Decoded => (&self.decoded, &self.fetched),
         };
-        let claimed = mine.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        let page_short = claimed
-            .max(other.load(Ordering::Relaxed))
-            .saturating_sub(self.bytes());
-        let state_add = match (
-            &self.project,
-            claim,
-            self.state_bytes.load(Ordering::Relaxed),
-        ) {
+        let before = mine.fetch_add(bytes, Ordering::Relaxed);
+        let other_now = other.load(Ordering::Relaxed);
+        let need = (before + bytes).max(other_now);
+        let held = self.bytes();
+        let page_short = need.saturating_sub(held);
+        let cur_state = self.state_bytes.load(Ordering::Relaxed);
+        let state_add = match (&self.project, claim, cur_state) {
             (Some(_), Claim::Fetched, 0) if self.budget <= READ_INITIAL_RESERVE => {
                 READ_REQUEST_STATE_BYTES
             }
@@ -562,22 +563,30 @@ impl ReadHold {
         }
         let line = self.ctl.project_memory_line(self.byte_weight);
         let memory = &self.ctl.inner.read_memory;
-        let own = self
-            .bytes()
-            .saturating_add(self.state_bytes.load(Ordering::Relaxed));
-        match Self::take_split_until(
-            memory,
-            self.project.as_ref(),
-            line,
-            || SplitTake {
-                mem: page_short,
-                proj: proj_short,
-                own,
-            },
-            deadline,
-        )
-        .await
-        {
+        let fast = SplitTake {
+            mem: page_short,
+            proj: proj_short,
+            own: held.saturating_add(cur_state),
+            strict_mem: true,
+        };
+        if Self::take_split(memory, self.project.as_ref(), line, fast).is_ok() {
+            self.bytes.fetch_add(page_short, Ordering::Relaxed);
+            self.state_bytes.fetch_add(state_add, Ordering::Relaxed);
+            return Ok(());
+        }
+        // Release unused pre-reservation before waiting so concurrent readers
+        // holding 256 KiB cannot deadlock each other waiting for state or
+        // first-chunk room.
+        let backed = before.max(other_now);
+        let unused = held.saturating_sub(backed);
+        self.resize(backed);
+        let slow = SplitTake {
+            mem: page_short.saturating_add(unused),
+            proj: proj_short.saturating_add(unused),
+            own: backed.saturating_add(cur_state),
+            strict_mem: true,
+        };
+        match Self::take_split_until(memory, self.project.as_ref(), line, || slow, deadline).await {
             Ok(taken) => {
                 self.bytes.fetch_add(taken.mem, Ordering::Relaxed);
                 self.state_bytes.fetch_add(state_add, Ordering::Relaxed);

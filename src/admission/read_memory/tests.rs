@@ -483,7 +483,7 @@ async fn a_first_chunk_claim_waits_for_room_and_is_refused_after_the_wait() {
         READ_MEMORY_WAIT,
         "after the wait"
     );
-    assert_eq!(ctl.read_memory().0, 1000 * KIB, "nothing taken");
+    assert_eq!(ctl.read_memory().0, 900 * KIB, "unused reserve released");
     let deadline = tokio::time::Instant::now() + READ_MEMORY_WAIT;
     let claim = hold.claim_until(Claim::Fetched, 300 * KIB, deadline);
     let release = async {
@@ -518,7 +518,7 @@ async fn a_served_requests_first_chunk_claim_covers_it_waits_and_keeps_its_refus
             );
             assert_eq!(tokio::time::Instant::now() - started, READ_MEMORY_WAIT);
             assert_eq!(read_refused(), Some(ReadRefusal::Instance), "kept");
-            assert_eq!(ctl.read_memory().0, 1000 * KIB, "nothing taken");
+            assert_eq!(ctl.read_memory().0, 900 * KIB, "unused reserve released");
             let release = async {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 drop(other);
@@ -577,13 +577,15 @@ async fn a_deep_read_charges_request_state_beside_its_page() {
     );
     assert_eq!(
         ledgers(),
-        (1500 * KIB + 256 * KIB, 1500 * KIB + 256 * KIB),
-        "rolled back"
+        (1500 * KIB, 1500 * KIB),
+        "unused reserve released on wait"
     );
+    drop(deep);
     drop(blocker);
 
     // First sealed chunk (even tiny, page_short == 0) charges 512 KiB state
     // in the project ledger while instance read memory stays at page bytes.
+    let deep = ReadHold::try_reserve(&ctl, registry.read_bytes(&id), line, 256 * KIB).unwrap();
     let deadline = tokio::time::Instant::now() + READ_MEMORY_WAIT;
     assert_eq!(
         deep.claim_until(Claim::Fetched, 64 * KIB, deadline).await,
@@ -749,4 +751,113 @@ async fn a_sole_deep_read_fits_under_a_small_project_line_while_a_second_is_refu
     );
     drop(sole);
     assert_eq!(ledgers(), (0, 0));
+}
+
+/// Concurrent reads that each hold their 256 KiB initial reservation up to
+/// the project or instance line must not deadlock each other in `claim_until`
+/// when claiming deep-read request state or a larger first chunk: waiting
+/// reads release their unused pre-reservation so peers make progress and
+/// settle without hitting `READ_MEMORY_WAIT`.
+#[tokio::test(start_paused = true, crate = "crate::test_rt")]
+async fn concurrent_deep_reads_at_a_full_line_release_unused_reserve_and_never_deadlock() {
+    let pc = ctl(64); // 16 MiB instance read memory
+    let line = 4 * MIB;
+    pc.set_project_memory_pressure_bytes(line);
+    let registry = QuotaRegistry::default();
+    let id = project(&registry);
+    let entry = registry.pressure_handle(&id).unwrap();
+
+    // 16 x 256 KiB = 4 MiB: 0 B free under the project line.
+    let holds: Vec<_> = (0..16)
+        .map(|_| ReadHold::try_reserve(&pc, registry.read_bytes(&id), line, 256 * KIB).unwrap())
+        .collect();
+    assert_eq!(entry.estimated_pressure_bytes(), line);
+    let started = tokio::time::Instant::now();
+    let futs = holds.into_iter().map(|hold| async move {
+        let deadline = started + READ_MEMORY_WAIT;
+        let res = hold.claim_until(Claim::Fetched, 512 * KIB, deadline).await;
+        if res.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            hold.settle(512 * KIB);
+        }
+        drop(hold);
+        res
+    });
+    let results = futures_util::future::join_all(futs).await;
+    assert!(
+        results.iter().all(Result::is_ok),
+        "all 16 concurrent deep reads must finish without deadlock: {results:?}"
+    );
+    assert!(
+        tokio::time::Instant::now() - started < READ_MEMORY_WAIT,
+        "must complete well before READ_MEMORY_WAIT"
+    );
+    assert_eq!((pc.read_memory().0, entry.estimated_pressure_bytes()), (0, 0));
+
+    // Same on the instance read-memory ledger (8 x 256 KiB = 2 MiB capacity).
+    let ic = ctl(8); // 2 MiB read memory
+    let iholds: Vec<_> = (0..8)
+        .map(|_| ReadHold::try_reserve(&ic, None, 0, 256 * KIB).unwrap())
+        .collect();
+    let started = tokio::time::Instant::now();
+    let ifuts = iholds.into_iter().map(|hold| async move {
+        let deadline = started + READ_MEMORY_WAIT;
+        let res = hold.claim_until(Claim::Fetched, 512 * KIB, deadline).await;
+        if res.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(hold);
+        res
+    });
+    let iresults = futures_util::future::join_all(ifuts).await;
+    assert!(
+        iresults.iter().all(Result::is_ok),
+        "all 8 concurrent instance-bound reads must finish without deadlock: {iresults:?}"
+    );
+    assert!(tokio::time::Instant::now() - started < READ_MEMORY_WAIT);
+    assert_eq!(ic.read_memory().0, 0);
+}
+
+/// Slow-path `claim_until` with already-backed bytes (`backed > 0`, `state_bytes > 0`)
+/// releases only the unused portion of `self.bytes` while waiting, and still fits
+/// once a peer releases even when `line` is smaller than this sole reader's total.
+#[tokio::test(start_paused = true, crate = "crate::test_rt")]
+async fn slow_path_claim_until_keeps_backed_bytes_and_sole_reader_progress() {
+    let state = READ_REQUEST_STATE_BYTES;
+    let ctl = ctl(16);
+    let line = 700 * KIB;
+    ctl.set_project_memory_pressure_bytes(line);
+    let registry = QuotaRegistry::default();
+    let id = project(&registry);
+    let entry = registry.pressure_handle(&id).unwrap();
+
+    let sole = ReadHold::try_reserve(&ctl, registry.read_bytes(&id), line, 256 * KIB).unwrap();
+    let deadline = tokio::time::Instant::now() + READ_MEMORY_WAIT;
+    // First claim fits on fast path (sole reader): bytes=256 KiB, fetched=100 KiB, state=512 KiB.
+    assert_eq!(sole.claim_until(Claim::Fetched, 100 * KIB, deadline).await, Ok(()));
+    assert_eq!((ctl.read_memory().0, entry.estimated_pressure_bytes()), (256 * KIB, 256 * KIB + state));
+
+    // A peer holds 64 KiB so the second claim fails the fast path, enters the slow path,
+    // releases only the 156 KiB unused portion (leaving 100 KiB backed + 512 KiB state),
+    // and succeeds once the peer drops even though 400 KiB + 512 KiB > 700 KiB line.
+    let peer = ReadHold::unreserved(&ctl, registry.read_bytes(&id));
+    peer.settle(64 * KIB);
+    let wait = sole.claim_until(Claim::Fetched, 300 * KIB, deadline);
+    let drop_peer = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            ctl.read_memory().0,
+            100 * KIB + 64 * KIB,
+            "unused 156 KiB released while waiting; 100 KiB backed kept"
+        );
+        drop(peer);
+    };
+    let (res, ()) = futures_util::future::join(wait, drop_peer).await;
+    assert_eq!(res, Ok(()), "sole remaining reader fits past small line on slow path");
+    assert_eq!(
+        (ctl.read_memory().0, entry.estimated_pressure_bytes()),
+        (400 * KIB, 400 * KIB + state)
+    );
+    drop(sole);
+    assert_eq!((ctl.read_memory().0, entry.estimated_pressure_bytes()), (0, 0));
 }
