@@ -21,10 +21,16 @@ pub(super) const MAX_DATA: usize = 64;
 const MAX_BLOCKS: usize = 64;
 const MAX_BYTES: u64 = 1 << 20;
 
+struct IndexRange {
+    range: Range<u64>,
+    forced: bool,
+}
+
 struct Window {
     list: Vec<Candidate>,
     pages: BTreeMap<(ObjectId, u64), Vec<Page>>,
     seeds: BTreeMap<(ObjectId, u64), Seed>,
+    from: u64,
     to: u64,
     blocks: usize,
     bytes: u64,
@@ -32,12 +38,12 @@ struct Window {
 }
 
 impl Window {
-    fn charge(&mut self, len: u64) -> bool {
-        if self.blocks == MAX_BLOCKS || len > MAX_BYTES - self.bytes {
+    fn charge(&mut self, len: u64, forced: bool) -> bool {
+        if !forced && (self.blocks >= MAX_BLOCKS || len > MAX_BYTES.saturating_sub(self.bytes)) {
             return false;
         }
-        self.blocks += 1;
-        self.bytes += len;
+        self.blocks = self.blocks.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(len);
         true
     }
 
@@ -51,6 +57,7 @@ impl Window {
             list: Vec::new(),
             pages: BTreeMap::new(),
             seeds: BTreeMap::new(),
+            from: scan.from,
             to: scan.to,
             blocks: 0,
             bytes: 0,
@@ -81,16 +88,16 @@ impl Window {
         &mut self,
         engine: &ShardEngine,
         loc: &Locator,
-        range: Range<u64>,
+        spec: IndexRange,
         check: impl Fn(&[u8]) -> Option<T>,
     ) -> Result<Option<T>, RangeReadError> {
-        let len = range.end - range.start;
-        if !self.charge(len) {
+        let len = spec.range.end - spec.range.start;
+        if !self.charge(len, spec.forced) {
             return Ok(None);
         }
         let path = engine.run_index_path(loc.id);
         let cache = engine.layout.seal.fold.cache_scope.key(&path);
-        let off = loc.base + range.start;
+        let off = loc.base + spec.range.start;
         if let Some(IndexValue::Postings(bytes)) = index_cache().get(&cache, off)
             && bytes.len() as u64 == len
         {
@@ -99,7 +106,7 @@ impl Window {
                 .ok_or_else(|| sealed_corrupt("cached posting index"));
         }
         let raw = engine
-            .index_range_with_retries(&path, off..off + len, || self.charge(len))
+            .index_range_with_retries(&path, off..off + len, || self.charge(len, spec.forced))
             .await?;
         let value = check(&raw).ok_or_else(|| sealed_corrupt("posting index"))?;
         let bytes = Bytes::copy_from_slice(&raw);
@@ -112,29 +119,37 @@ impl Window {
         engine: &ShardEngine,
         loc: &Locator,
         run: &[DirEntry],
-        from: u64,
+        forced: bool,
     ) -> Result<bool, RangeReadError> {
         let count = loc.entry.posting_count;
         if count == 0 {
             return Ok(true);
         }
-        let Some(index) = self
-            .range(engine, loc, block::directory_range(count), block::fences)
-            .await?
-        else {
+        let dir = IndexRange {
+            range: block::directory_range(count),
+            forced,
+        };
+        let Some(index) = self.range(engine, loc, dir, block::fences).await? else {
             return Ok(false);
         };
         let mut hits = 0;
-        for (n, f) in block::seek(&index, self.fp, from..self.to) {
+        for (n, f) in block::seek(&index, self.fp, self.from..self.to) {
+            let block_forced = forced && f.first <= (self.fp, self.from);
+            let spec = IndexRange {
+                range: block::block_range(count, n),
+                forced: block_forced,
+            };
             let Some(rows) = self
-                .range(engine, loc, block::block_range(count, n), |bytes| {
-                    block::decode(bytes, f)
-                })
+                .range(engine, loc, spec, |bytes| block::decode(bytes, f))
                 .await?
             else {
+                if f.first > (self.fp, self.from) {
+                    self.to = self.to.min(f.first.1);
+                    return Ok(true);
+                }
                 return Ok(false);
             };
-            if self.consume(run, &rows, from, &mut hits)? {
+            if self.consume(run, &rows, &mut hits)? {
                 return Ok(true);
             }
         }
@@ -145,11 +160,10 @@ impl Window {
         &mut self,
         run: &[DirEntry],
         rows: &[block::Posting],
-        from: u64,
         hits: &mut usize,
     ) -> Result<bool, RangeReadError> {
         for row in rows {
-            if row.page.fp != self.fp || row.page.last < from || row.page.first >= self.to {
+            if row.page.fp != self.fp || row.page.last < self.from || row.page.first >= self.to {
                 continue;
             }
             let e = run
@@ -184,7 +198,6 @@ impl Window {
         &mut self,
         engine: &ShardEngine,
         loc: &Locator,
-        from: u64,
         key: &str,
     ) -> Result<bool, RangeReadError> {
         let f = &loc.entry;
@@ -203,18 +216,19 @@ impl Window {
             }));
             return Ok(true);
         }
-        if !self.charge(u64::from(f.run_len)) {
+        let forced = f.first <= self.from;
+        if !self.charge(u64::from(f.run_len), forced) {
             return Ok(false);
         }
         let run = engine
-            .fetch_located_run(loc.id, f, || self.charge(u64::from(f.run_len)))
+            .fetch_located_run(loc.id, f, || self.charge(u64::from(f.run_len), forced))
             .await?;
-        if !self.select(engine, loc, &run, from).await? {
+        if !self.select(engine, loc, &run, forced).await? {
             return Ok(false);
         }
         self.list.extend(
             run.iter()
-                .filter(|e| e.last >= from && e.first < self.to)
+                .filter(|e| e.last >= self.from && e.first < self.to)
                 .cloned()
                 .map(Candidate::Chunk),
         );
@@ -371,7 +385,7 @@ impl ShardEngine {
             if loc.entry.first >= window.to {
                 break;
             }
-            if !window.run(self, &loc, scan.from, key).await? {
+            if !window.run(self, &loc, key).await? {
                 window.to = window.to.min(loc.entry.first);
                 break;
             }
@@ -383,9 +397,9 @@ impl ShardEngine {
 #[cfg(test)]
 mod test_support {
     use super::{
-        Candidate, DirEntry, Fingerprint, IndexValue, MAX_BYTES, MAX_CHUNKS_LOOKED_AT, MAX_DATA,
-        ObjectId, Ordering, Page, Plans, RingScan, ShardEngine, Step, Window, block, catalog,
-        index_cache, seed,
+        Candidate, DirEntry, Fingerprint, IndexRange, IndexValue, MAX_BLOCKS, MAX_BYTES,
+        MAX_CHUNKS_LOOKED_AT, MAX_DATA, ObjectId, Ordering, Page, Plans, RingScan, ShardEngine,
+        Step, Window, block, catalog, index_cache, seed,
     };
     use crate::spill::directory::KeySummary;
     use bytes::Bytes;
@@ -418,6 +432,7 @@ mod test_support {
             list: Vec::new(),
             pages: BTreeMap::new(),
             seeds: BTreeMap::new(),
+            from: 0,
             to,
             blocks: 0,
             bytes: 0,
@@ -428,11 +443,19 @@ mod test_support {
     fn check_charge_hit_consume_and_mixed() {
         let fp = [7; 5];
         let mut w = blank_window(100, fp);
-        assert!(w.charge(MAX_BYTES), "exact MAX_BYTES must fit");
-        assert!(!w.charge(1), "1 byte over MAX_BYTES must fail");
+        assert!(w.charge(MAX_BYTES, false), "exact MAX_BYTES must fit");
+        assert!(!w.charge(1, false), "1 byte over MAX_BYTES must fail");
+        assert!(w.charge(10, true), "forced charge past MAX_BYTES succeeds");
+        assert!(!w.charge(1, false), "unforced after forced overshoot fails");
+        let mut w_blk = blank_window(100, fp);
+        for _ in 0..MAX_BLOCKS {
+            assert!(w_blk.charge(1, false));
+        }
+        assert!(w_blk.charge(1, true), "forced charge past MAX_BLOCKS succeeds");
+        assert!(!w_blk.charge(1, false), "blocks > MAX_BLOCKS still fails unforced");
         let mut w2 = blank_window(100, fp);
-        assert!(w2.charge(500_000));
-        assert!(!w2.charge(600_000), "500k + 600k > 1 MiB must fail");
+        assert!(w2.charge(500_000, false));
+        assert!(!w2.charge(600_000, false), "500k + 600k > 1 MiB must fail");
 
         let good_e = entry(1, 10, 20, 100, true);
         let pg = |first, last, byte, len| Page {
@@ -460,7 +483,7 @@ mod test_support {
             })
             .collect();
         let mut hits = 0usize;
-        assert!(wc.consume(&run, &rows, 0, &mut hits).unwrap());
+        assert!(wc.consume(&run, &rows, &mut hits).unwrap());
         assert_eq!(hits, MAX_DATA + 1);
         assert_eq!(wc.to, MAX_DATA as u64);
 
@@ -568,7 +591,8 @@ mod test_support {
             base: 0,
         };
         let mut w_run = blank_window(2, fp);
-        assert!(w_run.run(engine, &loc, 1, "k").await.unwrap());
+        w_run.from = 1;
+        assert!(w_run.run(engine, &loc, "k").await.unwrap());
         assert_eq!(w_run.list.len(), 1);
         assert_eq!(w_run.list[0].span().first, 1);
     }
@@ -606,7 +630,15 @@ mod test_support {
         let mut w_cache = blank_window(10, fp);
         assert!(
             w_cache
-                .range(engine, &loc, dir_range.clone(), block::fences)
+                .range(
+                    engine,
+                    &loc,
+                    IndexRange {
+                        range: dir_range.clone(),
+                        forced: false,
+                    },
+                    block::fences,
+                )
                 .await
                 .unwrap()
                 .is_some(),
@@ -615,7 +647,15 @@ mod test_support {
         let gets_before = engine.layout.seal.hooks.index_gets.load(Ordering::Relaxed);
         assert!(
             w_cache
-                .range(engine, &loc, dir_range, block::fences)
+                .range(
+                    engine,
+                    &loc,
+                    IndexRange {
+                        range: dir_range,
+                        forced: false,
+                    },
+                    block::fences,
+                )
                 .await
                 .unwrap()
                 .is_some()
@@ -715,6 +755,156 @@ mod test_support {
         }
     }
 
+    async fn check_oversized_boundary_run_makes_progress(engine: &ShardEngine) {
+        use object_store::ObjectStoreExt;
+        let hash = [0x8C; 16];
+        // Build a valid run whose encoded run_len strictly exceeds MAX_BYTES (1 MiB)
+        // by storing 4,500 entries with 256 B blooms (~1.2 MiB run_len).
+        let mut entries = Vec::with_capacity(4_500);
+        for i in 0..4_500u64 {
+            let mut e = entry(5000 + i, i, i, 64, false);
+            e.keys = KeySummary::Bloom(vec![0xFF; 256]);
+            e.anchors = vec![crate::spill::object::Anchor {
+                page: 1,
+                offset: i,
+                byte: 32,
+            }];
+            entries.push(e);
+        }
+        let mut writer = crate::spill::runindex::format::ObjectWriter::new();
+        writer.push_indexed(hash, &entries, 0).unwrap();
+        let id = ObjectId {
+            home: 0,
+            epoch: 1,
+            seq: 910,
+        };
+        let (bytes, trailer) = writer.finish(0).unwrap().unwrap();
+        let (_, decoded) = crate::spill::runindex::format::decode_object(&bytes).unwrap();
+        assert!(
+            u64::from(decoded[0].0.run_len) > MAX_BYTES,
+            "test fixture must exceed MAX_BYTES: run_len={}",
+            decoded[0].0.run_len
+        );
+        engine
+            .data_store
+            .put(
+                &object_store::path::Path::from(engine.run_index_path(id)),
+                bytes.clone().into(),
+            )
+            .await
+            .unwrap();
+        let pointer = crate::spill::runindex::Pointer {
+            id,
+            level: 0,
+            len: bytes.len() as u64,
+            footer_off: trailer.footer_off,
+            footer_len: trailer.footer_len,
+            runs: u64::from(trailer.runs),
+            entries: trailer.entries,
+            seals: 1,
+            orphans: crate::spill::runindex::Orphans::default(),
+            created_ms: 0,
+        };
+        let (k, v) = catalog::encode(&pointer, &decoded[0].0, 0);
+        engine.db.put(&k, &v).await.unwrap();
+        let steps = engine
+            .keyed_steps(
+                hash,
+                RingScan {
+                    from: 0,
+                    to: 4_500,
+                    max_bytes: 1 << 20,
+                },
+                "k",
+            )
+            .await
+            .unwrap();
+        assert!(
+            !steps.is_empty(),
+            "boundary run exceeding 1 MiB must still produce steps instead of collapsing to empty"
+        );
+    }
+
+    async fn check_oversized_posting_blocks_paginate(engine: &ShardEngine) {
+        use crate::spill::runindex::format::BLOCK_PAGES;
+        use object_store::ObjectStoreExt;
+        let hash = [0x8D; 16];
+        let fp = [10; 5];
+        let fp_prev = [9; 5];
+        let count = BLOCK_PAGES + 2;
+        let mut postings = Vec::with_capacity(count as usize);
+        for i in 0..BLOCK_PAGES - 2 {
+            let off = 1000 + u64::from(i);
+            postings.push(block::Posting {
+                page: Page {
+                    fp: fp_prev,
+                    first: off,
+                    last: off,
+                    byte: 0,
+                    len: 10,
+                },
+                chunk: 0,
+            });
+        }
+        for i in 0..4u64 {
+            let off = i * 2;
+            postings.push(block::Posting {
+                page: Page {
+                    fp,
+                    first: off,
+                    last: off,
+                    byte: 0,
+                    len: 10,
+                },
+                chunk: 0,
+            });
+        }
+        let mut raw = Vec::new();
+        let mut dir = Vec::new();
+        for chunk in postings.chunks(BLOCK_PAGES as usize) {
+            raw.extend_from_slice(&block::encode(chunk, &mut dir).unwrap());
+        }
+        let fences = block::fences(&dir).unwrap();
+        raw.extend_from_slice(&dir);
+        let e = entry(9000, 0, u64::from(count) * 2, 10_000, true);
+        let id = ObjectId {
+            home: 0,
+            epoch: 1,
+            seq: 911,
+        };
+        engine
+            .data_store
+            .put(
+                &object_store::path::Path::from(engine.run_index_path(id)),
+                raw.into(),
+            )
+            .await
+            .unwrap();
+        let fe = crate::spill::runindex::format::FooterEntry {
+            hash,
+            first: 0,
+            last: u64::from(count) * 2,
+            run_off: 0,
+            run_len: 0,
+            entries: 1,
+            flags: 0,
+            bloom: Default::default(),
+            posting_count: count,
+        };
+        let loc = super::Locator {
+            id,
+            entry: fe,
+            base: 0,
+        };
+        // Exhaust budget beforehand: forced boundary run still fetches directory +
+        // Block 0 (f.first <= (fp, 0)), then clamps window.to at Block 1's first offset.
+        let mut w = blank_window(u64::from(count) * 2, fp);
+        w.bytes = MAX_BYTES;
+        assert!(w.select(engine, &loc, &[e], true).await.unwrap());
+        assert_eq!(w.to, fences[1].first.1, "Block 1 cutoff must clamp window.to");
+        assert!(!w.pages.is_empty(), "Block 0 hits must be retained");
+    }
+
     impl ShardEngine {
         pub(crate) async fn test_keyed_guards(self: &std::sync::Arc<Self>) {
             check_charge_hit_consume_and_mixed();
@@ -722,6 +912,8 @@ mod test_support {
             check_range_cache_length(self).await;
             check_256_locators_boundary(self).await;
             check_directory_tiling_skips_locator_scan(self).await;
+            check_oversized_boundary_run_makes_progress(self).await;
+            check_oversized_posting_blocks_paginate(self).await;
         }
     }
 }
