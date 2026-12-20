@@ -341,6 +341,10 @@ impl ShardEngine {
         key: &str,
     ) -> Result<Vec<Step>, RangeReadError> {
         let mut window = Window::capture(self, hash, scan, key)?;
+        window.list.sort_by_key(|c| c.span().first);
+        if super::Reach::of(&window.list, scan).end >= scan.to {
+            return window.plan(self, hash, scan, key);
+        }
         let prefix = catalog::prefix(&hash);
         let start = scan.from.to_be_bytes();
         let mut scan_rows = self
@@ -672,12 +676,52 @@ mod test_support {
         );
     }
 
+    async fn check_directory_tiling_skips_locator_scan(engine: &std::sync::Arc<ShardEngine>) {
+        let hash = [0x8B; 16];
+        crate::shard::seal::tests::append_lane(
+            engine,
+            hash,
+            "k",
+            vec![
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"b"),
+                Bytes::from_static(b"c"),
+            ],
+        )
+        .await;
+        engine
+            .seal_once(crate::shard::seal::Trigger::Requested)
+            .await
+            .unwrap();
+        // Plant an undecodable locator row in SlateDB: if keyed_steps scans
+        // locators despite the in-memory directory tiling [0, to), it fails.
+        let mut key = catalog::prefix(&hash).to_vec();
+        key.extend_from_slice(&0u64.to_be_bytes());
+        engine.db.put(&key, b"corrupt").await.unwrap();
+        for to in [2u64, 3u64] {
+            let steps = engine
+                .keyed_steps(
+                    hash,
+                    RingScan {
+                        from: 0,
+                        to,
+                        max_bytes: 1 << 20,
+                    },
+                    "k",
+                )
+                .await
+                .expect("in-memory directory tiles [0, to); must skip locator scan");
+            assert_eq!(steps.len(), 1, "one tiled chunk for to={to}");
+        }
+    }
+
     impl ShardEngine {
         pub(crate) async fn test_keyed_guards(self: &std::sync::Arc<Self>) {
             check_charge_hit_consume_and_mixed();
             check_plan_and_run_filters(self).await;
             check_range_cache_length(self).await;
             check_256_locators_boundary(self).await;
+            check_directory_tiling_skips_locator_scan(self).await;
         }
     }
 }
