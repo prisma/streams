@@ -5641,6 +5641,17 @@
     "scenarios": []
   },
   {
+    "name": "a_split_drains_due_archive_batches_when_resident_map_is_at_budget",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "42def55824a43de7943391f8610a44684ac2d128376ef78989cefb11f0ef2d96",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/lineage_archive.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_split_during_a_pending_join_is_held_fleet_settling_as_02d5fb83c_requires",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

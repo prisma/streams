@@ -466,3 +466,80 @@ async fn a_live_wait_tail_reads_archived_lineage_from_beginning_and_from_archive
     assert_eq!(from_archived, (12..=44).collect::<Vec<i64>>());
     engine_shutdown(&state).await;
 }
+
+/// Recovery after an archive-store outage (Astra #9): when unarchived sealed
+/// lineage fills the resident map to `SEGMENT_BUDGET`, `execute_split_fenced`
+/// must drain due archive batches (across multiple passes) before checking the
+/// budget so the stream is not permanently wedged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_split_drains_due_archive_batches_when_resident_map_is_at_budget() {
+    use crate::segmap::{KEYSPACE_END, SegmentDesc, SegmentMap};
+
+    let _l = gap_lock().lock().await;
+    let (state, addr) = http_rig(mem()).await;
+    create_json_stream(addr, "full-arc").await;
+    let sref = state.deployment.raw_adapter_sref("full-arc");
+    let base = stored(&state, &sref).await;
+    let route = base.resolve_segment("").shard_route;
+
+    // 65 split+merge rounds + 1 final live root = 196 segments (> SEGMENT_BUDGET),
+    // leaving 193 archivable segments (two full batches: 128 + 65).
+    let mut segs = Vec::with_capacity(196);
+    let mut id = 0u32;
+    let mk = |seg_id, lo, hi, predecessors, successors, sealed: Option<u64>| SegmentDesc {
+        seg_id,
+        lo,
+        hi,
+        shard_prefix: String::new(),
+        route_hash: route,
+        created_ms: 1,
+        predecessors,
+        successors,
+        sealed_ms: sealed.map(|_| 2),
+        sealed_next_offset: sealed,
+    };
+    for r in 0..65u32 {
+        let root = id;
+        let (lo_c, hi_c, merged) = (root + 1, root + 2, root + 3);
+        let root_parents = if r == 0 { vec![] } else { vec![root - 2, root - 1] };
+        segs.push(mk(root, 0, KEYSPACE_END, root_parents, vec![lo_c, hi_c], Some(0)));
+        segs.push(mk(lo_c, 0, MID, vec![root], vec![merged], Some(0)));
+        segs.push(mk(hi_c, MID, KEYSPACE_END, vec![root], vec![merged], Some(0)));
+        id = merged;
+    }
+    segs.push(mk(id, 0, KEYSPACE_END, vec![id - 2, id - 1], vec![], None));
+    assert_eq!(segs.len(), 196);
+    let full = SegmentMap {
+        version: 127,
+        next_seg_id: id + 1,
+        segments: segs,
+        pending: None,
+        archive_pages: Vec::new(),
+    };
+    assert!(full.archive_batch().is_some());
+
+    let wrote = state
+        .registry
+        .mutate_incarnation(&sref, &base.stream_epoch, |current| {
+            let mut d = current.to_persisted();
+            d.segments = Some(full.clone());
+            crate::registry::Mutation::Write(d, ())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(wrote, crate::registry::MutationResult::Applied(())));
+    state.registry.invalidate(&sref);
+
+    assert!(
+        crate::scaler3::execute_split(&state, &sref, id, MID).await,
+        "split must drain due archive batches before enforcing SEGMENT_BUDGET"
+    );
+    let after = stored(&state, &sref).await;
+    assert!(
+        after.archive_pages().len() >= 2,
+        "expected multi-pass archive drain, got {} pages",
+        after.archive_pages().len()
+    );
+    assert!(after.segments.as_ref().unwrap().segments.len() < 64);
+    engine_shutdown(&state).await;
+}

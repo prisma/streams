@@ -304,6 +304,14 @@ pub(crate) async fn execute_split_fenced(
     seg_id: u32,
     split_at: u64,
 ) -> bool {
+    if let Ok(Some(d)) = st.registry.get(sref).await
+        && d.stream_epoch == expect_epoch
+        && d.segments
+            .as_ref()
+            .is_some_and(|m| m.archive_batch().is_some())
+    {
+        archive_sealed_lineage(st, &d).await;
+    }
     install_intent(st, sref, expect_epoch, |d, map| {
         // Fork chains stay single-segment (audit P0): stitched fork reads resolve each ancestor
         // through its ONE empty-key segment, so both a fork and a stream with forks stay pinned.
@@ -543,33 +551,43 @@ async fn publish_transition(
     true
 }
 
-/// After a transition published a map with an archive batch due: move the
-/// batch of sealed segments out of the map into its next archive page
-/// (`registry::lineage_archive`), so the map holds the live segments and
-/// their parents rather than every segment the incarnation ever had. A
-/// transition that leaves no batch due reads and writes nothing more. Best
-/// effort: a batch that does not land stays due, and the next transition
-/// cuts it.
+/// Maximum archive pages drained in one pass after a transition or before a
+/// split: clears a multi-batch backlog built up during an archive-store outage
+/// without bounding latency by the full stream history.
+const MAX_ARCHIVE_PASSES: usize = 4;
+
+/// After a transition published a map with an archive batch due (or before a
+/// split when due batches remain): move sealed segments out of the map into
+/// archive pages (`registry::lineage_archive`), so the map holds the live
+/// segments and their parents rather than every segment the incarnation ever
+/// had. A transition that leaves no batch due reads and writes nothing more.
+/// Best effort: a batch that does not land stays due, and the next transition
+/// or split drains it.
 async fn archive_sealed_lineage(st: &TopologyService, desc: &StreamDesc) {
     let sref = desc.sref();
-    match st.registry.archive_lineage(&sref, &desc.stream_epoch).await {
-        Ok(Some(page)) => {
-            st.registry.invalidate(&sref);
-            tracing::info!(
-                project = sref.project_id().as_str(),
-                stream = sref.name().as_str(),
-                epoch = desc.stream_epoch.as_str(),
-                page_id = page.page_id,
-                segments = page.record_count,
-                "sealed lineage archived"
-            );
+    for _ in 0..MAX_ARCHIVE_PASSES {
+        match st.registry.archive_lineage(&sref, &desc.stream_epoch).await {
+            Ok(Some(page)) => {
+                st.registry.invalidate(&sref);
+                tracing::info!(
+                    project = sref.project_id().as_str(),
+                    stream = sref.name().as_str(),
+                    epoch = desc.stream_epoch.as_str(),
+                    page_id = page.page_id,
+                    segments = page.record_count,
+                    "sealed lineage archived"
+                );
+            }
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(
+                    project = sref.project_id().as_str(),
+                    stream = sref.name().as_str(),
+                    "lineage archive batch left for the next transition: {error}"
+                );
+                break;
+            }
         }
-        Ok(None) => {}
-        Err(error) => tracing::warn!(
-            project = sref.project_id().as_str(),
-            stream = sref.name().as_str(),
-            "lineage archive batch left for the next transition: {error}"
-        ),
     }
 }
 
