@@ -243,9 +243,12 @@ impl Group {
             .await
             .map_err(refused)?;
         if out.messages.is_empty() {
-            self.walked = seen;
+            let Some(added) = self.lineage.retain_waiting(&service, &out).await else {
+                return Err(Box::new(super::not_owner()));
+            };
             self.remote = Some(Remote::of(&service, out, self.remote.as_ref()));
-            if self.walked.is_none() {
+            self.walked = if added { None } else { seen };
+            if !added && self.walked.is_none() {
                 // A closed engine or a poisoned state: nothing to watch.
                 return Err(Box::new(super::not_owner()));
             }

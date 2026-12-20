@@ -9685,6 +9685,17 @@
     "scenarios": []
   },
   {
+    "name": "live_wait_group_delivers_archived_backlog_and_wakes_on_local_archived_settle",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "d83bf8982aafa1c9c09ad8b0d34b8e5f76afb822798e293613277304dc3b9925",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_owners.rs",
+    "scenarios": []
+  },
+  {
     "name": "livefeed_binary_base64_header_and_exact_bytes_out",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

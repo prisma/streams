@@ -838,3 +838,100 @@ async fn a_blocked_merged_segment_holds_back_its_re_split_high_child_until_drain
     );
     engine_shutdown(&state).await;
 }
+
+/// `live:wait` group on an archived stream (Astra #6):
+/// 1. When every resident segment is loaded and drained while an archived
+///    segment still holds undelivered records, `live:wait` must still walk and
+///    deliver them instead of treating the group as drained.
+/// 2. When a local archived segment holds an in-flight lease blocking a later
+///    archived segment, settling that archived segment must wake `live:wait`
+///    immediately and deliver the unblocked archived record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn live_wait_group_delivers_archived_backlog_and_wakes_on_local_archived_settle() {
+    let _l = gap_lock().lock().await;
+    let rig = super::fixture_http::http_rig_build(
+        mem(),
+        super::fixture_runtime::RigRuntime::incarnation(1),
+        super::fixture_http::HttpRigOptions {
+            prefixes: vec!["0".into(), "1".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let (state, addr) = (rig.state.clone(), rig.addr);
+    let low = (0u32..)
+        .map(|n| format!("lo{n}"))
+        .find(|k| StreamDesc::key_point(k) < 0x4000_0000_0000_0000)
+        .unwrap();
+    let high = (0u32..)
+        .map(|n| format!("hi{n}"))
+        .find(|k| {
+            let p = StreamDesc::key_point(k);
+            (0x8000_0000_0000_0000..0xC000_0000_0000_0000).contains(&p)
+        })
+        .unwrap();
+    let desc = build_asymmetric_archived(&state, addr, "arclw", &low, &high).await;
+
+    // Drain archived seg 2 and resident seg 3 for `w`, then confirm `LineageWatch`
+    // keeps `drained == false` and reserves full coverage while archive pages
+    // remain open, and `live:wait` delivers archived seg 5/6's (high, 1).
+    let (st, p0) = pull(addr, "arclw", &js(r#"{"max":1}"#)).await;
+    assert_eq!((st, delivered(&p0).0), (200, vec![(high.clone(), 9)]));
+    assert_eq!(ack(addr, "arclw", &delivered(&p0).1).await, 1);
+    let (st, p1) = pull(addr, "arclw", &js(r#"{"max":1}"#)).await;
+    assert_eq!((st, delivered(&p1).0), (200, vec![(low.clone(), 0)]));
+    assert_eq!(ack(addr, "arclw", &delivered(&p1).1).await, 1);
+
+    let svc = state.consumer_service();
+    let watch = crate::application::consumer::LineageWatch::of(&svc, &desc)
+        .await
+        .unwrap();
+    assert!(!watch.drained("w"), "open archive must not appear drained");
+    let whole = crate::application::consumer::PULL_COVERAGE_BYTES as u64;
+    assert_eq!(watch.coverage("w", whole), whole);
+
+    let project = state.deployment.deployment_tenant().as_str().to_string();
+    let path = format!("/v1/containers/{project}/live:wait");
+    let group_w = format!(r#"{{"id":"g","kind":"group","stream":"arclw","key":"{PRISMA_KEY}","group":"w"}}"#);
+    let body = format!(r#"{{"waitMs":800,"subs":[{group_w}]}}"#);
+    let (st, _, raw) = preq(addr, "POST", &path, &[], body.as_bytes()).await;
+    assert_eq!(st, 200);
+    let ans: Value = serde_json::from_slice(&raw).unwrap();
+    let msgs = ans["results"][0]["messages"].as_array().cloned().unwrap_or_default();
+    assert_eq!(msgs.len(), 1, "live:wait must deliver archived backlog: {ans}");
+    assert_eq!((&msgs[0]["routingKey"], &msgs[0]["value"]["n"]), (&js(&format!(r#""{high}""#)), &js("1")));
+
+    // Part 2: `w3` leases archived seg 2 (holding back archived seg 5/6) and
+    // drains resident seg 3. Settling seg 2 must wake `live:wait` promptly.
+    create_consumer(addr, "arclw", "w3", b"{}").await;
+    let pull3 = || preq(addr, "POST", "/v1/streams/arclw/consumers/w3:pull", &KEY, br#"{"max":1}"#);
+    let (st, _, r0) = pull3().await;
+    assert_eq!(st, 200);
+    let tok_seg2 = delivered(&serde_json::from_slice::<Value>(&r0).unwrap()).1[0].clone();
+    let (st, _, r1) = pull3().await;
+    assert_eq!(st, 200);
+    let tok_seg3 = delivered(&serde_json::from_slice::<Value>(&r1).unwrap()).1[0].clone();
+    let b3 = format!(r#"{{"acks":[{{"leaseToken":"{tok_seg3}"}}]}}"#);
+    let (st, _, _) = preq(addr, "POST", "/v1/streams/arclw/consumers/w3:settle", &KEY, b3.as_bytes()).await;
+    assert_eq!(st, 200);
+
+    let group_w3 = format!(r#"{{"id":"g","kind":"group","stream":"arclw","key":"{PRISMA_KEY}","group":"w3"}}"#);
+    let body3 = format!(r#"{{"waitMs":5000,"subs":[{group_w3}]}}"#);
+    let started = Instant::now();
+    let waiting = preq(addr, "POST", &path, &[], body3.as_bytes());
+    let settling = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let b2 = format!(r#"{{"acks":[{{"leaseToken":"{tok_seg2}"}}]}}"#);
+        let (st, _, _) = preq(addr, "POST", "/v1/streams/arclw/consumers/w3:settle", &KEY, b2.as_bytes()).await;
+        assert_eq!(st, 200);
+    };
+    let ((st, _, raw3), ()) = futures_util::future::join(waiting, settling).await;
+    let took = started.elapsed();
+    let ans3: Value = serde_json::from_slice(&raw3).unwrap();
+    assert_eq!(st, 200, "{ans3}");
+    let msgs3 = ans3["results"][0]["messages"].as_array().cloned().unwrap_or_default();
+    assert_eq!(msgs3.len(), 1, "settling local archived seg 2 must wake live:wait: {ans3}");
+    assert_eq!((&msgs3[0]["routingKey"], &msgs3[0]["value"]["n"]), (&js(&format!(r#""{high}""#)), &js("1")));
+    assert!(took < Duration::from_secs(3), "expected prompt wake on local archived settle, took {took:?}");
+    engine_shutdown(&state).await;
+}

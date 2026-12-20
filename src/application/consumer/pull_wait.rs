@@ -305,9 +305,17 @@ pub(crate) struct LineageWatch {
     watched: Vec<Watched>,
     /// Each watched segment's sealed end; `None` for a live one.
     ends: Vec<Option<u64>>,
+    /// Each watched segment's id, parallel to `watched`.
+    seg_ids: Vec<u32>,
     /// Whether another instance serves a segment of the lineage: what the
     /// consumer has there is not known here.
     foreign: bool,
+    /// Archive pages on the descriptor when last observed.
+    archive_pages: usize,
+    registry: u64,
+    epoch: [u8; 16],
+    /// Consumer generation learned from an empty walk (`None` before the first).
+    generation: Option<u64>,
 }
 
 /// The views a walk was taken against (`LineageWatch::seen`).
@@ -326,20 +334,72 @@ impl LineageWatch {
         let mut watch = Self {
             watched: Vec::with_capacity(lineage.len()),
             ends: Vec::with_capacity(lineage.len()),
+            seg_ids: Vec::with_capacity(lineage.len()),
             foreign: false,
+            archive_pages: desc.archive_pages().len(),
+            registry: service.registry.instance(),
+            epoch: desc.epoch(),
+            generation: None,
         };
-        for (_, identity, route, end) in lineage {
+        for (seg_id, identity, route, end) in lineage {
             match service.engine_for(&route).await {
                 Ok(engine) => {
                     let handle = engine.stream_handle(identity).await.ok()?;
                     watch.watched.push(Watched { engine, handle });
                     watch.ends.push(end);
+                    watch.seg_ids.push(seg_id);
                 }
                 Err(refused) if refused.owner.is_some() => watch.foreign = true,
                 Err(_) => return None,
             }
         }
         Some(watch)
+    }
+
+    /// Whether archived lineage pages may still hold undrained records for
+    /// `consumer`.
+    fn archive_open(&self, consumer: &str) -> bool {
+        if self.archive_pages == 0 {
+            return false;
+        }
+        let Some(generation) = self.generation else {
+            return true;
+        };
+        let who = super::frontier::Consumer {
+            registry: self.registry,
+            epoch: self.epoch,
+            generation,
+            name: consumer.into(),
+        };
+        super::frontier::memo().known(&who).1 < self.archive_pages
+    }
+
+    /// Record the generation and archive page count seen by an empty walk, and
+    /// attach any locally owned waiting segment (such as an archived segment
+    /// holding an in-flight lease) so commits, settles and lease expiries
+    /// there wake the watch. Returns `Some(true)` if a new local segment was
+    /// attached, `Some(false)` if unchanged, or `None` if a local segment's
+    /// shard engine could not be opened.
+    pub(crate) async fn retain_waiting(
+        &mut self,
+        service: &Arc<ConsumerService>,
+        outcome: &super::PullOutcome,
+    ) -> Option<bool> {
+        self.generation = Some(outcome.generation);
+        self.archive_pages = outcome.descriptor.archive_pages().len();
+        let mut added = false;
+        for waiting in outcome.waiting.iter().filter(|w| w.owner.is_none()) {
+            if self.seg_ids.contains(&waiting.segment.seg_id) {
+                continue;
+            }
+            let engine = service.engine_for(&waiting.segment.route).await.ok()?;
+            let handle = engine.stream_handle(waiting.segment.identity).await.ok()?;
+            self.watched.push(Watched { engine, handle });
+            self.ends.push(waiting.segment.sealed_end);
+            self.seg_ids.push(waiting.segment.seg_id);
+            added = true;
+        }
+        Some(added)
     }
 
     /// Whether `consumer` has nothing left to lease on any segment: every
@@ -352,6 +412,7 @@ impl LineageWatch {
     /// unloaded state is not drained: the walk decides.
     pub(crate) fn drained(&self, consumer: &str) -> bool {
         !self.foreign
+            && !self.archive_open(consumer)
             && self.watched.iter().zip(&self.ends).all(|(w, end)| {
                 if w.engine.is_closed() {
                     return false;
@@ -375,6 +436,9 @@ impl LineageWatch {
     /// coverage from the cursor, so these are the bytes it materializes; a
     /// segment whose state is poisoned counts `whole`.
     pub(crate) fn coverage(&self, consumer: &str, whole: u64) -> u64 {
+        if self.foreign || self.archive_open(consumer) {
+            return whole;
+        }
         let estimate = self
             .watched
             .iter()
