@@ -790,3 +790,51 @@ async fn pull_wait_ready_pause_and_lineage_watch_error() {
     pair.a.shutdown().await;
     pair.b.shutdown().await;
 }
+
+/// Merge–resplit diamond (Astra #2): segment A (low half) holds an active
+/// lease, B (high half) is drained, M (merged A+B) holds an undelivered
+/// record for high key `kh`, and M re-splits into L (low) + H (high) where H
+/// holds a newer record for `kh`. While A blocks M, M's range MUST propagate
+/// into the frontier so H cannot deliver `kh`'s newer record before M does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_blocked_merged_segment_holds_back_its_re_split_high_child_until_drained() {
+    let (state, addr) = http_rig(mem()).await;
+    let name = "diamond";
+    create_json_stream(addr, name).await;
+    create_consumer(addr, name, "w", br#"{"maxBatchRecords":2}"#).await;
+    let low = low_key();
+    let sref = state.deployment.raw_adapter_sref(name);
+    let at = StreamDesc::key_point("kh");
+    // 0 -> A(1, low) + B(2, high)
+    assert!(crate::scaler3::execute_split(&state, &sref, 0, at).await);
+    append(addr, name, &low, 1).await;
+    let (status, first) = pull(addr, name, &js(r#"{"max":1}"#)).await;
+    assert_eq!(status, 200, "{first}");
+    let (recs, tokens_a) = delivered(&first);
+    assert_eq!(recs, vec![(low.clone(), 1)]);
+    // Merge A(1) + B(2) -> M(3, full range), append kh=10 to M
+    assert!(crate::scaler3::execute_merge(&state, &sref, 1, 2).await);
+    append(addr, name, "kh", 10).await;
+    // Re-split M(3) -> L(4, low) + H(5, high), append kh=20 to H
+    assert!(crate::scaler3::execute_split(&state, &sref, 3, at).await);
+    append(addr, name, "kh", 20).await;
+
+    // While A holds its lease, M is blocked by A and must block H too.
+    let (status, blocked) = pull(addr, name, &js(r#"{"max":2}"#)).await;
+    assert_eq!(status, 200, "{blocked}");
+    let (early, _) = delivered(&blocked);
+    assert!(
+        early.is_empty(),
+        "H must not deliver kh=20 while M(kh=10) is blocked behind A: got {early:?}"
+    );
+
+    // Settling A drains A, then M delivers kh=10 strictly before H delivers kh=20.
+    assert_eq!(ack(addr, name, &tokens_a).await, 1);
+    let rest = drain(addr, name).await;
+    assert_eq!(
+        rest,
+        vec![("kh".to_string(), 10), ("kh".to_string(), 20)],
+        "per-key order across merge + re-split"
+    );
+    engine_shutdown(&state).await;
+}

@@ -154,6 +154,8 @@ async fn walk_once(call: &SegmentCall<'_>, lease: Lease) -> Result<Walked, Consu
             continue;
         }
         if !frontier.deliverable(segment) {
+            frontier.hold(segment);
+            archive_open |= archived(segment);
             continue;
         }
         let place = place(call.state, segment).await?;

@@ -121,6 +121,17 @@
     "scenarios": []
   },
   {
+    "name": "a_blocked_merged_segment_holds_back_its_re_split_high_child_until_drained",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "4f0140ee9b616c43404d9a6de788eb28db5366d35881bc4c210e60e9cff34969",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_owners.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_body_read_past_the_kept_bound_keeps_its_409",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -3775,9 +3786,11 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "a2636a3ee6e5530ecf4890b947ecdfa2d63b8e3985da1faa5f7c4676daf48774",
+    "function_sha256": "9d326420a5e5941f74bb64dc76fb4f35612c03e17e40a42c783ae2b53e75570a",
     "mechanisms": [],
-    "configuration": [],
+    "configuration": [
+      "\"idle duplicate retries must release handle seed refs into the bounded lane cache\""
+    ],
     "file": "src/dst/tests/segment_lanes.rs",
     "scenarios": []
   },
