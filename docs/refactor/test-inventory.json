@@ -12897,6 +12897,17 @@
     "scenarios": []
   },
   {
+    "name": "resident_settle_and_internal_routes_load_zero_archive_pages",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "c9b33fd99ac186e3350521f0a485ec3e658c303c666c3daac8905075209fa042",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/lineage_archive.rs",
+    "scenarios": []
+  },
+  {
     "name": "retirement_and_opening_take_the_gate_locks_in_one_order",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

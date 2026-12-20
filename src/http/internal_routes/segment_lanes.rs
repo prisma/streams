@@ -58,12 +58,35 @@ async fn sealed_view(
         if fresh {
             state.registry.invalidate(sref);
         }
-        let whole = state.registry.get_whole(sref).await;
-        let Some(desc) = whole.map_err(|error| Box::new(unavailable(error)))? else {
+        let Some(mut desc) = state
+            .registry
+            .get(sref)
+            .await
+            .map_err(|error| Box::new(unavailable(error)))?
+        else {
             let gone = refusal(StatusCode::NOT_FOUND, "not_found", "stream not found");
             return Err(Box::new(gone));
         };
-        let target = super::super::verify_internal_target(&desc, headers);
+        let mut target = super::super::verify_internal_target(&desc, headers);
+        let needs_archive = !desc.archive_pages().is_empty()
+            && match &target {
+                Ok((seg_id, _)) => desc.segment_route_by_id(*seg_id).is_none(),
+                Err(stale) => stale.status() == StatusCode::CONFLICT,
+            };
+        if needs_archive {
+            let scope = match &target {
+                Ok((seg_id, _)) => {
+                    crate::registry::replaced::lineage_archive::LineageScope::segment(*seg_id)
+                }
+                Err(_) => crate::registry::replaced::lineage_archive::LineageScope::ALL,
+            };
+            desc = state
+                .registry
+                .lineage_view(desc, scope)
+                .await
+                .map_err(|error| Box::new(unavailable(error)))?;
+            target = super::super::verify_internal_target(&desc, headers);
+        }
         let sealed = |seg_id: u32| {
             let map = desc.segments.as_ref();
             map.and_then(|map| map.get(seg_id))

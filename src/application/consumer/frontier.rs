@@ -82,6 +82,35 @@ pub(crate) fn segments(desc: &StreamDesc) -> Vec<Segment> {
     map.lineage().iter().map(of).collect()
 }
 
+/// One segment of `desc` by `seg_id` in O(1) without materializing the whole
+/// lineage vector.
+pub(crate) fn segment_by_id(desc: &StreamDesc, seg_id: u32) -> Option<Segment> {
+    let Some(map) = desc
+        .segments
+        .as_ref()
+        .filter(|map| !map.segments.is_empty())
+    else {
+        let only = desc.resolve_segment("");
+        return (only.seg_id == seg_id).then_some(Segment {
+            seg_id: only.seg_id,
+            identity: only.identity,
+            route: only.shard_route,
+            lo: 0,
+            hi: crate::segmap::KEYSPACE_END,
+            sealed_end: None,
+        });
+    };
+    let segment = map.get(seg_id)?;
+    Some(Segment {
+        seg_id: segment.seg_id,
+        identity: desc.dynamic_segment_identity(segment.seg_id),
+        route: desc.segment_route(segment),
+        lo: segment.lo,
+        hi: segment.hi,
+        sealed_end: segment.sealed_next_offset,
+    })
+}
+
 /// One walk's view of what still holds segments back: the ranges of the
 /// undrained segments it has passed, oldest first.
 #[derive(Default)]

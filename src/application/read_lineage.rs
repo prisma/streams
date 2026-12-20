@@ -33,7 +33,11 @@ fn scope_of(command: &ReadCommand) -> Option<LineageScope> {
             at.segment
         }
     };
-    Some(LineageScope { from_seg_id, point })
+    Some(LineageScope {
+        from_seg_id,
+        to_seg_id: None,
+        point,
+    })
 }
 
 impl ReadService {
@@ -138,12 +142,14 @@ mod tests {
         let keyed = |from_seg_id| {
             Some(LineageScope {
                 from_seg_id,
+                to_seg_id: None,
                 point: Some(point),
             })
         };
         let unkeyed = |from_seg_id| {
             Some(LineageScope {
                 from_seg_id,
+                to_seg_id: None,
                 point: None,
             })
         };

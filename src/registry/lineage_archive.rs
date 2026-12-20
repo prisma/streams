@@ -80,6 +80,8 @@ pub(crate) struct LineageScope {
     /// Segments below this id are left archived: a reader positioned in a
     /// segment needs nothing older.
     pub from_seg_id: u32,
+    /// Segments above this id are left archived when bounded (`Some`).
+    pub to_seg_id: Option<u32>,
     /// Only segments whose range holds this key point (a keyed reader's
     /// chain), or every segment.
     pub point: Option<u64>,
@@ -89,6 +91,7 @@ impl LineageScope {
     /// Every archived segment: a whole-incarnation walk.
     pub(crate) const ALL: Self = Self {
         from_seg_id: 0,
+        to_seg_id: None,
         point: None,
     };
 
@@ -96,12 +99,29 @@ impl LineageScope {
     pub(crate) const fn key(point: u64) -> Self {
         Self {
             from_seg_id: 0,
+            to_seg_id: None,
             point: Some(point),
         }
     }
 
+    /// Archived segments whose id lies in `[from_seg_id, to_seg_id]`.
+    pub(crate) const fn range(from_seg_id: u32, to_seg_id: u32) -> Self {
+        Self {
+            from_seg_id,
+            to_seg_id: Some(to_seg_id),
+            point: None,
+        }
+    }
+
+    /// One archived segment by id (`[seg_id, seg_id]`).
+    pub(crate) const fn segment(seg_id: u32) -> Self {
+        Self::range(seg_id, seg_id)
+    }
+
     fn takes(&self, segment: &SegmentDesc) -> bool {
-        segment.seg_id >= self.from_seg_id && self.point.is_none_or(|point| segment.contains(point))
+        segment.seg_id >= self.from_seg_id
+            && self.to_seg_id.is_none_or(|to| segment.seg_id <= to)
+            && self.point.is_none_or(|point| segment.contains(point))
     }
 }
 
@@ -379,9 +399,19 @@ impl Registry {
         desc: StreamDesc,
         scope: LineageScope,
     ) -> Result<StreamDesc, object_store::Error> {
+        if scope.to_seg_id == Some(scope.from_seg_id)
+            && desc
+                .segments
+                .as_ref()
+                .is_none_or(|map| map.get(scope.from_seg_id).is_some())
+        {
+            return Ok(desc);
+        }
         let mut attached: Vec<SegmentDesc> = Vec::new();
         for named in desc.archive_pages() {
-            if named.hi_seg_id < scope.from_seg_id {
+            if named.hi_seg_id < scope.from_seg_id
+                || scope.to_seg_id.is_some_and(|to| named.lo_seg_id > to)
+            {
                 continue;
             }
             let page = self.lineage_page(&desc, named).await?;
@@ -615,6 +645,7 @@ mod tests {
         let view = |scope| viewed(&registry, &desc, scope);
         let from_60 = LineageScope {
             from_seg_id: 60,
+            to_seg_id: None,
             point: None,
         };
         assert_eq!(view(from_60).await, [60, 61, 62, 63, 64, 65, 66]);
@@ -627,6 +658,7 @@ mod tests {
         assert!(chain.contains(&0) && chain.contains(&1) && !chain.contains(&2));
         let beyond = LineageScope {
             from_seg_id: 64,
+            to_seg_id: None,
             point: None,
         };
         assert_eq!(view(beyond).await, [64, 65, 66], "nothing archived from 64");

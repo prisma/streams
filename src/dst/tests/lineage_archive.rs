@@ -543,3 +543,102 @@ async fn a_split_drains_due_archive_batches_when_resident_map_is_at_budget() {
     assert!(after.segments.as_ref().unwrap().segments.len() < 64);
     engine_shutdown(&state).await;
 }
+
+/// Resident-segment internal calls and consumer settles (Carbon R1 3(b-i) /
+/// Astra #14–#15): when an incarnation has archived lineage pages, resident
+/// `segment-ready`, `segment-lanes`, and `:settle` calls must load zero
+/// archive pages instead of hydrating the whole archive on every request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn resident_settle_and_internal_routes_load_zero_archive_pages() {
+    use super::fixture_http::http_rig_at;
+    use super::fixture_requests::{create_consumer, hreq};
+    use super::fixture_runtime::RigRuntime;
+    use crate::application::consumer_remote::ReadyRequest;
+    use crate::application::read_remote::InternalTarget;
+
+    let _l = gap_lock().lock().await;
+    let store = mem();
+    let (a, addr_a) = http_rig(store.clone()).await;
+    create_json_stream(addr_a, "zero-arc").await;
+    create_consumer(addr_a, "zero-arc", "w", b"{}").await;
+    let sref = a.deployment.raw_adapter_sref("zero-arc");
+    for n in 0..22 {
+        round(&a, &sref, n, || async {}).await;
+    }
+    let desc = stored(&a, &sref).await;
+    assert_eq!(desc.archive_pages().len(), 1);
+    let live_id = live_segment(&a, &sref).await;
+    let sealed_resident = desc
+        .segments
+        .as_ref()
+        .unwrap()
+        .segments
+        .iter()
+        .find(|s| !s.is_live())
+        .unwrap()
+        .seg_id;
+
+    // Append to the resident live segment and pull its lease token on `a`.
+    post_record(addr_a, "zero-arc", Some("ka"), br#"{"n":1}"#).await;
+    let (st, _, raw) = preq(
+        addr_a,
+        "POST",
+        "/v1/streams/zero-arc/consumers/w:pull",
+        &[("prisma-encryption-key", PRISMA_KEY)],
+        br#"{"max":1}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+    let pull_json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let tok = pull_json["messages"][0]["leaseToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Shut down `a` and open `b` on the same store with a cold lineage cache.
+    engine_shutdown(&a).await;
+    let (b, addr_b) = http_rig_at(store, RigRuntime::incarnation(1)).await;
+    assert_eq!(b.registry.lineage_pages_held().0, 0);
+
+    // 1. Resident `segment-ready` loads 0 archive pages.
+    let target_live = InternalTarget::of(&desc, live_id).unwrap();
+    let owned_live = target_live.headers();
+    let mut hdrs_live: Vec<(&str, &str)> = owned_live.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    hdrs_live.push(("authorization", "Bearer dst-internal-token"));
+    hdrs_live.push(("content-type", "application/json"));
+    let ready_body = serde_json::to_vec(&ReadyRequest {
+        consumer: "w".into(),
+        generation: 1,
+        wait_ms: 0,
+        seen: None,
+    })
+    .unwrap();
+    let (st, _, raw) = hreq(addr_b, "POST", "/v1/internal/segment-ready/zero-arc", &hdrs_live, &ready_body).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+    assert_eq!(b.registry.lineage_pages_held().0, 0, "resident segment-ready must load 0 archive pages");
+
+    // 2. Resident sealed `segment-lanes` loads 0 archive pages.
+    let target_sealed = InternalTarget::of(&desc, sealed_resident).unwrap();
+    let owned_sealed = target_sealed.headers();
+    let mut hdrs_sealed: Vec<(&str, &str)> = owned_sealed.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    hdrs_sealed.push(("authorization", "Bearer dst-internal-token"));
+    let kh = "00".repeat(16);
+    let lanes_path = format!("/v1/internal/segment-lanes/zero-arc?key={kh}&seq=1");
+    let (st, _, raw) = hreq(addr_b, "GET", &lanes_path, &hdrs_sealed, b"").await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+    assert_eq!(b.registry.lineage_pages_held().0, 0, "resident segment-lanes must load 0 archive pages");
+
+    // 3. Consumer `:settle` for a resident lease token loads 0 archive pages.
+    let settle_body = format!(r#"{{"acks":[{{"leaseToken":"{tok}"}}]}}"#);
+    let (st, _, raw) = preq(
+        addr_b,
+        "POST",
+        "/v1/streams/zero-arc/consumers/w:settle",
+        &[("prisma-encryption-key", PRISMA_KEY)],
+        settle_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+    assert_eq!(b.registry.lineage_pages_held().0, 0, "resident settle must load 0 archive pages");
+    engine_shutdown(&b).await;
+}

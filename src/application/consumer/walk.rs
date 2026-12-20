@@ -64,6 +64,52 @@ pub(super) async fn whole_lineage(
     Ok(frontier::segments(&whole))
 }
 
+/// The segments needed to settle `doc`: starts with resident segments only
+/// (zero archive reads when every valid lease token names a resident segment)
+/// and loads only the archive pages spanning any non-resident segment ids.
+pub(super) async fn settle_lineage(
+    state: &ConsumerService,
+    desc: &StreamDesc,
+    doc: &super::SettleInput,
+    key: &crate::crypto::StreamKey,
+    epoch_cgen: (&[u8; 16], u64),
+) -> Result<Vec<Segment>, ConsumerFailure> {
+    let resident = frontier::segments(desc);
+    if desc.archive_pages().is_empty() {
+        return Ok(resident);
+    }
+    let (epoch, cgen) = epoch_cgen;
+    let tokens = doc
+        .acks
+        .iter()
+        .map(|i| i.lease_token.as_str())
+        .chain(doc.retries.iter().map(|i| i.lease_token.as_str()))
+        .chain(doc.extends.iter().map(|i| i.lease_token.as_str()));
+    let mut bounds: Option<(u32, u32)> = None;
+    for raw in tokens {
+        if let Ok(lt) =
+            crate::product_cursor::LeaseToken::decode(raw, &desc.project_id, key, epoch)
+            && lt.consumer_gen == cgen
+            && !resident.iter().any(|s| s.seg_id == lt.msg.seg_id)
+        {
+            let sid = lt.msg.seg_id;
+            bounds = Some(match bounds {
+                None => (sid, sid),
+                Some((lo, hi)) => (lo.min(sid), hi.max(sid)),
+            });
+        }
+    }
+    let Some((lo, hi)) = bounds else {
+        return Ok(resident);
+    };
+    let view = state
+        .registry
+        .lineage_view(desc.clone(), LineageScope::range(lo, hi))
+        .await
+        .map_err(|error| remote::unavailable(&error.to_string()))?;
+    Ok(frontier::segments(&view))
+}
+
 /// One settle of `call`'s consumer on `segment`, run where the segment
 /// lives.
 pub(super) async fn settle_segment(
@@ -284,14 +330,11 @@ async fn engine_here(
     state.engine_for(&segment.route).await
 }
 
-/// Segment `seg_id` of `desc`, a whole lineage view, or the refusal a
-/// relay naming a segment the incarnation never had gets.
+/// Segment `seg_id` of `desc`, or the refusal a relay naming a segment the
+/// incarnation never had gets.
 fn named(desc: &StreamDesc, seg_id: u32) -> Result<Segment, ConsumerFailure> {
-    let segments = frontier::segments(desc);
-    let found = segments
-        .into_iter()
-        .find(|segment| segment.seg_id == seg_id);
-    found.ok_or_else(|| remote::unavailable("the segment is not part of this incarnation"))
+    frontier::segment_by_id(desc, seg_id)
+        .ok_or_else(|| remote::unavailable("the segment is not part of this incarnation"))
 }
 
 impl ConsumerService {

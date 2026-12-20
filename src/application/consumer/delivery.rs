@@ -472,7 +472,7 @@ pub(crate) async fn settle(
     // Tokens name their segment: group per segment, one committer
     // settle each. Invalid or foreign tokens are counted, never errors
     // (spec §2.5).
-    let lineage = super::walk::whole_lineage(&state, &desc).await?;
+    let lineage = super::walk::settle_lineage(&state, &desc, &doc, &skey, (&epoch, cgen)).await?;
     let mut stale_local = 0usize;
     type SegOps = (Vec<(u64, u32)>, Vec<(u64, u32, u32)>, Vec<(u64, u32, u32)>);
     let mut per_seg: std::collections::HashMap<u32, SegOps> = Default::default();
