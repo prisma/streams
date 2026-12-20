@@ -935,3 +935,51 @@ async fn live_wait_group_delivers_archived_backlog_and_wakes_on_local_archived_s
     assert!(took < Duration::from_secs(3), "expected prompt wake on local archived settle, took {took:?}");
     engine_shutdown(&state).await;
 }
+
+/// Remote `segment-receive` coverage accounting (Astra #12): an empty walk on a
+/// foreign segment must carry its read coverage back to the home request so
+/// `pay_coverage` debits the home project's read-byte bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_remote_empty_pull_walk_debits_the_home_project_read_coverage() {
+    use crate::application::consumer::{ConsumerAccess, PullInput};
+    let _l = gap_lock().lock().await;
+    let pair = pair().await;
+    split_stream(&pair, "remcov", async {}).await;
+    let body = format!(r#"{{"n":1,"p":"{}"}}"#, "x".repeat(4096));
+    for _ in 0..2 {
+        post_record(pair.b.addr, "remcov", Some("kh"), body.as_bytes()).await;
+    }
+    let (st, first) = pull(pair.a.addr, "remcov", &js(r#"{"max":1}"#)).await;
+    assert_eq!((st, delivered(&first).0.len()), (200, 1));
+
+    let pid = crate::tenant::ProjectId::new("proj-cov".into()).unwrap();
+    let quotas = crate::project_policy::ProjectQuotas { read_bytes_per_sec: 512, ..Default::default() };
+    let principal = crate::auth::RequestPrincipal {
+        project_id: pid.clone(),
+        quotas: quotas.clone(),
+        kind: crate::project_policy::ContainerKind::Streams,
+        credential_id: std::sync::Arc::from("cred"),
+        ownership_version: 1,
+        grant_version: 1,
+        scopes: crate::tenant::ScopeSet::EMPTY,
+        grant: crate::tenant::StreamGrant::All,
+        expires_at: i64::MAX,
+    };
+    let sref = pair.a.state.deployment.raw_adapter_sref("remcov");
+    let svc = pair.a.state.consumer_service();
+    drop(pair.a.state.quotas.admit(&pid, &quotas, crate::shard::now_ms()).unwrap());
+    let share = pair.a.state.quotas.park_share(&pid, &quotas).unwrap();
+    pair.a.state.admission.enter(true).serve(false, async {
+        assert!(crate::admission::park::bind_principal(&pair.a.state.quotas, Some(&principal)));
+        let ctx = svc.authorize(&sref, "w".into(), PRISMA_KEY, &ConsumerAccess::Deployment, crate::tenant::Scope::ConsumersPull).await.unwrap();
+        let out = crate::application::consumer::pull(
+            svc.active(ctx).await.unwrap(),
+            PullInput { max: Some(1), wait_ms: Some(0), visibility_ms: None, park: Default::default() },
+        ).await.unwrap();
+        assert!(out.messages.is_empty());
+        axum::response::Response::new(axum::body::Body::empty())
+    }).await;
+    assert!(share.read_debt(crate::shard::now_ms()).is_some(), "empty remote walk must debit home project read coverage");
+    pair.a.shutdown().await;
+    pair.b.shutdown().await;
+}

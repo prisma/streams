@@ -58,6 +58,10 @@ pub(crate) struct Received {
     /// And the cursor that says so is durable: the segment stays drained
     /// for this consumer generation, whatever happens to its engine.
     pub drained_for_good: bool,
+    /// Payload bytes materialized by `read_coverage` on the segment owner,
+    /// credited to the caller's request coverage scope.
+    #[serde(default)]
+    pub coverage_bytes: u64,
 }
 
 /// One Receive of `call`'s consumer on `segment`, which `engine` serves:
@@ -141,6 +145,7 @@ pub(crate) async fn receive_local(
         settled_poison: handoff.settled,
         drained: false,
         drained_for_good: false,
+        coverage_bytes: coverage.read_bytes,
     })
 }
 
@@ -287,6 +292,7 @@ struct DeliveryCoverage {
     keys_map: std::collections::HashMap<u64, [u8; 16]>,
     by_off: DeliveryRecords,
     covered_to: u64,
+    read_bytes: u64,
 }
 /// One walk's coverage from the consumer's cursor. The bytes it read are
 /// noted in the served request, which pays them if the walk leases nothing
@@ -353,11 +359,11 @@ async fn read_coverage(
         covered_to = covered_to.max(r.off + 1);
         read += r.payload.len() as u64;
     }
-    crate::admission::park::note_coverage(read);
     Ok(DeliveryCoverage {
         keys_map,
         by_off: DeliveryRecords::new(out.recs),
         covered_to,
+        read_bytes: read,
     })
 }
 

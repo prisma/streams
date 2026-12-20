@@ -4689,6 +4689,17 @@
     "scenarios": []
   },
   {
+    "name": "a_remote_empty_pull_walk_debits_the_home_project_read_coverage",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "c66ac9f99301cbd07683b119a8451a96af2813beab440c75b82f17a015c6117a",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_owners.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_renewal_that_lands_after_the_expiry_tombstone_is_refused_and_the_stream_purged",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

@@ -83,10 +83,12 @@ async fn receive(
     place: &Place,
     lease: Lease,
 ) -> Result<Received, ConsumerFailure> {
-    match place {
-        Place::Here(engine) => receive_local(call, engine, segment, lease).await,
-        Place::There(owner) => remote::relay_receive(call, owner, segment, lease).await,
-    }
+    let received = match place {
+        Place::Here(engine) => receive_local(call, engine, segment, lease).await?,
+        Place::There(owner) => remote::relay_receive(call, owner, segment, lease).await?,
+    };
+    crate::admission::park::note_coverage(received.coverage_bytes);
+    Ok(received)
 }
 
 /// What one walk of the frontier came to.
