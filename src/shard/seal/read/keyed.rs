@@ -143,17 +143,21 @@ impl Window {
                 .range(engine, loc, spec, |bytes| block::decode(bytes, f))
                 .await?
             else {
-                if f.first > (self.fp, self.from) {
-                    self.to = self.to.min(f.first.1);
-                    return Ok(true);
-                }
-                return Ok(false);
+                return Ok(self.cutoff_block(f));
             };
             if self.consume(run, &rows, &mut hits)? {
                 return Ok(true);
             }
         }
         Ok(true)
+    }
+
+    fn cutoff_block(&mut self, f: block::Fence) -> bool {
+        if f.first > (self.fp, self.from) {
+            self.to = self.to.min(f.first.1);
+            return true;
+        }
+        false
     }
 
     fn consume(
