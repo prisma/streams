@@ -261,6 +261,13 @@ type Copied = Vec<(DirEntry, Bytes)>;
 /// The copied chunks by stream.
 type ByStream = BTreeMap<[u8; 16], Copied>;
 
+/// Gathered chunks together with the consolidation permits held across
+/// `write_copy`.
+struct Gathered {
+    copied: Copied,
+    permits: Vec<tokio::sync::SemaphorePermit<'static>>,
+}
+
 impl ShardEngine {
     /// One cleaning pass (see the module).
     pub(crate) async fn clean_pass(&self) -> Result<CleanReport, GcError> {
@@ -268,36 +275,35 @@ impl ShardEngine {
         if gc.clean.len() == 0 || gc.gate.collection_off() || self.layout.l0.at_yield_mark() {
             return Ok(CleanReport::default());
         }
-        let (copied, bytes) = self.gather().await?;
+        let Gathered {
+            copied,
+            permits: _permits,
+        } = self.gather().await?;
         if copied.is_empty() {
             return Ok(CleanReport::default());
         }
-        let kib = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
-        let Ok(_permit) = crate::spill::budget::consolidation_permits().try_acquire_many(kib)
-        else {
-            return Ok(CleanReport::default());
-        };
         self.write_copy(copied).await
     }
 
-    /// The due candidates' live chunks, fetched, within the pass budget;
-    /// and their bytes.
-    async fn gather(&self) -> Result<(Copied, u64), GcError> {
+    /// The due candidates' live chunks, fetched within the pass budget and
+    /// the process's consolidation permits (acquired per chunk before its GET).
+    async fn gather(&self) -> Result<Gathered, GcError> {
         let gc = self.gc_state();
         let s = gc.settings();
         let now = crate::shard::now_ms().unsigned_abs();
+        let first = duration_ms(s.purge_delay).max(duration_ms(s.tick));
+        let most = duration_ms(s.totals_every);
         let mut sets = LiveSets::new();
         let mut copied = Copied::new();
-        let (mut bytes, mut gets) = (0u64, 0u64);
+        let mut permits = Vec::new();
+        let mut budget = (0u64, 0u64);
         for (id, row) in gc.clean.due(now, duration_ms(s.purge_delay)) {
-            if bytes >= PASS_BYTES || gets >= PASS_GETS {
+            if budget.0 >= PASS_BYTES || budget.1 >= PASS_GETS {
                 break;
             }
             let chunks = match self.live_of(id, row, &mut sets).await? {
                 Live::Chunks(chunks) => chunks,
                 Live::Pinned => {
-                    let first = duration_ms(s.purge_delay).max(duration_ms(s.tick));
-                    let most = duration_ms(s.totals_every);
                     gc.clean.back_off(id, now, first, most);
                     continue;
                 }
@@ -306,20 +312,48 @@ impl ShardEngine {
                     continue;
                 }
             };
-            gets += 1 + chunks.len() as u64;
-            bytes += chunks.iter().map(|e| u64::from(e.chunk_len)).sum::<u64>();
-            copied.extend(self.fetch_chunks(chunks).await?);
+            budget.1 = budget.1.saturating_add(1);
+            let copyable: Vec<DirEntry> = chunks
+                .into_iter()
+                .filter(|e| u64::from(e.chunk_len) <= crate::spill::budget::CONSOLIDATION_BYTES)
+                .collect();
+            if copyable.is_empty() {
+                gc.clean.back_off(id, now, first, most);
+                continue;
+            }
+            if !self
+                .fetch_permitted(copyable, &mut copied, &mut permits, &mut budget)
+                .await?
+            {
+                break;
+            }
         }
-        Ok((copied, bytes))
+        Ok(Gathered { copied, permits })
     }
 
-    async fn fetch_chunks(&self, chunks: Vec<DirEntry>) -> Result<Copied, GcError> {
-        let mut out = Copied::with_capacity(chunks.len());
+    /// Acquire consolidation permits before fetching each chunk so a pass
+    /// never exceeds the process's consolidation semaphore or wastes GETs.
+    async fn fetch_permitted(
+        &self,
+        chunks: Vec<DirEntry>,
+        copied: &mut Copied,
+        permits: &mut Vec<tokio::sync::SemaphorePermit<'static>>,
+        budget: &mut (u64, u64),
+    ) -> Result<bool, GcError> {
         for e in chunks {
+            let chunk_bytes = u64::from(e.chunk_len);
+            let kib = u32::try_from(chunk_bytes.div_ceil(1024)).unwrap_or(u32::MAX);
+            let Ok(permit) = crate::spill::budget::consolidation_permits().try_acquire_many(kib)
+            else {
+                return Ok(false);
+            };
             let body = self.chunk_bytes(&e).await?;
-            out.push((e, body));
+            permits.push(permit);
+            copied.push((e, body));
+            budget.0 = budget.0.saturating_add(chunk_bytes);
+            budget.1 = budget.1.saturating_add(1);
         }
-        Ok(out)
+        Ok(true)
     }
 
     /// What of `id` (whose row is `row`) still counts: its table's chunks of

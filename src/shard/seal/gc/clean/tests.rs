@@ -774,3 +774,64 @@ async fn a_child_rewrites_exactly_its_half_of_a_shared_object() {
         .unwrap();
     rig.engine.begin_close();
 }
+
+/// Candidates whose live chunks exceed the 8 MiB consolidation semaphore (Astra #10):
+/// 1. An object holding >8 MiB of live chunks (`<= 8 MiB` each) must make partial
+///    forward progress across passes instead of fetching all chunks, failing
+///    `try_acquire_many`, and spinning forever.
+/// 2. An object whose only live chunk exceeds 8 MiB must back off instead of
+///    starving later candidates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn cleaner_makes_partial_progress_above_consolidation_cap_and_backs_off_oversized_chunk() {
+    let rig = clean_rig("clean-over-cap").await;
+    rig.engine.configure_seal(|s| {
+        s.max_object_bytes = 32 << 20;
+        s.max_pages_per_chunk = 64;
+    });
+    let oracle = Mutex::new(Oracle::new());
+    let dead = Mutex::new(Oracle::new());
+
+    // Object 1: 5 live streams x ~1.8 MiB (~9.0 MiB > 8 MiB pool) + ~10.5 MiB dead.
+    let live_streams: Vec<[u8; 16]> = (0..5u8).map(|i| [0x60 + i; 16]).collect();
+    for (idx, &h) in live_streams.iter().enumerate() {
+        let recs: Vec<Bytes> = (0..9).map(|r| noise((idx * 100 + r) as u64, 210_000)).collect();
+        append_recorded(&rig.engine, &oracle, h, recs).await;
+    }
+    let dead_recs: Vec<Bytes> = (0..52).map(|r| noise(9000 + r, 210_000)).collect();
+    append_recorded(&rig.engine, &dead, DEAD, dead_recs).await;
+    rig.engine.seal_once(crate::shard::seal::Trigger::Requested).await.unwrap();
+    purge_now(&rig.engine, DEAD).await;
+    assert_eq!(rig.engine.gc_state().clean.len(), 1);
+
+    let r1 = rig.engine.clean_pass().await.unwrap();
+    assert!(r1.copied_chunks > 0 && r1.copied_chunks < 5, "partial pass progress: {r1:?}");
+    assert_eq!(r1.released, 0, "object 1 still has remaining chunks");
+    let r2 = rig.engine.clean_pass().await.unwrap();
+    assert_eq!(r1.copied_chunks + r2.copied_chunks, 5, "second pass finishes remaining chunks");
+    assert_eq!(r2.released, 1, "object 1 released once its last chunk moves");
+    audit(&rig, &BTreeSet::new(), "after two-pass >8 MiB clean").await;
+
+    // Object 2: one >8 MiB live chunk (~8.4 MiB) + ~9 MiB dead.
+    // Object 3: one tiny live chunk + small dead chunk.
+    let huge = [0x70; 16];
+    let tiny = [0x71; 16];
+    let dead2 = [0x72; 16];
+    let huge_recs: Vec<Bytes> = (0..42).map(|r| noise(20_000 + r, 210_000)).collect();
+    append_recorded(&rig.engine, &oracle, huge, huge_recs).await;
+    let dead_huge: Vec<Bytes> = (0..45).map(|r| noise(30_000 + r, 210_000)).collect();
+    append_recorded(&rig.engine, &dead, dead2, dead_huge).await;
+    rig.engine.seal_once(crate::shard::seal::Trigger::Requested).await.unwrap();
+
+    append_recorded(&rig.engine, &oracle, tiny, vec![Bytes::from_static(b"ok")]).await;
+    append_recorded(&rig.engine, &dead, dead2, vec![Bytes::from(vec![0xCC; 4096])]).await;
+    rig.engine.seal_once(crate::shard::seal::Trigger::Requested).await.unwrap();
+    purge_now(&rig.engine, dead2).await;
+    assert_eq!(rig.engine.gc_state().clean.len(), 2);
+
+    let r3 = rig.engine.clean_pass().await.unwrap();
+    assert_eq!(r3.released, 1, "oversized chunk must back off so tiny candidate releases: {r3:?}");
+    assert_eq!(r3.copied_chunks, 1);
+    let r4 = rig.engine.clean_pass().await.unwrap();
+    assert_eq!(r4.copied_chunks, 0, "backed-off oversized candidate must not spin");
+    rig.engine.begin_close();
+}
