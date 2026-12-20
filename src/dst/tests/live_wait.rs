@@ -955,3 +955,34 @@ async fn a_tail_on_the_live_childs_owner_drains_a_sealed_ancestor_on_another_pee
     engine_shutdown(&a).await;
     engine_shutdown(&b).await;
 }
+
+/// Mixed tail + group `live:wait` under tight read memory (Astra #13):
+/// walking ready groups before reserving tail memory prevents a single
+/// request's own tail reservation from stalling its group's `reserve_read_until`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_mixed_tail_and_group_live_wait_does_not_self_stall_under_tight_read_memory() {
+    let (state, addr) = http_rig(mem()).await;
+    create(addr, "mtail", br#"{"format":{"kind":"json"}}"#).await;
+    create(addr, "mgrp", br#"{"format":{"kind":"json"}}"#).await;
+    super::fixture_requests::create_consumer(addr, "mgrp", "w", b"{}").await;
+    let big = json!({ "p": "x".repeat(400 << 10) });
+    append(addr, "mtail", "k", &big).await;
+    append(addr, "mgrp", "k", &big).await;
+
+    // 600 KiB fits either the 400 KiB tail or the 400 KiB group walk, not both held together.
+    state.admission.set_read_memory_capacity(600 << 10);
+    let body = json!({
+        "waitMs": 1500,
+        "maxBytes": 512 * 1024,
+        "subs": [
+            { "id": "t", "kind": "tail", "stream": "mtail", "key": PRISMA_KEY, "routingKey": "k", "cursor": "beginning" },
+            { "id": "g", "kind": "group", "stream": "mgrp", "key": PRISMA_KEY, "group": "w" }
+        ]
+    });
+    let (st, ans, took) = live_wait(addr, project(&state), &[], &body).await;
+    assert_eq!(st, 200, "{ans}");
+    assert_eq!(entry(&ans, "t")["records"].as_array().map(Vec::len), Some(1), "{ans}");
+    assert_eq!(entry(&ans, "g")["messages"].as_array().map(Vec::len), Some(1), "{ans}");
+    assert!(took < Duration::from_millis(800), "mixed wait self-stalled for {took:?}");
+    engine_shutdown(&state).await;
+}

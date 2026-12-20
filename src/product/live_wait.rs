@@ -359,12 +359,22 @@ impl<'a> Serve<'a> {
         }
     }
 
-    /// Answer every ready subscription and drop it from the wait. The
-    /// parked request first takes back what its ready tails appended (no
-    /// room by the deadline: its tails stay unanswered, as a woken
-    /// long-poll's do).
+    /// Answer every ready subscription and drop it from the wait. Ready
+    /// groups walk first (each reserving and releasing its own coverage), so
+    /// a request's own tail reservation never stalls a ready group under tight
+    /// read memory; then the parked request takes back what its ready tails
+    /// appended (no room by the deadline: its tails stay unanswered, as a
+    /// woken long-poll's do).
     async fn act(&self, slots: &mut Vec<Slot>, answers: &mut [Option<Answer>]) {
         let deadline = self.deadline;
+        for slot in slots.iter_mut() {
+            if let Kind::Group(g) = &mut slot.kind
+                && g.ready()
+                && let Some(answer) = self.walk(g, deadline).await
+            {
+                answers[slot.index] = Some(answer);
+            }
+        }
         let ready_tails = slots
             .iter()
             .filter(|slot| matches!(&slot.kind, Kind::Tail(t) if t.ready()))
@@ -384,7 +394,6 @@ impl<'a> Serve<'a> {
             let answer = match &mut slot.kind {
                 Kind::Tail(t) if t.elsewhere() => Some(unwatchable()),
                 Kind::Tail(t) if tails_room && t.ready() => self.read(t, share).await,
-                Kind::Group(g) if g.ready() => self.walk(g, deadline).await,
                 Kind::Tail(_) | Kind::Group(_) => None,
             };
             if answer.is_some() {

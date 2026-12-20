@@ -3151,6 +3151,17 @@
     "scenarios": []
   },
   {
+    "name": "a_mixed_tail_and_group_live_wait_does_not_self_stall_under_tight_read_memory",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "da935a94f161a38ba9b58ec1baadf34d6ed801b667b086e5d1b433a8819ae3db",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/live_wait.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_month_closed_before_settlement_still_bills_only_up_to_the_expiry_instant",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
