@@ -151,16 +151,6 @@ impl KeyLineage {
         Ok(true)
     }
 
-    /// The whole chain, every archive page loaded.
-    pub(crate) async fn whole(
-        mut self,
-        registry: &Registry,
-        desc: &StreamDesc,
-    ) -> Result<Self, object_store::Error> {
-        while self.load_older(registry, desc).await? {}
-        Ok(self)
-    }
-
     /// The known spans grouped by `owner_of`, each group oldest first and
     /// the groups in the order their first span appears: a history query
     /// costs one call per owner, not one per span. (Test-only until Part

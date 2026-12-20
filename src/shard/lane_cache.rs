@@ -57,7 +57,9 @@ pub(crate) enum LaneId {
 /// A lane's stored row.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum LaneRow {
-    Producer(ProducerRow),
+    /// `Option<u32>`: `Some(seg_id)` when seeded from a predecessor segment,
+    /// `None` when committed by this segment itself.
+    Producer(Option<u32>, ProducerRow),
     Seq(String),
 }
 
@@ -108,7 +110,7 @@ impl LaneKey {
         };
         let value = match row {
             Some(LaneRow::Seq(seq)) => text(seq.len()),
-            Some(LaneRow::Producer(_)) | None => 0,
+            Some(LaneRow::Producer(_, _)) | None => 0,
         };
         ENTRY_OVERHEAD.saturating_add(id).saturating_add(value)
     }
@@ -237,6 +239,13 @@ pub(crate) struct Pinned {
     /// The newest pin of each pinned lane.
     newest: HashMap<([u8; 16], LaneId), u64>,
     last_id: u64,
+    /// Monotonic revision bumped whenever the committer applies a lane row.
+    rev: u64,
+    /// Active request-scoped `SeedGuard` reference count per lane.
+    in_flight_seeds: HashMap<([u8; 16], LaneId), usize>,
+    /// Originating predecessor segment id for currently handle-resident
+    /// predecessor-seeded producer rows.
+    origins: HashMap<([u8; 16], Box<str>), u32>,
 }
 
 impl Default for Pinned {
@@ -247,6 +256,9 @@ impl Default for Pinned {
             pins: VecDeque::new(),
             newest: HashMap::new(),
             last_id: 0,
+            rev: 0,
+            in_flight_seeds: HashMap::new(),
+            origins: HashMap::new(),
         }
     }
 }
@@ -264,6 +276,74 @@ impl Lanes {
     /// This handle's cache scope.
     pub(crate) fn scope(&mut self) -> u64 {
         self.pins().scope
+    }
+
+    pub(crate) fn rev(&self) -> u64 {
+        self.0.as_ref().map_or(0, |p| p.rev)
+    }
+
+    fn bump_rev(&mut self) {
+        let p = self.pins();
+        p.rev = p.rev.saturating_add(1);
+    }
+
+    fn is_pinned(&self, key_hash: &[u8; 16], lane: &LaneId) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|p| p.newest.contains_key(&(*key_hash, lane.clone())))
+    }
+
+    fn in_flight(&self, key_hash: &[u8; 16], lane: &LaneId) -> usize {
+        self.0
+            .as_ref()
+            .and_then(|p| p.in_flight_seeds.get(&(*key_hash, lane.clone())).copied())
+            .unwrap_or(0)
+    }
+
+    fn add_seed_ref(&mut self, key_hash: [u8; 16], lane: LaneId) {
+        let slot = self
+            .pins()
+            .in_flight_seeds
+            .entry((key_hash, lane))
+            .or_insert(0);
+        *slot = slot.saturating_add(1);
+    }
+
+    fn sub_seed_ref(&mut self, key_hash: [u8; 16], lane: &LaneId) -> usize {
+        let Some(p) = self.0.as_mut() else {
+            return 0;
+        };
+        let key = (key_hash, lane.clone());
+        match p.in_flight_seeds.get_mut(&key) {
+            Some(count) if *count > 1 => {
+                *count = count.saturating_sub(1);
+                *count
+            }
+            Some(_) => {
+                p.in_flight_seeds.remove(&key);
+                0
+            }
+            None => 0,
+        }
+    }
+
+    fn origin(&self, key_hash: &[u8; 16], id: &str) -> Option<u32> {
+        self.0
+            .as_ref()
+            .and_then(|p| p.origins.get(&(*key_hash, id.into())).copied())
+    }
+
+    fn set_origin(&mut self, key_hash: [u8; 16], id: Box<str>, origin: Option<u32>) {
+        match origin {
+            Some(seg_id) => {
+                self.pins().origins.insert((key_hash, id), seg_id);
+            }
+            None => {
+                if let Some(p) = self.0.as_mut() {
+                    p.origins.remove(&(key_hash, id));
+                }
+            }
+        }
     }
 
     fn pin(&mut self, key_hash: [u8; 16], lane: LaneId, next: u64, advanced: bool) {
@@ -333,6 +413,36 @@ pub(in crate::shard) struct Applied<'a> {
     pub advanced: bool,
 }
 
+/// Result of checking a handle + lane cache for one lane before async lookup.
+#[derive(Debug, PartialEq)]
+pub(in crate::shard) enum Acquire {
+    /// Held on the handle with an active seed ref; carries `(origin_seg, row)`
+    /// if the lane is a predecessor-seeded producer row.
+    Held(Option<(u32, ProducerRow)>),
+    /// Absent from both handle and cache; carries the handle's lane revision.
+    Missing(u64),
+}
+
+/// Result of installing an asynchronously resolved lane seed on a handle.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Install {
+    /// Installed (or superseded by an already-held/cached row) with an active
+    /// seed ref; carries `(origin_seg, row)` if the winning row is predecessor-seeded.
+    Installed(Option<(u32, ProducerRow)>),
+    /// The handle's lane revision advanced while the caller awaited async I/O
+    /// and the lane is absent from handle & cache: re-read the child's store.
+    StaleRev,
+}
+
+/// Parameters for `StreamState::try_install_seed`.
+pub(in crate::shard) struct SeedInstall {
+    pub identity: [u8; 16],
+    pub key_hash: [u8; 16],
+    pub lane: LaneId,
+    pub row: LaneRow,
+    pub rev_before: u64,
+}
+
 impl StreamState {
     fn lane_key(&mut self, identity: [u8; 16], key_hash: [u8; 16], lane: LaneId) -> LaneKey {
         LaneKey {
@@ -348,6 +458,14 @@ impl StreamState {
     /// leaves the cache, which may hold the row it replaced. Lanes whose
     /// groups are durable by now move to the cache.
     pub(in crate::shard) fn lanes_applied(&mut self, applied: &Applied<'_>, cache: &LaneCache) {
+        if !applied.producers.is_empty() || !applied.seqs.is_empty() {
+            self.hot.lanes.bump_rev();
+        }
+        for (key_hash, id) in applied.producers.keys() {
+            self.hot
+                .lanes
+                .set_origin(*key_hash, id.as_str().into(), None);
+        }
         let producers = applied.producers.keys();
         let producers = producers.map(|(key, id)| (*key, LaneId::Producer(id.as_str().into())));
         let seqs = applied.seqs.keys().map(|key| (*key, LaneId::Seq));
@@ -359,9 +477,38 @@ impl StreamState {
         }
         self.release_durable_lanes(applied.identity, cache);
     }
+}
+
+enum Inserted {
+    BadKind,
+    Ok(Option<(u32, ProducerRow)>),
+}
+
+impl StreamState {
+    fn take_durable_row(
+        &mut self,
+        key_hash: [u8; 16],
+        lane: &LaneId,
+        keep_resident: bool,
+    ) -> Option<LaneRow> {
+        match lane {
+            LaneId::Seq if keep_resident => self.seqs.get(&key_hash).cloned().map(LaneRow::Seq),
+            LaneId::Seq => self.seqs.remove(&key_hash).map(LaneRow::Seq),
+            LaneId::Producer(id) => {
+                let plane = (key_hash, id.to_string());
+                let row = if keep_resident {
+                    self.producers.get(&plane).copied()
+                } else {
+                    self.producers.remove(&plane)
+                };
+                row.map(|r| LaneRow::Producer(None, r))
+            }
+        }
+    }
 
     /// Move every lane whose newest pin is durable from the handle to the
-    /// cache, with the row the handle holds for it.
+    /// cache, with the row the handle holds for it (keeping handle residence
+    /// while any request-scoped `SeedGuard` holds a reference).
     pub(in crate::shard) fn release_durable_lanes(
         &mut self,
         identity: [u8; 16],
@@ -369,13 +516,8 @@ impl StreamState {
     ) {
         let durable = self.durable.next;
         for (key_hash, lane) in self.hot.lanes.take_durable(durable) {
-            let row = match &lane {
-                LaneId::Seq => self.seqs.remove(&key_hash).map(LaneRow::Seq),
-                LaneId::Producer(id) => {
-                    let plane = (key_hash, id.to_string());
-                    self.producers.remove(&plane).map(LaneRow::Producer)
-                }
-            };
+            let keep = self.hot.lanes.in_flight(&key_hash, &lane) > 0;
+            let row = self.take_durable_row(key_hash, &lane, keep);
             if row.is_some() {
                 let key = self.lane_key(identity, key_hash, lane);
                 cache.put(key, row);
@@ -383,67 +525,119 @@ impl StreamState {
         }
     }
 
-    /// Whether the handle holds `lane` of `key_hash` for the committer,
-    /// seeding it from the cache when its durable row is cached.
-    pub(in crate::shard) fn lane_held(
+    fn insert_row(&mut self, key_hash: [u8; 16], lane: &LaneId, row: LaneRow) -> Inserted {
+        match (lane, row) {
+            (LaneId::Seq, LaneRow::Seq(seq)) => {
+                self.seqs.insert(key_hash, seq);
+                Inserted::Ok(None)
+            }
+            (LaneId::Producer(id), LaneRow::Producer(origin, row)) => {
+                self.producers.insert((key_hash, id.to_string()), row);
+                self.hot.lanes.set_origin(key_hash, id.clone(), origin);
+                Inserted::Ok(origin.map(|seg| (seg, row)))
+            }
+            (LaneId::Seq, LaneRow::Producer(_, _)) | (LaneId::Producer(_), LaneRow::Seq(_)) => {
+                Inserted::BadKind
+            }
+        }
+    }
+
+    /// Check the handle and lane cache for `lane` of `key_hash`. When present,
+    /// ensures handle residence and acquires a request-scoped seed reference.
+    pub(in crate::shard) fn acquire_lane(
         &mut self,
         identity: [u8; 16],
         key_hash: [u8; 16],
         lane: &LaneId,
         cache: &LaneCache,
-    ) -> bool {
-        let held = match lane {
-            LaneId::Seq => self.seqs.contains_key(&key_hash),
-            LaneId::Producer(id) => self.producers.contains_key(&(key_hash, id.to_string())),
-        };
-        if held {
-            return true;
+    ) -> Acquire {
+        match lane {
+            LaneId::Seq if self.seqs.contains_key(&key_hash) => {
+                self.hot.lanes.add_seed_ref(key_hash, lane.clone());
+                return Acquire::Held(None);
+            }
+            LaneId::Producer(id) => {
+                if let Some(&row) = self.producers.get(&(key_hash, id.to_string())) {
+                    let origin = self.hot.lanes.origin(&key_hash, id).map(|seg| (seg, row));
+                    self.hot.lanes.add_seed_ref(key_hash, lane.clone());
+                    return Acquire::Held(origin);
+                }
+            }
+            _ => {}
         }
         let key = self.lane_key(identity, key_hash, lane.clone());
         match cache.get(&key) {
-            Known::Row(row) => {
-                self.seed_lane(key_hash, lane, row);
-                true
-            }
-            Known::Absent | Known::Unknown => false,
+            Known::Row(row) => match self.insert_row(key_hash, lane, row) {
+                Inserted::Ok(origin) => {
+                    self.hot.lanes.add_seed_ref(key_hash, lane.clone());
+                    Acquire::Held(origin)
+                }
+                Inserted::BadKind => Acquire::Missing(self.hot.lanes.rev()),
+            },
+            Known::Absent | Known::Unknown => Acquire::Missing(self.hot.lanes.rev()),
         }
     }
 
-    /// Seed `row` as the lane's row unless the handle holds one: a held
-    /// row is the committer's own, and newer. A seed is pinned like an
-    /// applied lane that consumed no offset, so it leaves the handle once
-    /// a later group is durable.
-    pub(in crate::shard) fn seed_lane(&mut self, key_hash: [u8; 16], lane: &LaneId, row: LaneRow) {
-        use std::collections::hash_map::Entry;
-        let seeded = match (lane, row) {
-            (LaneId::Seq, LaneRow::Seq(seq)) => match self.seqs.entry(key_hash) {
-                Entry::Vacant(slot) => {
-                    slot.insert(seq);
-                    true
+    /// Install an asynchronously resolved lane seed unless a held/cached row
+    /// already wins or the handle's lane revision moved since `rev_before`.
+    pub(in crate::shard) fn try_install_seed(
+        &mut self,
+        req: SeedInstall,
+        cache: &LaneCache,
+    ) -> Install {
+        self.release_durable_lanes(req.identity, cache);
+        if let Acquire::Held(origin) =
+            self.acquire_lane(req.identity, req.key_hash, &req.lane, cache)
+        {
+            return Install::Installed(origin);
+        }
+        if self.hot.lanes.rev() != req.rev_before {
+            return Install::StaleRev;
+        }
+        let cached_row = req.row.clone();
+        let Inserted::Ok(origin) = self.insert_row(req.key_hash, &req.lane, req.row) else {
+            return Install::Installed(None);
+        };
+        let key = self.lane_key(req.identity, req.key_hash, req.lane.clone());
+        cache.put(key, Some(cached_row));
+        self.hot.lanes.add_seed_ref(req.key_hash, req.lane);
+        Install::Installed(origin)
+    }
+
+    /// Release one request-scoped seed reference; when none remain and no
+    /// un-durable commit pins the lane, evict it from the handle (it stays
+    /// in the bounded lane cache).
+    pub(in crate::shard) fn release_seed(&mut self, key_hash: [u8; 16], lane: &LaneId) {
+        if self.hot.lanes.sub_seed_ref(key_hash, lane) == 0
+            && !self.hot.lanes.is_pinned(&key_hash, lane)
+        {
+            match lane {
+                LaneId::Seq => {
+                    self.seqs.remove(&key_hash);
                 }
-                Entry::Occupied(_) => false,
-            },
-            (LaneId::Producer(id), LaneRow::Producer(row)) => {
-                match self.producers.entry((key_hash, id.to_string())) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(row);
-                        true
-                    }
-                    Entry::Occupied(_) => false,
+                LaneId::Producer(id) => {
+                    self.producers.remove(&(key_hash, id.to_string()));
+                    self.hot.lanes.set_origin(key_hash, id.clone(), None);
                 }
             }
-            (LaneId::Seq, LaneRow::Producer(_)) | (LaneId::Producer(_), LaneRow::Seq(_)) => false,
-        };
-        if seeded {
-            let next = self.applied.next;
-            self.hot.lanes.pin(key_hash, lane.clone(), next, false);
         }
+    }
+
+    /// Convert an active seed reference into a tail-advancing durability pin
+    /// when a submitted request times out while possibly still queued.
+    pub(in crate::shard) fn defuse_seed(&mut self, key_hash: [u8; 16], lane: LaneId) {
+        self.hot.lanes.sub_seed_ref(key_hash, &lane);
+        let next = self.applied.next;
+        self.hot.lanes.pin(key_hash, lane, next, false);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Applied, ENTRY_OVERHEAD, Known, LaneCache, LaneId, LaneKey, LaneRow, Pinned};
+    use super::{
+        Acquire, Applied, ENTRY_OVERHEAD, Install, Known, LaneCache, LaneId, LaneKey, LaneRow,
+        Pinned, SeedInstall,
+    };
     use crate::shard::StreamState;
     use std::collections::HashMap;
 
@@ -522,7 +716,7 @@ mod tests {
         texts.put(key(1), Some(LaneRow::Seq("abcd".into())));
         let mut named = key(2);
         named.lane = writer();
-        texts.put(named, Some(LaneRow::Producer((1, 2, 3, [0; 16]))));
+        texts.put(named, Some(LaneRow::Producer(None, (1, 2, 3, [0; 16]))));
         assert_eq!(texts.held(), (2, 2 * ENTRY_OVERHEAD + 4 + 12));
     }
 
@@ -544,24 +738,29 @@ mod tests {
         st.release_durable_lanes(ID, &cache);
         assert!(st.producers.is_empty() && st.seqs.is_empty());
         assert_eq!(st.hot.lanes.pinned(), 0);
-        let row = LaneRow::Producer((1, 0, 1, [0; 16]));
+        let row = LaneRow::Producer(None, (1, 0, 1, [0; 16]));
         assert_eq!(cached(&mut st, &cache, writer()), Known::Row(row));
         assert_eq!(
             cached(&mut st, &cache, LaneId::Seq),
             Known::Row(LaneRow::Seq("a".into()))
         );
         // A request for the lane finds it held again, seeded from the cache.
-        assert!(st.lane_held(ID, KEY, &writer(), &cache));
+        assert_eq!(
+            st.acquire_lane(ID, KEY, &writer(), &cache),
+            Acquire::Held(None)
+        );
         assert_eq!(writer_seq(&st), Some(0));
         // The next group applies a newer row: the cached one is gone at once.
         apply(&mut st, &cache, 1, "b", 2);
         assert_eq!(cached(&mut st, &cache, writer()), Known::Unknown);
         assert_eq!(cached(&mut st, &cache, LaneId::Seq), Known::Unknown);
         assert_eq!(writer_seq(&st), Some(1));
+        // Release the earlier request's seed ref before durability check.
+        st.release_seed(KEY, &writer());
         // Its durability releases the newer row, never the seed's.
         st.durable.next = 2;
         st.release_durable_lanes(ID, &cache);
-        let row = LaneRow::Producer((1, 1, 2, [0; 16]));
+        let row = LaneRow::Producer(None, (1, 1, 2, [0; 16]));
         assert_eq!(cached(&mut st, &cache, writer()), Known::Row(row));
         assert!(st.producers.is_empty() && st.hot.lanes.pinned() == 0);
     }
@@ -583,7 +782,7 @@ mod tests {
         st.durable.next = 6;
         st.release_durable_lanes(ID, &cache);
         assert_eq!(st.hot.lanes.pinned(), 0);
-        let row = LaneRow::Producer((1, 1, 6, [0; 16]));
+        let row = LaneRow::Producer(None, (1, 1, 6, [0; 16]));
         assert_eq!(
             cached(&mut st, &cache, writer()),
             Known::Row(row),
@@ -591,25 +790,101 @@ mod tests {
         );
     }
 
-    /// A seed never replaces a row the handle holds, and a lane of the
-    /// wrong kind seeds nothing.
+    /// A seed preserves predecessor provenance across release + cache reload,
+    /// leaves the handle when its request drops, rejects stale revisions after
+    /// cache eviction, and never replaces an already-held child row.
     #[test]
-    fn a_seed_never_replaces_a_held_row() {
+    fn a_seed_preserves_provenance_rejects_stale_rev_and_releases_on_drop() {
         let cache = LaneCache::new(u64::MAX);
         let mut st = state();
-        apply(&mut st, &cache, 4, "m", 1);
-        st.seed_lane(KEY, &writer(), LaneRow::Producer((1, 2, 0, [0; 16])));
-        st.seed_lane(KEY, &LaneId::Seq, LaneRow::Seq("a".into()));
-        assert_eq!(writer_seq(&st), Some(4));
-        assert_eq!(st.seqs.get(&KEY).map(String::as_str), Some("m"));
-        assert_eq!(st.hot.lanes.pinned(), 2, "a refused seed pins nothing");
+        let prow = (1, 2, 42, [7; 16]);
+        let rev0 = match st.acquire_lane(ID, KEY, &writer(), &cache) {
+            Acquire::Missing(rev) => rev,
+            other => panic!("expected Missing, got {other:?}"),
+        };
+        assert_eq!(
+            st.try_install_seed(
+                SeedInstall {
+                    identity: ID,
+                    key_hash: KEY,
+                    lane: writer(),
+                    row: LaneRow::Producer(Some(0), prow),
+                    rev_before: rev0,
+                },
+                &cache,
+            ),
+            Install::Installed(Some((0, prow)))
+        );
+        // Concurrent second acquire sees the same origin while in flight.
+        assert_eq!(
+            st.acquire_lane(ID, KEY, &writer(), &cache),
+            Acquire::Held(Some((0, prow)))
+        );
+        st.release_seed(KEY, &writer());
+        assert_eq!(st.producers.len(), 1, "still held by first ref");
+        st.release_seed(KEY, &writer());
+        assert!(st.producers.is_empty(), "idle seed leaves handle on drop");
+        assert_eq!(st.hot.lanes.pinned(), 0, "idle seed never creates a pin");
+        // Reload from 4 MiB cache preserves parent provenance.
+        assert_eq!(
+            st.acquire_lane(ID, KEY, &writer(), &cache),
+            Acquire::Held(Some((0, prow)))
+        );
+        st.release_seed(KEY, &writer());
+        // Child commit replaces origin with None and bumps rev; evicting cache
+        // afterwards forces StaleRev on any delayed older async seed.
+        apply(&mut st, &cache, 3, "m", 1);
+        st.durable.next = 1;
+        st.release_durable_lanes(ID, &cache);
+        let key = st.lane_key(ID, KEY, writer());
+        cache.remove(&key);
+        assert_eq!(
+            st.try_install_seed(
+                SeedInstall {
+                    identity: ID,
+                    key_hash: KEY,
+                    lane: writer(),
+                    row: LaneRow::Producer(Some(0), prow),
+                    rev_before: rev0,
+                },
+                &cache,
+            ),
+            Install::StaleRev
+        );
+        assert!(st.producers.is_empty(), "stale seed must not be installed");
+        // Mismatched lane/row kind installs nothing.
+        let rev1 = st.hot.lanes.rev();
         let other = [9; 16];
-        st.seed_lane(other, &LaneId::Seq, LaneRow::Producer((1, 2, 0, [0; 16])));
-        st.seed_lane(other, &writer(), LaneRow::Seq("a".into()));
-        assert!(!st.seqs.contains_key(&other) && st.producers.len() == 1);
-        st.seed_lane(other, &LaneId::Seq, LaneRow::Seq("s".into()));
-        assert_eq!(st.seqs.get(&other).map(String::as_str), Some("s"));
-        assert_eq!(st.hot.lanes.pinned(), 3);
+        assert_eq!(
+            st.try_install_seed(
+                SeedInstall {
+                    identity: ID,
+                    key_hash: other,
+                    lane: LaneId::Seq,
+                    row: LaneRow::Producer(None, prow),
+                    rev_before: rev1,
+                },
+                &cache,
+            ),
+            Install::Installed(None)
+        );
+        assert!(!st.seqs.contains_key(&other));
+        // defuse_seed converts an active seed into a durability pin.
+        assert_eq!(
+            st.try_install_seed(
+                SeedInstall {
+                    identity: ID,
+                    key_hash: other,
+                    lane: LaneId::Seq,
+                    row: LaneRow::Seq("s".into()),
+                    rev_before: rev1,
+                },
+                &cache,
+            ),
+            Install::Installed(None)
+        );
+        st.defuse_seed(other, LaneId::Seq);
+        assert_eq!(st.hot.lanes.pinned(), 1);
     }
 
     /// Every handle has its own cache scope: what one handle cached is not
@@ -622,8 +897,14 @@ mod tests {
         apply(&mut first, &cache, 0, "a", 1);
         first.durable.next = 1;
         first.release_durable_lanes(ID, &cache);
-        assert!(!second.lane_held(ID, KEY, &writer(), &cache));
-        assert!(first.lane_held(ID, KEY, &writer(), &cache));
+        assert!(matches!(
+            second.acquire_lane(ID, KEY, &writer(), &cache),
+            Acquire::Missing(_)
+        ));
+        assert_eq!(
+            first.acquire_lane(ID, KEY, &writer(), &cache),
+            Acquire::Held(None)
+        );
     }
 
     #[test]

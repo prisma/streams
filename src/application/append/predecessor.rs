@@ -28,11 +28,13 @@
 //! A duplicate decided from a predecessor's row committed in that
 //! predecessor: [`Lanes::origin`] names the segment and offset the ack
 //! must carry.
+use std::sync::Arc;
+
 use super::{AppendCode, AppendFailure, AppendService, FailureClass};
 use crate::application::lineage::{KeyLineage, Span};
 use crate::application::read_remote::InternalTarget;
 use crate::registry::{SegRoute, StreamDesc};
-use crate::shard::{AppendAck, ProducerReq, ShardEngine};
+use crate::shard::{AppendAck, AppendReq, ShardEngine, StreamHandle};
 use crate::shard_directory::{Adoption, ResolveError};
 
 type ProducerRow = (u64, u64, u64, [u8; 16]);
@@ -77,13 +79,21 @@ impl Lanes {
     }
 }
 
-fn unresolved(why: impl std::fmt::Display) -> AppendFailure {
+pub(super) fn unresolved(why: impl std::fmt::Display) -> AppendFailure {
     AppendFailure::new(
         FailureClass::Unavailable,
         AppendCode::SegmentTransition,
         format!("the routing key's lanes before the split could not be read; retry: {why}"),
     )
     .retry(1)
+}
+
+/// The resolved local target for predecessor lane seeding.
+pub(super) struct Target<'a> {
+    pub desc: &'a StreamDesc,
+    pub seg: &'a SegRoute,
+    pub engine: &'a ShardEngine,
+    pub handle: &'a Arc<StreamHandle>,
 }
 
 /// What one request still needs resolved.
@@ -99,81 +109,141 @@ impl Wanted<'_> {
     }
 }
 
-/// Resolve and seed the lanes of an append to segment `seg` of `desc`
-/// before it is submitted. An append without a producer or a sequence has
-/// no lane and costs nothing here.
-pub(super) async fn seed(
+/// Opaque request-scoped guard keeping seeded lanes and target handle alive
+/// until `submit` finishes (or defused into durability pins on timeout).
+pub(super) struct ActiveSeed {
+    defuse: Box<dyn FnMut() + Send>,
+}
+
+impl ActiveSeed {
+    pub(super) fn defuse_on_timeout(&mut self) {
+        (self.defuse)();
+    }
+}
+
+enum Attempt {
+    Done(Lanes, ActiveSeed),
+    StaleRev,
+}
+
+async fn seed_attempt(
     state: &AppendService,
-    desc: &StreamDesc,
-    seg: &SegRoute,
-    command: &super::AppendCommand,
-    producer: Option<&ProducerReq>,
-) -> Result<Lanes, AppendFailure> {
-    let sequence = command.sequence.as_deref();
-    let producer = producer.map(|producer| producer.id.as_str());
-    if producer.is_none() && sequence.is_none() {
-        return Ok(Lanes::default());
-    }
-    // A stream that never split has one segment: its committer reads its
-    // own rows, and there is no predecessor to ask.
-    if desc.segments.is_none() {
-        return Ok(Lanes::default());
-    }
-    // A segment this instance does not serve is answered by the submit.
-    let resolved = state
-        .shards
-        .resolve_routed(&seg.shard_route, Adoption::External);
-    let Ok(engine) = resolved.await else {
-        return Ok(Lanes::default());
+    target: &Target<'_>,
+    req: &AppendReq,
+) -> Result<Attempt, AppendFailure> {
+    let producer = req.producer.as_ref().map(|p| p.id.as_str());
+    let seq_needed = req.seq.is_some();
+    let key_hash = target.seg.key_hash.0;
+    let mut guard = target.handle.begin_seed();
+    let acq = guard
+        .acquire(key_hash, producer, seq_needed)
+        .map_err(unresolved)?;
+    let mut lanes = Lanes {
+        seeded_from: acq.origin,
     };
-    let Ok(handle) = engine.stream_handle(seg.identity).await else {
-        return Ok(Lanes::default());
-    };
-    let key_hash = seg.key_hash.0;
-    let (has_producer, has_seq) = handle.lanes_held(key_hash, producer, sequence.is_some());
     let mut wanted = Wanted {
         key_hash,
-        producer: producer.filter(|_| !has_producer),
-        seq: !has_seq,
+        producer: producer.filter(|_| !acq.producer),
+        seq: seq_needed && !acq.seq,
     };
     if wanted.nothing() {
-        return Ok(Lanes::default());
+        return Ok(done_seed(lanes, guard.into_defuse()));
     }
-    // The child's own rows win over any predecessor's.
-    let own = engine.stored_lanes(&seg.identity, &key_hash, wanted.producer, wanted.seq);
-    let (own_producer, own_seq) = own.await.map_err(unresolved)?;
-    if let Some(row) = own_producer {
-        handle.seed_lanes(key_hash, wanted.producer.map(|id| (id, row)), None);
+    let (own_row, own_seq) = target
+        .engine
+        .stored_lanes(&target.seg.identity, &key_hash, wanted.producer, wanted.seq)
+        .await
+        .map_err(unresolved)?;
+    let own_prod = wanted.producer.zip(own_row).map(|(id, r)| (id, None, r));
+    let own_has_seq = own_seq.is_some();
+    let seeded = guard
+        .install_pair(key_hash, own_prod, own_seq, acq.rev)
+        .map_err(unresolved)?;
+    if seeded.is_stale() {
+        return Ok(Attempt::StaleRev);
+    }
+    if own_prod.is_some() {
+        lanes.seeded_from = seeded.origin();
         wanted.producer = None;
     }
-    if own_seq.is_some() {
-        handle.seed_lanes(key_hash, None, own_seq);
+    if own_has_seq {
         wanted.seq = false;
     }
     if wanted.nothing() {
-        return Ok(Lanes::default());
+        return Ok(done_seed(lanes, guard.into_defuse()));
     }
-    let lineage = KeyLineage::of(desc, &command.routing_key);
-    let lineage = lineage.whole(&state.registry, desc).await;
-    let lineage = lineage.map_err(unresolved)?;
-    let mut lanes = Lanes::default();
-    let older = lineage.spans().iter().rev();
-    for span in older.filter(|span| span.seg_id != seg.seg_id) {
+    let mut lineage = KeyLineage::of(target.desc, &req.routing_key);
+    let mut range = 0..lineage.spans().len();
+    loop {
+        let spans: Vec<Span> = lineage.spans()[range]
+            .iter()
+            .rev()
+            .filter(|span| span.seg_id != target.seg.seg_id)
+            .cloned()
+            .collect();
+        for span in &spans {
+            if wanted.nothing() {
+                break;
+            }
+            let (row, seq) =
+                sealed_lanes(state, target.desc, target.handle, span, &wanted).await?;
+            let prod = wanted
+                .producer
+                .zip(row)
+                .map(|(id, r)| (id, Some(span.seg_id), r));
+            let has_seq = seq.is_some();
+            let seeded = guard
+                .install_pair(key_hash, prod, seq, acq.rev)
+                .map_err(unresolved)?;
+            if seeded.is_stale() {
+                return Ok(Attempt::StaleRev);
+            }
+            if prod.is_some() {
+                lanes.seeded_from = seeded.origin();
+                wanted.producer = None;
+            }
+            if has_seq {
+                wanted.seq = false;
+            }
+        }
         if wanted.nothing() {
             break;
         }
-        let (row, seq) = sealed_lanes(state, desc, &handle, span, &wanted).await?;
-        if let (Some(id), Some(row)) = (wanted.producer, row) {
-            handle.seed_lanes(key_hash, Some((id, row)), None);
-            lanes.seeded_from = Some((span.seg_id, row));
-            wanted.producer = None;
+        let before = lineage.spans().len();
+        if !lineage
+            .load_older(&state.registry, target.desc)
+            .await
+            .map_err(unresolved)?
+        {
+            break;
         }
-        if let Some(seq) = seq {
-            handle.seed_lanes(key_hash, None, Some(seq));
-            wanted.seq = false;
+        range = 0..lineage.spans().len().saturating_sub(before);
+    }
+    Ok(done_seed(lanes, guard.into_defuse()))
+}
+
+fn done_seed(lanes: Lanes, defuse: Box<dyn FnMut() + Send>) -> Attempt {
+    Attempt::Done(lanes, ActiveSeed { defuse })
+}
+
+/// Resolve and seed the lanes of an append on the exact resolved engine and
+/// handle that `submit` will enqueue to, returning an `ActiveSeed` that keeps
+/// the seeded rows and handle resident until submission completes.
+pub(super) async fn seed_on_handle(
+    state: &AppendService,
+    target: &Target<'_>,
+    req: &AppendReq,
+) -> Result<(Lanes, Option<ActiveSeed>), AppendFailure> {
+    if (req.producer.is_none() && req.seq.is_none()) || target.desc.segments.is_none() {
+        return Ok((Lanes::default(), None));
+    }
+    for _ in 0..4 {
+        match seed_attempt(state, target, req).await? {
+            Attempt::Done(lanes, guard) => return Ok((lanes, Some(guard))),
+            Attempt::StaleRev => {}
         }
     }
-    Ok(lanes)
+    Err(unresolved("concurrent lane updates on target handle"))
 }
 
 /// Sealed predecessor `span`'s own rows for the lanes still `wanted`, from

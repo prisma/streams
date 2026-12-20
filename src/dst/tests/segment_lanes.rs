@@ -179,6 +179,30 @@ async fn a_producer_retry_after_a_split_onto_another_server_is_the_parents_dupli
         (0, 2),
         "the parent's segment and the offset after the commit, not the child's tail"
     );
+    // A second identical retry must preserve the same parent origin cursor
+    // and leave no permanently pinned lane on the idle child handle.
+    let (status2, retried2) = produce(b, "lanes", "kh", "1", b"{\"n\":1}").await;
+    assert_eq!(
+        (status2, &retried2["duplicate"], &retried2["count"]),
+        (200, &true.into(), &0.into())
+    );
+    assert_eq!(
+        cursor_of(&pair.b.state, &desc, "kh", &retried2),
+        (0, 2),
+        "repeated retry after split must keep parent origin cursor"
+    );
+    let b_eng = pair
+        .b
+        .state
+        .shards
+        .resolve_routed(&child.shard_route, crate::shard_directory::Adoption::Internal)
+        .await
+        .unwrap();
+    let b_handle = b_eng.stream_handle(child.identity).await.unwrap();
+    assert!(
+        b_handle.state.lock().unwrap().producers.is_empty() && b_handle.pinned_lanes() == 0,
+        "idle duplicate retries must release handle seed refs into the bounded lane cache"
+    );
     assert_eq!(
         applied_next(&pair.b.state, &child).await,
         0,

@@ -49,7 +49,9 @@ pub(super) fn decode_seq_row(raw: &[u8]) -> Result<String, slatedb::Error> {
 #[path = "lane_cache.rs"]
 pub(crate) mod lane_cache;
 
-use lane_cache::{Known, LaneId, LaneKey, LaneRow, lane_cache as cache};
+use std::sync::Arc;
+
+use lane_cache::{Acquire, Install, Known, LaneId, LaneKey, LaneRow, SeedInstall, lane_cache as cache};
 
 /// A segment's lane rows as a caller outside the shard names them: its
 /// producer row and its Stream-Seq text.
@@ -133,45 +135,239 @@ impl super::ShardEngine {
     }
 }
 
-impl super::StreamHandle {
-    /// Whether this handle holds, for the committer, the producer lane and
-    /// the Stream-Seq lane of routing key `key_hash` that a request names,
-    /// seeding each from the lane cache when its durable row is cached.
-    /// A lane the request does not name counts as held. A poisoned state
-    /// holds nothing: the committer refuses the request itself.
-    pub(crate) fn lanes_held(
-        &self,
+/// Request-scoped guard keeping seeded lanes resident on the target handle
+/// (and keeping the handle itself pinned against idle eviction) across
+/// enqueue and commit completion. Dropping releases every tracked seed ref so
+/// idle duplicate traffic leaves the handle and stays in the 4 MiB cache.
+pub(crate) struct SeedGuard {
+    handle: Arc<super::StreamHandle>,
+    lanes: Vec<([u8; 16], LaneId)>,
+    defused: bool,
+}
+
+/// Originating predecessor segment id and committed producer row.
+pub(crate) type OriginRow = (u32, ProducerRow);
+
+/// Result of acquiring already-held/cached lanes on a handle.
+pub(crate) struct Acquired {
+    pub producer: bool,
+    pub seq: bool,
+    pub origin: Option<OriginRow>,
+    pub rev: u64,
+}
+
+/// Result of installing a producer seed row.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Seeded {
+    Stale,
+    Ok(Option<OriginRow>),
+}
+
+impl Seeded {
+    pub(crate) fn is_stale(&self) -> bool {
+        matches!(self, Self::Stale)
+    }
+
+    pub(crate) fn origin(self) -> Option<OriginRow> {
+        match self {
+            Self::Ok(origin) => origin,
+            Self::Stale => None,
+        }
+    }
+}
+
+impl SeedGuard {
+    pub(crate) fn new(handle: Arc<super::StreamHandle>) -> Self {
+        Self {
+            handle,
+            lanes: Vec::new(),
+            defused: false,
+        }
+    }
+
+    /// Acquire any already-held or cached lanes for `key_hash` into this guard.
+    pub(crate) fn acquire(
+        &mut self,
         key_hash: [u8; 16],
         producer: Option<&str>,
         seq: bool,
-    ) -> (bool, bool) {
-        let Ok(mut st) = self.state.lock() else {
-            return (false, false);
-        };
-        st.release_durable_lanes(self.hash, cache());
-        let mut held = |lane: LaneId| st.lane_held(self.hash, key_hash, &lane, cache());
-        let producer = producer.is_none_or(|id| held(LaneId::Producer(id.into())));
-        (producer, !seq || held(LaneId::Seq))
+    ) -> Result<Acquired, &'static str> {
+        let mut st = self
+            .handle
+            .state
+            .lock()
+            .map_err(|_| "poisoned stream state")?;
+        st.release_durable_lanes(self.handle.hash, cache());
+        let mut producer_held = true;
+        let mut producer_origin = None;
+        if let Some(id) = producer {
+            let lane = LaneId::Producer(id.into());
+            match st.acquire_lane(self.handle.hash, key_hash, &lane, cache()) {
+                Acquire::Held(origin) => {
+                    self.lanes.push((key_hash, lane));
+                    producer_origin = origin;
+                }
+                Acquire::Missing(_) => producer_held = false,
+            }
+        }
+        let mut seq_held = true;
+        if seq {
+            match st.acquire_lane(self.handle.hash, key_hash, &LaneId::Seq, cache()) {
+                Acquire::Held(_) => self.lanes.push((key_hash, LaneId::Seq)),
+                Acquire::Missing(_) => seq_held = false,
+            }
+        }
+        Ok(Acquired {
+            producer: producer_held,
+            seq: seq_held,
+            origin: producer_origin,
+            rev: st.hot.lanes.rev(),
+        })
     }
 
-    /// Seed rows for the request's lanes that the handle does not hold: a
-    /// held row is the committer's own and wins.
-    pub(crate) fn seed_lanes(
-        &self,
+    /// Install an asynchronously resolved producer row into the handle and
+    /// this guard. Returns `Seeded::Stale` on `StaleRev`, or `Seeded::Ok`
+    /// with the winning row's predecessor provenance.
+    pub(crate) fn install_producer(
+        &mut self,
+        lane_key: ([u8; 16], &str),
+        value: (Option<u32>, ProducerRow),
+        rev_before: u64,
+    ) -> Result<Seeded, &'static str> {
+        let (key_hash, id) = lane_key;
+        let (origin, row) = value;
+        let lane = LaneId::Producer(id.into());
+        let mut st = self
+            .handle
+            .state
+            .lock()
+            .map_err(|_| "poisoned stream state")?;
+        let res = st.try_install_seed(
+            SeedInstall {
+                identity: self.handle.hash,
+                key_hash,
+                lane: lane.clone(),
+                row: LaneRow::Producer(origin, row),
+                rev_before,
+            },
+            cache(),
+        );
+        match res {
+            Install::Installed(provenance) => {
+                self.lanes.push((key_hash, lane));
+                Ok(Seeded::Ok(provenance))
+            }
+            Install::StaleRev => Ok(Seeded::Stale),
+        }
+    }
+
+    /// Install an asynchronously resolved Stream-Seq row into the handle and
+    /// this guard. Returns `Ok(false)` on `StaleRev`.
+    pub(crate) fn install_seq(
+        &mut self,
         key_hash: [u8; 16],
-        producer: Option<(&str, ProducerRow)>,
+        seq: String,
+        rev_before: u64,
+    ) -> Result<bool, &'static str> {
+        let mut st = self
+            .handle
+            .state
+            .lock()
+            .map_err(|_| "poisoned stream state")?;
+        let res = st.try_install_seed(
+            SeedInstall {
+                identity: self.handle.hash,
+                key_hash,
+                lane: LaneId::Seq,
+                row: LaneRow::Seq(seq),
+                rev_before,
+            },
+            cache(),
+        );
+        match res {
+            Install::Installed(_) => {
+                self.lanes.push((key_hash, LaneId::Seq));
+                Ok(true)
+            }
+            Install::StaleRev => Ok(false),
+        }
+    }
+
+    /// Install any newly resolved producer and/or Stream-Seq row together
+    /// under `rev_before`, returning `Seeded::Stale` if either sees `StaleRev`.
+    pub(crate) fn install_pair(
+        &mut self,
+        key_hash: [u8; 16],
+        producer: Option<(&str, Option<u32>, ProducerRow)>,
         seq: Option<String>,
-    ) {
-        let Ok(mut st) = self.state.lock() else {
+        rev_before: u64,
+    ) -> Result<Seeded, &'static str> {
+        let mut origin = None;
+        if let Some((id, seg, row)) = producer {
+            let seeded = self.install_producer((key_hash, id), (seg, row), rev_before)?;
+            if seeded.is_stale() {
+                return Ok(Seeded::Stale);
+            }
+            origin = seeded.origin();
+        }
+        if let Some(seq) = seq
+            && !self.install_seq(key_hash, seq, rev_before)?
+        {
+            return Ok(Seeded::Stale);
+        }
+        Ok(Seeded::Ok(origin))
+    }
+
+    /// Wrap this guard in an opaque timeout-defusal handle; dropping the
+    /// returned boxed closure drops this guard and releases its seed refs.
+    pub(crate) fn into_defuse(mut self) -> Box<dyn FnMut() + Send> {
+        Box::new(move || self.defuse_on_timeout())
+    }
+
+    /// Release all currently tracked seed refs without dropping the guard.
+    fn release_all(&mut self) {
+        if self.defused || self.lanes.is_empty() {
             return;
-        };
-        if let Some((id, row)) = producer {
-            let lane = LaneId::Producer(id.into());
-            st.seed_lane(key_hash, &lane, LaneRow::Producer(row));
         }
-        if let Some(seq) = seq {
-            st.seed_lane(key_hash, &LaneId::Seq, LaneRow::Seq(seq));
+        if let Ok(mut st) = self.handle.state.lock() {
+            for (key_hash, lane) in self.lanes.drain(..) {
+                st.release_seed(key_hash, &lane);
+            }
         }
+    }
+
+    /// On `APPEND_TIMEOUT`, convert active seed refs into durability pins in
+    /// case the request is still queued in the committer's channel.
+    pub(crate) fn defuse_on_timeout(&mut self) {
+        if self.defused {
+            return;
+        }
+        self.defused = true;
+        if let Ok(mut st) = self.handle.state.lock() {
+            for (key_hash, lane) in self.lanes.drain(..) {
+                st.defuse_seed(key_hash, lane);
+            }
+        }
+    }
+}
+
+impl Drop for SeedGuard {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+impl super::StreamHandle {
+    /// Start a request-scoped `SeedGuard` bound to this handle incarnation.
+    pub(crate) fn begin_seed(self: &Arc<Self>) -> SeedGuard {
+        SeedGuard::new(self.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_lanes(&self) -> usize {
+        self.state
+            .lock()
+            .map_or(0, |st| st.hot.lanes.pinned())
     }
 
     fn sealed_key(&self, identity: [u8; 16], key_hash: [u8; 16], lane: LaneId) -> Option<LaneKey> {
@@ -198,14 +394,14 @@ impl super::StreamHandle {
             None => Known::Unknown,
         };
         let producer = match producer.map(|id| known(LaneId::Producer(id.into()))) {
-            Some(Known::Row(LaneRow::Producer(row))) => Known::Row(row),
+            Some(Known::Row(LaneRow::Producer(_, row))) => Known::Row(row),
             Some(Known::Unknown) => Known::Unknown,
             Some(Known::Row(LaneRow::Seq(_)) | Known::Absent) | None => Known::Absent,
         };
         let seq = match seq.then(|| known(LaneId::Seq)) {
             Some(Known::Row(LaneRow::Seq(seq))) => Known::Row(seq),
             Some(Known::Unknown) => Known::Unknown,
-            Some(Known::Row(LaneRow::Producer(_)) | Known::Absent) | None => Known::Absent,
+            Some(Known::Row(LaneRow::Producer(_, _)) | Known::Absent) | None => Known::Absent,
         };
         KnownLanes { producer, seq }
     }
@@ -224,7 +420,7 @@ impl super::StreamHandle {
         if let Some((id, row)) = producer
             && let Some(key) = self.sealed_key(identity, key_hash, LaneId::Producer(id.into()))
         {
-            cache().put(key, row.map(LaneRow::Producer));
+            cache().put(key, row.map(|r| LaneRow::Producer(None, r)));
         }
         if let Some(seq) = seq
             && let Some(key) = self.sealed_key(identity, key_hash, LaneId::Seq)
@@ -296,14 +492,27 @@ mod tests {
         assert_eq!(stored, (Some(row), Some("seq-007".to_string())));
 
         let handle = engine.stream_handle([0x22u8; 16]).await.unwrap();
-        assert_eq!(handle.lanes_held(kh, None, false), (true, true));
-        assert_eq!(handle.lanes_held(kh, Some("p1"), false), (false, true));
-        assert_eq!(handle.lanes_held(kh, None, true), (true, false));
-        assert_eq!(handle.lanes_held(kh, Some("p1"), true), (false, false));
-        handle.seed_lanes(kh, Some(("p1", row)), None);
-        assert_eq!(handle.lanes_held(kh, Some("p1"), true), (true, false));
-        handle.seed_lanes(kh, None, Some("seq-007".to_string()));
-        assert_eq!(handle.lanes_held(kh, Some("p1"), true), (true, true));
+        let mut guard = handle.begin_seed();
+        let acq = guard.acquire(kh, None, false).unwrap();
+        assert!((acq.producer, acq.seq) == (true, true));
+        let acq = guard.acquire(kh, Some("p1"), true).unwrap();
+        assert!((acq.producer, acq.seq) == (false, false));
+        assert_eq!(
+            guard
+                .install_producer((kh, "p1"), (Some(0), row), acq.rev)
+                .unwrap(),
+            super::Seeded::Ok(Some((0, row)))
+        );
+        let acq2 = guard.acquire(kh, Some("p1"), true).unwrap();
+        assert_eq!((acq2.producer, acq2.seq, acq2.origin), (true, false, Some((0, row))));
+        assert!(guard.install_seq(kh, "seq-007".to_string(), acq2.rev).unwrap());
+        drop(guard);
+        assert!(handle.state.lock().unwrap().producers.is_empty());
+        assert!(handle.state.lock().unwrap().seqs.is_empty());
+        let mut guard2 = handle.begin_seed();
+        let acq3 = guard2.acquire(kh, Some("p1"), true).unwrap();
+        assert_eq!((acq3.producer, acq3.seq, acq3.origin), (true, true, Some((0, row))));
+        drop(guard2);
 
         let prev = [0x23u8; 16];
         assert!(

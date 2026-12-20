@@ -1,7 +1,31 @@
+use super::predecessor::{self, ActiveSeed, Lanes};
 use super::{APPEND_TIMEOUT, AppendCode, AppendFailure, AppendService, FailureClass, fail};
 use crate::registry::{SegRoute, StreamDesc};
-use crate::shard::{AppendAck, AppendErr, AppendReq, EnqueueError};
+use crate::shard::{AppendAck, AppendErr, AppendReq, EnqueueError, ShardEngine};
 use tokio::sync::oneshot;
+
+async fn seed_for_submit(
+    state: &AppendService,
+    desc: &StreamDesc,
+    seg: &SegRoute,
+    engine: &ShardEngine,
+    req: &AppendReq,
+) -> Result<(Lanes, Option<ActiveSeed>), AppendFailure> {
+    if desc.segments.is_none() || (req.producer.is_none() && req.seq.is_none()) {
+        return Ok((Lanes::default(), None));
+    }
+    let handle = engine
+        .stream_handle(seg.identity)
+        .await
+        .map_err(predecessor::unresolved)?;
+    let target = predecessor::Target {
+        desc,
+        seg,
+        engine,
+        handle: &handle,
+    };
+    predecessor::seed_on_handle(state, &target, req).await
+}
 
 pub(super) async fn submit(
     state: &AppendService,
@@ -9,7 +33,7 @@ pub(super) async fn submit(
     seg: &SegRoute,
     req: AppendReq,
     rx: oneshot::Receiver<Result<AppendAck, AppendErr>>,
-) -> Result<Result<AppendAck, AppendErr>, AppendFailure> {
+) -> Result<(Result<AppendAck, AppendErr>, Lanes), AppendFailure> {
     let hash = seg.identity;
     let sref = desc.sref();
     let name = sref.name().as_str();
@@ -90,23 +114,33 @@ pub(super) async fn submit(
         )
         .map_err(|e| e.retry(2));
     }
+    let (lanes, mut seed_guard) = seed_for_submit(state, desc, seg, &engine, &req).await?;
     if let Err(error) = engine.try_enqueue(req) {
         // Closed by a planned move after this request resolved it (F6): nothing was written, and
         // the move's hold decides where it goes.
         if matches!(error, EnqueueError::Closed) && engine.gc_state().gate.handed_off() {
-            return held_by_a_split(state, seg, &engine).await;
+            return held_by_a_split(state, seg, &engine)
+                .await
+                .map(|o| (o, lanes));
         }
         return Err(enqueue_refused(&error));
     }
     let answered = crate::topology::gate::parked::answered(rx, &engine);
     match tokio::time::timeout(APPEND_TIMEOUT, answered).await {
-        Ok(Ok(Err(AppendErr::Splitting))) => held_by_a_split(state, seg, &engine).await,
-        Ok(Ok(o)) => Ok(o),
-        _ => fail(
-            FailureClass::Timeout,
-            AppendCode::AppendTimeout,
-            "append timed out; outcome unknown",
-        ),
+        Ok(Ok(Err(AppendErr::Splitting))) => held_by_a_split(state, seg, &engine)
+            .await
+            .map(|o| (o, lanes)),
+        Ok(Ok(o)) => Ok((o, lanes)),
+        _ => {
+            if let Some(guard) = seed_guard.as_mut() {
+                guard.defuse_on_timeout();
+            }
+            fail(
+                FailureClass::Timeout,
+                AppendCode::AppendTimeout,
+                "append timed out; outcome unknown",
+            )
+        }
     }
 }
 

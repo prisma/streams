@@ -364,8 +364,6 @@ async fn execute_once(
             .retry(1));
         }
     };
-    let lanes =
-        predecessor::seed(state, &desc, &seg, command, close_plan.producer.as_ref()).await?;
     if !close_only && deferred.is_none() {
         state
             .scaler
@@ -417,7 +415,7 @@ async fn execute_once(
         resp: tx,
     };
     let seg_id = seg.seg_id;
-    let outcome = submit::submit(state, &desc, &seg, req, rx).await?;
+    let (outcome, lanes) = submit::submit(state, &desc, &seg, req, rx).await?;
 
     close::complete(
         state,
