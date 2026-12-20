@@ -247,6 +247,7 @@ pub(crate) async fn pull(
             .saturating_duration_since(tokio::time::Instant::now())
             .is_zero()
         {
+            crate::admission::park::pay_coverage();
             let empty = Received {
                 backlog,
                 ..Default::default()
