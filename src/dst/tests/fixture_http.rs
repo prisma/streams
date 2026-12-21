@@ -936,6 +936,10 @@ pub(super) async fn engine_shutdown(state: &Arc<crate::http::AppState>) {
                     engine.is_closed(),
                     "retirement must initiate close of {prefix}"
                 );
+                let _ = engine
+                    .shutdown_handle()
+                    .settle(std::time::Duration::from_millis(500))
+                    .await;
             }
             // A close callback evicted it between the listing and here.
             crate::shard_directory::RetireOutcome::Absent => {}

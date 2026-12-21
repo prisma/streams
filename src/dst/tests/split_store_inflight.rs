@@ -114,11 +114,11 @@ pub(super) struct Gauge {
     counts: Mutex<Counts>,
     pub(super) samples: Mutex<Vec<Sample>>,
     pub(super) requests: Mutex<Option<RequestsNow>>,
-    /// Each quarter second's peak since the measurement began: the store requests in flight and
-    /// the instance's own requests then.
+    /// Each quarter second's peak since measurement began: store in-flight and instance requests.
     quarters: Mutex<HashMap<u64, (usize, i64)>>,
     began: Mutex<Option<Instant>>,
     begun: AtomicU64,
+    no_stacks: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Gauge {
@@ -190,16 +190,16 @@ impl Gauge {
             .map_or(0, |now| now())
     }
 
-    /// Keeps the call stack of a request begun now, up to `MAX_SAMPLES`, once the measurement
-    /// has begun.
+    /// Keeps the call stack of a request begun now, up to `MAX_SAMPLES`, once started.
     fn sample(&self, key: &Key) {
-        let began = self.began.lock().unwrap().is_some();
-        if !began || self.samples.lock().unwrap().len() >= MAX_SAMPLES {
+        if self.no_stacks.load(Ordering::Relaxed)
+            || self.began.lock().unwrap().is_none()
+            || self.samples.lock().unwrap().len() >= MAX_SAMPLES
+        {
             return;
         }
         let stack = std::backtrace::Backtrace::force_capture();
-        let sample = (Instant::now(), key.clone(), stack);
-        self.samples.lock().unwrap().push(sample);
+        self.samples.lock().unwrap().push((Instant::now(), key.clone(), stack));
     }
 
     fn end(&self, key: &Key, general: bool) {
@@ -777,14 +777,13 @@ fn expire_loads(state: &crate::http::AppState, streams: usize) {
     }
 }
 
-/// A pile after a move-in open (Addendum 16): `split_pause`'s parent of `streams` streams, every
-/// engine closed and every descriptor past the cache's TTL, then `touches` appends to as many
-/// distinct streams sent at once (the first opens the leaf). The window over the pile, its call
-/// sites, the timeline from its start, each append's commit delay, and the count bound's pools.
+/// A pile after a move-in open (Addendum 16): `streams` streams, engines closed, descriptors expired,
+/// then `touches` concurrent appends; skips stack capture to avoid libunwind stalls during 2,500 connects.
 async fn pile_measured(streams: usize, touches: usize) -> (Measured, [(usize, u64); 2]) {
     let (rig, gauge, io) = gauged(streams).await;
     engine_shutdown(&rig.state).await;
     expire_loads(&rig.state, streams);
+    gauge.no_stacks.store(true, Ordering::Relaxed);
     let begun = gauge.start();
     let answers = pile(rig.addr, touches).await;
     let answered = begun.elapsed();
