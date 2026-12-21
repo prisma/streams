@@ -13595,6 +13595,17 @@
     "scenarios": []
   },
   {
+    "name": "split_supersedes_queued_merge_resumes_pending_and_merge_skips_hung_pair",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "74276720d66f0b0e19156bfaf44e3ad5606714043a84ec295d99766f6ed66a2e",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/scaler_merge_probe.rs",
+    "scenarios": []
+  },
+  {
     "name": "sse_follows_lineage_across_split",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

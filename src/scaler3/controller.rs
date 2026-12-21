@@ -3,11 +3,13 @@
 use crate::application::topology::{self, TopologyService};
 use crate::tasks::Cancellation;
 use crate::tenant::TenantStreamRef;
-use std::collections::{HashSet, VecDeque};
+use futures_util::stream::{self, StreamExt};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 const WORK_PER_PASS: usize = 16;
+const MERGE_PROBE_CONCURRENCY: usize = 4;
 const DECISION_DEADLINE: Duration = Duration::from_secs(45);
 pub(super) const PASS_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -40,6 +42,9 @@ pub(crate) struct Controller {
     cooldown_secs: i64,
     pending: VecDeque<Decision>,
     queued: HashSet<(TenantStreamRef, String)>,
+    /// Bounded per-incarnation rotation cursor (`<= SKETCH_MAX`) so merge
+    /// probing advances past lower pairs that did not merge.
+    merge_cursor: HashMap<(TenantStreamRef, String), u64>,
 }
 impl Controller {
     pub(crate) fn new(
@@ -53,13 +58,28 @@ impl Controller {
             cooldown_secs,
             pending: VecDeque::new(),
             queued: HashSet::new(),
+            merge_cursor: HashMap::new(),
         }
     }
 
-    /// At most one pending hint per incarnation; stale or refused hints can be
-    /// recomputed by the next evaluation. Never accumulate unbounded traffic.
+    /// At most one pending hint per incarnation; an urgent `Split` supersedes
+    /// an already-queued `Merge` for the same incarnation. Stale or refused
+    /// hints can be recomputed by the next evaluation.
     pub(crate) fn enqueue(&mut self, work: Decision) {
-        if self.pending.len() < super::SKETCH_MAX && self.queued.insert(work.key()) {
+        let key = work.key();
+        if self.queued.contains(&key) {
+            if matches!(work, Decision::Split(..))
+                && let Some(slot) = self
+                    .pending
+                    .iter_mut()
+                    .find(|d| matches!(d, Decision::Merge(..)) && d.key() == key)
+            {
+                *slot = work;
+            }
+            return;
+        }
+        if self.pending.len() < super::SKETCH_MAX {
+            self.queued.insert(key);
             self.pending.push_back(work);
         }
     }
@@ -112,37 +132,41 @@ impl Controller {
     }
 
     /// Some(false) means a confirmed stale/inapplicable hint; None is debt.
-    async fn execute(&self, work: &Decision) -> Option<bool> {
+    async fn execute(&mut self, work: &Decision) -> Option<bool> {
         let (name, epoch) = work.key();
         let desc = match self.topology.registry.get(&name).await {
             Ok(Some(desc)) if desc.stream_epoch == epoch => desc,
             Ok(_) => return Some(false),
             Err(_) => return None,
         };
+        let has_pending = desc
+            .segments
+            .as_ref()
+            .is_some_and(|map| map.pending.is_some());
         let completed = match work {
             Decision::Split(_, _, seg_id, split_at) => {
-                let done = topology::execute_split_fenced(
-                    &self.topology,
-                    &name,
-                    &epoch,
-                    *seg_id,
-                    *split_at,
-                )
-                .await;
-                if done {
-                    self.ops.emit(crate::ops::OpsEvent::new("split_committed", format!("split/{epoch}/{seg_id}"))
-                        .stream(&name, &epoch)
-                        .fields(serde_json::json!({"segId":seg_id,"splitAt":split_at,"containerId":name.project_id().as_str()})));
+                if has_pending {
+                    topology::resume_fenced(&self.topology, &name, &epoch).await
+                } else {
+                    let done = topology::execute_split_fenced(
+                        &self.topology,
+                        &name,
+                        &epoch,
+                        *seg_id,
+                        *split_at,
+                    )
+                    .await;
+                    if done {
+                        self.ops.emit(crate::ops::OpsEvent::new("split_committed", format!("split/{epoch}/{seg_id}"))
+                            .stream(&name, &epoch)
+                            .fields(serde_json::json!({"segId":seg_id,"splitAt":split_at,"containerId":name.project_id().as_str()})));
+                    }
+                    done
                 }
-                done
             }
             Decision::Merge(..) => {
                 // Existing pending intent takes precedence over a new hint.
-                if desc
-                    .segments
-                    .as_ref()
-                    .is_some_and(|map| map.pending.is_some())
-                {
+                if has_pending {
                     topology::resume_fenced(&self.topology, &name, &epoch).await
                 } else {
                     self.merge(&desc).await?
@@ -168,7 +192,14 @@ impl Controller {
         }
     }
 
-    async fn merge(&self, desc: &crate::registry::StreamDesc) -> Option<bool> {
+    fn record_merge_cursor(&mut self, key: (TenantStreamRef, String), lo: u64) {
+        if !self.merge_cursor.contains_key(&key) && self.merge_cursor.len() >= super::SKETCH_MAX {
+            self.merge_cursor.clear();
+        }
+        self.merge_cursor.insert(key, lo);
+    }
+
+    async fn merge(&mut self, desc: &crate::registry::StreamDesc) -> Option<bool> {
         let Some(map) = &desc.segments else {
             return Some(false);
         };
@@ -181,18 +212,43 @@ impl Controller {
         let min_age = self.cooldown_secs.saturating_mul(1000);
         let now = self.topology.scaler.clock.now().ms();
         let old_enough = |segment: &crate::segmap::SegmentDesc| now - segment.created_ms >= min_age;
-        let adjacent = live
+        let mut pairs: Vec<(crate::segmap::SegmentDesc, crate::segmap::SegmentDesc)> = live
             .windows(2)
-            .filter(|pair| pair[0].hi == pair[1].lo && old_enough(pair[0]) && old_enough(pair[1]));
-        // The first adjacent pair whose segments their owners find cold
-        // (`merge_probe`): a hot sibling on another instance is not merged.
+            .filter(|pair| pair[0].hi == pair[1].lo && old_enough(pair[0]) && old_enough(pair[1]))
+            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .collect();
+        let key = (desc.sref(), desc.stream_epoch.clone());
+        if let Some(&last_lo) = self.merge_cursor.get(&key)
+            && let Some(start) = pairs.iter().position(|(a, _)| a.lo > last_lo)
+        {
+            pairs.rotate_left(start);
+        }
+        // Probe up to MERGE_PROBE_CONCURRENCY adjacent pairs concurrently so a
+        // slow or unreachable lower pair does not starve higher cold pairs.
+        let topology = self.topology.clone();
+        let desc_owned = desc.clone();
+        let mut probes = stream::iter(pairs)
+            .map(move |(a, b)| {
+                let topology = topology.clone();
+                let desc_owned = desc_owned.clone();
+                async move {
+                    let verdict = super::merge_probe::probe(&topology, &desc_owned, &a, &b).await;
+                    (a.lo, a.seg_id, b.seg_id, verdict)
+                }
+            })
+            .buffer_unordered(MERGE_PROBE_CONCURRENCY);
         let mut chosen = None;
-        for pair in adjacent {
-            let verdict = super::merge_probe::probe(&self.topology, desc, pair[0], pair[1]).await;
+        let mut last_seen_lo = None;
+        while let Some((lo, a, b, verdict)) = probes.next().await {
+            last_seen_lo = Some(lo);
             if verdict == super::merge_probe::Verdict::Merge {
-                chosen = Some((pair[0].seg_id, pair[1].seg_id));
+                chosen = Some((a, b));
                 break;
             }
+        }
+        drop(probes);
+        if let Some(lo) = last_seen_lo {
+            self.record_merge_cursor(key, lo);
         }
         let Some((a, b)) = chosen else {
             return Some(false);

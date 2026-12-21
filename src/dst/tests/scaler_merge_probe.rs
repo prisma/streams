@@ -153,3 +153,143 @@ async fn a_hot_sibling_on_another_server_is_never_merged_and_an_idle_one_is() {
     pair.a.shutdown().await;
     pair.b.shutdown().await;
 }
+
+async fn run_pass(mut ctl: Controller, timeout: Duration) -> (Controller, PassReport) {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let tasks = crate::tasks::TaskSupervisor::new();
+    tasks
+        .spawn("scaler-pass", crate::tasks::Policy::Critical, move |cancel| async move {
+            let deadline = tokio::time::Instant::now() + timeout;
+            let report = ctl.pass(&cancel, deadline).await;
+            send.send((ctl, report)).ok();
+            crate::tasks::TaskResult::Done
+        })
+        .unwrap();
+    let out = receive.await.unwrap();
+    let stopped = tasks.shutdown(Duration::from_millis(300)).await;
+    assert!(stopped.aborted.is_empty(), "{stopped:?}");
+    out
+}
+
+async fn assert_merge_skips_hung_lower_pair(pair: &Pair, mut ctl: Controller) {
+    let stall = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall.local_addr().unwrap();
+    let _stall_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = stall.accept().await {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+    let cur = stored(&pair.a.state, "prio").await;
+    let a_route = cur.segment_route_by_id(0).unwrap();
+    let b_route = cur.segment_route_by_id(2).unwrap();
+    let patched = pair
+        .a
+        .state
+        .registry
+        .mutate_incarnation(&cur.sref(), &cur.stream_epoch, |c| {
+            let mut d = c.to_persisted();
+            let map = d.segments.as_mut().unwrap();
+            let mut ids: Vec<u32> = map.live().map(|s| s.seg_id).collect();
+            ids.sort_by_key(|id| map.get(*id).unwrap().lo);
+            let n = ids.len();
+            assert!(n >= 4);
+            map.segments.iter_mut().for_each(|s| {
+                if s.seg_id == ids[0] || s.seg_id == ids[n - 2] || s.seg_id == ids[n - 1] {
+                    s.route_hash = a_route;
+                } else if s.seg_id == ids[1] {
+                    s.route_hash = b_route;
+                }
+            });
+            crate::registry::Mutation::Write(d, n)
+        })
+        .await
+        .unwrap();
+    let before_n = match patched {
+        crate::registry::MutationResult::Applied(n) => n,
+        _ => panic!("patch failed"),
+    };
+    pair.a.state.registry.invalidate(&cur.sref());
+    pair.a.state.peer.set_peer("inst-b", &format!("http://{stall_addr}"));
+    ctl.enqueue(Decision::Merge(cur.sref(), cur.stream_epoch.clone()));
+    let t0 = tokio::time::Instant::now();
+    let (_ctl, report) = run_pass(ctl, Duration::from_secs(2)).await;
+    assert_eq!(
+        (report.attempted, report.completed),
+        (1, 1),
+        "must merge local pair despite hung lower pair: {report:?}"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(1), "took {:?}", t0.elapsed());
+    assert_eq!(live(&pair.a.state, "prio").await.len(), before_n - 1);
+}
+
+/// Scaler controller fairness and recovery (Astra #16):
+/// 1. An urgent `Decision::Split` replaces an already-queued `Decision::Merge`
+///    for the same incarnation instead of being dropped.
+/// 2. `Decision::Split` resumes a pre-existing `map.pending` transition instead
+///    of declining it.
+/// 3. Concurrent merge probing (`buffer_unordered(4)`) merges a ready higher
+///    pair promptly without being blocked behind a hung lower pair's peer probe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn split_supersedes_queued_merge_resumes_pending_and_merge_skips_hung_pair() {
+    let _l = gap_lock().lock().await;
+    let pair = pair().await;
+    for rig in [&pair.a, &pair.b] {
+        rig.clock.jump_wall(crate::shard::now_ms() + 60_000);
+    }
+
+    // 1. Split supersedes queued Merge for the same incarnation.
+    let prio = split_and_cooled(&pair, "prio").await;
+    let s1 = prio.segments.as_ref().unwrap().get(1).unwrap();
+    let mid1 = s1.lo + (s1.hi - s1.lo) / 2;
+    let mut ctl = Controller::new(
+        pair.a.state.topology_service(),
+        pair.a.state.runtime.ops.clone(),
+        0,
+    );
+    ctl.enqueue(Decision::Merge(prio.sref(), prio.stream_epoch.clone()));
+    ctl.enqueue(Decision::Split(prio.sref(), prio.stream_epoch.clone(), 1, mid1));
+    let (mut ctl, report) = run_pass(ctl, Duration::from_secs(10)).await;
+    assert_eq!((report.attempted, report.completed), (1, 1), "{report:?}");
+    assert_eq!(
+        live(&pair.a.state, "prio").await.len(),
+        3,
+        "Split must replace queued Merge instead of merging into 1 segment"
+    );
+
+    // 2. Decision::Split resumes a pre-existing pending transition.
+    let after1 = stored(&pair.a.state, "prio").await;
+    let s3 = after1.segments.as_ref().unwrap().get(3).unwrap();
+    let mid3 = s3.lo + (s3.hi - s3.lo) / 2;
+    let wrote = pair
+        .a
+        .state
+        .registry
+        .mutate_incarnation(&after1.sref(), &after1.stream_epoch, |cur| {
+            let mut d = cur.to_persisted();
+            let map = d.segments.as_mut().unwrap();
+            d.seal_gen_counter += 1;
+            map.pending = Some(crate::segmap::PendingTransition {
+                kind: "split".into(),
+                segs: vec![3],
+                split_at: mid3,
+                started_ms: crate::shard::now_ms(),
+                seal_gen: d.seal_gen_counter,
+            });
+            map.version += 1;
+            crate::registry::Mutation::Write(d, ())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(wrote, crate::registry::MutationResult::Applied(())));
+    pair.a.state.registry.invalidate(&after1.sref());
+    ctl.enqueue(Decision::Split(after1.sref(), after1.stream_epoch.clone(), 4, mid1));
+    let (ctl, report) = run_pass(ctl, Duration::from_secs(10)).await;
+    assert_eq!((report.attempted, report.completed), (1, 1), "Split must resume pending intent");
+    let after2 = stored(&pair.a.state, "prio").await;
+    assert!(after2.segments.as_ref().unwrap().pending.is_none());
+    assert_eq!(live(&pair.a.state, "prio").await.len(), 4);
+
+    assert_merge_skips_hung_lower_pair(&pair, ctl).await;
+    pair.a.shutdown().await;
+    pair.b.shutdown().await;
+}
