@@ -531,3 +531,70 @@ async fn merge_excludes_oversized_bloom_suffix_and_packs_exact_suffix_within_bud
     );
     engine.begin_close();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn select_merge_inputs_enforces_item_cap_and_half_budget() {
+    let rig = rig_with("merge-cap-half", manual(), 0, Duration::from_millis(2)).await;
+    let engine = &rig.engine;
+    let fs = engine.fold_state();
+    fs.configure(|s| {
+        s.auto = false;
+        s.fan_in = [3, 2];
+    });
+    let hash = [0x45; 16];
+    let mut small_off = 0u64;
+    for idx in 0..3u64 {
+        let e = entry(10 + idx, idx * 10, idx * 10);
+        let mut w = ObjectWriter::new();
+        w.push(hash, std::slice::from_ref(&e)).unwrap();
+        let claim = engine.claim_object();
+        let mut b = finish(claim.id, w, 0, 1, Orphans::default())
+            .unwrap()
+            .unwrap();
+        engine.put_verified(&mut b).await.unwrap();
+        small_off = small_off.max(b.pointer.footer_off);
+        fs.replace_set(|set| {
+            set.insert(claim.id, b.pointer);
+        });
+    }
+    // item_cap = small_off, half_budget = 2 * small_off: 3 eligible objects with fan_in = 3 pack only 2.
+    fs.configure(|s| s.merge_bytes = small_off * 4);
+    let merged = engine.merge_once().await.unwrap().unwrap().unwrap();
+    assert_eq!(merged.entries, 2, "half_budget must cap batch to 2 objects");
+    assert_eq!(
+        fs.set().len(),
+        2,
+        "one level-0 object and one level-1 remain"
+    );
+
+    // One medium object (> item_cap) + one small object whose sum fits half_budget:
+    // item_cap must exclude the medium object so level-0 stays below fan_in = 2.
+    let mut rng = StdRng::seed_from_u64(45);
+    let mut e_med = entry(99, 1000, 1000);
+    e_med.keys = KeySummary::Bloom(random_bytes(&mut rng, 48).to_vec());
+    let mut w_med = ObjectWriter::new();
+    w_med.push(hash, std::slice::from_ref(&e_med)).unwrap();
+    let claim_med = engine.claim_object();
+    let mut b_med = finish(claim_med.id, w_med, 0, 1, Orphans::default())
+        .unwrap()
+        .unwrap();
+    engine.put_verified(&mut b_med).await.unwrap();
+    let med_off = b_med.pointer.footer_off;
+    assert!(
+        med_off > small_off && med_off + small_off <= (med_off - 1) * 2,
+        "med_off={med_off} small_off={small_off}"
+    );
+    fs.replace_set(|set| {
+        set.retain(|_, p| p.level == 0);
+        set.insert(claim_med.id, b_med.pointer);
+    });
+    fs.configure(|s| {
+        s.fan_in = [2, 2];
+        s.merge_bytes = (med_off - 1) * 4;
+    });
+    assert!(
+        engine.merge_once().await.is_none(),
+        "item_cap (merge_bytes / 4) must exclude medium object even when sum <= half_budget"
+    );
+    engine.begin_close();
+}

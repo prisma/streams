@@ -8194,6 +8194,17 @@
     "scenarios": []
   },
   {
+    "name": "close_only_append_does_not_feed_scaler_while_data_append_does",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "347824feec1c97685b9fac4552c41496ad28a1574ccf181a309de3e6e85ca08a",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/producer_protocol.rs",
+    "scenarios": []
+  },
+  {
     "name": "closed_loop_post_then_delayed_read_never_trips_inflight_cap",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -9705,6 +9716,17 @@
     "scenarios": []
   },
   {
+    "name": "lineage_watch_tracks_archive_open_and_retain_waiting",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "a6cc1183a2223fe9a28d1789ae0b557cdb1fdca03929012aa5f1ebd22ccb5c36",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_runs.rs",
+    "scenarios": []
+  },
+  {
     "name": "live_subscribers_and_watches_see_only_their_project",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -9722,7 +9744,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "4bbd52cffaa32c32c71d9ae30c1bec0714ada146f36fbb0ec5f862e07f1ec7dd",
+    "function_sha256": "391a5f9a46f5527d50a0f84bc268e75390be691b4f69dbac951d0cb7a03abe6f",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_owners.rs",
@@ -13402,6 +13424,17 @@
     "scenarios": []
   },
   {
+    "name": "segment_lanes_skips_archive_on_bad_headers_and_resolves_archived_predecessors",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "e8b930627eba66f6dfe9b10360d15c9b51f7b8be8f282311a4890746cc032e65",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/segment_lanes.rs",
+    "scenarios": []
+  },
+  {
     "name": "settle_counts_follow_the_typed_outcome",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -15027,6 +15060,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_workload.rs",
+    "scenarios": []
+  },
+  {
+    "name": "unsplit_producer_append_to_closed_engine_does_not_load_handle_before_enqueue",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "7d0f48782ea0a0e3945f07f503b4a6107fd42b88fb0d054f99871309fcf0a3e0",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_barrier.rs",
     "scenarios": []
   },
   {

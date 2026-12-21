@@ -289,3 +289,38 @@ async fn the_pause_sequence_quiesces_writers_and_its_rollback_resumes_them() {
     assert_eq!(records(addr).await, serde_json::json!([{"n": 1}, {"n": 2}]));
     engine_shutdown(&state).await;
 }
+
+/// An unsplit stream (`segments.is_none()`) with producer headers must take
+/// `seed_for_submit`'s fast path and skip `engine.stream_handle` before enqueue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn unsplit_producer_append_to_closed_engine_does_not_load_handle_before_enqueue() {
+    let (state, addr) = http_rig(mem()).await;
+    let (st, _, _) = hreq(addr, "PUT", "/v1/stream/unsplit-closed", &[JSON], b"").await;
+    assert!(st == 200 || st == 201);
+    let sref = state.deployment.raw_adapter_sref("unsplit-closed");
+    let desc = state.registry.get(&sref).await.unwrap().unwrap();
+    assert!(desc.segments.is_none());
+    let seg = desc.resolve_segment("");
+    let engine = state
+        .shards
+        .resolve_routed(&seg.shard_route, crate::shard_directory::Adoption::External)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    engine.evict_idle_handles(Duration::from_millis(1), 0);
+    assert!(engine.resident_handle(&seg.identity).is_none());
+    engine.begin_close();
+    let hdrs = [
+        JSON,
+        ("producer-id", "p1"),
+        ("producer-epoch", "1"),
+        ("producer-seq", "0"),
+    ];
+    let (st, _, body) = hreq(addr, "POST", "/v1/stream/unsplit-closed", &hdrs, b"[1]").await;
+    assert_eq!(st, 503, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        engine.resident_handle(&seg.identity).is_none(),
+        "unsplit stream must skip stream_handle before try_enqueue"
+    );
+    engine_shutdown(&state).await;
+}

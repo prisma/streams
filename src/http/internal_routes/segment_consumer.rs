@@ -65,8 +65,7 @@ async fn bound(
         }
     };
     let (desc, seg_id) = match super::super::verify_internal_target(&desc, headers) {
-        Ok((seg_id, _)) if desc.segment_route_by_id(seg_id).is_some() => (desc, seg_id),
-        Ok((seg_id, _)) if !desc.archive_pages().is_empty() => {
+        Ok((seg_id, _)) => {
             let scope = crate::registry::replaced::lineage_archive::LineageScope::segment(seg_id);
             let view = state
                 .registry
@@ -81,10 +80,7 @@ async fn bound(
                 })?;
             (view, seg_id)
         }
-        Ok((seg_id, _)) => (desc, seg_id),
-        Err(stale)
-            if stale.status() == StatusCode::CONFLICT && !desc.archive_pages().is_empty() =>
-        {
+        Err(stale) if stale.status() == StatusCode::CONFLICT => {
             let scope = crate::registry::replaced::lineage_archive::LineageScope::ALL;
             let view = state
                 .registry

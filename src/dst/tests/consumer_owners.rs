@@ -854,6 +854,41 @@ async fn live_wait_group_delivers_archived_backlog_and_wakes_on_local_archived_s
         })
         .unwrap();
     let desc = build_asymmetric_archived(&state, addr, "arclw", &low, &high).await;
+    assert_eq!(state.registry.lineage_pages_held().0, 0);
+    let url = "/v1/internal/segment-ready/arclw";
+    let body = br#"{"consumer":"w","generation":1,"wait_ms":0,"seen":null}"#;
+    let live_seg = desc
+        .segments
+        .as_ref()
+        .unwrap()
+        .live()
+        .next()
+        .unwrap()
+        .seg_id;
+    let base_t = crate::application::read_remote::InternalTarget::of(&desc, live_seg)
+        .unwrap()
+        .headers();
+    let bad = [
+        ("authorization", "Bearer dst-internal-token"),
+        ("content-type", "application/json"),
+        (base_t[0].0, base_t[0].1.as_str()),
+    ];
+    let (bad_st, _, _) = super::fixture_requests::hreq(addr, "POST", url, &bad, body).await;
+    assert_eq!((bad_st, state.registry.lineage_pages_held().0), (400, 0));
+    let arc_seg = desc.archive_pages()[0].hi_seg_id;
+    let scope = crate::registry::replaced::lineage_archive::LineageScope::segment(arc_seg);
+    let full = state
+        .registry
+        .lineage_view(desc.clone(), scope)
+        .await
+        .unwrap();
+    let arc_t = crate::application::read_remote::InternalTarget::of(&full, arc_seg)
+        .unwrap()
+        .headers();
+    let mut arc: Vec<(&str, &str)> = arc_t.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    arc.extend_from_slice(&bad[..2]);
+    let (arc_st, _, _) = super::fixture_requests::hreq(addr, "POST", url, &arc, body).await;
+    assert_eq!(arc_st, 200, "archived nonzero segment-ready must succeed");
 
     let (st, p0) = pull(addr, "arclw", &js(r#"{"max":1}"#)).await;
     assert_eq!((st, delivered(&p0).0), (200, vec![(high.clone(), 9)]));

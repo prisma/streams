@@ -757,3 +757,58 @@ async fn assert_raw_duplicates_ignore_body(addr: std::net::SocketAddr) {
     let (st, _, _) = hreq(addr, "POST", "/v1/stream/rawdup", &rawh, b"[2]").await;
     assert_eq!(st, 204, "raw duplicate never compares bodies");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn close_only_append_does_not_feed_scaler_while_data_append_does() {
+    let (state, addr) = http_rig(mem()).await;
+    let (st, _, _) = hreq(
+        addr,
+        "PUT",
+        "/v1/stream/sc-close",
+        &[("content-type", "application/json")],
+        b"",
+    )
+    .await;
+    assert!(st == 200 || st == 201);
+    let (st, _, _) = hreq(
+        addr,
+        "POST",
+        "/v1/stream/sc-close",
+        &[
+            ("content-type", "application/json"),
+            ("stream-closed", "true"),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 204);
+    assert_eq!(
+        state.runtime.scaler.stats_json()["sketches"].as_u64(),
+        Some(0),
+        "close-only append must not feed scaler"
+    );
+    let (st, _, _) = hreq(
+        addr,
+        "PUT",
+        "/v1/stream/sc-data",
+        &[("content-type", "application/json")],
+        b"",
+    )
+    .await;
+    assert!(st == 200 || st == 201);
+    let (st, _, _) = hreq(
+        addr,
+        "POST",
+        "/v1/stream/sc-data",
+        &[("content-type", "application/json")],
+        b"[1]",
+    )
+    .await;
+    assert!(st == 200 || st == 204);
+    assert_eq!(
+        state.runtime.scaler.stats_json()["sketches"].as_u64(),
+        Some(1),
+        "normal data append must feed scaler"
+    );
+    engine_shutdown(&state).await;
+}

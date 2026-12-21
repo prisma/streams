@@ -513,3 +513,93 @@ async fn peer_call_post_enforces_redirect_status_hop_self_and_known_peer() {
     };
     futures_util::future::join3(serve_mock_peer(l1, &r1), serve_mock_peer(l2, &r2), client).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn segment_lanes_skips_archive_on_bad_headers_and_resolves_archived_predecessors() {
+    let _l = gap_lock().lock().await;
+    let (state, addr) = http_rig(mem()).await;
+    create_json_stream(addr, "arc-lanes").await;
+    // Append a producer record on segment 0 before archiving it.
+    let ph = [
+        ("prisma-encryption-key", PRISMA_KEY),
+        ("prisma-routing-key", "k0"),
+        ("producer-id", "arch-prod"),
+        ("producer-epoch", "1"),
+        ("producer-seq", "0"),
+    ];
+    let (st, _, _) = preq(
+        addr,
+        "POST",
+        "/v1/streams/arc-lanes/records",
+        &ph,
+        b"{\"n\":0}",
+    )
+    .await;
+    assert_eq!(st, 200);
+    // Split/merge 22 rounds so segment 0 and nonzero sealed segments leave the descriptor.
+    let sref = state.deployment.raw_adapter_sref("arc-lanes");
+    let mut live = 0u32;
+    let mid = crate::segmap::KEYSPACE_END / 2;
+    for _ in 0..22 {
+        assert!(crate::scaler3::execute_split(&state, &sref, live, mid).await);
+        let d = stored(&state, "arc-lanes").await;
+        let lives: Vec<u32> = d
+            .segments
+            .as_ref()
+            .unwrap()
+            .live()
+            .map(|s| s.seg_id)
+            .collect();
+        assert!(crate::scaler3::execute_merge(&state, &sref, lives[0], lives[1]).await);
+        let d = stored(&state, "arc-lanes").await;
+        live = d.segments.as_ref().unwrap().live().next().unwrap().seg_id;
+    }
+    let desc = stored(&state, "arc-lanes").await;
+    assert!(!desc.archive_pages().is_empty());
+    assert_eq!(state.registry.lineage_pages_held().0, 0);
+
+    let key_hex = crate::crypto::hex(&crate::crypto::RoutingKeyHash::of("k0").0);
+    let url =
+        format!("/v1/internal/segment-lanes/arc-lanes?key={key_hex}&producer=arch-prod&seq=1");
+    // 1. Missing segment target header -> 400 with zero archive page loads.
+    let base_t = crate::application::read_remote::InternalTarget::of(&desc, live)
+        .unwrap()
+        .headers();
+    let bad_hdrs = [
+        ("authorization", "Bearer dst-internal-token"),
+        (base_t[0].0, base_t[0].1.as_str()),
+    ];
+    let (bad_st, _, _) = hreq(addr, "GET", &url, &bad_hdrs, b"").await;
+    assert_eq!((bad_st, state.registry.lineage_pages_held().0), (400, 0));
+
+    // 2. Archived nonzero segment -> 200 via archive fallback.
+    let arc_seg = desc.archive_pages()[0].hi_seg_id;
+    let scope = crate::registry::replaced::lineage_archive::LineageScope::segment(arc_seg);
+    let full = state
+        .registry
+        .lineage_view(desc.clone(), scope)
+        .await
+        .unwrap();
+    let arc_t = crate::application::read_remote::InternalTarget::of(&full, arc_seg)
+        .unwrap()
+        .headers();
+    let mut arc_hdrs: Vec<(&str, &str)> = arc_t.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    arc_hdrs.push(bad_hdrs[0]);
+    let (arc_st, _, body) = hreq(addr, "GET", &url, &arc_hdrs, b"").await;
+    assert_eq!(arc_st, 200, "{}", String::from_utf8_lossy(&body));
+
+    // 3. Replaying producer seq 0 on the live segment must walk archived segment 0
+    // via load_older and detect the duplicate (kills predecessor.rs:212 delete !).
+    let (dup_st, _, dup_body) = preq(
+        addr,
+        "POST",
+        "/v1/streams/arc-lanes/records",
+        &ph,
+        b"{\"n\":0}",
+    )
+    .await;
+    assert_eq!(dup_st, 200, "{}", String::from_utf8_lossy(&dup_body));
+    let v: serde_json::Value = serde_json::from_slice(&dup_body).unwrap();
+    assert_eq!(v["duplicate"], true, "archived producer must dedupe: {v}");
+    engine_shutdown(&state).await;
+}

@@ -144,7 +144,7 @@ async fn seed_attempt(
     let mut wanted = Wanted {
         key_hash,
         producer: producer.filter(|_| !acq.producer),
-        seq: seq_needed && !acq.seq,
+        seq: !acq.seq,
     };
     if wanted.nothing() {
         return Ok(done_seed(lanes, guard.into_defuse()));
@@ -225,6 +225,10 @@ fn done_seed(lanes: Lanes, defuse: Box<dyn FnMut() + Send>) -> Attempt {
     Attempt::Done(lanes, ActiveSeed { defuse })
 }
 
+fn needs_seed(desc: &StreamDesc, producer: Option<&str>, seq: Option<&str>) -> bool {
+    desc.segments.is_some() && (producer.is_some() || seq.is_some())
+}
+
 /// Resolve and seed the lanes of an append on the exact resolved engine and
 /// handle that `submit` will enqueue to, returning an `ActiveSeed` that keeps
 /// the seeded rows and handle resident until submission completes.
@@ -233,7 +237,8 @@ pub(super) async fn seed_on_handle(
     target: &Target<'_>,
     req: &AppendReq,
 ) -> Result<(Lanes, Option<ActiveSeed>), AppendFailure> {
-    if (req.producer.is_none() && req.seq.is_none()) || target.desc.segments.is_none() {
+    let prod = req.producer.as_ref().map(|p| p.id.as_str());
+    if !needs_seed(target.desc, prod, req.seq.as_deref()) {
         return Ok((Lanes::default(), None));
     }
     for _ in 0..4 {
@@ -463,5 +468,32 @@ mod tests {
         assert!(!can_follow_redirect(1, "a", "b", true));
         assert!(!can_follow_redirect(0, "a", "a", true));
         assert!(!can_follow_redirect(0, "a", "b", false));
+    }
+
+    #[test]
+    fn active_seed_defuse_and_needs_seed_guards() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = called.clone();
+        let mut seed = super::ActiveSeed {
+            defuse: Box::new(move || flag.store(true, Ordering::SeqCst)),
+        };
+        seed.defuse_on_timeout();
+        assert!(called.load(Ordering::SeqCst), "defuse callback must run");
+
+        let single = crate::sse::feed::tests::test_desc("single");
+        assert!(!super::needs_seed(&single, None, None));
+        assert!(!super::needs_seed(&single, Some("p"), None));
+        assert!(!super::needs_seed(&single, None, Some("s")));
+
+        let mut persisted = single.to_persisted();
+        persisted.segments = Some(crate::segmap::SegmentMap::initial("", 1));
+        let mapped = crate::registry::StreamDesc::try_from(persisted).unwrap();
+        assert!(!super::needs_seed(&mapped, None, None));
+        assert!(super::needs_seed(&mapped, Some("p"), None));
+        assert!(super::needs_seed(&mapped, None, Some("s")));
     }
 }

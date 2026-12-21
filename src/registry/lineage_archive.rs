@@ -892,4 +892,60 @@ mod tests {
             None
         );
     }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn lineage_view_respects_range_bounds_and_single_segment_fast_path() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let cell = crate::tenant::CellId::new("cell-scope").unwrap();
+        let reg = Registry::new(store.clone(), &cell);
+        let mut d = crate::registry::tests::desc("scope-arch", EPOCH, false);
+        d.segments = Some(churned(70));
+        let sref = d.project_id.stream_ref(&d.name);
+        reg.create(d).await.unwrap();
+        let p0 = reg.archive_lineage(&sref, EPOCH).await.unwrap().unwrap();
+        let p1 = reg.archive_lineage(&sref, EPOCH).await.unwrap().unwrap();
+        assert!(p0.hi_seg_id < p1.lo_seg_id);
+        let desc = reg.get(&sref).await.unwrap().unwrap();
+
+        // Scope::takes upper bound (<= vs >).
+        let live_seg = desc.segments.as_ref().unwrap().live().next().unwrap();
+        assert!(LineageScope::range(0, live_seg.seg_id).takes(live_seg));
+        assert!(!LineageScope::range(0, live_seg.seg_id - 1).takes(live_seg));
+
+        // 1. Querying seg 0 loads ONLY page 0 (skips page 1 where lo_seg_id > 0).
+        let r_p0 = Registry::new(store.clone(), &cell);
+        let v0 = r_p0
+            .lineage_view(desc.clone(), LineageScope::segment(p0.lo_seg_id))
+            .await
+            .unwrap();
+        assert_eq!(r_p0.lineage_pages_held().0, 1, "must skip later page");
+        assert!(v0.segments.as_ref().unwrap().get(p0.lo_seg_id).is_some());
+        assert!(v0.segments.as_ref().unwrap().get(p1.lo_seg_id).is_none());
+
+        // 2. Querying exact p1.lo_seg_id loads ONLY page 1 (kills > -> >= and && -> ||).
+        let r_p1 = Registry::new(store.clone(), &cell);
+        let v1 = r_p1
+            .lineage_view(desc.clone(), LineageScope::segment(p1.lo_seg_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            r_p1.lineage_pages_held().0,
+            1,
+            "must load exact lo_seg_id page"
+        );
+        assert!(v1.segments.as_ref().unwrap().get(p1.lo_seg_id).is_some());
+
+        // 3. Asymmetric range where from_seg_id is already attached (resident in v0)
+        // and to_seg_id is archived in page 1: must NOT take the single-segment
+        // resident fast path (kills == -> !=).
+        let r_asym = Registry::new(store, &cell);
+        let va = r_asym
+            .lineage_view(v0, LineageScope::range(p0.lo_seg_id, p1.lo_seg_id))
+            .await
+            .unwrap();
+        assert!(
+            va.segments.as_ref().unwrap().get(p1.lo_seg_id).is_some(),
+            "range starting at a resident segment must still load archived upper segment"
+        );
+    }
 }

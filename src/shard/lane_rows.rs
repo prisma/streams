@@ -144,7 +144,6 @@ impl super::ShardEngine {
 pub(crate) struct SeedGuard {
     handle: Arc<super::StreamHandle>,
     lanes: Vec<([u8; 16], LaneId)>,
-    defused: bool,
 }
 
 /// Originating predecessor segment id and committed producer row.
@@ -183,7 +182,6 @@ impl SeedGuard {
         Self {
             handle,
             lanes: Vec::new(),
-            defused: false,
         }
     }
 
@@ -328,7 +326,7 @@ impl SeedGuard {
 
     /// Release all currently tracked seed refs without dropping the guard.
     fn release_all(&mut self) {
-        if self.defused || self.lanes.is_empty() {
+        if self.lanes.is_empty() {
             return;
         }
         if let Ok(mut st) = self.handle.state.lock() {
@@ -341,10 +339,9 @@ impl SeedGuard {
     /// On `APPEND_TIMEOUT`, convert active seed refs into durability pins in
     /// case the request is still queued in the committer's channel.
     pub(crate) fn defuse_on_timeout(&mut self) {
-        if self.defused {
+        if self.lanes.is_empty() {
             return;
         }
-        self.defused = true;
         if let Ok(mut st) = self.handle.state.lock() {
             for (key_hash, lane) in self.lanes.drain(..) {
                 st.defuse_seed(key_hash, lane);
@@ -528,6 +525,58 @@ mod tests {
         let known = handle.known_sealed_lanes(prev, kh, Some("p1"), true);
         assert_eq!(known.producer, Known::Row(row));
         assert_eq!(known.seq, Known::Row("seq-007".to_string()));
+        engine.begin_close();
+        engine
+            .await_terminated(Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn seeded_helpers_and_seed_guard_install_pair_and_defuse() {
+        let row: ProducerRow = (3, 9, 25, [0x55; 16]);
+        assert!(super::Seeded::Stale.is_stale());
+        assert!(!super::Seeded::Ok(None).is_stale());
+        assert_eq!(super::Seeded::Stale.origin(), None);
+        assert_eq!(super::Seeded::Ok(None).origin(), None);
+        assert_eq!(super::Seeded::Ok(Some((7, row))).origin(), Some((7, row)));
+
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let db = Arc::new(
+            crate::keyspace::db_builder("lane-rows-pair", store.clone())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let engine = super::super::ShardEngine::start(
+            "lane-rows-pair".into(),
+            db,
+            store,
+            super::super::ShardConfig::default(),
+            None,
+            Default::default(),
+        );
+        let handle = engine.stream_handle([0x25u8; 16]).await.unwrap();
+        let kh = [0x35u8; 16];
+        let mut guard = handle.begin_seed();
+        let acq = guard.acquire(kh, Some("p1"), true).unwrap();
+        let res = guard
+            .install_pair(kh, Some(("p1", Some(7), row)), Some("s1".into()), acq.rev)
+            .unwrap();
+        assert_eq!(res, super::Seeded::Ok(Some((7, row))));
+        guard.defuse_on_timeout();
+        drop(guard);
+        {
+            let st = handle.state.lock().unwrap();
+            assert_eq!(
+                st.hot.lanes.pinned(),
+                2,
+                "defuse_on_timeout must convert both seed refs to durability pins"
+            );
+            assert!(st.producers.contains_key(&(kh, "p1".into())));
+            assert!(st.seqs.contains_key(&kh));
+        }
         engine.begin_close();
         engine
             .await_terminated(Duration::from_secs(5))

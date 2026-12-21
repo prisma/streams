@@ -203,3 +203,73 @@ async fn a_run_that_reaches_max_attempts_is_dead_lettered_in_offset_order() {
     assert_eq!(ack(addr, "runs3", &[&next[0].3]).await, (1, 0, 0));
     engine_shutdown(&state).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn lineage_watch_tracks_archive_open_and_retain_waiting() {
+    use crate::application::consumer::{LineageWatch, PullOutcome};
+    use crate::segmap::{ArchivePageRef, SegmentMap};
+
+    let (state, addr) = http_rig(mem()).await;
+    stream(addr, "lw-arc", &[], b"{}").await;
+    let sref = state.deployment.raw_adapter_sref("lw-arc");
+    let mut persisted = state
+        .registry
+        .get(&sref)
+        .await
+        .unwrap()
+        .unwrap()
+        .to_persisted();
+    let mut map = SegmentMap::initial("", 1);
+    map.next_seg_id = 3;
+    map.archive_pages = vec![
+        ArchivePageRef {
+            page_id: 0,
+            lo_seg_id: 1,
+            hi_seg_id: 1,
+            record_count: 1,
+            max_sealed_ms: 0,
+        },
+        ArchivePageRef {
+            page_id: 1,
+            lo_seg_id: 2,
+            hi_seg_id: 2,
+            record_count: 1,
+            max_sealed_ms: 0,
+        },
+    ];
+    persisted.segments = Some(map);
+    let desc = crate::registry::StreamDesc::try_from(persisted).unwrap();
+    // Run one empty pull so queue state is loaded on segment 0.
+    assert!(pull(addr, "lw-arc", r#"{"max":1}"#).await.is_empty());
+    let svc = state.consumer_service();
+    let mut watch = LineageWatch::of(&svc, &desc).await.unwrap();
+
+    let empty = PullOutcome {
+        messages: Vec::new(),
+        backlog: 0,
+        payload_bytes: 0,
+        waiting: Vec::new(),
+        generation: 1,
+        descriptor: desc.clone(),
+    };
+    assert_eq!(
+        watch.retain_waiting(&svc, &empty).await,
+        Some(false),
+        "empty waiting list adds no local segment"
+    );
+    let who = crate::application::consumer::frontier::Consumer {
+        registry: state.registry.instance(),
+        epoch: desc.epoch(),
+        generation: 1,
+        name: "w".into(),
+    };
+    // 0 < 2: archive open.
+    assert!(!watch.drained("w"), "0 of 2 archive pages drained");
+    // 1 < 2: still open.
+    crate::application::consumer::frontier::memo().remember(&who, &[], 1);
+    assert!(!watch.drained("w"), "1 of 2 archive pages drained");
+    // 2 == 2: archive closed -> drained.
+    crate::application::consumer::frontier::memo().remember(&who, &[], 2);
+    assert!(watch.drained("w"), "all 2 archive pages drained");
+    engine_shutdown(&state).await;
+}

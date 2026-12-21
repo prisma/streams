@@ -68,18 +68,16 @@ async fn sealed_view(
             return Err(Box::new(gone));
         };
         let mut target = super::super::verify_internal_target(&desc, headers);
-        let needs_archive = !desc.archive_pages().is_empty()
-            && match &target {
-                Ok((seg_id, _)) => desc.segment_route_by_id(*seg_id).is_none(),
-                Err(stale) => stale.status() == StatusCode::CONFLICT,
-            };
-        if needs_archive {
-            let scope = match &target {
-                Ok((seg_id, _)) => {
-                    crate::registry::replaced::lineage_archive::LineageScope::segment(*seg_id)
-                }
-                Err(_) => crate::registry::replaced::lineage_archive::LineageScope::ALL,
-            };
+        let scope = match &target {
+            Ok((seg_id, _)) => {
+                Some(crate::registry::replaced::lineage_archive::LineageScope::segment(*seg_id))
+            }
+            Err(stale) if stale.status() == StatusCode::CONFLICT => {
+                Some(crate::registry::replaced::lineage_archive::LineageScope::ALL)
+            }
+            Err(_) => None,
+        };
+        if let Some(scope) = scope {
             desc = state
                 .registry
                 .lineage_view(desc, scope)

@@ -916,6 +916,15 @@ mod test_support {
             "Block 1 cutoff must clamp window.to"
         );
         assert!(!w.pages.is_empty(), "Block 0 hits must be retained");
+        let mut eq = blank_window(10, fp);
+        eq.from = 4;
+        assert!(
+            !eq.cutoff_block(block::Fence {
+                first: (fp, 4),
+                last: (fp, 8)
+            }),
+            "exact (fp, from) fence is a forced boundary block, not a cutoff"
+        );
     }
 
     impl ShardEngine {

@@ -372,4 +372,11 @@ mod tests {
         assert_eq!(memo.known(&name(13)).0.len(), 1);
         assert_eq!(super::FRONTIER_MEMO_BYTES, 2 * 1024 * 1024);
     }
+
+    #[test]
+    fn segment_by_id_handles_single_segment_and_mapped_descriptors() {
+        let desc = crate::sse::feed::tests::test_desc("single-seg");
+        assert_eq!(super::segment_by_id(&desc, 0).map(|s| s.seg_id), Some(0));
+        assert!(super::segment_by_id(&desc, 1).is_none());
+    }
 }

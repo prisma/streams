@@ -808,27 +808,31 @@ mod tests {
                     identity: ID,
                     key_hash: KEY,
                     lane: writer(),
-                    row: LaneRow::Producer(Some(0), prow),
+                    row: LaneRow::Producer(Some(7), prow),
                     rev_before: rev0,
                 },
                 &cache,
             ),
-            Install::Installed(Some((0, prow)))
+            Install::Installed(Some((7, prow)))
         );
         // Concurrent second acquire sees the same origin while in flight.
         assert_eq!(
             st.acquire_lane(ID, KEY, &writer(), &cache),
-            Acquire::Held(Some((0, prow)))
+            Acquire::Held(Some((7, prow)))
         );
         st.release_seed(KEY, &writer());
         assert_eq!(st.producers.len(), 1, "still held by first ref");
         st.release_seed(KEY, &writer());
         assert!(st.producers.is_empty(), "idle seed leaves handle on drop");
+        assert!(
+            st.hot.lanes.0.as_ref().unwrap().in_flight_seeds.is_empty(),
+            "zero-ref seed entry is removed from in_flight_seeds"
+        );
         assert_eq!(st.hot.lanes.pinned(), 0, "idle seed never creates a pin");
         // Reload from 4 MiB cache preserves parent provenance.
         assert_eq!(
             st.acquire_lane(ID, KEY, &writer(), &cache),
-            Acquire::Held(Some((0, prow)))
+            Acquire::Held(Some((7, prow)))
         );
         st.release_seed(KEY, &writer());
         // Child commit replaces origin with None and bumps rev; evicting cache
@@ -916,5 +920,70 @@ mod tests {
         assert_eq!(Known::Row(7u32).row(), Some(7));
         assert_eq!(Known::<u32>::Absent.row(), None);
         assert_eq!(Known::<u32>::Unknown.row(), None);
+    }
+
+    #[test]
+    fn in_flight_seed_keeps_durable_rows_and_lanes_applied_bumps_rev() {
+        let cache = LaneCache::new(u64::MAX);
+        let mut st = state();
+        let rev0 = st.hot.lanes.rev();
+        let empty = Applied {
+            identity: ID,
+            producers: &HashMap::new(),
+            seqs: &HashMap::new(),
+            next: 0,
+            advanced: false,
+        };
+        st.lanes_applied(&empty, &cache);
+        assert_eq!(st.hot.lanes.rev(), rev0, "empty apply keeps rev");
+
+        let mut prods = HashMap::new();
+        prods.insert((KEY, "writer".into()), (1, 0, 1, [0; 16]));
+        st.producers
+            .insert((KEY, "writer".into()), (1, 0, 1, [0; 16]));
+        let only_prod = Applied {
+            identity: ID,
+            producers: &prods,
+            seqs: &HashMap::new(),
+            next: 1,
+            advanced: true,
+        };
+        st.lanes_applied(&only_prod, &cache);
+        let rev1 = st.hot.lanes.rev();
+        assert_eq!(rev1, rev0 + 1, "producer-only apply bumps rev");
+
+        let mut seqs = HashMap::new();
+        seqs.insert(KEY, "s1".into());
+        st.seqs.insert(KEY, "s1".into());
+        let only_seq = Applied {
+            identity: ID,
+            producers: &HashMap::new(),
+            seqs: &seqs,
+            next: 2,
+            advanced: true,
+        };
+        st.lanes_applied(&only_seq, &cache);
+        assert_eq!(st.hot.lanes.rev(), rev1 + 1, "seq-only apply bumps rev");
+
+        // Resident uncached lanes must be acquired directly from handle state.
+        assert_eq!(
+            st.acquire_lane(ID, KEY, &LaneId::Seq, &cache),
+            Acquire::Held(None)
+        );
+        assert_eq!(
+            st.acquire_lane(ID, KEY, &writer(), &cache),
+            Acquire::Held(None)
+        );
+        // Durable release must keep rows resident while seed refs are in flight.
+        st.durable.next = 2;
+        st.release_durable_lanes(ID, &cache);
+        assert!(st.seqs.contains_key(&KEY), "in-flight seed keeps seq");
+        assert!(
+            st.producers.contains_key(&(KEY, "writer".into())),
+            "in-flight seed keeps producer"
+        );
+        st.release_seed(KEY, &LaneId::Seq);
+        st.release_seed(KEY, &writer());
+        assert!(st.seqs.is_empty() && st.producers.is_empty());
     }
 }

@@ -854,4 +854,70 @@ mod sentinel_tests {
         assert_eq!(map_after.archive_pages.len(), 1);
         assert!(map_after.segments.len() < desc.segments.as_ref().unwrap().segments.len());
     }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn execute_split_fenced_archives_due_batch_only_when_epoch_matches() {
+        let store: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let cell = crate::tenant::CellId::new("cell-arch-fence").unwrap();
+        let reg = std::sync::Arc::new(crate::registry::Registry::new(store, &cell));
+        let mut map = crate::segmap::SegmentMap::initial("", 1);
+        let mut live = 0;
+        for round in 0..22 {
+            let (a, b) = map
+                .split(
+                    live,
+                    crate::segmap::KEYSPACE_END / 2,
+                    3,
+                    [1; 16],
+                    [2; 16],
+                    round + 2,
+                )
+                .unwrap();
+            live = map.merge(a, b, 5, 5, [1; 16], round + 2).unwrap();
+        }
+        let mut persisted = crate::sse::feed::tests::test_desc("arch-fence").to_persisted();
+        persisted.segments = Some(map);
+        let sref = persisted.project_id.stream_ref(&persisted.name);
+        reg.create(persisted).await.unwrap();
+        let desc = reg.get(&sref).await.unwrap().unwrap();
+        let ownership = crate::ownership::OwnershipService::new("inst-a");
+        let shards = crate::shard_directory::ShardDirectory::new(
+            vec![String::new()],
+            ownership,
+            crate::shard_directory::OpenTiming {
+                open_deadline: std::time::Duration::from_secs(60),
+                open_wait: std::time::Duration::from_millis(50),
+            },
+            |_| Box::new(|_, _| Box::pin(async { anyhow::bail!("unused") })),
+        );
+        let svc = super::TopologyService {
+            registry: reg.clone(),
+            shards,
+            peer: crate::peer::PeerClient::new(None, None),
+            scaler: std::sync::Arc::new(crate::scaler3::Scaler::new(
+                &crate::config::ScaleConfig::default(),
+                &crate::config::AdmissionConfig::default(),
+                std::sync::Arc::new(crate::runtime::ManualClock::at(0)),
+            )),
+            work: std::sync::Arc::new(crate::application::request_work::RequestWork::default()),
+        };
+        let mid = crate::segmap::KEYSPACE_END / 2;
+        assert!(
+            !super::execute_split_fenced(&svc, &sref, "wrong-epoch", live, mid).await,
+            "mismatched epoch must decline split"
+        );
+        let unchanged = reg.get(&sref).await.unwrap().unwrap();
+        assert!(
+            unchanged.archive_pages().is_empty(),
+            "mismatched epoch must not archive lineage"
+        );
+        let _ = super::execute_split_fenced(&svc, &sref, &desc.stream_epoch, live, mid).await;
+        let archived = reg.get(&sref).await.unwrap().unwrap();
+        assert_eq!(
+            archived.archive_pages().len(),
+            1,
+            "matching epoch must archive due lineage before installing split intent"
+        );
+    }
 }
