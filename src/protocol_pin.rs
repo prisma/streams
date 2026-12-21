@@ -17,10 +17,10 @@ mod tests {
         "npm:@durable-streams/server-conformance-tests@0.3.7";
     const DURABLE_STREAMS_SERVER_CONFORMANCE_VERSION: &str = "0.3.7";
     const DURABLE_STREAMS_CLIENT_CONFORMANCE_VERSION: &str = "0.2.12";
-    /// The conformance runner: vitest 4.1.11, the release its advisory
+    /// The conformance runner: vitest 4.1.12, the release its advisory
     /// names as fixed. vitest pins its own @vitest/mocker exactly, so the
     /// lockfile `npm ci` checks against this manifest locks that too.
-    const VITEST_VERSION: &str = "4.1.11";
+    const VITEST_VERSION: &str = "4.1.12";
 
     #[test]
     fn the_conformance_runner_is_pinned_exactly() {
