@@ -965,24 +965,32 @@ async fn a_mixed_tail_and_group_live_wait_does_not_self_stall_under_tight_read_m
     create(addr, "mtail", br#"{"format":{"kind":"json"}}"#).await;
     create(addr, "mgrp", br#"{"format":{"kind":"json"}}"#).await;
     super::fixture_requests::create_consumer(addr, "mgrp", "w", b"{}").await;
-    let big = json!({ "p": "x".repeat(400 << 10) });
+    let big: Value =
+        serde_json::from_str(&format!(r#"{{"p":"{}"}}"#, "x".repeat(400 << 10))).unwrap();
     append(addr, "mtail", "k", &big).await;
     append(addr, "mgrp", "k", &big).await;
 
     // 600 KiB fits either the 400 KiB tail or the 400 KiB group walk, not both held together.
     state.admission.set_read_memory_capacity(600 << 10);
-    let body = json!({
-        "waitMs": 1500,
-        "maxBytes": 512 * 1024,
-        "subs": [
-            { "id": "t", "kind": "tail", "stream": "mtail", "key": PRISMA_KEY, "routingKey": "k", "cursor": "beginning" },
-            { "id": "g", "kind": "group", "stream": "mgrp", "key": PRISMA_KEY, "group": "w" }
-        ]
-    });
+    let body: Value = serde_json::from_str(&format!(
+        r#"{{"waitMs":1500,"maxBytes":524288,"subs":[{{"id":"t","kind":"tail","stream":"mtail","key":"{PRISMA_KEY}","routingKey":"k","cursor":"beginning"}},{{"id":"g","kind":"group","stream":"mgrp","key":"{PRISMA_KEY}","group":"w"}}]}}"#
+    ))
+    .unwrap();
     let (st, ans, took) = live_wait(addr, project(&state), &[], &body).await;
     assert_eq!(st, 200, "{ans}");
-    assert_eq!(entry(&ans, "t")["records"].as_array().map(Vec::len), Some(1), "{ans}");
-    assert_eq!(entry(&ans, "g")["messages"].as_array().map(Vec::len), Some(1), "{ans}");
-    assert!(took < Duration::from_millis(800), "mixed wait self-stalled for {took:?}");
+    assert_eq!(
+        entry(&ans, "t")["records"].as_array().map(Vec::len),
+        Some(1),
+        "{ans}"
+    );
+    assert_eq!(
+        entry(&ans, "g")["messages"].as_array().map(Vec::len),
+        Some(1),
+        "{ans}"
+    );
+    assert!(
+        took < Duration::from_millis(800),
+        "mixed wait self-stalled for {took:?}"
+    );
     engine_shutdown(&state).await;
 }

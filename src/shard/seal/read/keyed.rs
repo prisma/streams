@@ -455,8 +455,14 @@ mod test_support {
         for _ in 0..MAX_BLOCKS {
             assert!(w_blk.charge(1, false));
         }
-        assert!(w_blk.charge(1, true), "forced charge past MAX_BLOCKS succeeds");
-        assert!(!w_blk.charge(1, false), "blocks > MAX_BLOCKS still fails unforced");
+        assert!(
+            w_blk.charge(1, true),
+            "forced charge past MAX_BLOCKS succeeds"
+        );
+        assert!(
+            !w_blk.charge(1, false),
+            "blocks > MAX_BLOCKS still fails unforced"
+        );
         let mut w2 = blank_window(100, fp);
         assert!(w2.charge(500_000, false));
         assert!(!w2.charge(600_000, false), "500k + 600k > 1 MiB must fail");
@@ -905,7 +911,10 @@ mod test_support {
         let mut w = blank_window(u64::from(count) * 2, fp);
         w.bytes = MAX_BYTES;
         assert!(w.select(engine, &loc, &[e], true).await.unwrap());
-        assert_eq!(w.to, fences[1].first.1, "Block 1 cutoff must clamp window.to");
+        assert_eq!(
+            w.to, fences[1].first.1,
+            "Block 1 cutoff must clamp window.to"
+        );
         assert!(!w.pages.is_empty(), "Block 0 hits must be retained");
     }
 

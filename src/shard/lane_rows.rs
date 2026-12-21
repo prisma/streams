@@ -51,7 +51,9 @@ pub(crate) mod lane_cache;
 
 use std::sync::Arc;
 
-use lane_cache::{Acquire, Install, Known, LaneId, LaneKey, LaneRow, SeedInstall, lane_cache as cache};
+use lane_cache::{
+    Acquire, Install, Known, LaneId, LaneKey, LaneRow, SeedInstall, lane_cache as cache,
+};
 
 /// A segment's lane rows as a caller outside the shard names them: its
 /// producer row and its Stream-Seq text.
@@ -365,9 +367,7 @@ impl super::StreamHandle {
 
     #[cfg(test)]
     pub(crate) fn pinned_lanes(&self) -> usize {
-        self.state
-            .lock()
-            .map_or(0, |st| st.hot.lanes.pinned())
+        self.state.lock().map_or(0, |st| st.hot.lanes.pinned())
     }
 
     fn sealed_key(&self, identity: [u8; 16], key_hash: [u8; 16], lane: LaneId) -> Option<LaneKey> {
@@ -494,43 +494,40 @@ mod tests {
         let handle = engine.stream_handle([0x22u8; 16]).await.unwrap();
         let mut guard = handle.begin_seed();
         let acq = guard.acquire(kh, None, false).unwrap();
-        assert!((acq.producer, acq.seq) == (true, true));
+        assert_eq!((acq.producer, acq.seq), (true, true));
         let acq = guard.acquire(kh, Some("p1"), true).unwrap();
-        assert!((acq.producer, acq.seq) == (false, false));
-        assert_eq!(
-            guard
-                .install_producer((kh, "p1"), (Some(0), row), acq.rev)
-                .unwrap(),
-            super::Seeded::Ok(Some((0, row)))
-        );
+        assert_eq!((acq.producer, acq.seq), (false, false));
+        let seeded = guard.install_producer((kh, "p1"), (Some(0), row), acq.rev);
+        assert_eq!(seeded.unwrap(), super::Seeded::Ok(Some((0, row))));
         let acq2 = guard.acquire(kh, Some("p1"), true).unwrap();
-        assert_eq!((acq2.producer, acq2.seq, acq2.origin), (true, false, Some((0, row))));
-        assert!(guard.install_seq(kh, "seq-007".to_string(), acq2.rev).unwrap());
+        assert_eq!(
+            (acq2.producer, acq2.seq, acq2.origin),
+            (true, false, Some((0, row)))
+        );
+        assert!(guard.install_seq(kh, "seq-007".into(), acq2.rev).unwrap());
         drop(guard);
         assert!(handle.state.lock().unwrap().producers.is_empty());
         assert!(handle.state.lock().unwrap().seqs.is_empty());
         let mut guard2 = handle.begin_seed();
         let acq3 = guard2.acquire(kh, Some("p1"), true).unwrap();
-        assert_eq!((acq3.producer, acq3.seq, acq3.origin), (true, true, Some((0, row))));
+        assert_eq!(
+            (acq3.producer, acq3.seq, acq3.origin),
+            (true, true, Some((0, row)))
+        );
         drop(guard2);
 
         let prev = [0x23u8; 16];
-        assert!(
-            handle
-                .known_sealed_lanes(prev, kh, Some("p1"), true)
-                .producer
-                .is_unknown()
-        );
+        let miss = handle.known_sealed_lanes(prev, kh, Some("p1"), true);
+        assert!(miss.producer.is_unknown());
         handle.remember_sealed_lanes(
             prev,
             kh,
             Some(("p1", Some(row))),
-            Some(&Some("seq-007".to_string())),
+            Some(&Some("seq-007".into())),
         );
         let known = handle.known_sealed_lanes(prev, kh, Some("p1"), true);
         assert_eq!(known.producer, Known::Row(row));
         assert_eq!(known.seq, Known::Row("seq-007".to_string()));
-
         engine.begin_close();
         engine
             .await_terminated(Duration::from_secs(5))

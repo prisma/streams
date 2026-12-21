@@ -792,7 +792,10 @@ async fn concurrent_deep_reads_at_a_full_line_release_unused_reserve_and_never_d
         tokio::time::Instant::now() - started < READ_MEMORY_WAIT,
         "must complete well before READ_MEMORY_WAIT"
     );
-    assert_eq!((pc.read_memory().0, entry.estimated_pressure_bytes()), (0, 0));
+    assert_eq!(
+        (pc.read_memory().0, entry.estimated_pressure_bytes()),
+        (0, 0)
+    );
 
     // Same on the instance read-memory ledger (8 x 256 KiB = 2 MiB capacity).
     let ic = ctl(8); // 2 MiB read memory
@@ -834,8 +837,14 @@ async fn slow_path_claim_until_keeps_backed_bytes_and_sole_reader_progress() {
     let sole = ReadHold::try_reserve(&ctl, registry.read_bytes(&id), line, 256 * KIB).unwrap();
     let deadline = tokio::time::Instant::now() + READ_MEMORY_WAIT;
     // First claim fits on fast path (sole reader): bytes=256 KiB, fetched=100 KiB, state=512 KiB.
-    assert_eq!(sole.claim_until(Claim::Fetched, 100 * KIB, deadline).await, Ok(()));
-    assert_eq!((ctl.read_memory().0, entry.estimated_pressure_bytes()), (256 * KIB, 256 * KIB + state));
+    assert_eq!(
+        sole.claim_until(Claim::Fetched, 100 * KIB, deadline).await,
+        Ok(())
+    );
+    assert_eq!(
+        (ctl.read_memory().0, entry.estimated_pressure_bytes()),
+        (256 * KIB, 256 * KIB + state)
+    );
 
     // A peer holds 64 KiB so the second claim fails the fast path, enters the slow path,
     // releases only the 156 KiB unused portion (leaving 100 KiB backed + 512 KiB state),
@@ -853,11 +862,18 @@ async fn slow_path_claim_until_keeps_backed_bytes_and_sole_reader_progress() {
         drop(peer);
     };
     let (res, ()) = futures_util::future::join(wait, drop_peer).await;
-    assert_eq!(res, Ok(()), "sole remaining reader fits past small line on slow path");
+    assert_eq!(
+        res,
+        Ok(()),
+        "sole remaining reader fits past small line on slow path"
+    );
     assert_eq!(
         (ctl.read_memory().0, entry.estimated_pressure_bytes()),
         (400 * KIB, 400 * KIB + state)
     );
     drop(sole);
-    assert_eq!((ctl.read_memory().0, entry.estimated_pressure_bytes()), (0, 0));
+    assert_eq!(
+        (ctl.read_memory().0, entry.estimated_pressure_bytes()),
+        (0, 0)
+    );
 }

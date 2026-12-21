@@ -102,6 +102,21 @@ impl ShardEngine {
         Ok(p.footer_off.saturating_sub(posting_bytes))
     }
 
+    async fn eligible_at_level<'a>(
+        &self,
+        at_level: Vec<&'a Pointer>,
+        item_cap: u64,
+    ) -> Result<Vec<(&'a Pointer, u64)>, FoldError> {
+        let mut eligible = Vec::new();
+        for p in at_level {
+            let charge = self.merge_charge(p).await?;
+            if charge <= item_cap {
+                eligible.push((p, charge));
+            }
+        }
+        Ok(eligible)
+    }
+
     async fn select_merge_inputs(
         &self,
         set: &BTreeMap<ObjectId, Pointer>,
@@ -120,13 +135,7 @@ impl ShardEngine {
             if at_level.len() < fan_in {
                 continue;
             }
-            let mut eligible = Vec::new();
-            for p in at_level {
-                let charge = self.merge_charge(p).await?;
-                if charge <= item_cap {
-                    eligible.push((p, charge));
-                }
-            }
+            let eligible = self.eligible_at_level(at_level, item_cap).await?;
             if let Some(inputs) = pack_level(&eligible, fan_in, half_budget) {
                 return Ok(Some(inputs));
             }

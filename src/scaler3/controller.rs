@@ -144,34 +144,29 @@ impl Controller {
             .as_ref()
             .is_some_and(|map| map.pending.is_some());
         let completed = match work {
+            _ if has_pending => topology::resume_fenced(&self.topology, &name, &epoch).await,
             Decision::Split(_, _, seg_id, split_at) => {
-                if has_pending {
-                    topology::resume_fenced(&self.topology, &name, &epoch).await
-                } else {
-                    let done = topology::execute_split_fenced(
-                        &self.topology,
-                        &name,
-                        &epoch,
-                        *seg_id,
-                        *split_at,
-                    )
-                    .await;
-                    if done {
-                        self.ops.emit(crate::ops::OpsEvent::new("split_committed", format!("split/{epoch}/{seg_id}"))
-                            .stream(&name, &epoch)
-                            .fields(serde_json::json!({"segId":seg_id,"splitAt":split_at,"containerId":name.project_id().as_str()})));
-                    }
-                    done
+                let done = topology::execute_split_fenced(
+                    &self.topology,
+                    &name,
+                    &epoch,
+                    *seg_id,
+                    *split_at,
+                )
+                .await;
+                if done {
+                    self.ops.emit(
+                        crate::ops::OpsEvent::new(
+                            "split_committed",
+                            format!("split/{epoch}/{seg_id}"),
+                        )
+                        .stream(&name, &epoch)
+                        .fields(serde_json::json!({"segId":seg_id,"splitAt":split_at,"containerId":name.project_id().as_str()})),
+                    );
                 }
+                done
             }
-            Decision::Merge(..) => {
-                // Existing pending intent takes precedence over a new hint.
-                if has_pending {
-                    topology::resume_fenced(&self.topology, &name, &epoch).await
-                } else {
-                    self.merge(&desc).await?
-                }
-            }
+            Decision::Merge(..) => self.merge(&desc).await?,
         };
         if completed {
             return Some(true);

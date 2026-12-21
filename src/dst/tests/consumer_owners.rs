@@ -791,61 +791,45 @@ async fn pull_wait_ready_pause_and_lineage_watch_error() {
     pair.b.shutdown().await;
 }
 
-/// Merge–resplit diamond (Astra #2): segment A (low half) holds an active
-/// lease, B (high half) is drained, M (merged A+B) holds an undelivered
-/// record for high key `kh`, and M re-splits into L (low) + H (high) where H
-/// holds a newer record for `kh`. While A blocks M, M's range MUST propagate
-/// into the frontier so H cannot deliver `kh`'s newer record before M does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_blocked_merged_segment_holds_back_its_re_split_high_child_until_drained() {
-    let (state, addr) = http_rig(mem()).await;
-    let name = "diamond";
-    create_json_stream(addr, name).await;
-    create_consumer(addr, name, "w", br#"{"maxBatchRecords":2}"#).await;
-    let low = low_key();
-    let sref = state.deployment.raw_adapter_sref(name);
-    let at = StreamDesc::key_point("kh");
-    // 0 -> A(1, low) + B(2, high)
-    assert!(crate::scaler3::execute_split(&state, &sref, 0, at).await);
-    append(addr, name, &low, 1).await;
-    let (status, first) = pull(addr, name, &js(r#"{"max":1}"#)).await;
-    assert_eq!(status, 200, "{first}");
-    let (recs, tokens_a) = delivered(&first);
-    assert_eq!(recs, vec![(low.clone(), 1)]);
-    // Merge A(1) + B(2) -> M(3, full range), append kh=10 to M
-    assert!(crate::scaler3::execute_merge(&state, &sref, 1, 2).await);
-    append(addr, name, "kh", 10).await;
-    // Re-split M(3) -> L(4, low) + H(5, high), append kh=20 to H
-    assert!(crate::scaler3::execute_split(&state, &sref, 3, at).await);
-    append(addr, name, "kh", 20).await;
-
-    // While A holds its lease, M is blocked by A and must block H too.
-    let (status, blocked) = pull(addr, name, &js(r#"{"max":2}"#)).await;
-    assert_eq!(status, 200, "{blocked}");
-    let (early, _) = delivered(&blocked);
-    assert!(
-        early.is_empty(),
-        "H must not deliver kh=20 while M(kh=10) is blocked behind A: got {early:?}"
+async fn assert_local_archived_settle_wakes(addr: Addr, path: &str, high: &str) {
+    create_consumer(addr, "arclw", "w3", b"{}").await;
+    let p_url = "/v1/streams/arclw/consumers/w3:pull";
+    let s_url = "/v1/streams/arclw/consumers/w3:settle";
+    let pull3 = || preq(addr, "POST", p_url, &KEY, br#"{"max":1}"#);
+    let settle3 = |tok: &str| {
+        let b = format!(r#"{{"acks":[{{"leaseToken":"{tok}"}}]}}"#);
+        async move { assert_eq!(preq(addr, "POST", s_url, &KEY, b.as_bytes()).await.0, 200) }
+    };
+    let (st, _, r0) = pull3().await;
+    assert_eq!(st, 200);
+    let tok_seg2 = delivered(&serde_json::from_slice::<Value>(&r0).unwrap()).1[0].clone();
+    let (st, _, r1) = pull3().await;
+    assert_eq!(st, 200);
+    let tok_seg3 = delivered(&serde_json::from_slice::<Value>(&r1).unwrap()).1[0].clone();
+    settle3(&tok_seg3).await;
+    let body3 = format!(
+        r#"{{"waitMs":5000,"subs":[{{"id":"g","kind":"group","stream":"arclw","key":"{PRISMA_KEY}","group":"w3"}}]}}"#
     );
-
-    // Settling A drains A, then M delivers kh=10 strictly before H delivers kh=20.
-    assert_eq!(ack(addr, name, &tokens_a).await, 1);
-    let rest = drain(addr, name).await;
+    let started = Instant::now();
+    let waiting = preq(addr, "POST", path, &[], body3.as_bytes());
+    let settling = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        settle3(&tok_seg2).await;
+    };
+    let ((st, _, raw3), ()) = futures_util::future::join(waiting, settling).await;
+    let took = started.elapsed();
+    let ans3: Value = serde_json::from_slice(&raw3).unwrap();
+    assert_eq!(st, 200, "{ans3}");
+    let msgs3 = ans3["results"][0]["messages"].as_array().unwrap();
+    assert_eq!(msgs3.len(), 1, "local archived settle must wake: {ans3}");
     assert_eq!(
-        rest,
-        vec![("kh".to_string(), 10), ("kh".to_string(), 20)],
-        "per-key order across merge + re-split"
+        (&msgs3[0]["routingKey"], &msgs3[0]["value"]["n"]),
+        (&js(&format!(r#""{high}""#)), &js("1"))
     );
-    engine_shutdown(&state).await;
+    assert!(took < Duration::from_secs(3), "took {took:?}");
 }
 
-/// `live:wait` group on an archived stream (Astra #6):
-/// 1. When every resident segment is loaded and drained while an archived
-///    segment still holds undelivered records, `live:wait` must still walk and
-///    deliver them instead of treating the group as drained.
-/// 2. When a local archived segment holds an in-flight lease blocking a later
-///    archived segment, settling that archived segment must wake `live:wait`
-///    immediately and deliver the unblocked archived record.
+/// `live:wait` group on an archived stream (Astra #6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn live_wait_group_delivers_archived_backlog_and_wakes_on_local_archived_settle() {
     let _l = gap_lock().lock().await;
@@ -866,15 +850,11 @@ async fn live_wait_group_delivers_archived_backlog_and_wakes_on_local_archived_s
     let high = (0u32..)
         .map(|n| format!("hi{n}"))
         .find(|k| {
-            let p = StreamDesc::key_point(k);
-            (0x8000_0000_0000_0000..0xC000_0000_0000_0000).contains(&p)
+            (0x8000_0000_0000_0000..0xC000_0000_0000_0000).contains(&StreamDesc::key_point(k))
         })
         .unwrap();
     let desc = build_asymmetric_archived(&state, addr, "arclw", &low, &high).await;
 
-    // Drain archived seg 2 and resident seg 3 for `w`, then confirm `LineageWatch`
-    // keeps `drained == false` and reserves full coverage while archive pages
-    // remain open, and `live:wait` delivers archived seg 5/6's (high, 1).
     let (st, p0) = pull(addr, "arclw", &js(r#"{"max":1}"#)).await;
     assert_eq!((st, delivered(&p0).0), (200, vec![(high.clone(), 9)]));
     assert_eq!(ack(addr, "arclw", &delivered(&p0).1).await, 1);
@@ -892,53 +872,27 @@ async fn live_wait_group_delivers_archived_backlog_and_wakes_on_local_archived_s
 
     let project = state.deployment.deployment_tenant().as_str().to_string();
     let path = format!("/v1/containers/{project}/live:wait");
-    let group_w = format!(r#"{{"id":"g","kind":"group","stream":"arclw","key":"{PRISMA_KEY}","group":"w"}}"#);
-    let body = format!(r#"{{"waitMs":800,"subs":[{group_w}]}}"#);
+    let body = format!(
+        r#"{{"waitMs":800,"subs":[{{"id":"g","kind":"group","stream":"arclw","key":"{PRISMA_KEY}","group":"w"}}]}}"#
+    );
     let (st, _, raw) = preq(addr, "POST", &path, &[], body.as_bytes()).await;
     assert_eq!(st, 200);
     let ans: Value = serde_json::from_slice(&raw).unwrap();
-    let msgs = ans["results"][0]["messages"].as_array().cloned().unwrap_or_default();
-    assert_eq!(msgs.len(), 1, "live:wait must deliver archived backlog: {ans}");
-    assert_eq!((&msgs[0]["routingKey"], &msgs[0]["value"]["n"]), (&js(&format!(r#""{high}""#)), &js("1")));
-
-    // Part 2: `w3` leases archived seg 2 (holding back archived seg 5/6) and
-    // drains resident seg 3. Settling seg 2 must wake `live:wait` promptly.
-    create_consumer(addr, "arclw", "w3", b"{}").await;
-    let pull3 = || preq(addr, "POST", "/v1/streams/arclw/consumers/w3:pull", &KEY, br#"{"max":1}"#);
-    let (st, _, r0) = pull3().await;
-    assert_eq!(st, 200);
-    let tok_seg2 = delivered(&serde_json::from_slice::<Value>(&r0).unwrap()).1[0].clone();
-    let (st, _, r1) = pull3().await;
-    assert_eq!(st, 200);
-    let tok_seg3 = delivered(&serde_json::from_slice::<Value>(&r1).unwrap()).1[0].clone();
-    let b3 = format!(r#"{{"acks":[{{"leaseToken":"{tok_seg3}"}}]}}"#);
-    let (st, _, _) = preq(addr, "POST", "/v1/streams/arclw/consumers/w3:settle", &KEY, b3.as_bytes()).await;
-    assert_eq!(st, 200);
-
-    let group_w3 = format!(r#"{{"id":"g","kind":"group","stream":"arclw","key":"{PRISMA_KEY}","group":"w3"}}"#);
-    let body3 = format!(r#"{{"waitMs":5000,"subs":[{group_w3}]}}"#);
-    let started = Instant::now();
-    let waiting = preq(addr, "POST", &path, &[], body3.as_bytes());
-    let settling = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let b2 = format!(r#"{{"acks":[{{"leaseToken":"{tok_seg2}"}}]}}"#);
-        let (st, _, _) = preq(addr, "POST", "/v1/streams/arclw/consumers/w3:settle", &KEY, b2.as_bytes()).await;
-        assert_eq!(st, 200);
-    };
-    let ((st, _, raw3), ()) = futures_util::future::join(waiting, settling).await;
-    let took = started.elapsed();
-    let ans3: Value = serde_json::from_slice(&raw3).unwrap();
-    assert_eq!(st, 200, "{ans3}");
-    let msgs3 = ans3["results"][0]["messages"].as_array().cloned().unwrap_or_default();
-    assert_eq!(msgs3.len(), 1, "settling local archived seg 2 must wake live:wait: {ans3}");
-    assert_eq!((&msgs3[0]["routingKey"], &msgs3[0]["value"]["n"]), (&js(&format!(r#""{high}""#)), &js("1")));
-    assert!(took < Duration::from_secs(3), "expected prompt wake on local archived settle, took {took:?}");
+    let msgs = ans["results"][0]["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs.len(),
+        1,
+        "live:wait must deliver archived backlog: {ans}"
+    );
+    assert_eq!(
+        (&msgs[0]["routingKey"], &msgs[0]["value"]["n"]),
+        (&js(&format!(r#""{high}""#)), &js("1"))
+    );
+    assert_local_archived_settle_wakes(addr, &path, &high).await;
     engine_shutdown(&state).await;
 }
 
-/// Remote `segment-receive` coverage accounting (Astra #12): an empty walk on a
-/// foreign segment must carry its read coverage back to the home request so
-/// `pay_coverage` debits the home project's read-byte bucket.
+/// Remote `segment-receive` coverage accounting (Astra #12).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_remote_empty_pull_walk_debits_the_home_project_read_coverage() {
     use crate::application::consumer::{ConsumerAccess, PullInput};
@@ -951,9 +905,11 @@ async fn a_remote_empty_pull_walk_debits_the_home_project_read_coverage() {
     }
     let (st, first) = pull(pair.a.addr, "remcov", &js(r#"{"max":1}"#)).await;
     assert_eq!((st, delivered(&first).0.len()), (200, 1));
-
-    let pid = crate::tenant::ProjectId::new("proj-cov".into()).unwrap();
-    let quotas = crate::project_policy::ProjectQuotas { read_bytes_per_sec: 512, ..Default::default() };
+    let pid = crate::tenant::ProjectId::new("proj-cov").unwrap();
+    let quotas = crate::project_policy::ProjectQuotas {
+        read_bytes_per_sec: 512,
+        ..Default::default()
+    };
     let principal = crate::auth::RequestPrincipal {
         project_id: pid.clone(),
         quotas: quotas.clone(),
@@ -967,19 +923,43 @@ async fn a_remote_empty_pull_walk_debits_the_home_project_read_coverage() {
     };
     let sref = pair.a.state.deployment.raw_adapter_sref("remcov");
     let svc = pair.a.state.consumer_service();
-    drop(pair.a.state.quotas.admit(&pid, &quotas, crate::shard::now_ms()).unwrap());
+    let now = crate::shard::now_ms();
+    drop(pair.a.state.quotas.admit(&pid, &quotas, now).unwrap());
     let share = pair.a.state.quotas.park_share(&pid, &quotas).unwrap();
-    pair.a.state.admission.enter(true).serve(false, async {
-        assert!(crate::admission::park::bind_principal(&pair.a.state.quotas, Some(&principal)));
-        let ctx = svc.authorize(&sref, "w".into(), PRISMA_KEY, &ConsumerAccess::Deployment, crate::tenant::Scope::ConsumersPull).await.unwrap();
-        let out = crate::application::consumer::pull(
-            svc.active(ctx).await.unwrap(),
-            PullInput { max: Some(1), wait_ms: Some(0), visibility_ms: None, park: Default::default() },
-        ).await.unwrap();
-        assert!(out.messages.is_empty());
-        axum::response::Response::new(axum::body::Body::empty())
-    }).await;
-    assert!(share.read_debt(crate::shard::now_ms()).is_some(), "empty remote walk must debit home project read coverage");
+    let ticket = pair.a.state.admission.enter(true);
+    ticket
+        .serve(false, async {
+            let bound =
+                crate::admission::park::bind_principal(&pair.a.state.quotas, Some(&principal));
+            assert!(bound);
+            let scope = crate::tenant::Scope::ConsumersPull;
+            let ctx = svc
+                .authorize(
+                    &sref,
+                    "w".into(),
+                    PRISMA_KEY,
+                    &ConsumerAccess::Deployment,
+                    scope,
+                )
+                .await
+                .unwrap();
+            let input = PullInput {
+                max: Some(1),
+                wait_ms: Some(0),
+                visibility_ms: None,
+                park: Default::default(),
+            };
+            let out = crate::application::consumer::pull(svc.active(ctx).await.unwrap(), input)
+                .await
+                .unwrap();
+            assert!(out.messages.is_empty());
+            axum::response::Response::new(axum::body::Body::empty())
+        })
+        .await;
+    assert!(
+        share.read_debt(crate::shard::now_ms()).is_some(),
+        "empty remote walk must debit coverage"
+    );
     pair.a.shutdown().await;
     pair.b.shutdown().await;
 }

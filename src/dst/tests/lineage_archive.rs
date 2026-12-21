@@ -501,10 +501,28 @@ async fn a_split_drains_due_archive_batches_when_resident_map_is_at_budget() {
     for r in 0..65u32 {
         let root = id;
         let (lo_c, hi_c, merged) = (root + 1, root + 2, root + 3);
-        let root_parents = if r == 0 { vec![] } else { vec![root - 2, root - 1] };
-        segs.push(mk(root, 0, KEYSPACE_END, root_parents, vec![lo_c, hi_c], Some(0)));
+        let root_parents = if r == 0 {
+            vec![]
+        } else {
+            vec![root - 2, root - 1]
+        };
+        segs.push(mk(
+            root,
+            0,
+            KEYSPACE_END,
+            root_parents,
+            vec![lo_c, hi_c],
+            Some(0),
+        ));
         segs.push(mk(lo_c, 0, MID, vec![root], vec![merged], Some(0)));
-        segs.push(mk(hi_c, MID, KEYSPACE_END, vec![root], vec![merged], Some(0)));
+        segs.push(mk(
+            hi_c,
+            MID,
+            KEYSPACE_END,
+            vec![root],
+            vec![merged],
+            Some(0),
+        ));
         id = merged;
     }
     segs.push(mk(id, 0, KEYSPACE_END, vec![id - 2, id - 1], vec![], None));
@@ -527,7 +545,10 @@ async fn a_split_drains_due_archive_batches_when_resident_map_is_at_budget() {
         })
         .await
         .unwrap();
-    assert!(matches!(wrote, crate::registry::MutationResult::Applied(())));
+    assert!(matches!(
+        wrote,
+        crate::registry::MutationResult::Applied(())
+    ));
     state.registry.invalidate(&sref);
 
     assert!(
@@ -601,11 +622,13 @@ async fn resident_settle_and_internal_routes_load_zero_archive_pages() {
     assert_eq!(b.registry.lineage_pages_held().0, 0);
 
     // 1. Resident `segment-ready` loads 0 archive pages.
-    let target_live = InternalTarget::of(&desc, live_id).unwrap();
-    let owned_live = target_live.headers();
-    let mut hdrs_live: Vec<(&str, &str)> = owned_live.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    hdrs_live.push(("authorization", "Bearer dst-internal-token"));
-    hdrs_live.push(("content-type", "application/json"));
+    let owned_live = InternalTarget::of(&desc, live_id).unwrap().headers();
+    let mut hdrs_live: Vec<(&str, &str)> =
+        owned_live.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    hdrs_live.extend([
+        ("authorization", "Bearer dst-internal-token"),
+        ("content-type", "application/json"),
+    ]);
     let ready_body = serde_json::to_vec(&ReadyRequest {
         consumer: "w".into(),
         generation: 1,
@@ -613,20 +636,29 @@ async fn resident_settle_and_internal_routes_load_zero_archive_pages() {
         seen: None,
     })
     .unwrap();
-    let (st, _, raw) = hreq(addr_b, "POST", "/v1/internal/segment-ready/zero-arc", &hdrs_live, &ready_body).await;
+    let (st, _, raw) = hreq(
+        addr_b,
+        "POST",
+        "/v1/internal/segment-ready/zero-arc",
+        &hdrs_live,
+        &ready_body,
+    )
+    .await;
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
-    assert_eq!(b.registry.lineage_pages_held().0, 0, "resident segment-ready must load 0 archive pages");
+    assert_eq!(b.registry.lineage_pages_held().0, 0);
 
     // 2. Resident sealed `segment-lanes` loads 0 archive pages.
-    let target_sealed = InternalTarget::of(&desc, sealed_resident).unwrap();
-    let owned_sealed = target_sealed.headers();
-    let mut hdrs_sealed: Vec<(&str, &str)> = owned_sealed.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let owned_sealed = InternalTarget::of(&desc, sealed_resident)
+        .unwrap()
+        .headers();
+    let mut hdrs_sealed: Vec<(&str, &str)> =
+        owned_sealed.iter().map(|(k, v)| (*k, v.as_str())).collect();
     hdrs_sealed.push(("authorization", "Bearer dst-internal-token"));
     let kh = "00".repeat(16);
     let lanes_path = format!("/v1/internal/segment-lanes/zero-arc?key={kh}&seq=1");
     let (st, _, raw) = hreq(addr_b, "GET", &lanes_path, &hdrs_sealed, b"").await;
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
-    assert_eq!(b.registry.lineage_pages_held().0, 0, "resident segment-lanes must load 0 archive pages");
+    assert_eq!(b.registry.lineage_pages_held().0, 0);
 
     // 3. Consumer `:settle` for a resident lease token loads 0 archive pages.
     let settle_body = format!(r#"{{"acks":[{{"leaseToken":"{tok}"}}]}}"#);
@@ -639,6 +671,105 @@ async fn resident_settle_and_internal_routes_load_zero_archive_pages() {
     )
     .await;
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
-    assert_eq!(b.registry.lineage_pages_held().0, 0, "resident settle must load 0 archive pages");
+    assert_eq!(b.registry.lineage_pages_held().0, 0);
     engine_shutdown(&b).await;
+}
+
+/// Merge–resplit diamond (Astra #2): while segment A (low half) holds an
+/// active lease blocking M (merged A+B), M's full range must propagate into
+/// the consumer frontier so re-split high child H cannot deliver `kh=20`
+/// before M delivers `kh=10`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_blocked_merged_segment_holds_back_its_re_split_high_child_until_drained() {
+    use super::fixture_requests::create_consumer;
+    use crate::registry::StreamDesc;
+    use serde_json::Value;
+
+    let (state, addr) = http_rig(mem()).await;
+    let name = "diamond";
+    let key_hdr = [("prisma-encryption-key", PRISMA_KEY)];
+    create_json_stream(addr, name).await;
+    create_consumer(addr, name, "w", br#"{"maxBatchRecords":2}"#).await;
+    let at = StreamDesc::key_point("kh");
+    let low = (0u32..)
+        .map(|n| format!("l{n}"))
+        .find(|k| StreamDesc::key_point(k) < at)
+        .unwrap();
+    let sref = state.deployment.raw_adapter_sref(name);
+    let post = |k: String, n: i64| async move {
+        let body = format!(r#"{{"k":"{k}","n":{n}}}"#);
+        post_record(addr, name, Some(&k), body.as_bytes()).await;
+    };
+    let pull_w = |max: usize| async move {
+        let body = format!(r#"{{"max":{max}}}"#);
+        let (st, _, raw) = preq(
+            addr,
+            "POST",
+            "/v1/streams/diamond/consumers/w:pull",
+            &key_hdr,
+            body.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        let msgs = v["messages"].as_array().cloned().unwrap_or_default();
+        let recs: Vec<(String, i64)> = msgs
+            .iter()
+            .map(|m| {
+                (
+                    m["routingKey"].as_str().unwrap().into(),
+                    m["value"]["n"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        let toks: Vec<String> = msgs
+            .iter()
+            .map(|m| m["leaseToken"].as_str().unwrap().into())
+            .collect();
+        (recs, toks)
+    };
+    let ack_w = |toks: Vec<String>| async move {
+        let items: Vec<String> = toks
+            .iter()
+            .map(|t| format!(r#"{{"leaseToken":"{t}"}}"#))
+            .collect();
+        let body = format!(r#"{{"acks":[{}]}}"#, items.join(","));
+        let (st, _, _) = preq(
+            addr,
+            "POST",
+            "/v1/streams/diamond/consumers/w:settle",
+            &key_hdr,
+            body.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200);
+    };
+
+    assert!(crate::scaler3::execute_split(&state, &sref, 0, at).await);
+    post(low.clone(), 1).await;
+    let (recs, tokens_a) = pull_w(1).await;
+    assert_eq!(recs, vec![(low, 1)]);
+    assert!(crate::scaler3::execute_merge(&state, &sref, 1, 2).await);
+    post("kh".into(), 10).await;
+    assert!(crate::scaler3::execute_split(&state, &sref, 3, at).await);
+    post("kh".into(), 20).await;
+
+    let (early, _) = pull_w(2).await;
+    assert!(
+        early.is_empty(),
+        "H must not deliver kh=20 while M is blocked: {early:?}"
+    );
+
+    ack_w(tokens_a).await;
+    let mut rest = Vec::new();
+    for _ in 0..8 {
+        let (recs, toks) = pull_w(2).await;
+        if recs.is_empty() {
+            break;
+        }
+        ack_w(toks).await;
+        rest.extend(recs);
+    }
+    assert_eq!(rest, vec![("kh".to_string(), 10), ("kh".to_string(), 20)]);
+    engine_shutdown(&state).await;
 }

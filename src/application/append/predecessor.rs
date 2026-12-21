@@ -185,8 +185,7 @@ async fn seed_attempt(
             if wanted.nothing() {
                 break;
             }
-            let (row, seq) =
-                sealed_lanes(state, target.desc, target.handle, span, &wanted).await?;
+            let (row, seq) = sealed_lanes(state, target.desc, target.handle, span, &wanted).await?;
             let prod = wanted
                 .producer
                 .zip(row)

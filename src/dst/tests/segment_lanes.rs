@@ -195,7 +195,10 @@ async fn a_producer_retry_after_a_split_onto_another_server_is_the_parents_dupli
         .b
         .state
         .shards
-        .resolve_routed(&child.shard_route, crate::shard_directory::Adoption::Internal)
+        .resolve_routed(
+            &child.shard_route,
+            crate::shard_directory::Adoption::Internal,
+        )
         .await
         .unwrap();
     let b_handle = b_eng.stream_handle(child.identity).await.unwrap();

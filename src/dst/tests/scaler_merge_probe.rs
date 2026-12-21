@@ -158,12 +158,16 @@ async fn run_pass(mut ctl: Controller, timeout: Duration) -> (Controller, PassRe
     let (send, receive) = tokio::sync::oneshot::channel();
     let tasks = crate::tasks::TaskSupervisor::new();
     tasks
-        .spawn("scaler-pass", crate::tasks::Policy::Critical, move |cancel| async move {
-            let deadline = tokio::time::Instant::now() + timeout;
-            let report = ctl.pass(&cancel, deadline).await;
-            send.send((ctl, report)).ok();
-            crate::tasks::TaskResult::Done
-        })
+        .spawn(
+            "scaler-pass",
+            crate::tasks::Policy::Critical,
+            move |cancel| async move {
+                let deadline = tokio::time::Instant::now() + timeout;
+                let report = ctl.pass(&cancel, deadline).await;
+                send.send((ctl, report)).ok();
+                crate::tasks::TaskResult::Done
+            },
+        )
         .unwrap();
     let out = receive.await.unwrap();
     let stopped = tasks.shutdown(Duration::from_millis(300)).await;
@@ -172,13 +176,10 @@ async fn run_pass(mut ctl: Controller, timeout: Duration) -> (Controller, PassRe
 }
 
 async fn assert_merge_skips_hung_lower_pair(pair: &Pair, mut ctl: Controller) {
-    let stall = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let stall_addr = stall.local_addr().unwrap();
-    let _stall_task = tokio::spawn(async move {
-        while let Ok((_sock, _)) = stall.accept().await {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-        }
-    });
+    // A listening socket that never accepts lets reqwest connect into the
+    // kernel backlog and hang awaiting HTTP headers, without spawning a task.
+    let _stall = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = _stall.local_addr().unwrap();
     let cur = stored(&pair.a.state, "prio").await;
     let a_route = cur.segment_route_by_id(0).unwrap();
     let b_route = cur.segment_route_by_id(2).unwrap();
@@ -209,7 +210,10 @@ async fn assert_merge_skips_hung_lower_pair(pair: &Pair, mut ctl: Controller) {
         _ => panic!("patch failed"),
     };
     pair.a.state.registry.invalidate(&cur.sref());
-    pair.a.state.peer.set_peer("inst-b", &format!("http://{stall_addr}"));
+    pair.a
+        .state
+        .peer
+        .set_peer("inst-b", &format!("http://{stall_addr}"));
     ctl.enqueue(Decision::Merge(cur.sref(), cur.stream_epoch.clone()));
     let t0 = tokio::time::Instant::now();
     let (_ctl, report) = run_pass(ctl, Duration::from_secs(2)).await;
@@ -218,7 +222,11 @@ async fn assert_merge_skips_hung_lower_pair(pair: &Pair, mut ctl: Controller) {
         (1, 1),
         "must merge local pair despite hung lower pair: {report:?}"
     );
-    assert!(t0.elapsed() < Duration::from_secs(1), "took {:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "took {:?}",
+        t0.elapsed()
+    );
     assert_eq!(live(&pair.a.state, "prio").await.len(), before_n - 1);
 }
 
@@ -247,7 +255,12 @@ async fn split_supersedes_queued_merge_resumes_pending_and_merge_skips_hung_pair
         0,
     );
     ctl.enqueue(Decision::Merge(prio.sref(), prio.stream_epoch.clone()));
-    ctl.enqueue(Decision::Split(prio.sref(), prio.stream_epoch.clone(), 1, mid1));
+    ctl.enqueue(Decision::Split(
+        prio.sref(),
+        prio.stream_epoch.clone(),
+        1,
+        mid1,
+    ));
     let (mut ctl, report) = run_pass(ctl, Duration::from_secs(10)).await;
     assert_eq!((report.attempted, report.completed), (1, 1), "{report:?}");
     assert_eq!(
@@ -280,11 +293,23 @@ async fn split_supersedes_queued_merge_resumes_pending_and_merge_skips_hung_pair
         })
         .await
         .unwrap();
-    assert!(matches!(wrote, crate::registry::MutationResult::Applied(())));
+    assert!(matches!(
+        wrote,
+        crate::registry::MutationResult::Applied(())
+    ));
     pair.a.state.registry.invalidate(&after1.sref());
-    ctl.enqueue(Decision::Split(after1.sref(), after1.stream_epoch.clone(), 4, mid1));
+    ctl.enqueue(Decision::Split(
+        after1.sref(),
+        after1.stream_epoch.clone(),
+        4,
+        mid1,
+    ));
     let (ctl, report) = run_pass(ctl, Duration::from_secs(10)).await;
-    assert_eq!((report.attempted, report.completed), (1, 1), "Split must resume pending intent");
+    assert_eq!(
+        (report.attempted, report.completed),
+        (1, 1),
+        "Split must resume pending intent"
+    );
     let after2 = stored(&pair.a.state, "prio").await;
     assert!(after2.segments.as_ref().unwrap().pending.is_none());
     assert_eq!(live(&pair.a.state, "prio").await.len(), 4);

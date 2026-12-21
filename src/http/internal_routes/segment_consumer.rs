@@ -72,18 +72,33 @@ async fn bound(
                 .registry
                 .lineage_view(desc, scope)
                 .await
-                .map_err(|e| refused(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", &e.to_string()))?;
+                .map_err(|e| {
+                    refused(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "temporarily_unavailable",
+                        &e.to_string(),
+                    )
+                })?;
             (view, seg_id)
         }
         Ok((seg_id, _)) => (desc, seg_id),
-        Err(stale) if stale.status() == StatusCode::CONFLICT && !desc.archive_pages().is_empty() => {
+        Err(stale)
+            if stale.status() == StatusCode::CONFLICT && !desc.archive_pages().is_empty() =>
+        {
             let scope = crate::registry::replaced::lineage_archive::LineageScope::ALL;
             let view = state
                 .registry
                 .lineage_view(desc, scope)
                 .await
-                .map_err(|e| refused(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", &e.to_string()))?;
-            let (seg_id, _) = super::super::verify_internal_target(&view, headers).map_err(Box::new)?;
+                .map_err(|e| {
+                    refused(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "temporarily_unavailable",
+                        &e.to_string(),
+                    )
+                })?;
+            let (seg_id, _) =
+                super::super::verify_internal_target(&view, headers).map_err(Box::new)?;
             (view, seg_id)
         }
         Err(stale) => return Err(Box::new(stale)),

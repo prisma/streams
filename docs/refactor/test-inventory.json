@@ -125,10 +125,10 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "4f0140ee9b616c43404d9a6de788eb28db5366d35881bc4c210e60e9cff34969",
+    "function_sha256": "0554653bbff3bb85a19073ebd25239c40c8c90435f7e565864e2c9ccd93b507b",
     "mechanisms": [],
     "configuration": [],
-    "file": "src/dst/tests/consumer_owners.rs",
+    "file": "src/dst/tests/lineage_archive.rs",
     "scenarios": []
   },
   {
@@ -3155,7 +3155,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "da935a94f161a38ba9b58ec1baadf34d6ed801b667b086e5d1b433a8819ae3db",
+    "function_sha256": "99220ed99f94bb4cec0c49611179b23504ff039fce4fe3ae5c26e777cd2a5b1a",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/live_wait.rs",
@@ -3797,7 +3797,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "9d326420a5e5941f74bb64dc76fb4f35612c03e17e40a42c783ae2b53e75570a",
+    "function_sha256": "1e98b5166b6da383746a4f2ad7cd8c019e9ed1e670135f3e734ec6301524c004",
     "mechanisms": [],
     "configuration": [
       "\"idle duplicate retries must release handle seed refs into the bounded lane cache\""
@@ -4704,7 +4704,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c66ac9f99301cbd07683b119a8451a96af2813beab440c75b82f17a015c6117a",
+    "function_sha256": "ccf5f40ebd4ecab85201b46a1992e9f65ca702b0ef05efea959bc81d2fccf7c6",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_owners.rs",
@@ -5645,7 +5645,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "42def55824a43de7943391f8610a44684ac2d128376ef78989cefb11f0ef2d96",
+    "function_sha256": "6413903f427a37f1265c81faffe5a5111a7d1152e39bc62fbd530d6cdc7b52ad",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/lineage_archive.rs",
@@ -9722,7 +9722,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d83bf8982aafa1c9c09ad8b0d34b8e5f76afb822798e293613277304dc3b9925",
+    "function_sha256": "4bbd52cffaa32c32c71d9ae30c1bec0714ada146f36fbb0ec5f862e07f1ec7dd",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_owners.rs",
@@ -12901,7 +12901,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c9b33fd99ac186e3350521f0a485ec3e658c303c666c3daac8905075209fa042",
+    "function_sha256": "d6955569cc8291ecbf3ac3302f50471598382471d0c41d657f448e6e09529ba3",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/lineage_archive.rs",
@@ -13599,7 +13599,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "74276720d66f0b0e19156bfaf44e3ad5606714043a84ec295d99766f6ed66a2e",
+    "function_sha256": "a5e34181736d73fde3f396e017d6afc46e798ba7e2f327785d5cdcbbf87fe8ff",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/scaler_merge_probe.rs",

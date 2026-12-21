@@ -87,8 +87,7 @@ pub(super) async fn settle_lineage(
         .chain(doc.extends.iter().map(|i| i.lease_token.as_str()));
     let mut bounds: Option<(u32, u32)> = None;
     for raw in tokens {
-        if let Ok(lt) =
-            crate::product_cursor::LeaseToken::decode(raw, &desc.project_id, key, epoch)
+        if let Ok(lt) = crate::product_cursor::LeaseToken::decode(raw, &desc.project_id, key, epoch)
             && lt.consumer_gen == cgen
             && !resident.iter().any(|s| s.seg_id == lt.msg.seg_id)
         {

@@ -7,14 +7,8 @@
 //! fan-out is bounded (64 cold loads an engine, 64 tail GETs an open, 16 run reads a split); the
 //! instance's total was not, until the count bound in `StoreResources`.
 //!
-//! The gauge sits beneath the production store wrapper (`TimingStore`) on `split_pause`'s parent,
-//! cold, on a store 20 ms away. It measures, by kind and path and beside the instance's own
-//! requests in flight: windows around a split (to the park, the pause, the publish to every
-//! writer's first ack) and a move-in open (to every writer's first ack) under many writers; a
-//! half-second timeline for 10 s after each open and 10 s with no event; and the call sites of the
-//! requests in each. Its one asserted test is the count bound's: a pile of 2,500 distinct expired
-//! streams touched at once after a move-in stays within the bound, with the commit path never
-//! waiting. A measurement reports a split's pause with a pile in flight.
+//! The gauge sits beneath `TimingStore` on `split_pause`'s parent (20 ms store latency) and
+//! measures store in-flight windows around a split, move-in open, and a 2,500-stream pile.
 
 use super::fixture_http::{HttpRig, engine_shutdown};
 use super::fixture_requests::hreq;
@@ -199,7 +193,10 @@ impl Gauge {
             return;
         }
         let stack = std::backtrace::Backtrace::force_capture();
-        self.samples.lock().unwrap().push((Instant::now(), key.clone(), stack));
+        self.samples
+            .lock()
+            .unwrap()
+            .push((Instant::now(), key.clone(), stack));
     }
 
     fn end(&self, key: &Key, general: bool) {

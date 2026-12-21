@@ -406,21 +406,21 @@ async fn native_queue_collection_leaves_debt_that_is_not_due_and_compacts_nothin
     assert!(log_runs(&m).is_empty(), "nothing was compacted");
 }
 
+async fn wait_initial_debt_tick(engine: &ShardEngine) {
+    tokio::time::timeout(STEP_WITHIN, async {
+        while engine.layout.queue_debt.bound().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial queue_debt tick never landed");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn native_queue_collection_of_due_debt_compacts_the_log_and_clears_the_debt_it_captured() {
     let settings = || compactor_every(Duration::from_millis(100));
     let r = rig("t/nqc-due", Some(settings())).await;
-    let wait_initial_tick = |engine: &Arc<ShardEngine>| {
-        let engine = engine.clone();
-        async move {
-            let t0 = std::time::Instant::now();
-            while engine.layout.queue_debt.bound().is_none() {
-                assert!(t0.elapsed() < STEP_WITHIN, "initial queue_debt tick never landed");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }
-    };
-    wait_initial_tick(&r.engine).await;
+    wait_initial_debt_tick(&r.engine).await;
     let hash = [6; 16];
     // The size trigger. The log is the memtable alone, so the pass's flush
     // writes one L0 SST: its compaction supersedes only the residual the
@@ -448,7 +448,7 @@ async fn native_queue_collection_of_due_debt_compacts_the_log_and_clears_the_deb
     // A single pass on a fresh log with no concurrent waiter leaves the
     // cached debt bound invalidated so the next tick captures post-ClearDebt state.
     let r2 = rig("t/nqc-due-invalidate", Some(settings())).await;
-    wait_initial_tick(&r2.engine).await;
+    wait_initial_debt_tick(&r2.engine).await;
     indebted(&r2, hash, 256 * MIB).await;
     assert_eq!(
         tokio::time::timeout(STEP_WITHIN, r2.engine.maybe_collect()).await,

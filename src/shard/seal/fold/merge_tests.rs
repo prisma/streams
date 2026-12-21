@@ -463,7 +463,9 @@ async fn merge_excludes_oversized_bloom_suffix_and_packs_exact_suffix_within_bud
     let mut e0 = entry(10, 0, u64::from(count) - 1);
     e0.keys = KeySummary::Bloom(random_bytes(&mut rng, 256).to_vec());
     e0.page_count = count;
-    e0.chunk_len = u32::try_from(CHUNK_HEADER_LEN + CHUNK_CRC_LEN + (DIR_ENTRY_LEN + 1) * count as usize).unwrap();
+    e0.chunk_len =
+        u32::try_from(CHUNK_HEADER_LEN + CHUNK_CRC_LEN + (DIR_ENTRY_LEN + 1) * count as usize)
+            .unwrap();
     let mut bytes = Vec::with_capacity(count as usize * 7);
     for i in 0..count {
         bytes.extend_from_slice(&i.reverse_bits().to_be_bytes());
@@ -480,12 +482,19 @@ async fn merge_excludes_oversized_bloom_suffix_and_packs_exact_suffix_within_bud
     let mut w1 = ObjectWriter::new();
     w1.push_indexed(hash, &run1, count).unwrap();
     let c1 = engine.claim_object();
-    let mut b1 = finish(c1.id, w1, 0, 1, Orphans::default()).unwrap().unwrap();
-    b1.segments.push(Segment { count, source: Source::Seeds(vec![(0, e0, seed)]) });
+    let mut b1 = finish(c1.id, w1, 0, 1, Orphans::default())
+        .unwrap()
+        .unwrap();
+    b1.segments.push(Segment {
+        count,
+        source: Source::Seeds(vec![(0, e0, seed)]),
+    });
     engine.put_verified(&mut b1).await.unwrap();
     assert!(b1.pointer.len > 8 << 20);
     let obj1_id = c1.id;
-    fs.replace_set(|set| { set.insert(obj1_id, b1.pointer); });
+    fs.replace_set(|set| {
+        set.insert(obj1_id, b1.pointer);
+    });
 
     // Objects 2 & 3: small valid level-0 run-index objects; set `merge_bytes`
     // so their exact chronological suffix equals `item_cap` (`merge_bytes / 4`).
@@ -495,10 +504,14 @@ async fn merge_excludes_oversized_bloom_suffix_and_packs_exact_suffix_within_bud
         let mut w = ObjectWriter::new();
         w.push(hash, std::slice::from_ref(&e)).unwrap();
         let claim = engine.claim_object();
-        let mut b = finish(claim.id, w, 0, 1, Orphans::default()).unwrap().unwrap();
+        let mut b = finish(claim.id, w, 0, 1, Orphans::default())
+            .unwrap()
+            .unwrap();
         engine.put_verified(&mut b).await.unwrap();
         small_suffix = small_suffix.max(b.pointer.footer_off);
-        fs.replace_set(|set| { set.insert(claim.id, b.pointer); });
+        fs.replace_set(|set| {
+            set.insert(claim.id, b.pointer);
+        });
     }
     fs.configure(|s| {
         s.merge_bytes = small_suffix * 4;
@@ -512,6 +525,9 @@ async fn merge_excludes_oversized_bloom_suffix_and_packs_exact_suffix_within_bud
         .expect("merged pointer");
     assert_eq!(merged.level, 1);
     assert_eq!(merged.entries, 2);
-    assert!(fs.set().contains_key(&obj1_id), "oversized object 1 stays untouched");
+    assert!(
+        fs.set().contains_key(&obj1_id),
+        "oversized object 1 stays untouched"
+    );
     engine.begin_close();
 }
