@@ -88,9 +88,9 @@ impl CommitTransaction<'_> {
     }
 
     /// Make `hash`'s handle resident, with its queue state and named
-    /// consumers' records when the group has queue ops on it, read what its
-    /// native-queue ops will read beside the handle, and read its billing
-    /// row when the group bills it.
+    /// consumers' records when the group has queue ops on it, and read what
+    /// its native-queue ops will read, and its billing row when the group
+    /// bills it, beside the handle.
     async fn warm(
         engine: &ShardEngine,
         hash: [u8; 16],
@@ -100,14 +100,14 @@ impl CommitTransaction<'_> {
         anyhow::Result<Option<crate::billing::SegmentBillingMetaV1>>,
     )> {
         let resident = engine.resident_handle(&hash);
-        let handle = if let Some(handle) = resident {
+        let (handle, billing_read) = if let Some(handle) = resident {
             if let Some(reads) = &cold.native
                 && let HotRow::Hit(seeded) =
                     Self::warm_native(engine, &hash, Some(&handle), reads).await
             {
                 handle.hot(|hot| hot.seed_native_if_absent(seeded));
             }
-            Ok(handle)
+            (Ok(handle), Ok(()))
         } else {
             let native = async {
                 match &cold.native {
@@ -115,15 +115,12 @@ impl CommitTransaction<'_> {
                     None => HotRow::Miss,
                 }
             };
-            let (handle, seeded) = futures_util::future::join(
-                load_handle(engine, hash, cold.native.is_some()),
-                native,
-            )
-            .await;
+            let load = load_cold(engine, hash, &cold);
+            let ((handle, billing_read), seeded) = futures_util::future::join(load, native).await;
             if let (Ok(handle), HotRow::Hit(seeded)) = (&handle, seeded) {
                 handle.hot(|hot| hot.seed_native_if_absent(seeded));
             }
-            handle
+            (handle, billing_read)
         };
         if cold.queue
             && let Ok(handle) = &handle
@@ -131,10 +128,32 @@ impl CommitTransaction<'_> {
             Self::warm_queue(engine, handle, &cold.consumers).await;
         }
         if cold.billed {
-            Some((hash, engine.billing_for_commit(hash).await))
+            let billing = match billing_read {
+                Ok(()) => engine.billing_for_commit(hash).await,
+                Err(error) => Err(error),
+            };
+            Some((hash, billing))
         } else {
             None
         }
+    }
+}
+
+/// A cold stream's handle and, when its group bills it, whether the row it
+/// bills on was read beside it (`ShardEngine::load_billed`).
+async fn load_cold(
+    engine: &ShardEngine,
+    hash: [u8; 16],
+    cold: &Cold,
+) -> (
+    Result<Arc<StreamHandle>, slatedb::Error>,
+    anyhow::Result<()>,
+) {
+    let load = load_handle(engine, hash, cold.native.is_some());
+    if cold.billed {
+        engine.load_billed(hash, load).await
+    } else {
+        (load.await, Ok(()))
     }
 }
 

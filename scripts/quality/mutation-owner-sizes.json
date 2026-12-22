@@ -228,7 +228,7 @@
     "segmap": 92,
     "segmap_archive": 44,
     "shard": 161,
-    "shard_billing_ops": 60,
+    "shard_billing_ops": 63,
     "shard_directory": 76,
     "shard_directory_handoff": 25,
     "shard_directory_retired": 2,
@@ -372,7 +372,7 @@
     "transaction_maintenance": 27,
     "transaction_overlay": 37,
     "transaction_pace": 56,
-    "transaction_prepare": 17,
+    "transaction_prepare": 18,
     "transaction_publish": 1,
     "transaction_seal": 31,
     "transaction_tests": 0

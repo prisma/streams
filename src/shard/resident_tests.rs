@@ -451,6 +451,48 @@ async fn a_group_reads_its_cold_streams_billing_rows_together() {
     rig.stop().await;
 }
 
+/// **A cold billed stream's billing row is read beside its tail**, not after
+/// it: with the tail's read held, the row's is already in flight. It is read
+/// once, and the group bills on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_cold_streams_billing_row_is_read_beside_its_tail() {
+    let rig = Rig::start("resident-beside").await;
+    rig.plant(&SEGMENT).await;
+    let load = super::seal::test_hooks::Hold::new();
+    *rig.engine.layout.seal.hooks.load_hold.lock().unwrap() = Some(load.clone());
+    let rows = super::test_support::hold_billing_reads("resident-beside");
+    let (append, reply) = append_op(b"payload");
+    let group = rig.engine.commit_group(vec![append]);
+    let watch = async {
+        load.wait_entered().await;
+        let beside = released_at(&rows, 1).await;
+        load.release();
+        beside
+    };
+    let ((), beside) = futures_util::future::join(group, watch).await;
+    assert_eq!(beside, 1, "billing rows read while the tail's read is held");
+    assert_eq!(reply.await.unwrap().unwrap().next_offset, 1);
+    assert_eq!(rows.total(), 1, "billing rows read");
+    let row = rig.billing_of(&SEGMENT).await;
+    assert_eq!((row.ingest_records_total, row.usage_version), (6, 9));
+    rig.stop().await;
+}
+
+/// A cold billed stream whose billing row fails to read refuses its group on
+/// that one read, and the stream bills once the row reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_cold_streams_failed_billing_read_refuses_its_group() {
+    let rig = Rig::start("resident-beside-fault").await;
+    rig.plant(&SEGMENT).await;
+    let fault = ("resident-beside-fault".to_owned(), ());
+    billing_read_faults().lock().unwrap().extend([fault]);
+    assert!(rig.append(b"refused").await.is_err());
+    assert_eq!(rig.static_reads(), 0, "no second read");
+    assert_eq!(rig.append(b"payload").await.unwrap().next_offset, 1);
+    assert_eq!(rig.static_reads(), 1);
+    rig.stop().await;
+}
+
 /// A group reads no billing row for a stream it does not bill: with every
 /// read held open, an unbilled append and a config read still complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]

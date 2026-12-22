@@ -6,7 +6,10 @@
 #[cfg(test)]
 use super::billing_read_faults;
 use super::layout::StaticBilling;
-use super::{AppendAck, AppendErr, CommitOp, DurableEffects, ShardEngine, TailFields};
+use super::{
+    AppendAck, AppendErr, CommitOp, DurableEffects, ShardEngine, StreamHandle, TailFields,
+};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::oneshot;
 
@@ -213,6 +216,44 @@ impl ShardEngine {
         &self,
         hash: [u8; 16],
     ) -> anyhow::Result<Option<crate::billing::SegmentBillingMetaV1>> {
+        let handle = self.stream_handle(hash).await?;
+        if let StaticBilling::Read(meta) = billing_view(&handle, Visibility::Applied) {
+            return Ok(meta);
+        }
+        let stored = self.static_row_for_commit(hash).await?;
+        cache_static_billing(&handle, &stored);
+        billing_view(&handle, Visibility::Applied)
+            .into_meta()
+            .map(checked)
+            .transpose()
+    }
+
+    /// `load`, a cold stream's handle, with the static row its group bills on
+    /// read beside it and kept on the handle, where `billing_for_commit`
+    /// finds it: one round trip for a cold billed stream, not two. Also
+    /// whether the row was read; a failed read refuses the group, as
+    /// `billing_for_commit`'s own does.
+    pub(super) async fn load_billed(
+        &self,
+        hash: [u8; 16],
+        load: impl Future<Output = Result<Arc<StreamHandle>, slatedb::Error>>,
+    ) -> (
+        Result<Arc<StreamHandle>, slatedb::Error>,
+        anyhow::Result<()>,
+    ) {
+        let row = self.static_row_for_commit(hash);
+        let (handle, row) = futures_util::future::join(load, row).await;
+        if let (Ok(handle), Ok(row)) = (&handle, &row) {
+            cache_static_billing(handle, row);
+        }
+        (handle, row.map(drop))
+    }
+
+    /// The static row as a commit group reads it: every applied write's.
+    async fn static_row_for_commit(
+        &self,
+        hash: [u8; 16],
+    ) -> anyhow::Result<Option<crate::billing::SegmentBillingMetaV1>> {
         #[cfg(test)]
         if billing_read_faults()
             .lock()
@@ -222,18 +263,8 @@ impl ShardEngine {
         {
             anyhow::bail!("injected billing metadata read failure");
         }
-        let handle = self.stream_handle(hash).await?;
-        if let StaticBilling::Read(meta) = billing_view(&handle, Visibility::Applied) {
-            return Ok(meta);
-        }
-        let stored = self
-            .static_billing_row(hash, &slatedb::config::ReadOptions::default())
-            .await?;
-        cache_static_billing(&handle, &stored);
-        billing_view(&handle, Visibility::Applied)
-            .into_meta()
-            .map(checked)
-            .transpose()
+        self.static_billing_row(hash, &slatedb::config::ReadOptions::default())
+            .await
     }
 
     /// The segment's static billing row, decoded with zero counters.
