@@ -479,18 +479,21 @@
       "metrics": {
         "field_site:crate::ReadCursor::Durable::<tuple-field>:c37df2435d40d20b": 1,
         "field_site:crate::ReadCursor::Session::<tuple-field>:afb905132d98e15d": 1,
+        "field_site:crate::ScanCursor::current_seg_id:83561e6f1535057e": 1,
+        "field_site:crate::ScanCursor::frontier_next_seg_id:a82af2ef00acf984": 1,
+        "field_site:crate::ScanCursor::live_ends:78310e1d77cb4770": 1,
         "field_site:crate::SessionCursor::digest:17cdcf435a202410": 1,
         "field_site:crate::SessionCursor::from:3b62874f03b6b7c1": 1,
         "field_site:crate::SessionCursor::history:956989b20c9785c9": 1,
         "field_site:crate::SessionCursor::position:3d27b5976863f6dc": 1,
         "field_site:crate::SessionCursor::recover:4e2dc0f7dc21ecb4": 1,
         "fields": 27,
-        "nested_items": 110,
-        "scope_lines": 942,
-        "syntax_facts": 2057
+        "nested_items": 111,
+        "scope_lines": 1010,
+        "syntax_facts": 2123
       },
-      "rationale": "The harness includes src/product_cursor.rs verbatim; it grew with the provisional V3 session cursor that proves the history it continues (TLA-018-F3, 55881d7a).",
-      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
+      "rationale": "The harness includes src/product_cursor.rs verbatim; grew with V3 session cursor (TLA-018-F3, 55881d7a) and bounded KIND_SCAN_V3 scan cursor (Astra #7, edge change #309: frontier_next_seg_id + <=192 live_ends + current_seg_id, keeping 27 total fields).",
+      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 and updated 2026-12-22 (\"All approved\", Astra #7 / KIND_SCAN_V3)"
     },
     {
       "path": "tools/quality-invariants/src/lib.rs",
@@ -498,12 +501,12 @@
       "scope": "module",
       "lint": "unreachable_pub",
       "metrics": {
-        "nested_items": 110,
-        "scope_lines": 942,
-        "syntax_facts": 2057
+        "nested_items": 111,
+        "scope_lines": 1010,
+        "syntax_facts": 2123
       },
-      "rationale": "The harness includes src/product_cursor.rs verbatim; it grew with the provisional V3 session cursor that proves the history it continues (TLA-018-F3, 55881d7a).",
-      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
+      "rationale": "The harness includes src/product_cursor.rs verbatim; grew with V3 session cursor (TLA-018-F3, 55881d7a) and bounded KIND_SCAN_V3 scan cursor (Astra #7, edge change #309).",
+      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 and updated 2026-12-22 (\"All approved\", Astra #7 / KIND_SCAN_V3)"
     },
     {
       "path": "tools/quality-invariants/src/lib.rs",

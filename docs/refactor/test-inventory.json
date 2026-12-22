@@ -2203,7 +2203,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "2f7bff4884ed20d390de03451f1df15e791593c0db68e3d5d7770c525119b1aa",
+    "function_sha256": "307491abf21e141de4b56240f961fcd58e773cbeb893bbc28ccd1fde4c8480bb",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/read_application.rs",
@@ -10791,7 +10791,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "e955d36f04fa8074319083eaefc8e37406f51813216213595f71c6f93c184447",
+    "function_sha256": "0313b1565166171e8d9e8b6eb911e9d61caa4cf26f2652dcdf7ab2bdf5170613",
     "mechanisms": [],
     "configuration": [
       "seed(state, &desc, seg, b\"x\", 1).await;",
@@ -10805,7 +10805,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7d9d2ceae3ee6e541c4de82d92c00182f51cfb9aeae3f37af7987bc3e6ee844f",
+    "function_sha256": "18218ef01c67a250df853a442c521e01ff8bb652be81731ed103388da498c0ed",
     "mechanisms": [],
     "configuration": [
       "let desc = seed(&owner).await;"
@@ -11728,7 +11728,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "732445476b31833be0e2064d35a716c1f0a0da34260f74d98dfd9af087086db1",
+    "function_sha256": "130c0c6b072fcb5353f9dd32524f79d5ce233fb6fdda5b553e3e01a8f56df520",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_product.rs",
@@ -11778,7 +11778,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "129a57ea25e68b8cbc5b7ce2a1d520e544d179d56f382dcf50c4d14531d60c47",
+    "function_sha256": "3bae11ee38b117dd77c1bb022b7bdbf3c0fc92ef5a07b952902a57ffa437fe3b",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_product.rs",
@@ -11800,13 +11800,24 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "4be9818507f2b54a92bb18d9a1590aa1021d41e1a36bf8188d4c9de2814ad4a0",
+    "function_sha256": "02199b50184ba761e8378914b838d1b6a38f3b10f3b38b6352a6643aaf40688b",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_product.rs",
     "scenarios": [
       "TOP-019"
     ]
+  },
+  {
+    "name": "product_scan_stays_bounded_and_preserves_live_ends_past_1400_segments",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "c8941c37e20e95cd695b9e1e24fccbfa351b1c718a7c33c53369ca7c1bfdb542",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/reads_product.rs",
+    "scenarios": []
   },
   {
     "name": "product_scan_traverses_split_lineage",
@@ -11945,7 +11956,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "67074523cc1953922b89d04605b6da0b2e88ec8cef4f00ac6a6702baa27dd229",
+    "function_sha256": "dcb9dcf35cd8e29c55144a9644167f72f7c649354e78d92110822fc69dec0a55",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/topology_lifecycle.rs",

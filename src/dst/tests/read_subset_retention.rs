@@ -62,9 +62,9 @@ async fn o2a_frozen_scan_compacts_retained_owners_across_segments_and_reads() {
     }
     let cursor = crate::product_cursor::ScanCursor {
         epoch: desc.epoch(),
-        map_version: desc.segments.as_ref().unwrap().version,
-        segments: segments.iter().map(|s| (*s, 1)).collect(),
-        current_index: 0,
+        frontier_next_seg_id: desc.segments.as_ref().unwrap().next_seg_id,
+        live_ends: segments.iter().map(|s| (*s, 1)).collect(),
+        current_seg_id: 0,
         current_offset: 0,
         expires_at_ms: i64::MAX,
     };

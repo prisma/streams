@@ -1,8 +1,8 @@
 //! Falsifiable shape, authentication and allocation-admission controls.
 use super::{
     CatalogCursor, KIND_CATALOG_V1, KIND_KEY_V2, KIND_KEY_V3, KIND_LEASE_V2, KIND_MSG_V2,
-    KIND_SCAN_V2, KeyCursor, LeaseToken, MessageId, ReadCursor, ScanCursor, ScanCursorError,
-    SessionCursor, StreamKey, TokenError, b64, mac_key, mac16, unb64,
+    KIND_SCAN_V3, KeyCursor, LeaseToken, MessageId, ReadCursor, SCAN_LIVE_ENDS_MAX, ScanCursor,
+    ScanCursorError, SessionCursor, StreamKey, TokenError, b64, mac_key, mac16, unb64,
 };
 use crate::tenant::ProjectId;
 use proptest::{prop_assert, prop_assert_eq};
@@ -20,10 +20,10 @@ fn sign(mut payload: Vec<u8>) -> String {
     b64(&payload)
 }
 
-fn scan_shape(count: u32, rows: &[u8], tail: &[u8]) -> String {
-    let mut p = vec![KIND_SCAN_V2];
+fn scan_shape(frontier: u32, count: u32, rows: &[u8], tail: &[u8]) -> String {
+    let mut p = vec![KIND_SCAN_V3];
     p.extend_from_slice(&[1; 16]);
-    p.extend_from_slice(&3u64.to_le_bytes());
+    p.extend_from_slice(&frontier.to_le_bytes());
     p.extend_from_slice(&count.to_le_bytes());
     p.extend_from_slice(rows);
     p.extend_from_slice(tail);
@@ -43,7 +43,7 @@ fn scan_count_is_admitted_against_the_complete_wire_rows() {
     ] {
         assert_eq!(
             ScanCursor::decode(
-                &scan_shape(count, rows, tail),
+                &scan_shape(3, count, rows, tail),
                 &project(),
                 &key(),
                 &[1; 16],
@@ -52,26 +52,44 @@ fn scan_count_is_admitted_against_the_complete_wire_rows() {
             Err(ScanCursorError::Invalid)
         );
     }
-    let empty =
-        ScanCursor::decode(&scan_shape(0, &[], &tail), &project(), &key(), &[1; 16], 0).unwrap();
-    assert!(empty.segments.is_empty());
-    assert_eq!(empty.map_version, 3);
-    assert_eq!(empty.current_index, 0);
+    let empty = ScanCursor::decode(
+        &scan_shape(3, 0, &[], &tail),
+        &project(),
+        &key(),
+        &[1; 16],
+        0,
+    )
+    .unwrap();
+    assert!(empty.live_ends.is_empty());
+    assert_eq!(empty.frontier_next_seg_id, 3);
+    assert_eq!(empty.current_seg_id, 0);
     assert_eq!(empty.current_offset, 0);
     assert_eq!(empty.expires_at_ms, 0);
     assert_eq!(
-        ScanCursor::decode(&scan_shape(0, &[], &tail), &project(), &key(), &[1; 16], 1),
+        ScanCursor::decode(
+            &scan_shape(3, 0, &[], &tail),
+            &project(),
+            &key(),
+            &[1; 16],
+            1
+        ),
         Err(ScanCursorError::Expired)
+    );
+    // Retired V2 scan kind (0x22) is refused as WrongKind.
+    assert_eq!(
+        ScanCursor::decode(&b64(&[0x22]), &project(), &key(), &[1; 16], 0),
+        Err(ScanCursorError::WrongKind)
     );
 }
 
 #[test]
 fn scan_accepts_the_last_complete_wire_size_and_rejects_the_next() {
+    let max = u32::try_from(SCAN_LIVE_ENDS_MAX).unwrap();
     let mut cursor = ScanCursor {
         epoch: [1; 16],
-        map_version: 17,
-        segments: vec![(7, 19); 1360],
-        current_index: 11,
+        frontier_next_seg_id: max + 1,
+        live_ends: (0..max).map(|id| (id, 19)).collect(),
+        current_seg_id: max + 1,
         current_offset: 13,
         expires_at_ms: 23,
     };
@@ -80,7 +98,8 @@ fn scan_accepts_the_last_complete_wire_size_and_rejects_the_next() {
         ScanCursor::decode(&token, &project(), &key(), &[1; 16], 23).unwrap(),
         cursor
     );
-    cursor.segments.push((29, 31));
+    // 193 live ends exceeds SCAN_LIVE_ENDS_MAX.
+    cursor.live_ends.push((max, 31));
     assert_eq!(
         ScanCursor::decode(
             &cursor.encode(&project(), &key()),
@@ -91,6 +110,52 @@ fn scan_accepts_the_last_complete_wire_size_and_rejects_the_next() {
         ),
         Err(ScanCursorError::Invalid)
     );
+    // Ordering and frontier bounds: duplicate, unsorted, seg_id >= frontier, current > frontier.
+    for bad in [
+        ScanCursor {
+            epoch: [1; 16],
+            frontier_next_seg_id: 5,
+            live_ends: vec![(1, 5), (1, 6)],
+            current_seg_id: 0,
+            current_offset: 0,
+            expires_at_ms: 23,
+        },
+        ScanCursor {
+            epoch: [1; 16],
+            frontier_next_seg_id: 5,
+            live_ends: vec![(2, 5), (1, 6)],
+            current_seg_id: 0,
+            current_offset: 0,
+            expires_at_ms: 23,
+        },
+        ScanCursor {
+            epoch: [1; 16],
+            frontier_next_seg_id: 5,
+            live_ends: vec![(5, 1)],
+            current_seg_id: 0,
+            current_offset: 0,
+            expires_at_ms: 23,
+        },
+        ScanCursor {
+            epoch: [1; 16],
+            frontier_next_seg_id: 5,
+            live_ends: vec![(4, 1)],
+            current_seg_id: 6,
+            current_offset: 0,
+            expires_at_ms: 23,
+        },
+    ] {
+        assert_eq!(
+            ScanCursor::decode(
+                &bad.encode(&project(), &key()),
+                &project(),
+                &key(),
+                &[1; 16],
+                23
+            ),
+            Err(ScanCursorError::Invalid)
+        );
+    }
 }
 
 #[test]
@@ -134,7 +199,7 @@ fn fixed_tokens_reject_each_truncation_and_trailing_byte() {
     }
     assert_eq!(
         KeyCursor::decode(
-            &b64(&[KIND_SCAN_V2]),
+            &b64(&[KIND_SCAN_V3]),
             &project(),
             &key(),
             &[1; 16],
@@ -176,9 +241,9 @@ fn fixed_tokens_reject_each_truncation_and_trailing_byte() {
 fn every_authenticator_byte_is_required() {
     let cursor = ScanCursor {
         epoch: [1; 16],
-        map_version: 3,
-        segments: vec![(7, 11)],
-        current_index: 0,
+        frontier_next_seg_id: 8,
+        live_ends: vec![(7, 11)],
+        current_seg_id: 0,
         current_offset: 5,
         expires_at_ms: 13,
     };
@@ -284,7 +349,8 @@ proptest::proptest! {
         let token = lease.encode(&project(), &key());
         prop_assert_eq!(LeaseToken::decode(&token, &project(), &key(), &[1; 16]).unwrap(), lease);
         prop_assert!(LeaseToken::decode(&token, &ProjectId::new("other").unwrap(), &key(), &[1; 16]).is_err());
-        let scan = ScanCursor { epoch: [1; 16], map_version: generation, segments: vec![(seg, offset)], current_index: seg, current_offset: offset, expires_at_ms: deadline };
+        let seg_bounded = seg.min(u32::MAX - 1);
+        let scan = ScanCursor { epoch: [1; 16], frontier_next_seg_id: seg_bounded + 1, live_ends: vec![(seg_bounded, offset)], current_seg_id: seg_bounded, current_offset: offset, expires_at_ms: deadline };
         prop_assert_eq!(ScanCursor::decode(&scan.encode(&project(), &key()), &project(), &key(), &[1; 16], deadline).unwrap(), scan);
     }
 }

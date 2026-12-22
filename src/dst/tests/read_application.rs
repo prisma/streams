@@ -849,14 +849,14 @@ async fn a_keyed_read_follows_the_lineage_when_the_clocks_disagree() {
         now_ms: 0,
         lifetime_ms: 60_000,
     };
-    let partial = reads.execute_scan(scan).await.unwrap().continuation;
-    let snapshot: Vec<u32> = partial
-        .expect("a partial scan")
-        .segments
-        .iter()
-        .map(|s| s.0)
-        .collect();
-    assert_eq!(snapshot, [0, 1, 2], "a scan snapshot walks the lineage too");
+    let partial = reads
+        .execute_scan(scan)
+        .await
+        .unwrap()
+        .continuation
+        .expect("a partial scan");
+    let live: Vec<u32> = partial.live_ends.iter().map(|s| s.0).collect();
+    assert_eq!((partial.frontier_next_seg_id, live), (3, vec![1, 2]));
     engine_shutdown(&state).await;
 }
 

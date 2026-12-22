@@ -110,9 +110,9 @@ async fn product_read_pages_and_binds_cursors() {
     let epoch = desc.epoch();
     let sc = crate::product_cursor::ScanCursor {
         epoch,
-        map_version: 0,
-        segments: vec![(0, 10)],
-        current_index: 0,
+        frontier_next_seg_id: 1,
+        live_ends: vec![(0, 10)],
+        current_seg_id: 0,
         current_offset: 0,
         expires_at_ms: i64::MAX,
     }
@@ -427,9 +427,9 @@ async fn product_scan_is_snapshot_exact() {
     let epoch = desc.epoch();
     let expired = crate::product_cursor::ScanCursor {
         epoch,
-        map_version: 0,
-        segments: vec![(0, 8)],
-        current_index: 0,
+        frontier_next_seg_id: 1,
+        live_ends: vec![(0, 8)],
+        current_seg_id: 0,
         current_offset: 0,
         expires_at_ms: 1,
     }
@@ -490,9 +490,9 @@ async fn product_scan_answers_each_cursor_verdict() {
     let expired_scan = |epoch| {
         crate::product_cursor::ScanCursor {
             epoch,
-            map_version: 0,
-            segments: vec![(0, 1)],
-            current_index: 0,
+            frontier_next_seg_id: 1,
+            live_ends: vec![(0, 1)],
+            current_seg_id: 0,
             current_offset: 0,
             expires_at_ms: 1,
         }
@@ -746,4 +746,152 @@ async fn a_product_pager_at_the_byte_floor_resumes_inside_pages() {
     assert_eq!(reads, 28, "110 records, four per read");
     engine_shutdown(&rig.state).await;
     rig.tasks.shutdown(std::time::Duration::from_secs(5)).await;
+}
+
+/// Seed a stream with >1,400 archived segments across 12 real archive pages,
+/// one >4 KiB record in archived segment 0, and two live segments holding one
+/// record each.
+async fn seed_archived_1500_stream(
+    state: &std::sync::Arc<crate::http::AppState>,
+    addr: std::net::SocketAddr,
+    name: &str,
+) -> (crate::tenant::TenantStreamRef, u32) {
+    const MID: u64 = 0x8000_0000_0000_0000;
+    create_json_stream(addr, name).await;
+    let rec0 = format!(r#"{{"seq":0,"pad":"{}"}}"#, "x".repeat(4_200));
+    post_record(addr, name, Some("k0"), rec0.as_bytes()).await;
+    let sref = state.deployment.raw_adapter_sref(name);
+    let desc = state.registry.get(&sref).await.unwrap().unwrap();
+    let (epoch, route) = (desc.stream_epoch.clone(), desc.route_hash().0);
+    let mut map = crate::segmap::SegmentMap::initial("", 1);
+    let mut live = 0u32;
+    for batch in 0..12u32 {
+        for r in 0..43u32 {
+            let parent_next = u64::from(batch == 0 && r == 0);
+            let (a, b) = map.split(live, MID, parent_next, route, route, 2).unwrap();
+            live = map.merge(a, b, 0, 0, route, 2).unwrap();
+        }
+        let snap = map.clone();
+        state
+            .registry
+            .cas_update(&sref, |d| {
+                d.segments = Some(snap.clone());
+                true
+            })
+            .await
+            .unwrap();
+        state.registry.invalidate(&sref);
+        assert!(
+            state
+                .registry
+                .archive_lineage(&sref, &epoch)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        map = state
+            .registry
+            .get(&sref)
+            .await
+            .unwrap()
+            .unwrap()
+            .segments
+            .clone()
+            .unwrap();
+    }
+    let (live_lo, _) = map.split(live, MID, 0, route, route, 2).unwrap();
+    state
+        .registry
+        .cas_update(&sref, |d| {
+            d.segments = Some(map.clone());
+            true
+        })
+        .await
+        .unwrap();
+    state.registry.invalidate(&sref);
+    let low_key = (0u32..)
+        .map(|n| format!("lo{n}"))
+        .find(|k| crate::registry::StreamDesc::key_point(k) < MID)
+        .unwrap();
+    let high_key = (0u32..)
+        .map(|n| format!("hi{n}"))
+        .find(|k| crate::registry::StreamDesc::key_point(k) >= MID)
+        .unwrap();
+    post_record(addr, name, Some(&low_key), br#"{"seq":1}"#).await;
+    post_record(addr, name, Some(&high_key), br#"{"seq":2}"#).await;
+    (sref, live_lo)
+}
+
+/// Astra #7 / edge change #309: a stream with >1,400 archived segments
+/// paginates `:scan` cleanly with a bounded V3 cursor and preserves the
+/// snapshot's `live_ends` bound even if a live segment seals mid-scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn product_scan_stays_bounded_and_preserves_live_ends_past_1400_segments() {
+    const MID: u64 = 0x8000_0000_0000_0000;
+    let (state, addr) = http_rig(mem()).await;
+    let (sref, live_lo) = seed_archived_1500_stream(&state, addr, "scan-1500").await;
+    state.registry.invalidate(&sref);
+    let desc = state.registry.get(&sref).await.unwrap().unwrap();
+    assert!(
+        desc.segments.as_ref().unwrap().next_seg_id > 1_400 && desc.archive_pages().len() >= 12
+    );
+    let key_hdr = [("prisma-encryption-key", PRISMA_KEY)];
+    let (st, hdrs, body) = preq(
+        addr,
+        "GET",
+        "/v1/streams/scan-1500:scan?maxBytes=4096",
+        &key_hdr,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let parse_seqs = |b: &[u8]| -> Vec<u64> {
+        serde_json::from_slice::<Vec<serde_json::Value>>(b)
+            .unwrap()
+            .iter()
+            .map(|r| r["value"]["seq"].as_u64().unwrap())
+            .collect()
+    };
+    let mut seqs = parse_seqs(&body);
+    let mut cursor = hdrs
+        .get("prisma-next-scan-cursor")
+        .expect("page 1 cursor")
+        .clone();
+    assert!(
+        cursor.len() < 4_096,
+        "V3 cursor must stay bounded, got {}",
+        cursor.len()
+    );
+    // Append past T0 to live_lo and seal it via split before resuming the scan.
+    let low_key = (0u32..)
+        .map(|n| format!("lo{n}"))
+        .find(|k| crate::registry::StreamDesc::key_point(k) < MID)
+        .unwrap();
+    post_record(addr, "scan-1500", Some(&low_key), br#"{"seq":99}"#).await;
+    assert!(crate::scaler3::execute_split(&state, &sref, live_lo, MID / 2).await);
+    loop {
+        let path = format!("/v1/streams/scan-1500:scan?maxBytes=4096&cursor={cursor}");
+        let (st, hdrs, body) = preq(addr, "GET", &path, &key_hdr, b"").await;
+        assert_eq!(
+            st,
+            200,
+            "page resume failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+        seqs.extend(parse_seqs(&body));
+        if hdrs.get("prisma-scan-complete").map(String::as_str) == Some("true") {
+            break;
+        }
+        cursor = hdrs
+            .get("prisma-next-scan-cursor")
+            .expect("next cursor")
+            .clone();
+        assert!(cursor.len() < 4_096, "bounded cursor, got {}", cursor.len());
+    }
+    assert_eq!(
+        seqs,
+        vec![0, 1, 2],
+        "exact T0 snapshot, excluding post-T0 99"
+    );
+    engine_shutdown(&state).await;
 }

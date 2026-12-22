@@ -4,7 +4,11 @@ use super::read::{PlainBatch, ReadFailure, ReadPlan, ReadRange, ReadService};
 use crate::crypto::StreamKey;
 use crate::product_cursor::ScanCursor;
 use crate::registry::StreamDesc;
+use crate::registry::replaced::lineage_archive::LineageScope;
 use crate::shard_directory::{Adoption, ResolveError};
+
+/// Archived segments loaded on demand per scan window (one archive page max).
+const SCAN_ARCHIVE_WINDOW: u32 = 128;
 
 pub(crate) struct ScanCommand {
     pub descriptor: StreamDesc,
@@ -18,6 +22,110 @@ pub(crate) struct ScanOutcome {
     pub records: PlainBatch,
     pub continuation: Option<ScanCursor>,
 }
+
+fn scan_archive_scope(seg_id: u32, frontier_next_seg_id: u32) -> LineageScope {
+    let hi = seg_id
+        .saturating_add(SCAN_ARCHIVE_WINDOW - 1)
+        .min(frontier_next_seg_id.saturating_sub(1));
+    LineageScope::range(seg_id, hi)
+}
+
+fn live_end_of(cursor: &ScanCursor, seg_id: u32) -> Option<u64> {
+    cursor
+        .live_ends
+        .binary_search_by_key(&seg_id, |(id, _)| *id)
+        .ok()
+        .map(|idx| cursor.live_ends[idx].1)
+}
+
+fn has_archived_segment(desc: &StreamDesc, seg_id: u32) -> bool {
+    desc.archive_pages()
+        .iter()
+        .any(|p| p.lo_seg_id <= seg_id && seg_id <= p.hi_seg_id)
+}
+
+/// Bounded-window lineage view for a single `:scan` page: keeps at most one
+/// `SCAN_ARCHIVE_WINDOW` slice of archived segments attached to `base`.
+struct ScanView<'a> {
+    base: &'a StreamDesc,
+    current: StreamDesc,
+    loaded_window: Option<(u32, u32)>,
+}
+
+impl<'a> ScanView<'a> {
+    fn new(base: &'a StreamDesc) -> Self {
+        Self {
+            base,
+            current: base.clone(),
+            loaded_window: None,
+        }
+    }
+
+    fn descriptor(&self) -> &StreamDesc {
+        &self.current
+    }
+
+    async fn ensure(
+        &mut self,
+        registry: &crate::registry::Registry,
+        seg_id: u32,
+        frontier_next_seg_id: u32,
+    ) -> Result<(), ReadFailure> {
+        let Some(map) = self.current.segments.as_ref() else {
+            return if seg_id == 0 {
+                Ok(())
+            } else {
+                Err(ReadFailure::InvalidCursor)
+            };
+        };
+        if map.get(seg_id).is_some() {
+            return Ok(());
+        }
+        if self
+            .loaded_window
+            .is_some_and(|(lo, hi)| lo <= seg_id && seg_id <= hi)
+            || !has_archived_segment(self.base, seg_id)
+        {
+            return Err(ReadFailure::InvalidCursor);
+        }
+        let scope = scan_archive_scope(seg_id, frontier_next_seg_id);
+        self.current = registry
+            .lineage_view(self.base.clone(), scope)
+            .await
+            .map_err(|e| ReadFailure::Storage(e.into()))?;
+        self.loaded_window = Some((scope.from_seg_id, scope.to_seg_id.unwrap_or(seg_id)));
+        self.current
+            .segments
+            .as_ref()
+            .and_then(|m| m.get(seg_id))
+            .map(|_| ())
+            .ok_or(ReadFailure::InvalidCursor)
+    }
+
+    async fn segment_end(
+        &mut self,
+        registry: &crate::registry::Registry,
+        cursor: &ScanCursor,
+        seg_id: u32,
+    ) -> Result<u64, ReadFailure> {
+        if let Some(end) = live_end_of(cursor, seg_id) {
+            if cursor.current_offset < end {
+                self.ensure(registry, seg_id, cursor.frontier_next_seg_id)
+                    .await?;
+            }
+            return Ok(end);
+        }
+        self.ensure(registry, seg_id, cursor.frontier_next_seg_id)
+            .await?;
+        self.current
+            .segments
+            .as_ref()
+            .and_then(|m| m.get(seg_id))
+            .and_then(|s| s.sealed_next_offset)
+            .ok_or(ReadFailure::InvalidCursor)
+    }
+}
+
 impl ReadService {
     pub(crate) async fn execute_scan(
         &self,
@@ -40,18 +148,20 @@ impl ReadService {
                     .await?
             }
         };
+        let mut view = ScanView::new(desc);
         let mut budget = super::read_budget::PageBudget::new(command.max_bytes);
         let mut records = PlainBatch::default();
-        'segments: while (cursor.current_index as usize) < cursor.segments.len() && !budget.full() {
-            let (segment, end) = cursor.segments[cursor.current_index as usize];
+        'segments: while cursor.current_seg_id < cursor.frontier_next_seg_id && !budget.full() {
+            let segment = cursor.current_seg_id;
+            let end = view.segment_end(&self.registry, &cursor, segment).await?;
             if cursor.current_offset >= end {
-                cursor.current_index += 1;
+                cursor.current_seg_id += 1;
                 cursor.current_offset = 0;
                 continue;
             }
             let page = self
                 .read_scan_span(
-                    desc,
+                    view.descriptor(),
                     &command.key,
                     segment,
                     ReadRange::bounded(cursor.current_offset, end),
@@ -71,28 +181,19 @@ impl ReadService {
                 break 'segments;
             }
             cursor.current_offset = if page.completed { end } else { consumed };
-            // A completed page set the offset to `end`, which lies past `before`.
-            if cursor.current_offset == before {
+            if cursor.current_offset >= end {
+                cursor.current_seg_id += 1;
+                cursor.current_offset = 0;
+            } else if cursor.current_offset == before {
                 break;
             }
         }
-        while let Some((_, end)) = cursor.segments.get(cursor.current_index as usize) {
-            if cursor.current_offset < *end {
-                break;
-            }
-            cursor.current_index += 1;
-            cursor.current_offset = 0;
-        }
-        let complete = cursor.current_index as usize >= cursor.segments.len();
+        let complete = cursor.current_seg_id >= cursor.frontier_next_seg_id;
         Ok(ScanOutcome {
             records,
             continuation: (!complete).then_some(cursor),
         })
     }
-    #[expect(
-        clippy::unwrap_used,
-        reason = "ReadService::snapshot_scan; a poisoned stream state may hold a half-advanced durable frontier; recovering it could serve a length never made durable"
-    )]
     async fn snapshot_scan(
         &self,
         desc: &StreamDesc,
@@ -100,46 +201,52 @@ impl ReadService {
         now_ms: i64,
         lifetime_ms: i64,
     ) -> Result<ScanCursor, ReadFailure> {
+        let frontier_next_seg_id = desc.segments.as_ref().map_or(1, |map| map.next_seg_id);
         let spans = super::read::ReadTopology::new(desc, None).spans;
-        let mut segments = Vec::with_capacity(spans.len());
+        let mut live_ends = Vec::new();
         for span in spans {
-            let end = match span.sealed_next_offset {
-                Some(end) => end,
-                None => match self
-                    .shards
-                    .resolve_routed(&desc.segment_route(&span), Adoption::External)
-                    .await
-                {
-                    Ok(engine) => {
-                        let identity = desc.dynamic_segment_identity(span.seg_id);
-                        let handle = engine
-                            .read_handle(identity)
-                            .await
-                            .map_err(ReadFailure::Storage)?;
-                        handle.state.lock().unwrap().durable.next
-                    }
-                    Err(ResolveError::NotOwner { owner, .. }) => {
-                        self.remote_scan_span(
-                            desc,
-                            key,
-                            span.seg_id,
-                            ReadRange::open(u64::MAX),
-                            4096,
-                            &owner,
-                        )
-                        .await?
-                        .end
-                    }
-                    Err(error) => return Err(ReadFailure::Resolve(error)),
-                },
+            if span.sealed_next_offset.is_some() {
+                continue;
+            }
+            let end = match self
+                .shards
+                .resolve_routed(&desc.segment_route(&span), Adoption::External)
+                .await
+            {
+                Ok(engine) => {
+                    let identity = desc.dynamic_segment_identity(span.seg_id);
+                    let handle = engine
+                        .read_handle(identity)
+                        .await
+                        .map_err(ReadFailure::Storage)?;
+                    handle
+                        .state
+                        .lock()
+                        .map_err(|_| ReadFailure::Storage("stream state poisoned".into()))?
+                        .durable
+                        .next
+                }
+                Err(ResolveError::NotOwner { owner, .. }) => {
+                    self.remote_scan_span(
+                        desc,
+                        key,
+                        span.seg_id,
+                        ReadRange::open(u64::MAX),
+                        4096,
+                        &owner,
+                    )
+                    .await?
+                    .end
+                }
+                Err(error) => return Err(ReadFailure::Resolve(error)),
             };
-            segments.push((span.seg_id, end));
+            live_ends.push((span.seg_id, end));
         }
         Ok(ScanCursor {
             epoch: desc.epoch(),
-            map_version: desc.segments.as_ref().map_or(0, |map| map.version),
-            segments,
-            current_index: 0,
+            frontier_next_seg_id,
+            live_ends,
+            current_seg_id: 0,
             current_offset: 0,
             expires_at_ms: now_ms.saturating_add(lifetime_ms),
         })
@@ -218,5 +325,175 @@ impl ReadService {
         .await
         .map(|page| page.out)
         .map_err(ReadFailure::Remote)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ScanView, has_archived_segment, live_end_of, scan_archive_scope};
+    use crate::application::read::ReadFailure;
+    use crate::product_cursor::ScanCursor;
+    use crate::registry::replaced::lineage_archive::LineageScope;
+    use crate::segmap::{KEYSPACE_END, SegmentMap};
+    use std::sync::Arc;
+
+    #[test]
+    fn scan_archive_scope_and_live_end_boundaries() {
+        assert_eq!(scan_archive_scope(0, 500), LineageScope::range(0, 127));
+        assert_eq!(scan_archive_scope(100, 150), LineageScope::range(100, 149));
+        assert_eq!(scan_archive_scope(0, 1), LineageScope::range(0, 0));
+        let cursor = ScanCursor {
+            epoch: [1; 16],
+            frontier_next_seg_id: 10,
+            live_ends: vec![(2, 11), (7, 29)],
+            current_seg_id: 0,
+            current_offset: 0,
+            expires_at_ms: 0,
+        };
+        assert_eq!(live_end_of(&cursor, 2), Some(11));
+        assert_eq!(live_end_of(&cursor, 7), Some(29));
+        assert_eq!(live_end_of(&cursor, 3), None);
+    }
+
+    async fn seed_two_archive_pages(
+        reg: &crate::registry::Registry,
+    ) -> (crate::registry::StreamDesc, u32) {
+        let base = crate::sse::feed::tests::test_desc("scan-view");
+        let route = base.route_hash().0;
+        let mut persisted = base.to_persisted();
+        let sref = persisted.project_id.stream_ref(&persisted.name);
+        let epoch = persisted.stream_epoch.clone();
+        let mut map = SegmentMap::initial("", 1);
+        let mut live = 0u32;
+        for _ in 0..43u32 {
+            let (a, b) = map
+                .split(live, KEYSPACE_END / 2, 7, route, route, 2)
+                .unwrap();
+            live = map.merge(a, b, 9, 11, route, 2).unwrap();
+        }
+        persisted.segments = Some(map);
+        reg.create(persisted).await.unwrap();
+        assert!(reg.archive_lineage(&sref, &epoch).await.unwrap().is_some());
+        let mut map = reg
+            .get(&sref)
+            .await
+            .unwrap()
+            .unwrap()
+            .segments
+            .clone()
+            .unwrap();
+        for _ in 0..43u32 {
+            let (a, b) = map
+                .split(live, KEYSPACE_END / 2, 7, route, route, 2)
+                .unwrap();
+            live = map.merge(a, b, 9, 11, route, 2).unwrap();
+        }
+        reg.cas_update(&sref, |d| {
+            d.segments = Some(map.clone());
+            true
+        })
+        .await
+        .unwrap();
+        reg.invalidate(&sref);
+        assert!(reg.archive_lineage(&sref, &epoch).await.unwrap().is_some());
+        (reg.get(&sref).await.unwrap().unwrap(), live)
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn scan_view_enforces_live_ends_precedence_windowed_archive_and_fail_closed() {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let cell = crate::tenant::CellId::new("cell-scan-view").unwrap();
+        let reg = crate::registry::Registry::new(store, &cell);
+        let (desc, live) = seed_two_archive_pages(&reg).await;
+        assert_eq!(desc.archive_pages().len(), 2);
+        let (p0, p1) = (&desc.archive_pages()[0], &desc.archive_pages()[1]);
+        assert!(has_archived_segment(&desc, p0.lo_seg_id));
+        assert!(has_archived_segment(&desc, p0.hi_seg_id));
+        assert!(!has_archived_segment(&desc, live));
+
+        let frontier = desc.segments.as_ref().unwrap().next_seg_id;
+        let mut cursor = ScanCursor {
+            epoch: desc.epoch(),
+            frontier_next_seg_id: frontier,
+            live_ends: vec![(p0.lo_seg_id, 3), (p1.lo_seg_id, 0)],
+            current_seg_id: p0.lo_seg_id,
+            current_offset: 0,
+            expires_at_ms: i64::MAX,
+        };
+        let mut view = ScanView::new(&desc);
+        assert_eq!(
+            view.segment_end(&reg, &cursor, p0.lo_seg_id).await.unwrap(),
+            3
+        );
+        assert!(
+            view.descriptor()
+                .segments
+                .as_ref()
+                .unwrap()
+                .get(p0.hi_seg_id)
+                .is_some()
+        );
+        assert!(
+            view.descriptor()
+                .segments
+                .as_ref()
+                .unwrap()
+                .get(p1.lo_seg_id)
+                .is_none()
+        );
+        assert_eq!(
+            view.segment_end(&reg, &cursor, p1.lo_seg_id).await.unwrap(),
+            0
+        );
+        assert!(
+            view.descriptor()
+                .segments
+                .as_ref()
+                .unwrap()
+                .get(p1.lo_seg_id)
+                .is_none()
+        );
+        assert!(
+            view.segment_end(&reg, &cursor, p1.lo_seg_id + 1)
+                .await
+                .unwrap()
+                > 0
+        );
+        assert!(
+            view.descriptor()
+                .segments
+                .as_ref()
+                .unwrap()
+                .get(p1.lo_seg_id + 1)
+                .is_some()
+        );
+        assert!(matches!(
+            view.segment_end(&reg, &cursor, live).await,
+            Err(ReadFailure::InvalidCursor)
+        ));
+        cursor.frontier_next_seg_id = frontier + 5;
+        assert!(matches!(
+            view.segment_end(&reg, &cursor, frontier + 1).await,
+            Err(ReadFailure::InvalidCursor)
+        ));
+        let unmapped = crate::sse::feed::tests::test_desc("unmapped-scan");
+        let mut uview = ScanView::new(&unmapped);
+        let ucursor = ScanCursor {
+            epoch: unmapped.epoch(),
+            frontier_next_seg_id: 2,
+            live_ends: vec![(1, 5)],
+            current_seg_id: 0,
+            current_offset: 0,
+            expires_at_ms: i64::MAX,
+        };
+        assert!(matches!(
+            uview.segment_end(&reg, &ucursor, 0).await,
+            Err(ReadFailure::InvalidCursor)
+        ));
+        assert!(matches!(
+            uview.segment_end(&reg, &ucursor, 1).await,
+            Err(ReadFailure::InvalidCursor)
+        ));
     }
 }

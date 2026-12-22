@@ -2,9 +2,9 @@
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use super::{
-    CatalogCursor, KIND_CATALOG_V1, KIND_KEY_V2, KIND_KEY_V3, KIND_LEASE_V2, KIND_SCAN_V2,
-    KeyCursor, LeaseToken, MAC_LEN, MessageId, ReadCursor, SCAN_CURSOR_MAX, ScanCursor,
-    ScanCursorError, SessionCursor, StreamKey, TokenError, mac_key, mac16, unb64,
+    CatalogCursor, KIND_CATALOG_V1, KIND_KEY_V2, KIND_KEY_V3, KIND_LEASE_V2, KIND_SCAN_V3,
+    KeyCursor, LeaseToken, MAC_LEN, MessageId, ReadCursor, SCAN_CURSOR_MAX, SCAN_LIVE_ENDS_MAX,
+    ScanCursor, ScanCursorError, SessionCursor, StreamKey, TokenError, mac_key, mac16, unb64,
 };
 use crate::tenant::ProjectId;
 
@@ -166,37 +166,39 @@ impl ScanCursor {
             return Err(invalid);
         }
         let raw = unb64(s).ok_or(invalid)?;
-        if raw.first() != Some(&KIND_SCAN_V2) {
+        if raw.first() != Some(&KIND_SCAN_V3) {
             return Err(ScanCursorError::WrongKind);
         }
         let payload = product_payload(&raw, project, key).ok_or(invalid)?;
         let (_, mut fields) = payload.split_first().ok_or(invalid)?;
         let epoch = field(&mut fields).ok_or(invalid)?;
-        let map_version = u64::from_le_bytes(field(&mut fields).ok_or(invalid)?);
+        let frontier_next_seg_id = u32::from_le_bytes(field(&mut fields).ok_or(invalid)?);
         let count = u32::from_le_bytes(field(&mut fields).ok_or(invalid)?);
         let (rows, tail) = fields.split_last_chunk::<20>().ok_or(invalid)?;
         let (chunks, remainder) = rows.as_chunks::<12>();
-        // Admit the actual encoded row count before allocating. The wire-size
-        // cap is stricter than the old, redundant 4096-segment bound.
-        if !remainder.is_empty() || usize::try_from(count).ok() != Some(chunks.len()) {
+        if !remainder.is_empty()
+            || chunks.len() > SCAN_LIVE_ENDS_MAX
+            || usize::try_from(count).ok() != Some(chunks.len())
+        {
             return Err(invalid);
         }
-        let segments = chunks
-            .iter()
-            .map(|row| {
-                let mut row = row.as_slice();
-                Some((
-                    u32::from_le_bytes(field(&mut row)?),
-                    u64::from_le_bytes(field(&mut row)?),
-                ))
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or(invalid)?;
+        let mut live_ends = Vec::with_capacity(chunks.len());
+        let mut prev: Option<u32> = None;
+        for row in chunks {
+            let mut row = row.as_slice();
+            let seg_id = u32::from_le_bytes(field(&mut row).ok_or(invalid)?);
+            let end = u64::from_le_bytes(field(&mut row).ok_or(invalid)?);
+            if seg_id >= frontier_next_seg_id || prev.is_some_and(|last| seg_id <= last) {
+                return Err(invalid);
+            }
+            prev = Some(seg_id);
+            live_ends.push((seg_id, end));
+        }
         let mut tail = tail.as_slice();
-        let current_index = u32::from_le_bytes(field(&mut tail).ok_or(invalid)?);
+        let current_seg_id = u32::from_le_bytes(field(&mut tail).ok_or(invalid)?);
         let current_offset = u64::from_le_bytes(field(&mut tail).ok_or(invalid)?);
         let expires_at_ms = i64::from_le_bytes(field(&mut tail).ok_or(invalid)?);
-        if &epoch != expect_epoch {
+        if current_seg_id > frontier_next_seg_id || &epoch != expect_epoch {
             return Err(invalid);
         }
         if now_ms > expires_at_ms {
@@ -204,9 +206,9 @@ impl ScanCursor {
         }
         Ok(Self {
             epoch,
-            map_version,
-            segments,
-            current_index,
+            frontier_next_seg_id,
+            live_ends,
+            current_seg_id,
             current_offset,
             expires_at_ms,
         })

@@ -222,9 +222,9 @@ async fn o2c_new_sender_clips_legacy_pages_across_owner_upgrade_and_rollback() {
                     lifetime_ms: 1000,
                     cursor: Some(crate::product_cursor::ScanCursor {
                         epoch: desc.epoch(),
-                        map_version: desc.segments.as_ref().map_or(0, |m| m.version),
-                        segments: vec![(0, 1)],
-                        current_index: 0,
+                        frontier_next_seg_id: desc.segments.as_ref().map_or(1, |m| m.next_seg_id),
+                        live_ends: vec![(0, 1)],
+                        current_seg_id: 0,
                         current_offset: 0,
                         expires_at_ms: i64::MAX,
                     }),

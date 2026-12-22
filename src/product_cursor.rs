@@ -20,7 +20,7 @@ mod decode;
 
 pub(crate) const KIND_KEY_V2: u8 = 0x12;
 pub(crate) const KIND_KEY_V3: u8 = 0x13;
-pub(crate) const KIND_SCAN_V2: u8 = 0x22;
+pub(crate) const KIND_SCAN_V3: u8 = 0x23;
 pub(crate) const KIND_MSG_V2: u8 = 0x32;
 pub(crate) const KIND_LEASE_V2: u8 = 0x42;
 
@@ -158,22 +158,28 @@ pub(crate) enum ReadCursor {
     Session(SessionCursor),
 }
 
-/// Snapshot-bounded scan cursor (spec Stage 6 §5.3): the whole snapshot
-/// is embedded so creating a scan adds no control-plane request.
+/// Snapshot-bounded scan cursor (spec Stage 6 §5.3, V3 / edge change #309):
+/// embeds only the snapshot's segment-id frontier and the durable ends of
+/// segments live at snapshot creation (`<= SCAN_LIVE_ENDS_MAX`); sealed
+/// segments below `frontier_next_seg_id` take their immutable
+/// `sealed_next_offset` from the descriptor or archive pages loaded on demand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScanCursor {
     pub epoch: [u8; 16],
-    pub map_version: u64,
-    /// (segment id, end_exclusive) captured at snapshot creation, in
-    /// traversal order.
-    pub segments: Vec<(u32, u64)>,
-    pub current_index: u32,
+    /// Exclusive upper bound on segment ids in this snapshot (`map.next_seg_id`,
+    /// or `1` for an unmapped single-segment stream).
+    pub frontier_next_seg_id: u32,
+    /// `(segment id, end_exclusive)` captured for segments live at snapshot
+    /// creation, strictly ascending by `seg_id` (`< frontier_next_seg_id`).
+    pub live_ends: Vec<(u32, u64)>,
+    pub current_seg_id: u32,
     pub current_offset: u64,
     /// Unix ms after which the cursor is 410 scan_expired.
     pub expires_at_ms: i64,
 }
 
 pub(crate) const SCAN_CURSOR_MAX: usize = 16 * 1024;
+pub(crate) const SCAN_LIVE_ENDS_MAX: usize = 192;
 
 /// Why a scan cursor was refused. The scan page matches these exhaustively and
 /// owns each one's wire answer, so a new refusal cannot reach the edge until
@@ -221,20 +227,20 @@ impl CatalogCursor {
 
 impl ScanCursor {
     pub(crate) fn encode(&self, project: &crate::tenant::ProjectId, key: &StreamKey) -> String {
-        let mut p = Vec::with_capacity(64 + self.segments.len() * 12);
-        p.push(KIND_SCAN_V2);
+        let mut p = Vec::with_capacity(61 + self.live_ends.len() * 12);
+        p.push(KIND_SCAN_V3);
         p.extend_from_slice(&self.epoch);
-        p.extend_from_slice(&self.map_version.to_le_bytes());
+        p.extend_from_slice(&self.frontier_next_seg_id.to_le_bytes());
         p.extend_from_slice(
-            &u32::try_from(self.segments.len())
+            &u32::try_from(self.live_ends.len())
                 .unwrap_or(u32::MAX)
                 .to_le_bytes(),
         );
-        for (id, end) in &self.segments {
+        for (id, end) in &self.live_ends {
             p.extend_from_slice(&id.to_le_bytes());
             p.extend_from_slice(&end.to_le_bytes());
         }
-        p.extend_from_slice(&self.current_index.to_le_bytes());
+        p.extend_from_slice(&self.current_seg_id.to_le_bytes());
         p.extend_from_slice(&self.current_offset.to_le_bytes());
         p.extend_from_slice(&self.expires_at_ms.to_le_bytes());
         let mac = mac16(&mac_key(project, key, &self.epoch), &p);
@@ -404,9 +410,9 @@ mod tests {
     fn scan_cursor_roundtrip_expiry_and_kind() {
         let c = ScanCursor {
             epoch: [1; 16],
-            map_version: 3,
-            segments: vec![(0, 100), (1, 50), (2, 75)],
-            current_index: 1,
+            frontier_next_seg_id: 3,
+            live_ends: vec![(1, 50), (2, 75)],
+            current_seg_id: 1,
             current_offset: 10,
             expires_at_ms: 1_000_000,
         };

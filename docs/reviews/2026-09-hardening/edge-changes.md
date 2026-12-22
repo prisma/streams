@@ -4558,6 +4558,24 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by owner approval (2026-12-18: Part A/B pre-MVP scaling & historic-key-reads bundle).
 - **Check against commit:** written with the change.
 
+### #309 (this record's commit) — Snapshot scan cursor moves to bounded `KIND_SCAN_V3` (`0x23`) and `:scan` loads archived lineage in 128-segment windows on demand
+
+- **Program item:** Astra #7 (post-CI similar-class audit; owner-approved 2026-12-22, Carbon Review 3 minimal design).
+- **Surface:** product `GET /v1/streams/{name}:scan[?cursor=][&maxBytes=]` (`Prisma-Next-Scan-Cursor` format and validation).
+- **Endpoint:** `src/product_cursor.rs` (`KIND_SCAN_V3`, `SCAN_LIVE_ENDS_MAX`, `ScanCursor`), `src/product_cursor/decode.rs` (`ScanCursor::decode`), `src/application/read_scan.rs` (`ReadService::execute_scan`, `snapshot_scan`, `ScanView`), `src/application/read_lineage.rs` (`ReadService::scan`).
+- **Condition:** any `:scan` snapshot cursor, especially on a long-lived stream whose archived lineage exceeds ~1,360 segments (where V2 exceeded `SCAN_ENCODED_MAX = 21,848` chars).
+- **Before:** `ScanCursor` (`KIND_SCAN_V2`, `0x22`) embedded `(seg_id, end_exclusive)` for every segment in the stream's history (plus unused `map_version`), growing `O(N)` with total historical splits/merges until cursors exceeded `SCAN_ENCODED_MAX` (`16 KiB` raw) and failed with `400 invalid_cursor` on page 2; and `ReadService::scan` eagerly loaded `LineageScope::ALL` (every archive page) on every scan request.
+- **After:** `KIND_SCAN_V2` is retired with no legacy decoder and replaced by `KIND_SCAN_V3` (`0x23`), which embeds only `frontier_next_seg_id: u32` (`map.next_seg_id`, or `1` when unmapped) and `live_ends: Vec<(u32, u64)>` for segments live at snapshot creation (`<= SCAN_LIVE_ENDS_MAX = 192`, strictly ascending, each `seg_id < frontier_next_seg_id`, `current_seg_id <= frontier_next_seg_id`; max cursor ~3.2 KiB regardless of total archived segments). `snapshot_scan` loads zero archive pages, and `execute_scan` resolves sealed segments below `frontier_next_seg_id` from the resident map or on-demand 128-segment archive windows (`LineageScope::range`), giving `live_ends` strict precedence over any later `sealed_next_offset` and failing closed (`400 invalid_cursor`) if a non-`live_ends` segment is missing or live.
+- **Retry semantics:** pre-existing `KIND_SCAN_V2` tokens (pre-MVP; no production users) answer `400 invalid_cursor` (`WrongKind`); clients start a fresh scan.
+- **Who is affected:** `:scan` callers on streams with extensive split/merge lineage history (now unbounded in split count with `O(1)` cursor size and bounded archive I/O per page).
+- **Pinning tests:**
+  - `dst::dst_tests::reads_product::product_scan_stays_bounded_and_preserves_live_ends_past_1400_segments` (red before: `400 invalid_cursor` resuming page 2 past 1,400 archived segments; green with V3 cursor `< 4 KiB` and exact `T0` snapshot records excluding post-`T0` appends even after live-segment split/seal).
+  - `application::read_scan::tests::{scan_archive_scope_and_live_end_boundaries, scan_view_enforces_live_ends_precedence_windowed_archive_and_fail_closed}`.
+  - `product_cursor::tests::scan_cursor_roundtrip_expiry_and_kind`, `product_cursor::regressions::*`.
+- **Risk grade and reason:** low — pre-MVP breaking cursor kind bump (`0x22` -> `0x23`), single layout, zero legacy decoder, fail-closed validation, and zero formal receipt churn.
+- **Status:** RATIFIED by owner approval (2026-12-22; Carbon Review 3 minimal design).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

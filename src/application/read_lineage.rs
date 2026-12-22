@@ -76,16 +76,9 @@ impl ReadService {
         self.execute_read(command).await
     }
 
-    /// One scan page (`execute_scan`) over the whole lineage. A scan's
-    /// frozen cursor names every segment the incarnation had when it began,
-    /// so it takes every archived segment.
+    /// One scan page (`execute_scan`). Archived lineage is loaded on demand in
+    /// bounded segment-id windows inside `execute_scan` rather than up front.
     pub(crate) async fn scan(&self, command: ScanCommand) -> Result<ScanOutcome, ReadFailure> {
-        let descriptor = command.descriptor;
-        let descriptor = self.lineage_view(descriptor, LineageScope::ALL).await?;
-        let command = ScanCommand {
-            descriptor,
-            ..command
-        };
         self.execute_scan(command).await
     }
 }
