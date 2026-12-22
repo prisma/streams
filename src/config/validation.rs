@@ -45,6 +45,7 @@ pub(crate) fn shard_settings(args: &CliArgs, engine: &crate::config::EngineConfi
         // Always the L0 cap: an ordered stream rewrites its meta row in every
         // memtable, so a lower per-key cap would be the real dispatch gate.
         l0_max_ssts_per_key: args.l0_max_ssts,
+        min_filter_keys: crate::config::EngineConfig::MIN_FILTER_KEYS,
         // F1: `max_wal_flushes_before_l0_flush` has a 4096 validation floor
         // upstream, so the recovery window is bounded instead by the shard
         // engine's periodic explicit memtable->L0 flush (ShardEngine ticker).

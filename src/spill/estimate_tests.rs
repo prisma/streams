@@ -94,6 +94,9 @@ async fn write_past_the_freeze(db: &slatedb::Db, rng: &mut StdRng, mix: &[Row]) 
         if predicted.is_some_and(|p| i > p + 64) {
             break;
         }
+        // An SST encodes to more than its keys and values, so the estimate reaches
+        // `L0_BYTES` before they do.
+        assert!(kv <= 2 * L0_BYTES, "no freeze predicted by {kv} B of rows");
     }
     (predicted.unwrap(), n, kv)
 }
@@ -109,9 +112,10 @@ async fn freeze_point(seed: u64, mix: &[Row]) -> (u64, u64, u64, u64) {
         l0_sst_size_bytes: usize::try_from(L0_BYTES).unwrap(),
         max_unflushed_bytes: 512 << 20,
         compactor_options: None,
+        min_filter_keys: crate::config::EngineConfig::MIN_FILTER_KEYS,
         ..Default::default()
     };
-    let db = slatedb::Db::builder(path.as_str(), store)
+    let db = crate::keyspace::db_builder(path.as_str(), store)
         .with_settings(settings)
         .with_metrics_recorder(metrics.recorder())
         .build()
@@ -184,6 +188,20 @@ async fn the_memtable_estimate_matches_slatedbs_own_freeze() {
             "{name}: SlateDB froze at {actual}, the estimate says {predicted}"
         );
     }
+}
+
+/// The estimate's parts, added up by hand: for one row of 100 B, its encoding (100 + 16 + 9), its
+/// offset (2), one block (24), the fixed parts (137) and a filter of one key (2 + 2 + 20 + 8 for
+/// its framing and name, 2 B of bits, 2 of probe count, 4 of CRC); for a thousand, 125,000 B of
+/// rows in 31 blocks, and 1,250 B of bits. Every SST has its filter, whatever its size.
+#[test]
+fn the_estimate_adds_up() {
+    assert_eq!(l0_estimate(0, 0), 0);
+    assert_eq!(l0_estimate(1, 100), 125 + 2 + 24 + 137 + 40);
+    assert_eq!(
+        l0_estimate(1_000, 100_000),
+        125_000 + 2_000 + 31 * 24 + 137 + 1_288
+    );
 }
 
 /// The SlateDB units of each row kind against its raw key + value bytes

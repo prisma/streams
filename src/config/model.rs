@@ -167,6 +167,12 @@ impl EngineConfig {
     /// object. At 1 s that was about 0.8 a second on every busy shard.
     pub(crate) const WAL_FAILSAFE_INTERVAL: Duration = Duration::from_secs(60);
 
+    /// Fewest keys an SST of a shard log carries its filter from: every one
+    /// does (`keyspace::filter`). A flush or a compaction of a quiet shard
+    /// leaves SSTs far below the fork's default of 1,000 keys, and a scan of
+    /// a stream such an SST does not hold is what the filter answers.
+    pub(crate) const MIN_FILTER_KEYS: u32 = 0;
+
     /// Build the resolved compactor options (previously the
     /// `resolved_compactor_options()` OnceLock in bootstrap.rs).
     pub fn compactor_options(&self) -> slatedb::config::CompactorOptions {
@@ -178,6 +184,7 @@ impl EngineConfig {
             max_fetch_tasks: self.compact_max_fetch_tasks,
             bytes_to_fetch: self.compact_bytes_to_fetch,
             max_sst_size: self.compact_max_sst_size,
+            min_filter_keys: Self::MIN_FILTER_KEYS,
             ..w0
         };
         slatedb::config::CompactorOptions {

@@ -346,6 +346,9 @@ OWNERS = (
     owner('shard_seal_gc_purge', 'src/shard/seal/gc/purge.rs', 'shard::seal::gc_tests:: shard::seal::gc:: dst_tests::purge_lifecycle:: shard::native_queue_tests::trim::'),
     owner('shard_seal_gc_sweep', 'src/shard/seal/gc/sweep.rs', 'shard::seal::gc_tests:: shard::seal::gc::'),
     owner('shard_seal_gc_clean', 'src/shard/seal/gc/clean.rs', 'shard::seal::gc::clean:: shard::seal::gc_tests:: dst_tests::reads_merged::'),
+    # The shard log's SST filter: every head, every bound and every fallback is a unit test, the
+    # reads it saves a test over a production-built SST.
+    owner('keyspace_filter', 'src/keyspace/filter.rs', 'keyspace::filter::'),
     owner('keyspace_range', 'src/keyspace/range.rs', 'keyspace::range:: shard::seal::gc::clean::tests::a_child shard::seal::fold::merge_tests::a_childs'),
     owner('spill_lineage', 'src/spill/lineage.rs', 'spill::lineage:: shard::seal::gc::release_tests::'),
     owner('spill_gc', 'src/spill/gc.rs', 'spill::gc_tests:: spill::gc::recompute:: shard::seal::gc_tests:: shard::seal::gc::release_tests:: keyspace::tests::every_sentinel_key_is_pinned shard::native_queue_tests::trim::'),

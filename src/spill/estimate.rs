@@ -4,8 +4,8 @@
 //! `estimate_encoded_size_compacted(entry_num, entries_size_in_bytes)`
 //! reaches `l0_sst_size_bytes` (SlateDB `0717cc1`, `batch_write.rs:313-341`,
 //! `format/sst.rs:1043-1160`). This is that formula, for the shard DB's
-//! format (4 KiB blocks, one bloom filter policy `_bf` at 10 bits per key,
-//! `min_filter_keys` 1,000, no expire timestamps).
+//! format (4 KiB blocks, one filter policy, `keyspace::filter`'s, on every SST
+//! (`EngineConfig::MIN_FILTER_KEYS`), no expire timestamps).
 //!
 //! Its inputs come from two of SlateDB's own counters read as deltas since
 //! the last forced memtable flush: `slatedb.db.write_ops` (one per batch op,
@@ -16,11 +16,11 @@
 //! `spill::estimate_tests` calibrates this against the row at which SlateDB
 //! actually freezes.
 
+use crate::keyspace::filter;
+
 const BLOCK_SIZE: u64 = 4096;
-const MIN_FILTER_KEYS: u64 = 1000;
-const BLOOM_BITS_PER_KEY: u64 = 10;
-/// `"_bf"`, the default bloom policy's name.
-const FILTER_NAME_LEN: u64 = 3;
+const BLOOM_BITS_PER_KEY: u64 = filter::BITS_PER_KEY as u64;
+const FILTER_NAME_LEN: u64 = filter::NAME.len() as u64;
 /// Sequence number (8) and create timestamp (8) per memtable entry.
 const ENTRY_META: u64 = 16;
 /// Row codec framing per entry: key prefix len u16, key suffix len u16,
@@ -44,12 +44,8 @@ pub(crate) fn l0_estimate(entries: u64, kv_bytes: u64) -> u64 {
     let entries_size = kv_bytes + ENTRY_META * entries;
     let row_encoded = entries_size + ROW_FRAMING * entries;
     let blocks = row_encoded.div_ceil(BLOCK_SIZE);
-    let filter = if entries >= MIN_FILTER_KEYS {
-        // [num_filters u16] [name_len u16][name][data_len u64] bloom
-        // ([bits] + num_probes u16) and the composite block's CRC.
-        2 + (2 + FILTER_NAME_LEN + 8) + (entries * BLOOM_BITS_PER_KEY).div_ceil(8) + 2 + 4
-    } else {
-        0
-    };
+    // [num_filters u16] [name_len u16][name][data_len u64] bloom
+    // ([bits] + num_probes u16) and the composite block's CRC.
+    let filter = 2 + (2 + FILTER_NAME_LEN + 8) + (entries * BLOOM_BITS_PER_KEY).div_ceil(8) + 2 + 4;
     row_encoded + OFFSET * entries + PER_BLOCK * blocks + FIXED + filter
 }

@@ -635,8 +635,10 @@ async fn fence_figures(homes: u32, rows: u32) -> FenceFigures {
 const FENCE_ROUNDS: u64 = 8;
 
 /// The fence's store requests besides the lists' HEADs and the rows' GETs: its `'T'` and intent
-/// reads, the `'Y'` read and the three tags' first reads (each a block or two).
-const FENCE_REQUESTS: u64 = 24;
+/// reads, the `'Y'` read, the three tags' first reads (each a block or two), and, since every SST
+/// has the filter a scan asks first (`keyspace::filter`), the filter of the SST they read and one
+/// for the background read.
+const FENCE_REQUESTS: u64 = 26;
 
 /// The `'R'` rows one GET of the tags' read-ahead brings at the least (about 160 KiB at 39 bytes a
 /// row; the read-ahead asks for up to 1 MiB at once).
@@ -664,7 +666,7 @@ const BYTES_PER_ROW: u64 = 48;
 /// measurement, not an arm (`a138_rows_arm`; 26 rounds under three mutation baselines, 2 to 7
 /// alone); the read-ahead that bounds their GETs is pinned with the sentinel scan options
 /// (`open_index`'s `the_sentinel_scan_options_are_pinned`, which names this scan). The 8,000-row
-/// arm is the one that catches a scan on SlateDB's default options (181 requests against 106); the
+/// arm is the one that catches a scan on SlateDB's default options (181 requests against 108); the
 /// 800-row arm misses it by 2 or 3 and only when the background read lands, so it does not cover it. Before
 /// Addendum 137 the fence grew by one round per home (its HEADs, and its seeks once their blocks
 /// were cold).

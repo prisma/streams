@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 
+pub(crate) mod filter;
 #[cfg(kani)]
 mod proofs;
 pub(crate) mod range;
@@ -175,8 +176,9 @@ pub(crate) fn queue_row(hash: &[u8; 16], extra: usize) -> Vec<u8> {
 }
 
 /// A shard log's database builder at `path`: the pending rows' merge
-/// operator (the builder hands it to its compactor too) and the log's
-/// metrics recorder (`spill::metrics`) attached, nothing else set.
+/// operator and SST filter (`filter`; the builder hands both to its
+/// compactor too) and the log's metrics recorder (`spill::metrics`)
+/// attached, nothing else set.
 pub(crate) fn db_builder<P: Into<object_store::path::Path>>(
     path: P,
     store: Arc<dyn object_store::ObjectStore>,
@@ -185,6 +187,9 @@ pub(crate) fn db_builder<P: Into<object_store::path::Path>>(
     let metrics = crate::spill::metrics::for_log(path.as_ref());
     slatedb::Db::builder(path, store)
         .with_merge_operator(crate::spill::pending::merge_operator())
+        .with_filter_policies(vec![Arc::new(filter::ShardFilterPolicy::new(
+            filter::BITS_PER_KEY,
+        ))])
         .with_metrics_recorder(metrics.recorder())
 }
 

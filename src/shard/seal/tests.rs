@@ -105,6 +105,7 @@ pub(super) async fn start(
                 l0_max_ssts: 4096,
                 l0_max_ssts_per_key: 4096,
                 compactor_options: None,
+                min_filter_keys: crate::config::EngineConfig::MIN_FILTER_KEYS,
                 ..Default::default()
             })
             .build()
