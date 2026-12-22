@@ -11941,6 +11941,17 @@
     "scenarios": []
   },
   {
+    "name": "publish_transition_tracks_idle_convergence_across_split_and_merge",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "67074523cc1953922b89d04605b6da0b2e88ec8cef4f00ac6a6702baa27dd229",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/topology_lifecycle.rs",
+    "scenarios": []
+  },
+  {
     "name": "pull_wait_ready_pause_and_lineage_watch_error",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

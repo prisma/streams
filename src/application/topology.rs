@@ -538,11 +538,11 @@ async fn publish_transition(
         .registry
         .mutate_incarnation(&desc.sref(), &desc.stream_epoch, |current| {
             if current.deleted {
-                return Mutation::Decline(false);
+                return Mutation::Decline((false, false));
             }
             let mut d = current.to_persisted();
             if d.sealed || d.sealing.is_some() {
-                return Mutation::Decline(false);
+                return Mutation::Decline((false, false));
             }
             let stream = d.sref();
             let epoch = d.stream_epoch.clone();
@@ -551,22 +551,25 @@ async fn publish_transition(
                 .as_mut()
                 .filter(|m| m.pending.as_ref() == Some(p))
             else {
-                return Mutation::Decline(false);
+                return Mutation::Decline((false, false));
             };
             if apply(current, map, &stream, &epoch).is_none() {
-                return Mutation::Decline(false);
+                return Mutation::Decline((false, false));
             }
             map.pending = None;
-            // Whether the map this write publishes has an archive batch due.
+            // Whether the map this write publishes has an archive batch due
+            // and whether more than one live segment remains for convergence.
             let archive_due = map.archive_batch().is_some();
-            Mutation::Write(d, archive_due)
+            let still_split = map.live().count() > 1;
+            Mutation::Write(d, (archive_due, still_split))
         })
         .await;
-    let Ok(MutationResult::Applied(archive_due)) = published else {
+    let Ok(MutationResult::Applied((archive_due, still_split))) = published else {
         return false;
     };
     counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    st.scaler.retire_segments(&desc.sref(), retired);
+    st.scaler
+        .note_transition(&desc.sref(), &desc.stream_epoch, retired, still_split);
     st.registry.invalidate(&desc.sref());
     SEGMENT_MAP_REFRESHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if archive_due {

@@ -130,6 +130,9 @@ struct State {
     /// Per-stream cooldown clock (ms of the last transition we drove or
     /// observed).
     last_transition_ms: HashMap<(crate::tenant::TenantStreamRef, String), i64>,
+    /// Split streams remembered for idle `N -> 1` convergence after sketches
+    /// age out or are retired by a split/merge (bounded at `SKETCH_MAX`).
+    converging: HashMap<(crate::tenant::TenantStreamRef, String), i64>,
     /// Detected unsplittable hot keys: stream → key hash.
     hot_keys: HashMap<crate::tenant::TenantStreamRef, RoutingKeyHash>,
 }
@@ -344,6 +347,7 @@ fn evaluate_state(
     lim: &crate::usage::Limits,
 ) -> Decisions {
     let mut out = Vec::new();
+    merge_probe::record_split_sketches(g, now_ms);
     g.prune(now_ms, pol);
     let mut hot_updates: HashMap<crate::tenant::TenantStreamRef, RoutingKeyHash> = HashMap::new();
     let State {
@@ -419,38 +423,10 @@ fn evaluate_state(
         g.last_transition_ms
             .insert((name.clone(), epoch.clone()), now_ms);
     }
-    // Merge candidates: split streams whose EVERY sketched segment is cold
-    // for 4x the split patience, respecting the same cooldown. A segment
-    // on another instance, or one idle past its sketch, has no sketch
-    // here: the driver names the pair against the live map and asks each
-    // segment's owner for its heat (`merge_probe`).
-    let mut per_stream: HashMap<&crate::tenant::TenantStreamRef, (u32, bool, String)> =
-        HashMap::new();
-    for ((name, seg_id), sk) in g.sketches.iter() {
-        let e = per_stream
-            .entry(name)
-            .or_insert((0, true, sk.epoch.clone()));
-        // A sketched segment past the root says the stream has split.
-        e.0 = e.0.max(*seg_id);
-        e.1 &= sk.cold_streak >= merge_patience(pol);
-        // Segments sketched under DIFFERENT incarnations never merge:
-        // the decision would be about two different collections.
-        e.1 &= e.2 == sk.epoch;
-    }
-    let merge_candidates: Vec<(crate::tenant::TenantStreamRef, String)> = per_stream
-        .into_iter()
-        .filter(|(name, (n, all_cold, epoch))| {
-            *n >= 1
-                && *all_cold
-                && now_ms
-                    - g.last_transition_ms
-                        .get(&((*name).clone(), epoch.clone()))
-                        .copied()
-                        .unwrap_or(i64::MIN / 2)
-                    >= cooldown_ms(pol)
-        })
-        .map(|(name, (_, _, epoch))| (name.clone(), epoch))
-        .collect();
+    // Merge candidates: split streams (from active sketches or the bounded
+    // `converging` set) whose every locally sketched segment is cold for 4x
+    // the split patience, respecting cooldown.
+    let merge_candidates = merge_probe::merge_candidates(g, now_ms, pol);
     for (name, epoch) in &merge_candidates {
         g.last_transition_ms
             .insert((name.clone(), epoch.clone()), now_ms);
@@ -596,21 +572,6 @@ pub(crate) fn start(
 }
 
 impl Scaler {
-    #[expect(
-        clippy::unwrap_used,
-        reason = "Scaler::retire_segments; a poisoned scaler state may hold a partially updated segment tally; recovering it could report a topology that was never decided"
-    )]
-    pub(crate) fn retire_segments(
-        &self,
-        stream: &crate::tenant::TenantStreamRef,
-        segments: &[u32],
-    ) {
-        let mut state = self.state.lock().unwrap();
-        for segment in segments {
-            state.sketches.remove(&(stream.clone(), *segment));
-        }
-    }
-
     #[expect(
         clippy::unwrap_used,
         reason = "Scaler::stats_json; a poisoned scaler state may hold a partially updated segment tally; recovering it could report a topology that was never decided"

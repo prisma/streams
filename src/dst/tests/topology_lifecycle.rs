@@ -794,3 +794,52 @@ async fn topology_fork_split_and_sealed_publish_guards() {
     assert!(!crate::application::topology::resume(&topo, &sref).await);
     engine_shutdown(&state).await;
 }
+
+/// Carbon R1 #3(a): `publish_transition` records `converging` + cooldown when
+/// `live.count() > 1` (so a split stream with zero post-split appends still
+/// proposes merge after cooldown) and clears `converging` once merged back to
+/// a single live segment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn publish_transition_tracks_idle_convergence_across_split_and_merge() {
+    let (state, addr) = http_rig(mem()).await;
+    create_json_stream(addr, "topo-conv").await;
+    let sref = state.deployment.raw_adapter_sref("topo-conv");
+    let epoch = state
+        .registry
+        .get(&sref)
+        .await
+        .unwrap()
+        .unwrap()
+        .stream_epoch
+        .clone();
+    let clock = std::sync::Arc::new(crate::runtime::ManualClock::at(10_000));
+    let scaler = std::sync::Arc::new(crate::scaler3::Scaler::new(
+        &crate::config::ScaleConfig::default(),
+        &crate::config::AdmissionConfig::default(),
+        clock.clone(),
+    ));
+    let mut topo = state.topology_service();
+    topo.scaler = scaler.clone();
+
+    assert!(
+        crate::application::topology::execute_split_fenced(
+            &topo,
+            &sref,
+            &epoch,
+            0,
+            crate::segmap::KEYSPACE_END / 2,
+        )
+        .await
+    );
+    // Cooldown stamped at publish time: immediate evaluate proposes nothing.
+    assert!(scaler.evaluate().1.is_empty());
+    // Past default 600s cooldown with zero post-split appends: merge proposed.
+    clock.advance(std::time::Duration::from_secs(600));
+    assert_eq!(scaler.evaluate().1, vec![(sref.clone(), epoch.clone())]);
+
+    // Merge 2 -> 1 clears converging (`still_split = false`).
+    assert!(crate::application::topology::execute_merge_fenced(&topo, &sref, &epoch, 1, 2).await);
+    clock.advance(std::time::Duration::from_secs(600));
+    assert!(scaler.evaluate().1.is_empty());
+    engine_shutdown(&state).await;
+}

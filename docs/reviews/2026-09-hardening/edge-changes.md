@@ -4349,7 +4349,15 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Pinning tests** — `product::queues::failure_tests::{a_moved_native_queue_asks_for_one_second, only_retryable_native_queue_unavailability_gains_a_default_delay, a_stream_consumer_with_the_same_error_code_keeps_its_retry_schedule}` and `dst::dst_tests::parked_waits::a_queues_sends_parked_at_a_splits_barrier_leave_the_write_gate`.
 - **Status** — Ratified by the owner on 2026-12-17. Carbon reviewed the scope before implementation.
 
-### #295 (this record's commit) — 1M-tenant partitioned binary auth feeds (`PSPP`/`PSGP` v1 + NVMe cache + 12 MiB RAM LRU) polled directly by `streams-slate`
+### #296 (Wave 1, Part B) — Keyed reads can cross more than 4,096 offsets
+
+- **Surface and condition** — A local stream read with a routing-key selector and a visible matching record beyond the former scan window. This also affects consumers of the same page through HTTP and SSE.
+- **Before and after** — Previously the page stopped after 4,096 logical offsets even when empty. It may now reach the match in one page. A read stops at its work limit or output budget. Record, metadata, plaintext and visibility limits still apply.
+- **Retry** — Resume from the returned scanned position, including for an empty page. A failed read advances no cursor.
+- **Risk and controls** — Medium because page boundaries and read costs change. `a_keyed_page_reaches_a_match_fifty_thousand_offsets_ahead` pins the match and scanned offset. The existing decoder paging tests pin first-record admission and continuation.
+- **Decision** — Owner approved the unclamped keyed window and work bounds on 2026-12-18.
+
+### #297 (this record's commit; renumbered from duplicate #295) — 1M-tenant partitioned binary auth feeds (`PSPP`/`PSGP` v1 + NVMe cache + 12 MiB RAM LRU) polled directly by `streams-slate`
 
 - **Program item:** 1M-tenant auth/policy scaling Phase 2 Milestone 2 (owner-approved 2026-12-18: Option A local NVMe cache + thin Bun wrapper + RFC 6962 Merkle root).
 - **Surface:** operator/deployment config (`FEEDS_S3_{ENDPOINT,BUCKET,REGION,KEY,ACCESS_KEY_ID,SECRET_ACCESS_KEY}`, `STREAMS_AUTH_CACHE_DIR`), `deploy/profiles/{shared,dedicated}-cell.env`, `deploy/cell-admin` feed publisher format (`head.json` + `objects/<sha256>`), `deploy/composer/streams/entry.ts` / `deploy/app-server/index.ts`, and `GET /v1/debug/auth` (`feeds.nvmeReadErrors`). Customer HTTP API wire semantics are unchanged.
@@ -4363,14 +4371,6 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Risk grade and reason:** medium — eliminates `O(N)` auth RAM growth and all Bun feed logic while keeping every `SR1`–`SR3` fail-closed invariant, post-ceiling Merkle root check, and `497 <= 500 MiB` 1 GiB memory budget pinned by unit and real-binary E2E tests.
 - **Status:** RATIFIED by owner approvals (2026-12-18).
 - **Check against commit:** written with the change.
-
-### #296 (Wave 1, Part B) — Keyed reads can cross more than 4,096 offsets
-
-- **Surface and condition** — A local stream read with a routing-key selector and a visible matching record beyond the former scan window. This also affects consumers of the same page through HTTP and SSE.
-- **Before and after** — Previously the page stopped after 4,096 logical offsets even when empty. It may now reach the match in one page. A read stops at its work limit or output budget. Record, metadata, plaintext and visibility limits still apply.
-- **Retry** — Resume from the returned scanned position, including for an empty page. A failed read advances no cursor.
-- **Risk and controls** — Medium because page boundaries and read costs change. `a_keyed_page_reaches_a_match_fifty_thousand_offsets_ahead` pins the match and scanned offset. The existing decoder paging tests pin first-record admission and continuation.
-- **Decision** — Owner approved the unclamped keyed window and work bounds on 2026-12-18.
 
 ### #300 (this record's commit) — Append rate admission resolves segment ownership first and debits per live segment (`&seg.identity`)
 
@@ -4522,13 +4522,13 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Condition:** a stream with two or more live segments whose scaler proposes a merge.
 - **Before:** an instance proposed a stream for a merge when it held two or more sketches of it and every one was cold for the merge patience (four split patiences); the controller then merged the first adjacent live pair old enough, by age alone. Across servers: a segment hot on another instance has no sketch here, so a cold segment was merged with a hot sibling (and the merged segment split again); and a stream whose children were on two instances left one sketch on each, so neither proposed and the stream never merged. A segment idle past its sketch's ten minutes had no sketch, so an idle pair did not merge either.
 - **After:**
-  - A split stream is proposed once every segment the instance has sketched is cold for the patience, though that be one (a sketch past the root says the stream has split; an unsplit stream is never proposed).
+  - A split stream is proposed once every segment the instance has sketched is cold for the patience, though that be one (a sketch past the root says the stream has split; an unsplit stream is never proposed). In addition (Carbon R1 #3(a) amendment, owner-approved 2026-12-22), `Scaler` retains a bounded `converging` set (`SKETCH_MAX = 4,096`, oldest-timestamp deterministic eviction) populated from split sketches (`seg_id >= 1`) before idle pruning and from `publish_transition` (`note_transition`, which also stamps `last_transition_ms` at publish time and clears `converging` when `live.count() <= 1`), so a split stream whose sketches age out past `SKETCH_IDLE_MS` (600 s == default `SCALE_COOLDOWN_SECS`) still converges `N -> 1` once cooldown elapses. `Controller` clears stale entries via `clear_converging` when the incarnation is gone, single-segment, or has no locally owned adjacent low segment.
   - The controller names the pair against the live map: adjacent, old enough, its low segment this instance's (one instance proposes a given merge). It asks each segment's owner for its heat: its own scaler, or the peer's over `segment-heat`. A segment with no sketch at its owner is cold. The pair merges only when both are cold for the patience and together carry under half the split line (`rate(a) + rate(b) < 0.5` of the split threshold, each segment's highest of its byte, request and record rates). A pair that fails is left, and the next adjacent pair is tried.
   - An owner that cannot be asked (unreachable, or the shard moved: 409) leaves the pair unmerged; the next evaluation proposes again.
 - **New internal route:** `POST /v1/internal/segment-heat/{*name}`, operation `segment-heat` (WIRE-MATRIX §3; the platform contract; CONTROL-PLANE-INTEGRATION §8.1). Bound to an incarnation's segment; answered only by the instance that owns the segment's shard (`409 not_ring_owner` + `Streams-Replay-To` otherwise); opens no engine; never relayed again. A cell's workload token must name `segment-heat`; without it, segments on two instances are not merged.
 - **Retry semantics:** none client-visible.
 - **Who is affected:** streams that split. Hot foreign siblings are no longer merged; idle pairs and pairs split across instances now merge. The half-line bound is read at the probe, after the cold streaks the evaluations counted: a pair that warmed up since its last evaluation is left, so a merge is not followed by the split of its child.
-- **Given up:** one peer call per proposed pair with a segment on another instance, at most once per stream per cooldown. A stream none of whose segments has a sketch on any instance (wholly idle for ten minutes, or after a restart) is not proposed until one of its segments takes an append; the evaluation works from sketches and does not scan descriptors.
+- **Given up:** one peer call per proposed pair with a segment on another instance, at most once per stream per cooldown. After a process restart (before any segment of a split stream takes a new append), a wholly idle split stream is not in memory until traffic returns or a transition publishes; the evaluation still never scans registry descriptors.
 - **Not done here:** the `Decision::Merge` hint keeps its shape `(stream, epoch)`; the pair is named in the controller, where the map is read, not in the evaluation, which has sketches and no map. The split gate (`Controller::declines`) stays until Wave 2.
 - **Pinning tests:**
   - `dst::dst_tests::scaler_merge_probe::a_hot_sibling_on_another_server_is_never_merged_and_an_idle_one_is`. New, two instances: the hot sibling stays (`Verdict::Warm`), the heat route answers 200 at the owner and 409 elsewhere, an idle pair merges, and the other instance does not propose the pair. Red with the pair chosen by age alone: `PassReport { attempted: 1, completed: 1, deferred: 0, cancelled: false } left: (1, 1) right: (1, 0)`.

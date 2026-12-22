@@ -136,7 +136,10 @@ impl Controller {
         let (name, epoch) = work.key();
         let desc = match self.topology.registry.get(&name).await {
             Ok(Some(desc)) if desc.stream_epoch == epoch => desc,
-            Ok(_) => return Some(false),
+            Ok(_) => {
+                self.topology.scaler.clear_converging(&name, &epoch);
+                return Some(false);
+            }
             Err(_) => return None,
         };
         let has_pending = desc
@@ -196,6 +199,9 @@ impl Controller {
 
     async fn merge(&mut self, desc: &crate::registry::StreamDesc) -> Option<bool> {
         let Some(map) = &desc.segments else {
+            self.topology
+                .scaler
+                .clear_converging(&desc.sref(), &desc.stream_epoch);
             return Some(false);
         };
         let mut live: Vec<_> = map
@@ -203,7 +209,17 @@ impl Controller {
             .iter()
             .filter(|segment| segment.is_live())
             .collect();
+        if live.len() <= 1 {
+            self.topology
+                .scaler
+                .clear_converging(&desc.sref(), &desc.stream_epoch);
+            return Some(false);
+        }
         live.sort_by_key(|segment| segment.lo);
+        let adjacent_total = live
+            .windows(2)
+            .filter(|pair| pair[0].hi == pair[1].lo)
+            .count();
         let min_age = self.cooldown_secs.saturating_mul(1000);
         let now = self.topology.scaler.clock.now().ms();
         let old_enough = |segment: &crate::segmap::SegmentDesc| now - segment.created_ms >= min_age;
@@ -212,6 +228,7 @@ impl Controller {
             .filter(|pair| pair[0].hi == pair[1].lo && old_enough(pair[0]) && old_enough(pair[1]))
             .map(|pair| (pair[0].clone(), pair[1].clone()))
             .collect();
+        let all_probed = !pairs.is_empty() && pairs.len() == adjacent_total;
         let key = (desc.sref(), desc.stream_epoch.clone());
         if let Some(&last_lo) = self.merge_cursor.get(&key)
             && let Some(start) = pairs.iter().position(|(a, _)| a.lo > last_lo)
@@ -234,8 +251,10 @@ impl Controller {
             .buffer_unordered(MERGE_PROBE_CONCURRENCY);
         let mut chosen = None;
         let mut last_seen_lo = None;
+        let mut all_not_ours = all_probed;
         while let Some((lo, a, b, verdict)) = probes.next().await {
             last_seen_lo = Some(lo);
+            all_not_ours &= verdict == super::merge_probe::Verdict::NotOurs;
             if verdict == super::merge_probe::Verdict::Merge {
                 chosen = Some((a, b));
                 break;
@@ -246,6 +265,11 @@ impl Controller {
             self.record_merge_cursor(key, lo);
         }
         let Some((a, b)) = chosen else {
+            if all_not_ours {
+                self.topology
+                    .scaler
+                    .clear_converging(&desc.sref(), &desc.stream_epoch);
+            }
             return Some(false);
         };
         let done =

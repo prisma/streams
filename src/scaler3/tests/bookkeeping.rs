@@ -124,7 +124,7 @@ fn retiring_segments_drops_exactly_their_sketches() {
             .sketches
             .insert((other.clone(), 0), sketch("epoch", 1, true, 1));
     }
-    scaler.retire_segments(&name, &[0, 2]);
+    scaler.note_transition(&name, "epoch", &[0, 2], true);
     let mut left: Vec<_> = scaler
         .state
         .lock()
