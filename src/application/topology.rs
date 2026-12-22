@@ -25,6 +25,30 @@ use std::sync::Arc;
 /// its number of splits.
 pub(crate) const SEGMENT_BUDGET: usize = 192;
 
+/// Worst-case serialized JSON growth of publishing one split (+2 10-digit
+/// segments, sealing the parent, and transient pending intent).
+const SPLIT_SERIALIZED_MARGIN: usize = 1_050;
+
+/// Worst-case serialized JSON growth of each subsequent involuntary merge down
+/// to a single live segment (+1 10-digit child and sealing two parents).
+const MERGE_SERIALIZED_MARGIN: usize = 460;
+
+fn fits_catalog_guard(serialized: usize, live: usize) -> bool {
+    let headroom =
+        SPLIT_SERIALIZED_MARGIN.saturating_add(live.saturating_mul(MERGE_SERIALIZED_MARGIN));
+    serialized.saturating_add(headroom) <= crate::registry::Registry::MAX_DESCRIPTOR_BYTES
+}
+
+fn split_fits_catalog_guard(
+    d: &crate::registry::PersistedDescriptor,
+    map: &crate::segmap::SegmentMap,
+    live: usize,
+) -> bool {
+    let mut probe = d.clone();
+    probe.segments = Some(map.clone());
+    serde_json::to_vec(&probe).is_ok_and(|bytes| fits_catalog_guard(bytes.len(), live))
+}
+
 #[derive(Clone)]
 pub(crate) struct TopologyService {
     pub(crate) registry: Arc<Registry>,
@@ -319,7 +343,7 @@ pub(crate) async fn execute_split_fenced(
             return None;
         }
         let (segments, live) = (map.segments.len(), map.live().count());
-        if segments + live + 2 > SEGMENT_BUDGET {
+        if segments + live + 2 > SEGMENT_BUDGET || !split_fits_catalog_guard(d, map, live) {
             tracing::info!(
                 project = sref.project_id().as_str(),
                 stream = sref.name().as_str(),
@@ -327,7 +351,7 @@ pub(crate) async fn execute_split_fenced(
                 seg_id,
                 segments,
                 live,
-                "split declined: the segment map is at its budget"
+                "split declined: the segment map or descriptor size is at its budget"
             );
             return None;
         }
@@ -801,6 +825,30 @@ mod sentinel_tests {
         );
     }
 
+    fn test_topology_svc(reg: std::sync::Arc<crate::registry::Registry>) -> super::TopologyService {
+        let ownership = crate::ownership::OwnershipService::new("inst-a");
+        let shards = crate::shard_directory::ShardDirectory::new(
+            vec![String::new()],
+            ownership,
+            crate::shard_directory::OpenTiming {
+                open_deadline: std::time::Duration::from_secs(60),
+                open_wait: std::time::Duration::from_millis(50),
+            },
+            |_| Box::new(|_, _| Box::pin(async { anyhow::bail!("unused") })),
+        );
+        super::TopologyService {
+            registry: reg,
+            shards,
+            peer: crate::peer::PeerClient::new(None, None),
+            scaler: std::sync::Arc::new(crate::scaler3::Scaler::new(
+                &crate::config::ScaleConfig::default(),
+                &crate::config::AdmissionConfig::default(),
+                std::sync::Arc::new(crate::runtime::ManualClock::at(0)),
+            )),
+            work: std::sync::Arc::new(crate::application::request_work::RequestWork::default()),
+        }
+    }
+
     #[tokio::test(crate = "crate::test_rt")]
     async fn archive_sealed_lineage_moves_due_batch_out_of_descriptor() {
         let store: std::sync::Arc<dyn object_store::ObjectStore> =
@@ -827,27 +875,7 @@ mod sentinel_tests {
         let sref = persisted.project_id.stream_ref(&persisted.name);
         reg.create(persisted).await.unwrap();
         let desc = reg.get(&sref).await.unwrap().unwrap();
-        let ownership = crate::ownership::OwnershipService::new("inst-a");
-        let shards = crate::shard_directory::ShardDirectory::new(
-            vec![String::new()],
-            ownership,
-            crate::shard_directory::OpenTiming {
-                open_deadline: std::time::Duration::from_secs(60),
-                open_wait: std::time::Duration::from_millis(50),
-            },
-            |_| Box::new(|_, _| Box::pin(async { anyhow::bail!("unused") })),
-        );
-        let svc = super::TopologyService {
-            registry: reg.clone(),
-            shards,
-            peer: crate::peer::PeerClient::new(None, None),
-            scaler: std::sync::Arc::new(crate::scaler3::Scaler::new(
-                &crate::config::ScaleConfig::default(),
-                &crate::config::AdmissionConfig::default(),
-                std::sync::Arc::new(crate::runtime::ManualClock::at(0)),
-            )),
-            work: std::sync::Arc::new(crate::application::request_work::RequestWork::default()),
-        };
+        let svc = test_topology_svc(reg.clone());
         super::archive_sealed_lineage(&svc, &desc).await;
         let after = reg.get(&sref).await.unwrap().unwrap();
         let map_after = after.segments.as_ref().unwrap();
@@ -881,27 +909,7 @@ mod sentinel_tests {
         let sref = persisted.project_id.stream_ref(&persisted.name);
         reg.create(persisted).await.unwrap();
         let desc = reg.get(&sref).await.unwrap().unwrap();
-        let ownership = crate::ownership::OwnershipService::new("inst-a");
-        let shards = crate::shard_directory::ShardDirectory::new(
-            vec![String::new()],
-            ownership,
-            crate::shard_directory::OpenTiming {
-                open_deadline: std::time::Duration::from_secs(60),
-                open_wait: std::time::Duration::from_millis(50),
-            },
-            |_| Box::new(|_, _| Box::pin(async { anyhow::bail!("unused") })),
-        );
-        let svc = super::TopologyService {
-            registry: reg.clone(),
-            shards,
-            peer: crate::peer::PeerClient::new(None, None),
-            scaler: std::sync::Arc::new(crate::scaler3::Scaler::new(
-                &crate::config::ScaleConfig::default(),
-                &crate::config::AdmissionConfig::default(),
-                std::sync::Arc::new(crate::runtime::ManualClock::at(0)),
-            )),
-            work: std::sync::Arc::new(crate::application::request_work::RequestWork::default()),
-        };
+        let svc = test_topology_svc(reg.clone());
         let mid = crate::segmap::KEYSPACE_END / 2;
         assert!(
             !super::execute_split_fenced(&svc, &sref, "wrong-epoch", live, mid).await,
@@ -918,6 +926,55 @@ mod sentinel_tests {
             archived.archive_pages().len(),
             1,
             "matching epoch must archive due lineage before installing split intent"
+        );
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn execute_split_fenced_declines_when_descriptor_approaches_catalog_guard() {
+        let store: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let cell = crate::tenant::CellId::new("cell-cat-guard").unwrap();
+        let reg = std::sync::Arc::new(crate::registry::Registry::new(store, &cell));
+        let mut map = crate::segmap::SegmentMap::initial("", 1);
+        for page_id in 0..1_475u32 {
+            let base = page_id * 64 + 1;
+            map.archive_pages.push(crate::segmap::ArchivePageRef {
+                page_id,
+                lo_seg_id: base,
+                hi_seg_id: base + 63,
+                record_count: 64,
+                max_sealed_ms: 1,
+            });
+        }
+        map.next_seg_id = 1_475 * 64 + 2;
+        let mut persisted = crate::sse::feed::tests::test_desc("cat-guard").to_persisted();
+        persisted.segments = Some(map.clone());
+        let serialized = serde_json::to_vec(&persisted).unwrap().len();
+        assert!(
+            serialized > 129_600 && serialized <= crate::registry::Registry::MAX_DESCRIPTOR_BYTES,
+            "fixture near 128 KiB: {serialized}"
+        );
+        // Exact boundary check on fits_catalog_guard (== allowed, +1 declined).
+        let max = crate::registry::Registry::MAX_DESCRIPTOR_BYTES;
+        let need = super::SPLIT_SERIALIZED_MARGIN + 2 * super::MERGE_SERIALIZED_MARGIN;
+        assert!(super::fits_catalog_guard(max - need, 2));
+        assert!(!super::fits_catalog_guard(max - need + 1, 2));
+        let mut pad = persisted.clone();
+        pad.segments = None;
+        let mut room = map.clone();
+        room.archive_pages.truncate(1_400);
+        assert!(super::split_fits_catalog_guard(&pad, &room, 1));
+
+        let sref = persisted.project_id.stream_ref(&persisted.name);
+        reg.create(persisted).await.unwrap();
+        let desc = reg.get(&sref).await.unwrap().unwrap();
+        let svc = test_topology_svc(reg.clone());
+        let mid = crate::segmap::KEYSPACE_END / 2;
+        let _ = super::execute_split_fenced(&svc, &sref, &desc.stream_epoch, 0, mid).await;
+        let after = reg.get(&sref).await.unwrap().unwrap();
+        assert!(
+            after.segments.as_ref().unwrap().pending.is_none(),
+            "split near 128 KiB catalog guard must be declined without installing pending intent"
         );
     }
 }

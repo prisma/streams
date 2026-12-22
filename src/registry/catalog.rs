@@ -8,6 +8,11 @@ use super::*;
 /// A stored descriptor a page reads is at most this long; a longer one
 /// fails its page closed.
 const MAX_DESCRIPTOR_BYTES: usize = 128 * 1024;
+
+impl Registry {
+    /// Serialized descriptor byte ceiling enforced by catalog pages and split admission.
+    pub(crate) const MAX_DESCRIPTOR_BYTES: usize = MAX_DESCRIPTOR_BYTES;
+}
 /// A page holds at most this many bytes of descriptors, each counted as
 /// `held_bytes` estimates it decoded.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
