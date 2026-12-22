@@ -60,6 +60,17 @@ impl FoldState {
         Ok(())
     }
 
+    /// The pump owes a flush for the index batch at `seq`, just handed to it: checked at once, so
+    /// a test fails a ledger that misses one instead of waiting out the rig's 60 s failsafe flush.
+    pub(super) fn check_owed(&self, seq: u64) -> Result<(), slatedb::Error> {
+        if self.index_target(seq - 1) >= Some(seq) {
+            return Ok(());
+        }
+        Err(slatedb::Error::unavailable(
+            "the pump owes an index batch no flush".to_string(),
+        ))
+    }
+
     /// The next index batch, applied and not yet flushed, parks at the hold a test set, once.
     pub(super) async fn after_write(&self) {
         let hold = self.hooks.written_hold.lock().unwrap().take();
@@ -84,7 +95,7 @@ impl crate::shard::ShardEngine {
 /// out the rig's 60 s failsafe flush. Bounded by yields, not a timer, so a
 /// paused test clock cannot fire it.
 pub(crate) async fn durable_after_flush(
-    handle: slatedb::WriteHandle,
+    handle: &slatedb::WriteHandle,
 ) -> Result<(), slatedb::Error> {
     use futures_util::FutureExt;
     let mut durable = Box::pin(handle.await_durable());

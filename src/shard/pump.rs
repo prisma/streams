@@ -7,6 +7,10 @@
 //! 2. **Self-funding batches:** pending load `>= 128 KiB` or `>= 32` requests
 //!    has already paid for its own Class A WAL PUT at owner pricing, so it
 //!    bypasses the gap immediately (even waking mid-wait) and charges `0` tokens.
+//!
+//! The batches the engine writes beside the committer (a fold's, a merge's, the
+//! collectors': `seal::fold`) ride the same flushes, so they cost a WAL PUT only
+//! on a shard with nothing else to flush.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -114,6 +118,7 @@ impl ShardEngine {
             gather_ms = u64::try_from(settings.gather.as_millis()).unwrap_or(u64::MAX),
             "WAL group-commit pump on"
         );
+        self.layout.seal.fold.pump_started();
         let pump = Arc::clone(self);
         self.spawn_required("pump", async move {
             pump.wal_pump_loop(settings).await;
@@ -121,8 +126,14 @@ impl ShardEngine {
     }
 
     /// Snapshot pending handoff counts without unwrapping a poisoned lock
-    /// (returning `None` exits the required pump task and fails closed).
+    /// (returning `None` exits the required pump task and fails closed). An
+    /// index batch waiting for its flush (`seal::fold`) counts as one request.
     fn pending_ledger(&self) -> Option<PendingLedger> {
+        let index = self
+            .layout
+            .seal
+            .fold
+            .index_target(self.db.status().durable_seq);
         let q = self.in_flight.lock().ok()?;
         let pending = q.pending();
         let reqs = pending
@@ -135,8 +146,8 @@ impl ShardEngine {
             .iter()
             .fold(0u64, |acc, g| acc.saturating_add(g.bytes));
         Some(PendingLedger {
-            target_seq: pending.last().map(|g| g.seq),
-            reqs,
+            target_seq: pending.last().map(|g| g.seq).max(index),
+            reqs: reqs.saturating_add(u32::from(index.is_some())),
             records,
             bytes,
         })

@@ -334,7 +334,7 @@ OWNERS = (
     owner('spill_object', 'src/spill/object.rs', 'spill::object_tests:: shard::seal::'),
     owner('spill_object_table', 'src/spill/object_table.rs', 'spill::object_table_tests:: shard::seal::gc::clean::'),
     owner('spill_pending', 'src/spill/pending.rs', 'spill::pending_tests:: shard::seal::'),
-    owner('shard_seal_fold', 'src/shard/seal/fold.rs', 'shard::seal::fold_tests:: shard::seal::memory_tests:: shard::seal::consolidate_tests:: shard::seal::gc_tests:: shard::seal::gc:: shard::native_queue_tests::trim::'),
+    owner('shard_seal_fold', 'src/shard/seal/fold.rs', 'shard::seal::fold::batch_tests:: shard::seal::fold_tests:: shard::seal::memory_tests:: shard::seal::consolidate_tests:: shard::seal::gc_tests:: shard::seal::gc:: shard::native_queue_tests::trim::'),
     owner('shard_seal_fold_merge', 'src/shard/seal/fold/merge.rs', 'shard::seal::fold::merge_tests:: shard::seal::fold_tests::merges shard::seal::fold_tests::tiling shard::seal::gc_tests:: shard::seal::gc:: dst_tests::reads_merged:: shard::native_queue_tests::trim::'),
     owner('shard_seal_runs', 'src/shard/seal/runs.rs', 'shard::seal::runs::runs_tests:: shard::seal::fold_tests:: shard::seal::consolidate_tests:: dst_tests::spill_scope::'),
     owner('shard_seal_consolidate', 'src/shard/seal/consolidate.rs', 'shard::seal::consolidate_tests:: shard::seal::consolidate:: shard::seal::gc_tests:: shard::native_queue_tests::trim::'),

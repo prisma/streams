@@ -246,7 +246,7 @@
     "shard_rows": 66,
     "shard_seal": 97,
     "shard_seal_consolidate": 55,
-    "shard_seal_fold": 88,
+    "shard_seal_fold": 96,
     "shard_seal_fold_merge": 54,
     "shard_seal_gc": 105,
     "shard_seal_gc_clean": 145,

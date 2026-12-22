@@ -16,7 +16,7 @@
 //! - **F4** GET its trailer and footer back and decode them: the object is
 //!   about to become the only index of its chunks.
 //! - **F5** one shard-log batch: the pointer row put, every folded `'K'`
-//!   and `'O'` row deleted, then a WAL flush and the batch durable. A
+//!   and `'O'` row deleted, then the batch durable (`write_index_batch`). A
 //!   fenced writer's batch fails, so its object is never referenced (an
 //!   orphan). Any error leaves the batch's outcome unknown (SlateDB may
 //!   apply a batch and still answer an error, TLA-005-F5): the engine
@@ -33,10 +33,11 @@
 //! `merge`.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+use futures_util::future::{Either, select};
 use slatedb::WriteBatch;
 
 use crate::native_queue::intervals::Released;
@@ -50,6 +51,8 @@ use crate::spill::runindex::{
     self, ORPHAN_TAG, Orphans, POINTER_TAG, Pointer, parse_sentinel_key, sentinel_prefix,
 };
 
+#[cfg(test)]
+mod batch_tests;
 mod merge;
 #[cfg(test)]
 mod merge_tests;
@@ -136,6 +139,11 @@ pub(crate) struct FoldState {
     /// Wakes the fold loop when its settings change, so a new tick or
     /// period applies at once rather than after the old tick.
     wake: tokio::sync::Notify,
+    /// Whether the engine runs the group-commit pump (`shard::pump`), which
+    /// then flushes the index batches too.
+    pump_active: AtomicBool,
+    /// The sequence of the newest index batch handed to the pump.
+    index_target_seq: AtomicU64,
     /// This engine's scope in the process's index and chunk caches.
     pub(crate) cache_scope: crate::spill::cache::EngineScope,
     /// The keys of rows the open or a fold skipped, each counted once.
@@ -155,6 +163,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl FoldState {
+    /// The engine's pump starts: index batches ride its flushes from now on.
+    pub(in crate::shard) fn pump_started(&self) {
+        self.pump_active.store(true, Ordering::Release);
+    }
+
+    /// The index batch the pump still owes a WAL flush, by its sequence, on
+    /// a log durable through `durable_seq`.
+    pub(in crate::shard) fn index_target(&self, durable_seq: u64) -> Option<u64> {
+        let newest = self.index_target_seq.load(Ordering::Acquire);
+        (newest > durable_seq).then_some(newest)
+    }
+
     pub(crate) fn settings(&self) -> FoldSettings {
         lock(&self.settings).unwrap_or_default()
     }
@@ -598,9 +618,8 @@ impl ShardEngine {
     }
 
     /// One shard-log batch outside the committer (a fold, a merge, a
-    /// consolidation): applied, then a WAL flush (no commit group may be
-    /// pending to flush it), then durable. Any error leaves its outcome
-    /// unknown, so the engine closes.
+    /// consolidation): applied, then durable (`index_batch_durable`). Any
+    /// error leaves its outcome unknown, so the engine closes.
     pub(crate) async fn write_index_batch(&self, batch: WriteBatch) -> Result<(), FoldError> {
         let shared = self.gc_state().gate.shared().await;
         self.write_index_batch_held(batch, &shared).await
@@ -622,11 +641,7 @@ impl ShardEngine {
             let handle = self.db.write(batch).await?;
             #[cfg(test)]
             self.fold_state().after_write().await;
-            self.wal_flush().await?;
-            #[cfg(test)]
-            return test_hooks::durable_after_flush(handle).await;
-            #[cfg(not(test))]
-            handle.await_durable().await
+            self.index_batch_durable(&handle).await
         }
         .await;
         result.map_err(|e| {
@@ -634,6 +649,35 @@ impl ShardEngine {
             self.begin_close();
             FoldError::Batch(e.to_string())
         })
+    }
+
+    /// Make an applied index batch durable. No commit group may be pending
+    /// to flush it, so it asks: the group-commit pump when one runs, whose
+    /// next WAL flush takes it with whatever else waits, and without a pump
+    /// a flush of its own. A close ends the pump, so a batch it finds
+    /// waiting flushes itself too: the engine's workers must not wait out
+    /// their grace for it.
+    async fn index_batch_durable(
+        &self,
+        batch: &slatedb::WriteHandle,
+    ) -> Result<(), slatedb::Error> {
+        let fs = self.fold_state();
+        if fs.pump_active.load(Ordering::Acquire) {
+            fs.index_target_seq
+                .fetch_max(batch.seqnum(), Ordering::AcqRel);
+            #[cfg(test)]
+            fs.check_owed(batch.seqnum())?;
+            self.pump_wake.notify_one();
+            let (durable, closed) = (Box::pin(batch.await_durable()), Box::pin(self.closed()));
+            if let Either::Left((durable, _)) = select(durable, closed).await {
+                return durable;
+            }
+        }
+        self.wal_flush().await?;
+        #[cfg(test)]
+        return test_hooks::durable_after_flush(batch).await;
+        #[cfg(not(test))]
+        batch.await_durable().await
     }
 
     /// F7: the folded rows' entries leave the directory.
