@@ -49,7 +49,6 @@ fn has_archived_segment(desc: &StreamDesc, seg_id: u32) -> bool {
 struct ScanView<'a> {
     base: &'a StreamDesc,
     current: StreamDesc,
-    loaded_window: Option<(u32, u32)>,
 }
 
 impl<'a> ScanView<'a> {
@@ -57,7 +56,6 @@ impl<'a> ScanView<'a> {
         Self {
             base,
             current: base.clone(),
-            loaded_window: None,
         }
     }
 
@@ -81,11 +79,7 @@ impl<'a> ScanView<'a> {
         if map.get(seg_id).is_some() {
             return Ok(());
         }
-        if self
-            .loaded_window
-            .is_some_and(|(lo, hi)| lo <= seg_id && seg_id <= hi)
-            || !has_archived_segment(self.base, seg_id)
-        {
+        if !has_archived_segment(self.base, seg_id) {
             return Err(ReadFailure::InvalidCursor);
         }
         let scope = scan_archive_scope(seg_id, frontier_next_seg_id);
@@ -93,7 +87,6 @@ impl<'a> ScanView<'a> {
             .lineage_view(self.base.clone(), scope)
             .await
             .map_err(|e| ReadFailure::Storage(e.into()))?;
-        self.loaded_window = Some((scope.from_seg_id, scope.to_seg_id.unwrap_or(seg_id)));
         self.current
             .segments
             .as_ref()
@@ -126,6 +119,14 @@ impl<'a> ScanView<'a> {
     }
 }
 
+/// Mutable scan-page state shared across segment steps.
+struct ScanProgress<'a> {
+    key: &'a StreamKey,
+    cursor: &'a mut ScanCursor,
+    records: &'a mut PlainBatch,
+    budget: &'a mut super::read_budget::PageBudget,
+}
+
 impl ReadService {
     pub(crate) async fn execute_scan(
         &self,
@@ -151,48 +152,75 @@ impl ReadService {
         let mut view = ScanView::new(desc);
         let mut budget = super::read_budget::PageBudget::new(command.max_bytes);
         let mut records = PlainBatch::default();
-        'segments: while cursor.current_seg_id < cursor.frontier_next_seg_id && !budget.full() {
-            let segment = cursor.current_seg_id;
-            let end = view.segment_end(&self.registry, &cursor, segment).await?;
-            if cursor.current_offset >= end {
-                cursor.current_seg_id += 1;
-                cursor.current_offset = 0;
-                continue;
-            }
-            let page = self
-                .read_scan_span(
-                    view.descriptor(),
-                    &command.key,
-                    segment,
-                    ReadRange::bounded(cursor.current_offset, end),
-                    budget.remaining(),
-                )
-                .await?;
-            let consumed = page.scanned_through(cursor.current_offset).min(end);
-            if page.completed && page.end < end {
-                return Err(ReadFailure::Storage(
-                    "durable scan snapshot frontier is no longer readable".into(),
-                ));
-            }
-            let before = cursor.current_offset;
-            let admission = records.append_selected(page.recs, before..end, None, &mut budget, 0);
-            if let Some(withheld) = admission.withheld {
-                cursor.current_offset = withheld;
-                break 'segments;
-            }
-            cursor.current_offset = if page.completed { end } else { consumed };
-            if cursor.current_offset >= end {
-                cursor.current_seg_id += 1;
-                cursor.current_offset = 0;
-            } else if cursor.current_offset == before {
+        let start_seg = cursor.current_seg_id;
+        for segment in start_seg..cursor.frontier_next_seg_id {
+            if budget.full() {
                 break;
             }
+            cursor.current_seg_id = segment;
+            let end = view.segment_end(&self.registry, &cursor, segment).await?;
+            let mut progress = ScanProgress {
+                key: &command.key,
+                cursor: &mut cursor,
+                records: &mut records,
+                budget: &mut budget,
+            };
+            if !self
+                .scan_one_segment(view.descriptor(), segment, end, &mut progress)
+                .await?
+            {
+                break;
+            }
+            cursor.current_seg_id = segment + 1;
+            cursor.current_offset = 0;
         }
         let complete = cursor.current_seg_id >= cursor.frontier_next_seg_id;
         Ok(ScanOutcome {
             records,
             continuation: (!complete).then_some(cursor),
         })
+    }
+
+    /// Drain `segment` up to `end`; returns `true` when the segment is finished
+    /// and the caller should advance to `segment + 1`.
+    async fn scan_one_segment(
+        &self,
+        desc: &StreamDesc,
+        segment: u32,
+        end: u64,
+        progress: &mut ScanProgress<'_>,
+    ) -> Result<bool, ReadFailure> {
+        if progress.cursor.current_offset >= end {
+            return Ok(true);
+        }
+        let page = self
+            .read_scan_span(
+                desc,
+                progress.key,
+                segment,
+                ReadRange::bounded(progress.cursor.current_offset, end),
+                progress.budget.remaining(),
+            )
+            .await?;
+        let consumed = page
+            .scanned_through(progress.cursor.current_offset)
+            .min(end);
+        if page.completed && page.end < end {
+            return Err(ReadFailure::Storage(
+                "durable scan snapshot frontier is no longer readable".into(),
+            ));
+        }
+        let before = progress.cursor.current_offset;
+        let admission =
+            progress
+                .records
+                .append_selected(page.recs, before..end, None, progress.budget, 0);
+        if let Some(withheld) = admission.withheld {
+            progress.cursor.current_offset = withheld;
+            return Ok(false);
+        }
+        progress.cursor.current_offset = if page.completed { end } else { consumed };
+        Ok(progress.cursor.current_offset >= end)
     }
     async fn snapshot_scan(
         &self,

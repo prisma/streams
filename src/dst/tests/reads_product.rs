@@ -869,7 +869,8 @@ async fn product_scan_stays_bounded_and_preserves_live_ends_past_1400_segments()
         .unwrap();
     post_record(addr, "scan-1500", Some(&low_key), br#"{"seq":99}"#).await;
     assert!(crate::scaler3::execute_split(&state, &sref, live_lo, MID / 2).await);
-    loop {
+    let mut completed = false;
+    for _ in 0..16 {
         let path = format!("/v1/streams/scan-1500:scan?maxBytes=4096&cursor={cursor}");
         let (st, hdrs, body) = preq(addr, "GET", &path, &key_hdr, b"").await;
         assert_eq!(
@@ -880,6 +881,7 @@ async fn product_scan_stays_bounded_and_preserves_live_ends_past_1400_segments()
         );
         seqs.extend(parse_seqs(&body));
         if hdrs.get("prisma-scan-complete").map(String::as_str) == Some("true") {
+            completed = true;
             break;
         }
         cursor = hdrs
@@ -888,6 +890,7 @@ async fn product_scan_stays_bounded_and_preserves_live_ends_past_1400_segments()
             .clone();
         assert!(cursor.len() < 4_096, "bounded cursor, got {}", cursor.len());
     }
+    assert!(completed, "scan must complete within 16 pages");
     assert_eq!(
         seqs,
         vec![0, 1, 2],

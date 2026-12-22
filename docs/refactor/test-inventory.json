@@ -11813,7 +11813,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c8941c37e20e95cd695b9e1e24fccbfa351b1c718a7c33c53369ca7c1bfdb542",
+    "function_sha256": "dde4ebb9fffb50cc049fc1bd4c8f250e260c7736dc41c007f55360137aa0e277",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_product.rs",
