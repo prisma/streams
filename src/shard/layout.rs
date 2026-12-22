@@ -68,6 +68,8 @@ pub(crate) struct LayoutState {
     pub(crate) queue_gauges: queue_gauges::QueueGauges,
     /// Conservative upper bound on the shard's undeleted queue debt (`queue_debt`).
     pub(crate) queue_debt: queue_debt::QueueDebtSummary,
+    /// What each stream took since the last heartbeat (`resident::growth`).
+    pub(crate) append_growth: super::resident::growth::AppendGrowth,
     /// The next trim hint's sequence (`native_queue::hints`); 0 until the
     /// committer seeds it from the shard log.
     pub(crate) trim_seq: std::sync::atomic::AtomicU64,

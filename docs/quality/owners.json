@@ -145,6 +145,14 @@
       "syntax": "tokio::select"
     },
     {
+      "category": "effect",
+      "count": 1,
+      "owner": "crate::tests::beside_a_held_stream",
+      "path": "src/fleet/heartbeat/shard_load.rs",
+      "reason": "Heartbeat regression owns one scoped thread; it joins before the helper returns, even on panic, and runs a beat while the test holds an idle stream's state lock, which one thread cannot do.",
+      "syntax": "std::thread::scope"
+    },
+    {
       "category": "macro-dsl",
       "count": 5,
       "owner": "crate::run",

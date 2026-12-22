@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::keyspace::EntityHash;
 use crate::shard::{GroupTiming, ShardEngine};
 
 /// The groups a shard's timing ring keeps (`ShardEngine::timings`): a full ring may cover less
@@ -49,30 +50,27 @@ struct Share {
     all: u64,
 }
 
-/// Each owned shard's resident streams' applied tails at the last beat, and so how much of the
-/// shard's appends its busiest stream and its next cut's quieter child carried since the beat
-/// before (rev 4 §4.3's hot entity, amended by #301).
+/// How much of each owned shard's appends its busiest stream and its next cut's quieter child
+/// carried since the beat before (rev 4 §4.3's hot entity, amended by #301).
 #[derive(Debug, Default)]
 pub(super) struct TopStreams {
-    // mt-lint: allow(name-keyed-map): shard prefix -> its resident streams' tails, not stream identity
-    tails: BTreeMap<String, HashMap<[u8; 16], u64>>,
     /// By shard: the busiest stream's growth, the quieter cut side's growth, and every stream's.
     // mt-lint: allow(name-keyed-map): shard prefix -> its busiest stream's share, not stream identity
     shares: BTreeMap<String, Share>,
 }
 
 impl TopStreams {
-    /// Read each of `engines`' streams' tails now, and measure each shard's share against the
-    /// last reading.
+    /// Take what each of `engines`' streams took since the last beat, and measure each shard's
+    /// share. It costs the streams appended to since then, however many are resident; an engine's
+    /// first beat measures nothing.
     pub(super) fn observe(&mut self, engines: &[(String, Arc<ShardEngine>)]) {
-        let mut tails = BTreeMap::new();
-        let mut shares = BTreeMap::new();
-        for (prefix, engine) in engines {
-            let now: HashMap<[u8; 16], u64> = engine.applied_tails().into_iter().collect();
-            shares.insert(prefix.clone(), share(prefix, self.tails.get(prefix), &now));
-            tails.insert(prefix.clone(), now);
-        }
-        (self.tails, self.shares) = (tails, shares);
+        self.shares = engines
+            .iter()
+            .map(|(prefix, engine)| {
+                let growth = engine.take_append_growth().unwrap_or_default();
+                (prefix.clone(), share(prefix, &growth))
+            })
+            .collect();
     }
 
     /// The part of `appends_per_s` the busiest stream of `prefix` carried over the last beat.
@@ -104,27 +102,16 @@ fn cut_bit(prefix: &str) -> Option<usize> {
 }
 
 /// The busiest stream's growth, the quieter side of `prefix`'s next cut (`bit(prefix.len())`),
-/// and every stream's growth from `before` to `now`. A stream not in `before` has no measured
-/// growth; with no `before` nothing is measured.
-fn share(
-    prefix: &str,
-    before: Option<&HashMap<[u8; 16], u64>>,
-    now: &HashMap<[u8; 16], u64>,
-) -> Share {
-    let Some(before) = before else {
-        return Share::default();
-    };
+/// and every stream's growth, from each stream's `growth` over a beat.
+fn share(prefix: &str, growth: &HashMap<EntityHash, u64>) -> Share {
     let cut = cut_bit(prefix);
     let (mut top, mut all, mut children) = (0_u64, 0_u64, [0_u64; 2]);
-    for (hash, next) in now {
-        if let Some(previous) = before.get(hash) {
-            let grew = next.saturating_sub(*previous);
-            top = top.max(grew);
-            all = all.saturating_add(grew);
-            if let Some(d) = cut {
-                let side = usize::from((hash[d / 8] >> (7 - (d % 8))) & 1);
-                children[side] = children[side].saturating_add(grew);
-            }
+    for (stream, grew) in growth {
+        top = top.max(*grew);
+        all = all.saturating_add(*grew);
+        if let Some(d) = cut {
+            let side = usize::from((stream.bytes()[d / 8] >> (7 - (d % 8))) & 1);
+            children[side] = children[side].saturating_add(*grew);
         }
     }
     Share {
@@ -197,7 +184,10 @@ pub(super) fn of_engines(
 
 #[cfg(test)]
 mod tests {
-    use super::{GroupTiming, ShardLoad, Share, TIMING_RING, TopStreams, of_engines, rates, share};
+    use super::{
+        EntityHash, GroupTiming, ShardLoad, Share, TIMING_RING, TopStreams, of_engines, rates,
+        share,
+    };
     use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
 
@@ -244,26 +234,25 @@ mod tests {
     }
 
     /// The busiest stream's growth and the next cut's quieter child over the beat against every
-    /// stream's: a stream new since the last beat, a 24-bit leaf, and a first beat measure nothing.
+    /// stream's: a stream that took nothing, a 24-bit leaf, and a beat with no growth.
     #[test]
     fn a_shards_busiest_stream_is_measured_by_its_tails_growth() {
-        let tails = |pairs: &[(u8, u64)]| -> HashMap<[u8; 16], u64> {
-            pairs.iter().map(|&(id, next)| ([id; 16], next)).collect()
-        };
-        let before = tails(&[(0x20, 100), (0xA0, 50), (0x10, 10)]);
-        let now = tails(&[(0x20, 160), (0xA0, 70), (0x10, 10), (0xC0, 900)]);
+        let growth = HashMap::from(
+            [(0x20, 60), (0xA0, 20), (0x10, 0)]
+                .map(|(id, grew)| (EntityHash::from_stored([id; 16]), grew)),
+        );
         assert_eq!(
-            share("", Some(&before), &now),
+            share("", &growth),
             Share {
                 top: 60,
                 lesser: 20,
                 all: 80
             }
         );
-        assert_eq!(share("", None, &now), Share::default());
+        assert_eq!(share("", &HashMap::new()), Share::default());
         let deepest = "0".repeat(crate::keyspace::ROUTE_PREFIX_BITS);
         assert_eq!(
-            share(&deepest, Some(&before), &now),
+            share(&deepest, &growth),
             Share {
                 top: 60,
                 lesser: 0,
@@ -271,7 +260,6 @@ mod tests {
             }
         );
         let top = TopStreams {
-            tails: BTreeMap::new(),
             shares: BTreeMap::from([
                 (
                     "0".to_owned(),
@@ -336,7 +324,6 @@ mod tests {
             group(NOW - 1, 1_500, 30_000, 1_500_000),
         ]);
         let top = TopStreams {
-            tails: BTreeMap::new(),
             shares: BTreeMap::from([(
                 "01".to_owned(),
                 Share {
@@ -374,7 +361,6 @@ mod tests {
         };
         let engine = open_engine_with("01", config).await;
         let top = TopStreams {
-            tails: BTreeMap::new(),
             shares: BTreeMap::new(),
         };
         let beat = || {
@@ -402,15 +388,108 @@ mod tests {
         assert_eq!(beat(), 0, "then the count");
     }
 
+    /// `records` appends of one record each to `stream`, each acked before the next.
+    async fn append(engine: &Arc<crate::shard::ShardEngine>, stream: [u8; 16], records: usize) {
+        use crate::dst::{Coverage, Outcome, Workload};
+        let workload = Workload::new(Arc::new(Coverage::default()));
+        let key = crate::crypto::StreamKey([7; 32]);
+        for _ in 0..records {
+            let reply = workload
+                .attempt_with_deadline(engine, stream, &key, "k", "record", None, None)
+                .await;
+            assert!(matches!(reply, Outcome::Acked { .. }), "{reply:?}");
+        }
+    }
+
+    /// The streams of a shard at prefix `0`: two on opposite sides of its next cut, and one no
+    /// beat of a test finds written.
+    const BUSY: [u8; 16] = [0x20; 16];
+    const QUIET: [u8; 16] = [0x60; 16];
+    const IDLE: [u8; 16] = [0x10; 16];
+
+    /// **A beat measures every stream appended to since the last, one new to the shard
+    /// included.** The first beat has no beat before it and measures nothing; the second reads
+    /// three records on one stream and one on another; the third, with nothing appended, none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+    async fn a_beat_measures_every_stream_appended_to_since_the_last() {
+        let engine = open_engine("0").await;
+        let engines = [("0".to_owned(), engine.clone())];
+        let mut top = TopStreams::default();
+        append(&engine, IDLE, 2).await;
+        top.observe(&engines);
+        assert_eq!(top.shares["0"], Share::default(), "a first beat");
+        append(&engine, BUSY, 3).await;
+        append(&engine, QUIET, 1).await;
+        top.observe(&engines);
+        let grew = Share {
+            top: 3,
+            lesser: 1,
+            all: 4,
+        };
+        assert_eq!(top.shares["0"], grew);
+        top.observe(&engines);
+        assert_eq!(top.shares["0"], Share::default(), "nothing appended");
+        top.observe(&[]);
+        assert!(top.shares.is_empty(), "a shard the server no longer owns");
+        engine.begin_close();
+    }
+
+    /// What `beat` reads while `idle`'s state is held, if it answers within five seconds.
+    fn beside_a_held_stream(
+        idle: &crate::shard::StreamHandle,
+        beat: impl FnOnce() -> u64 + Send,
+    ) -> Option<u64> {
+        let (seen, sees) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            let held = idle.state.lock().unwrap();
+            threads.spawn(|| seen.send(beat()));
+            let answer = sees.recv_timeout(std::time::Duration::from_secs(5));
+            drop(held);
+            answer.ok()
+        })
+    }
+
+    /// **A beat waits on no stream.** With an idle stream's state held, as a read or a commit on
+    /// it holds it, the beat still measures the one appended to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+    async fn a_beat_takes_no_idle_streams_lock() {
+        let engine = open_engine("0").await;
+        let engines = [("0".to_owned(), engine.clone())];
+        let mut top = TopStreams::default();
+        append(&engine, IDLE, 1).await;
+        append(&engine, BUSY, 1).await;
+        top.observe(&engines);
+        append(&engine, BUSY, 3).await;
+        let idle = engine.resident_handle(&IDLE).unwrap();
+        let beat = beside_a_held_stream(&idle, || {
+            top.observe(&engines);
+            top.shares["0"].top
+        });
+        assert_eq!(beat, Some(3), "the beat, with an idle stream's state held");
+        engine.begin_close();
+    }
+
     #[test]
     fn share_extracts_cut_bit_across_byte_boundaries() {
         // Depth 9 inspects byte 1 (9 / 8 = 1), bit 1 from MSB (7 - (9 % 8) = 6 -> mask 0x40).
         let h_zero_a = [0xFF, 0xBF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let h_one = [0x00, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let h_zero_b = [0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let before = HashMap::from([(h_zero_a, 0), (h_one, 0), (h_zero_b, 0)]);
-        let now = HashMap::from([(h_zero_a, 30), (h_one, 25), (h_zero_b, 15)]);
-        let measured = super::share("000000000", Some(&before), &now);
+        let growth = HashMap::from(
+            [(h_zero_a, 30), (h_one, 25), (h_zero_b, 15)]
+                .map(|(hash, grew)| (EntityHash::from_stored(hash), grew)),
+        );
+        let measured = share("000000000", &growth);
         assert_eq!((measured.top, measured.lesser, measured.all), (30, 25, 70));
+        // Depth 10 inspects byte 1 (10 / 8), bit 2 (mask 0x20), and never byte 2 (10 % 8).
+        let growth = HashMap::from([([0x20, 0], 4), ([0, 0x20], 9), ([0x20, 0x20], 1)].map(
+            |([one, two], grew)| {
+                let mut hash = [0; 16];
+                (hash[1], hash[2]) = (one, two);
+                (EntityHash::from_stored(hash), grew)
+            },
+        ));
+        let measured = share("0000000000", &growth);
+        assert_eq!((measured.top, measured.lesser, measured.all), (9, 5, 14));
     }
 }

@@ -460,7 +460,10 @@ OWNERS = (
     owner('transaction_overlay', 'src/shard/transaction/overlay.rs', 'shard::'),
     owner('transaction_prepare', 'src/shard/transaction/prepare.rs', 'shard::'),
     owner('transaction_hot', 'src/shard/transaction/hot.rs', 'shard::resident_tests::'),
-    # applied_tails feeds the beat's hot-entity share, which the policy DST pins (S5).
+    # What each stream took between two beats: the counter's own units, and the beat's units over
+    # a real engine. It feeds the beat's hot-entity share, which the policy DST pins (S5).
+    owner('shard_resident_growth', 'src/shard/resident/growth.rs',
+          'shard::resident::growth:: fleet::heartbeat::shard_load::'),
     # The most handles a shard held between two beats (the lead's ruling L3): its unit and the
     # beat's shard-load units (a real engine whose sweep empties it, read by the next beat).
     owner('shard_resident_peak', 'src/shard/resident/peak.rs',

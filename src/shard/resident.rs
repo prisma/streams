@@ -16,6 +16,8 @@ use tokio::sync::Notify;
 
 use super::{ShardEngine, StreamHandle, StreamState, TailFields, TailRing, now_ms};
 
+/// What each stream took between two beats (`growth`).
+pub(super) mod growth;
 /// The most handles a shard held between two beats (`peak`, the lead's ruling L3).
 pub(super) mod peak;
 use crate::queue::{ConsumerLifecycle, ConsumerRecord};
@@ -289,21 +291,10 @@ impl ShardEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
     }
-    /// Each resident stream's applied tail (its next offset), by stream hash: what the
-    /// heartbeat compares beat to beat to find the stream carrying most of the shard's appends
-    /// (S5, `hot_entity`). A handle whose state is poisoned is left out.
-    pub(crate) fn applied_tails(&self) -> Vec<([u8; 16], u64)> {
-        let handles: Vec<Arc<StreamHandle>> = self
-            .streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
-        handles
-            .iter()
-            .filter_map(|handle| Some((handle.hash, handle.state.lock().ok()?.applied.next)))
-            .collect()
+    /// The records each stream took since the last call, which the heartbeat makes once a beat
+    /// (S5, `hot_entity`); `None` the first time. It locks no stream.
+    pub(crate) fn take_append_growth(&self) -> Option<growth::Growth> {
+        self.layout.append_growth.take()
     }
 
     /// Resident handle for `hash`, if currently loaded.

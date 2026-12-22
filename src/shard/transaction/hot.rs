@@ -1,14 +1,21 @@
 //! The rows a group leaves on its streams' resident handles
 //! (`shard::resident`).
 use super::CommitTransaction;
+use crate::keyspace::EntityHash;
 
 impl CommitTransaction<'_> {
     /// Leave every staged stream's consumer records and native queue hot rows
     /// on its handle (its billing meta rides its applied tail, layout 6 f3),
-    /// and settle staged queue gauge moves in memory. Called once the group
+    /// note what each took for the next heartbeat (`resident::growth`), and
+    /// settle staged queue gauge moves in memory. Called once the group
     /// can no longer be refused before its write: a failed write retires the
     /// engine and its handles with it.
     pub(super) fn keep_hot_rows(&mut self) {
+        let appended = self.streams.values().map(|local| {
+            let records = local.fields.next.saturating_sub(local.base.next);
+            (EntityHash::from_stored(local.handle.hash), records)
+        });
+        self.engine.layout.append_growth.note(appended);
         let mut settled_gauges = false;
         let mut debt = crate::shard::layout::queue_debt::DebtBatch::default();
         for local in self.streams.values_mut() {

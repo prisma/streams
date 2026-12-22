@@ -478,6 +478,37 @@ async fn a_group_reads_no_billing_row_for_a_stream_it_does_not_bill() {
     rig.stop().await;
 }
 
+/// A group that appends notes how many records it adds to each stream, once a
+/// beat has asked, and a group that only reads or refuses notes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_group_notes_the_records_it_adds_to_each_stream() {
+    let rig = Rig::start("resident-growth").await;
+    let other = [0x5f; 16];
+    let taken = || {
+        let growth = rig.engine.take_append_growth()?;
+        Some([SEGMENT, other].map(|hash| {
+            let stream = crate::keyspace::EntityHash::from_stored(hash);
+            growth.get(&stream).copied()
+        }))
+    };
+    assert_eq!(rig.append(b"before").await.unwrap().next_offset, 1);
+    assert_eq!(taken(), None, "no beat had asked");
+    let (ops, replies): (Vec<_>, Vec<_>) = [SEGMENT, other, SEGMENT]
+        .map(|hash| append_op_to(hash, b"one"))
+        .into_iter()
+        .unzip();
+    rig.engine.commit_group(ops).await;
+    for reply in replies {
+        reply.await.unwrap().unwrap();
+    }
+    assert_eq!(taken(), Some([Some(2), Some(1)]), "one group");
+    assert!(rig.config("c").await.is_none());
+    rig.engine.fail_next_group_for(SEGMENT);
+    assert!(rig.append(b"refused").await.is_err());
+    assert_eq!(taken(), Some([None, None]), "a read and a refused group");
+    rig.stop().await;
+}
+
 /// A group's cold consumer-group streams load their queue state and the
 /// records of the consumers their ops name together, each once: with every
 /// queue scan and record read held open, all eight streams' are in flight
