@@ -365,9 +365,11 @@ impl ShardEngine {
         }
         let prefix = catalog::prefix(&hash);
         let start = scan.from.to_be_bytes();
+        // Every keyed page past the directory's reach scans its stream's locators again.
+        let options = crate::native_queue::scan_options();
         let mut scan_rows = self
             .db
-            .scan_prefix(prefix.as_slice(), start.as_slice()..)
+            .scan_prefix_with_options(prefix.as_slice(), start.as_slice().., &options)
             .await?;
         let mut rows = BTreeMap::new();
         while let Some(row) = scan_rows.next().await? {

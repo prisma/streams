@@ -1,5 +1,12 @@
 use super::*;
 impl CommitTransaction<'_> {
+    /// One tag's rows of a consumer being deleted. Each step of a delete walks from the tag's
+    /// first row again, so the scan caches its blocks.
+    async fn scan_cleanup_tag(&self, prefix: &[u8]) -> Result<slatedb::DbIterator, slatedb::Error> {
+        let options = crate::native_queue::scan_options();
+        let db = &self.engine.db;
+        db.scan_prefix_with_options(prefix, .., &options).await
+    }
     #[expect(
         clippy::too_many_arguments,
         reason = "CommitTransaction::delete_step; the delete step takes the consumer, its queue, the fence and the batch budget separately as the transaction resolved them; a request struct would exist for this single call site"
@@ -78,7 +85,7 @@ impl CommitTransaction<'_> {
         if scan_err.is_none() {
             'scans: for tag in *b"clx" {
                 let pfx = state_prefix(&hash, tag, &consumer);
-                match self.engine.db.scan_prefix(&pfx[..], ..).await {
+                match self.scan_cleanup_tag(&pfx).await {
                     Ok(mut iter) => loop {
                         if dead.len() >= max_rows || dead_bytes >= max_bytes || scanned >= scan_cap
                         {

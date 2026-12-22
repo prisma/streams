@@ -405,6 +405,63 @@ async fn a_fold_publishes_an_entity_scoped_locator() {
     rig.engine.begin_close();
 }
 
+/// **A repeated keyed read finds its stream's locator rows in the block cache.** Eight folds leave
+/// eight locators in the shard log's SST; the first keyed read scans them from the store, and the
+/// second asks the store for no block of the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_repeated_locator_scan_reads_its_blocks_from_the_cache() {
+    use super::tests::append_lane;
+    use crate::dst::{ObjClass, StoreOp};
+    let rig = super::gc_tests::gc_rig("locator-cache").await;
+    let hash = [4; 16];
+    for _ in 0..8 {
+        append_lane(
+            &rig.engine,
+            hash,
+            "k",
+            vec![bytes::Bytes::from_static(b"v")],
+        )
+        .await;
+        rig.engine.seal_once(Trigger::Requested).await.unwrap();
+        rig.engine.fold_once().await.unwrap();
+    }
+    // Eight KiB between the locators and the stream's tail, which the next open reads: the
+    // locators' block is not the tail's.
+    let mut gap = crate::keyspace::stream_row(&hash, 1);
+    gap.push(b'a');
+    rig.engine.db.put(gap, [0; 8 << 10]).await.unwrap();
+    rig.engine
+        .db
+        .flush_with_options(slatedb::config::FlushOptions {
+            flush_type: slatedb::config::FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+    // Opened again: its block cache starts empty.
+    let rig = super::tests::reopen(rig).await;
+    super::gc_tests::quiet(&rig.engine);
+    let mut gets = Vec::new();
+    for _ in 0..2 {
+        let before = rig.fault.count(StoreOp::Get, ObjClass::Sst);
+        let at = ReadAt {
+            from: 0,
+            selector: Some("k"),
+            max_bytes: 1 << 20,
+        };
+        let page = merged(&rig.engine, hash, at, Deliver::Durable)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.recs.iter().map(|r| r.off).collect::<Vec<_>>(),
+            (0..8).collect::<Vec<_>>()
+        );
+        gets.push(rig.fault.count(StoreOp::Get, ObjClass::Sst) - before);
+    }
+    assert!(gets[0] > 0, "the first read scans the store: {gets:?}");
+    assert_eq!(gets[1], 0, "SST GETs of the second read");
+    rig.engine.begin_close();
+}
+
 const HITS: [u64; 3] = [17, 50_042, 100_003];
 
 /// Build real encrypted pages in batches, avoiding a hundred thousand

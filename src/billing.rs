@@ -1629,9 +1629,9 @@ async fn probe_debt(engine: &std::sync::Arc<crate::shard::ShardEngine>) -> Debt 
 }
 
 async fn has_queue_roster_work(db: &slatedb::Db) -> Result<bool, slatedb::Error> {
-    let mut iter = db
-        .scan_prefix(crate::native_queue::keys::roster_prefix(), ..)
-        .await?;
+    let opts = crate::native_queue::scan_options();
+    let prefix = crate::native_queue::keys::roster_prefix();
+    let mut iter = db.scan_prefix_with_options(prefix, .., &opts).await?;
     Ok(iter.next().await?.is_some())
 }
 

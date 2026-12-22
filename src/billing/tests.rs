@@ -528,3 +528,33 @@ async fn probe_debt_discovers_pending_queue_roster_work() {
     );
     engine.begin_close();
 }
+
+/// **Repeated roster probes of an idle shard read its roster block from the store once.** The
+/// sweep probes every shard it owns each round, so an uncached probe is a GET a round a shard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_repeated_roster_probe_reads_its_block_from_the_cache() {
+    use crate::dst::{FaultPlan, FaultStore, ObjClass, StoreOp};
+    let memory = std::sync::Arc::new(object_store::memory::InMemory::new());
+    let store = FaultStore::uniform(memory, 0xB111, FaultPlan::CLEAN);
+    let open = || crate::keyspace::db_builder("probe-roster-cache", store.clone()).build();
+    let db = open().await.unwrap();
+    let key = crate::native_queue::keys::roster(crate::shard::now_ms() + 60_000, &[9u8; 16]);
+    db.put(&key, b"").await.unwrap();
+    db.flush_with_options(slatedb::config::FlushOptions {
+        flush_type: slatedb::config::FlushType::MemTable,
+    })
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    // Opened again: its block cache starts empty.
+    let db = open().await.unwrap();
+    let mut gets = Vec::new();
+    for _ in 0..2 {
+        let before = store.count(StoreOp::Get, ObjClass::Sst);
+        assert!(super::has_queue_roster_work(&db).await.unwrap());
+        gets.push(store.count(StoreOp::Get, ObjClass::Sst) - before);
+    }
+    assert!(gets[0] > 0, "the first probe reads the store: {gets:?}");
+    assert_eq!(gets[1], 0, "SST GETs of the second probe");
+    db.close().await.unwrap();
+}

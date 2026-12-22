@@ -26,7 +26,8 @@ impl CommitTransaction<'_> {
     async fn load_queue_snapshot(&self, hash: &[u8; 16]) -> Result<QueueState, String> {
         Self::queue_snapshot(self.engine, hash).await
     }
-    /// Every row under `prefix` of one tag, into `fresh`.
+    /// Every row under `prefix` of one tag, into `fresh`. A stream whose handle was evicted loads
+    /// its queue again, so the scan caches its blocks.
     async fn scan_queue_rows(
         engine: &ShardEngine,
         fresh: &mut QueueState,
@@ -38,7 +39,7 @@ impl CommitTransaction<'_> {
         crate::shard::test_support::held_queue_read(&engine.prefix).await;
         let mut rows = engine
             .db
-            .scan_prefix(prefix, ..)
+            .scan_prefix_with_options(prefix, .., &crate::native_queue::scan_options())
             .await
             .map_err(|e| e.to_string())?;
         while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
