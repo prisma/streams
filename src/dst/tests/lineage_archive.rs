@@ -773,3 +773,124 @@ async fn a_blocked_merged_segment_holds_back_its_re_split_high_child_until_drain
     assert_eq!(rest, vec![("kh".to_string(), 10), ("kh".to_string(), 20)]);
     engine_shutdown(&state).await;
 }
+
+async fn run_skewed_high_churn(state: &State, sref: &crate::tenant::TenantStreamRef, mid: u64) {
+    let hi_mid = mid + (mid / 2);
+    for _ in 0..22 {
+        let desc = stored(state, sref).await;
+        let hi_live = desc
+            .segments
+            .as_ref()
+            .unwrap()
+            .live()
+            .find(|s| s.lo >= mid)
+            .unwrap()
+            .seg_id;
+        assert!(crate::scaler3::execute_split(state, sref, hi_live, hi_mid).await);
+        let desc = stored(state, sref).await;
+        let kids: Vec<u32> = desc
+            .segments
+            .as_ref()
+            .unwrap()
+            .live()
+            .filter(|s| s.lo >= mid)
+            .map(|s| s.seg_id)
+            .collect();
+        assert_eq!(kids.len(), 2);
+        assert!(crate::scaler3::execute_merge(state, sref, kids[0], kids[1]).await);
+    }
+}
+
+/// Option 8A + consumer deletion sweep: skewed split/merge churn under a
+/// long-lived sibling archives root + churning history, and deleting a
+/// consumer sweeps its rows on archived segments too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn skewed_split_merge_archives_and_consumer_deletion_sweeps_archived_segments() {
+    use super::fixture_requests::hreq;
+    use crate::registry::StreamDesc;
+    use serde_json::Value;
+
+    let (state, addr) = http_rig(mem()).await;
+    let name = "skew-arc";
+    let key_hdr = [("prisma-encryption-key", PRISMA_KEY)];
+    create_json_stream(addr, name).await;
+    let (st, ch, _) = preq(
+        addr,
+        "PUT",
+        "/v1/streams/skew-arc/consumers/w",
+        &key_hdr,
+        b"{}",
+    )
+    .await;
+    assert_eq!(st, 201);
+    let cver = ch["prisma-consumer-version"].clone();
+    let mid = 0x8000_0000_0000_0000u64;
+    let high_key = (0u32..)
+        .map(|n| format!("hi{n}"))
+        .find(|k| StreamDesc::key_point(k) >= mid)
+        .unwrap();
+    post_record(addr, name, Some(&high_key), br#"{"n":0}"#).await;
+    let (st, _, raw) = preq(
+        addr,
+        "POST",
+        "/v1/streams/skew-arc/consumers/w:pull",
+        &key_hdr,
+        br#"{"max":1}"#,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let v: Value = serde_json::from_slice(&raw).unwrap();
+    let tok = v["messages"][0]["leaseToken"].as_str().unwrap();
+    let settle = format!(r#"{{"acks":[{{"leaseToken":"{tok}"}}]}}"#);
+    let (st, _, _) = preq(
+        addr,
+        "POST",
+        "/v1/streams/skew-arc/consumers/w:settle",
+        &key_hdr,
+        settle.as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let sref = state.deployment.raw_adapter_sref(name);
+    assert!(crate::scaler3::execute_split(&state, &sref, 0, mid).await);
+    run_skewed_high_churn(&state, &sref, mid).await;
+    let desc = stored(&state, &sref).await;
+    assert!(!desc.archive_pages().is_empty());
+    assert!(desc.segments.as_ref().unwrap().get(0).is_none());
+
+    let del_hdr = [key_hdr[0], ("prisma-consumer-version", cver.as_str())];
+    let (st, _, body) = preq(
+        addr,
+        "DELETE",
+        "/v1/streams/skew-arc/consumers/w",
+        &del_hdr,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 204, "{}", String::from_utf8_lossy(&body));
+    let full = state.registry.get_whole(&sref).await.unwrap().unwrap();
+    let target0 = crate::application::read_remote::InternalTarget::of(&full, 0)
+        .unwrap()
+        .headers();
+    let mut hdrs: Vec<(&str, &str)> = target0.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    hdrs.push(("authorization", "Bearer dst-internal-token"));
+    hdrs.push(("streams-internal-consumer", "w"));
+    hdrs.push(("streams-internal-gen", "1"));
+    let (st, _, raw_cur) = hreq(
+        addr,
+        "GET",
+        "/v1/internal/queue-cursor/skew-arc",
+        &hdrs,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw_cur));
+    let cur: Value = serde_json::from_slice(&raw_cur).unwrap();
+    assert_eq!(
+        cur["cursor"].as_u64(),
+        Some(0),
+        "deleting consumer must sweep archived segment 0's cursor back to 0: {cur}"
+    );
+    engine_shutdown(&state).await;
+}

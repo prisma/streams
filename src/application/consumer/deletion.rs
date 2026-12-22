@@ -23,7 +23,7 @@ pub(crate) async fn delete(
 ) -> Result<DeleteOutcome, ConsumerFailure> {
     access.require(&sref, crate::tenant::Scope::ConsumersConfigure)?;
     let (expect_epoch, expect_gen) = version;
-    let desc = match state.registry.get(&sref).await {
+    let desc = match state.registry.get_whole(&sref).await {
         Ok(Some(d)) if desc_alive(&d) => {
             if initializing(&d) {
                 return Err(failure(
@@ -232,7 +232,7 @@ async fn resume_deletion(
         // stale pre-split map look stable for two rounds and publish
         // a false collection-wide 204.
         state.registry.invalidate(&sref);
-        let fresh = match state.registry.get(&sref).await {
+        let fresh = match state.registry.get_whole(&sref).await {
             Ok(Some(d)) if desc_alive(&d) => d,
             Ok(_) => {
                 // The collection is gone mid-saga; so is the target.

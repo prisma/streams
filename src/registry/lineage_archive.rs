@@ -563,15 +563,15 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!((named.page_id, named.record_count), (0, 64));
+        assert_eq!((named.page_id, named.record_count), (0, 65));
         let after = stored(&registry, &sref).await;
         assert_eq!(after.archive_pages(), std::slice::from_ref(&named));
-        assert_eq!(ids(&after), [64, 65, 66]);
+        assert_eq!(ids(&after), [65, 66]);
         let page = registry.lineage_page(&after, &named).await.unwrap();
         assert_eq!(page.stream_epoch, EPOCH);
         assert_eq!(
             page.segments.iter().map(|s| s.seg_id).collect::<Vec<_>>(),
-            (0..64).collect::<Vec<_>>()
+            (0..65).collect::<Vec<_>>()
         );
         // Nothing more is due, and another incarnation's batch is never cut.
         assert_eq!(registry.archive_lineage(&sref, EPOCH).await.unwrap(), None);
@@ -626,9 +626,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(named.record_count, 64, "the stored page, not a new cut");
+        assert_eq!(named.record_count, 65, "the stored page, not a new cut");
         let after = stored(&registry, &sref).await;
-        assert_eq!(ids(&after), [64, 65, 66, 67, 68, 69]);
+        assert_eq!(ids(&after), [65, 66, 67, 68, 69]);
         assert_eq!(*registry.lineage_page(&after, &named).await.unwrap(), cut);
     }
 
@@ -657,11 +657,11 @@ mod tests {
         assert_eq!(chain.len(), 1 + 22 * 2 + 1);
         assert!(chain.contains(&0) && chain.contains(&1) && !chain.contains(&2));
         let beyond = LineageScope {
-            from_seg_id: 64,
+            from_seg_id: 65,
             to_seg_id: None,
             point: None,
         };
-        assert_eq!(view(beyond).await, [64, 65, 66], "nothing archived from 64");
+        assert_eq!(view(beyond).await, [65, 66], "nothing archived from 65");
     }
 
     /// A named page that is missing, or is not the page the descriptor names,

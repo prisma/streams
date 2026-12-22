@@ -13549,6 +13549,17 @@
     "scenarios": []
   },
   {
+    "name": "skewed_split_merge_archives_and_consumer_deletion_sweeps_archived_segments",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "f02b144dab411c4377908d3ec66e1fb99c202019f98ea50b547fabcc5046e259",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/lineage_archive.rs",
+    "scenarios": []
+  },
+  {
     "name": "sparse_absorption_wave_bounds_append_latency",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"

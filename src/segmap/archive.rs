@@ -8,19 +8,18 @@
 //! need it resident:
 //!
 //! - it is sealed and has successors (a sealed leaf is the routing
-//!   authority for its range), and every successor is sealed too, so it is
-//!   not the direct parent of a live segment: appends, tails and consumer
-//!   frontiers read a live segment's direct parents on every request;
-//! - every predecessor it still has in the map goes with it, because the
-//!   map refuses a segment that names a missing successor
-//!   (`SegmentDesc::validate_lineage`).
+//!   authority for its range);
+//! - at least two segments remain resident in the map when a split stream has
+//!   merged back to a single live segment, preserving `segments.len() >= 2`
+//!   so segmented readers (SSE, raw offsets, fork admission) never misclassify
+//!   the incarnation as unsegmented.
 //!
-//! Both conditions only ever become true (a segment is never unsealed and
-//! the map only loses segments through `evict`), so the archivable set
-//! grows monotonically between two evictions, and a lowest-id prefix of it
-//! is itself closed under the second condition: predecessors carry lower
-//! ids. That is what lets a page written from one view of the map be
-//! applied to any later view that has not evicted since.
+//! Because a segment is never unsealed, every resident predecessor of a
+//! sealed segment with successors is itself sealed with successors (and has a
+//! strictly lower id), so any lowest-id prefix of `archivable()` is closed
+//! under predecessor retention (`SegmentDesc::validate_lineage`). That is
+//! what lets a page written from one view of the map be applied to any later
+//! view that has not evicted since.
 use super::{ArchivePageRef, SegmentDesc, SegmentMap, TopologyError};
 
 /// A batch is cut once this many segments are archivable: an archive page
@@ -48,24 +47,15 @@ pub(crate) enum ArchiveError {
 impl SegmentMap {
     /// Every segment that may leave the map now, in ascending id order.
     pub(crate) fn archivable(&self) -> Vec<u32> {
-        let sealed = |id: &u32| self.get(*id).is_some_and(|s| !s.is_live());
-        let mut candidates: Vec<&SegmentDesc> = self
+        let mut going: Vec<u32> = self
             .segments
             .iter()
-            .filter(|s| !s.is_live() && !s.successors.is_empty() && s.successors.iter().all(sealed))
+            .filter(|s| !s.is_live() && !s.successors.is_empty())
+            .map(|s| s.seg_id)
             .collect();
-        candidates.sort_by_key(|s| s.seg_id);
-        // Ascending, so a predecessor is decided before any segment that
-        // names it.
-        let mut going: Vec<u32> = Vec::with_capacity(candidates.len());
-        for segment in candidates {
-            let leaves_no_one_behind = segment
-                .predecessors
-                .iter()
-                .all(|p| self.get(*p).is_none() || going.binary_search(p).is_ok());
-            if leaves_no_one_behind {
-                going.push(segment.seg_id);
-            }
+        going.sort_unstable();
+        if self.segments.len() - going.len() == 1 {
+            going.pop();
         }
         going
     }
@@ -170,13 +160,15 @@ mod tests {
         map
     }
 
-    /// A sealed segment may leave once every successor is sealed: the
-    /// direct parents of the live segment stay, and so does a sealed leaf.
+    /// Any sealed segment with successors is archivable, except the highest-id
+    /// sealed parent when only one live segment remains (preserving
+    /// `segments.len() >= 2`); a sealed leaf always stays.
     #[test]
     fn only_sealed_segments_with_no_live_child_are_archivable() {
         let map = churned(2);
         // Round 1: 0 -> (1, 2) -> 3. Round 2: 3 -> (4, 5) -> 6, live.
-        assert_eq!(map.archivable(), [0, 1, 2, 3]);
+        // One live segment (6), so segment 5 stays resident alongside 6.
+        assert_eq!(map.archivable(), [0, 1, 2, 3, 4]);
         let mut leaf = SegmentMap::initial("", 1);
         leaf.segments[0].sealed_ms = Some(2);
         leaf.segments[0].sealed_next_offset = Some(9);
@@ -188,34 +180,25 @@ mod tests {
         );
     }
 
-    /// A segment whose resident predecessor has to stay stays with it: the
-    /// map refuses a predecessor that names a missing successor.
+    /// With two or more live segments, every sealed ancestor (including the
+    /// direct parent of a long-lived sibling) is archivable.
     #[test]
     fn a_segment_stays_while_a_predecessor_has_to() {
         let mut map = SegmentMap::initial("", 1);
         let mid = KEYSPACE_END / 2;
         let (a, b) = map.split(0, mid, 3, [1; 16], [2; 16], 2).unwrap();
-        // The low child splits and its children merge back: `a` and its two
-        // children are sealed with sealed successors, but the root is the
-        // direct parent of the live `b` and names `a`.
         let (c, d) = map.split(a, mid / 2, 3, [1; 16], [3; 16], 3).unwrap();
         let e = map.merge(c, d, 1, 1, [1; 16], 4).unwrap();
         let (f, g) = map.split(e, mid / 2, 0, [1; 16], [3; 16], 5).unwrap();
         assert!(map.validate().is_ok());
         assert_eq!(
             map.archivable(),
-            [0u32; 0],
-            "{a} waits for the root, {c} and {d} for {a}"
+            [0, a, c, d, e],
+            "three live segments ({b}, {f}, {g}) leave >= 2 resident; every sealed ancestor can go"
         );
-        // Once `b` is sealed with a sealed successor the root goes, and
-        // everything that waited for it.
         let h = map.merge(g, b, 0, 4, [2; 16], 6).unwrap();
         let (_, _) = map.split(h, mid, 0, [2; 16], [4; 16], 7).unwrap();
-        assert_eq!(
-            map.archivable(),
-            [0, a, b, c, d],
-            "{e} is a parent of the live {f}"
-        );
+        assert_eq!(map.archivable(), [0, a, b, c, d, e, g, h]);
     }
 
     /// No batch is cut below the minimum; at it, the page takes the
@@ -223,30 +206,29 @@ mod tests {
     /// them, naming the page.
     #[test]
     fn a_batch_of_64_leaves_the_map_as_one_page() {
-        // 22 rounds archive 3 * 21 + 1 = 64 segments: the last round's
-        // children are the live segment's parents.
+        // 21 rounds have 64 segments (0..=62 sealed, 63 live); keeping 62 leaves 62 archivable (< 64).
         let short = churned(21);
-        assert_eq!(short.archivable().len(), 61);
+        assert_eq!(short.archivable().len(), 62);
         assert_eq!(short.archive_batch(), None);
         let mut map = churned(22);
         let before = map.clone();
         let batch = map.archive_batch().unwrap();
-        assert_eq!(batch.len(), ARCHIVE_BATCH_MIN);
+        assert_eq!(batch.len(), ARCHIVE_BATCH_MIN + 1);
         let page = map.evict(0, &batch).unwrap();
         assert_eq!(
             page,
             ArchivePageRef {
                 page_id: 0,
                 lo_seg_id: 0,
-                hi_seg_id: 63,
-                record_count: 64,
+                hi_seg_id: 64,
+                record_count: 65,
                 max_sealed_ms: 23,
             }
         );
         assert_eq!(map.archive_pages, [page]);
         assert_eq!(map.version, before.version + 1);
         let ids: Vec<u32> = map.lineage().iter().map(|s| s.seg_id).collect();
-        assert_eq!(ids, [64, 65, 66], "the live segment and its two parents");
+        assert_eq!(ids, [65, 66], "the live segment and one sealed parent");
         assert_eq!(map.validate(), Ok(()));
         assert!(map.check_partition());
         // The archived segments are exactly what the map lost.
@@ -264,13 +246,13 @@ mod tests {
     #[test]
     fn a_page_takes_at_most_the_page_limit() {
         let mut map = churned(60);
-        assert_eq!(map.archivable().len(), 178);
+        assert_eq!(map.archivable().len(), 179);
         let batch = map.archive_batch().unwrap();
         assert_eq!(batch.len(), ARCHIVE_PAGE_MAX);
         assert_eq!(batch.last().map(|s| s.seg_id), Some(127));
         map.evict(0, &batch).unwrap();
         assert_eq!(map.validate(), Ok(()));
-        assert_eq!(map.archivable().len(), 50, "below a batch: they wait");
+        assert_eq!(map.archivable().len(), 51, "below a batch: they wait");
         assert_eq!(map.archive_batch(), None);
     }
 
@@ -294,8 +276,8 @@ mod tests {
         let mut diverged = batch.clone();
         diverged[7].sealed_next_offset = Some(99);
         assert_eq!(refused(0, &diverged), ArchiveError::Diverged(7));
-        // A parent of the live segment, and the live segment itself.
-        for id in [64, 66] {
+        // The retained sealed parent (65) and the live segment itself (66).
+        for id in [65, 66] {
             let page = [map.get(id).unwrap().clone()];
             assert_eq!(refused(0, &page), ArchiveError::NotArchivable(id));
         }
@@ -307,7 +289,7 @@ mod tests {
             refused(0, &[batch[0].clone(), batch[0].clone()]),
             ArchiveError::Malformed
         );
-        assert_eq!(later.evict(0, &batch).map(|page| page.record_count), Ok(64));
+        assert_eq!(later.evict(0, &batch).map(|page| page.record_count), Ok(65));
         assert_eq!(later.validate(), Ok(()));
     }
 
@@ -340,9 +322,44 @@ mod tests {
         };
         let message = "lineage archive page 0 is malformed";
         assert_eq!(broken(|page| page.page_id = 1), message);
-        assert_eq!(broken(|page| page.lo_seg_id = 64), message);
+        assert_eq!(broken(|page| page.lo_seg_id = 65), message);
         assert_eq!(broken(|page| page.hi_seg_id = 67), message);
         assert_eq!(broken(|page| page.record_count = 0), message);
-        assert_eq!(broken(|page| page.record_count = 65), message);
+        assert_eq!(broken(|page| page.record_count = 66), message);
+    }
+
+    #[test]
+    fn skewed_churn_under_long_lived_sibling_archives_and_single_live_keeps_two_resident() {
+        let mut map = SegmentMap::initial("", 1);
+        let mid = KEYSPACE_END / 2;
+        let (low_forever, mut high) = map.split(0, mid, 3, [1; 16], [2; 16], 2).unwrap();
+        let hi_mid = mid + (mid / 2);
+        for round in 0..22 {
+            let now = i64::from(round) + 3;
+            let (a, b) = map.split(high, hi_mid, 1, [2; 16], [3; 16], now).unwrap();
+            high = map.merge(a, b, 1, 1, [2; 16], now).unwrap();
+        }
+        assert!(
+            map.archive_batch().is_some(),
+            "skewed churn under live sibling {low_forever} must archive (got {} archivable)",
+            map.archivable().len()
+        );
+        let batch = map.archive_batch().unwrap();
+        map.evict(0, &batch).unwrap();
+        assert_eq!(map.validate(), Ok(()));
+        assert!(map.get(0).is_none(), "root 0 archived despite live sibling");
+        assert!(map.get(low_forever).is_some() && map.get(high).is_some());
+        assert_eq!(map.segments.len(), 2, "only the 2 live segments stay");
+
+        // Single-live-segment stream must keep >= 2 resident segments ([H, L]).
+        let mut single = churned(22);
+        let single_batch = single.archive_batch().unwrap();
+        single.evict(0, &single_batch).unwrap();
+        assert_eq!(single.validate(), Ok(()));
+        assert_eq!(
+            single.segments.len(),
+            2,
+            "single live segment must retain one sealed parent so segments.len() >= 2"
+        );
     }
 }
