@@ -205,3 +205,53 @@ async fn resumed(
     }
     state
 }
+
+#[cfg(test)]
+pub(crate) async fn resumed_for_test(
+    state: (u64, bool, u64),
+    start: u64,
+    deadline: Instant,
+    appended: impl Fn() -> Option<u64>,
+) -> (u64, bool, u64) {
+    resumed(state, start, deadline, appended).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::wait_tail;
+    use crate::shard::{Deliver, ShardConfig, ShardEngine, ShardMaintenance};
+
+    /// A durable long-poll whose start offset lies past the stream's tail
+    /// (`tail.0 < start`) still parks until its deadline instead of returning
+    /// immediately.
+    #[tokio::test(start_paused = true, crate = "crate::test_rt")]
+    async fn a_past_tail_wait_parks_until_its_deadline() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let db = crate::keyspace::db_builder("read-wait-tests", store.clone())
+            .build()
+            .await
+            .unwrap();
+        let engine = ShardEngine::start(
+            "read-wait-tests".into(),
+            Arc::new(db),
+            store,
+            ShardConfig::default(),
+            None,
+            ShardMaintenance::default(),
+        );
+        let handle = engine.stream_handle([7; 16]).await.unwrap();
+        let mut wait = Duration::from_secs(5);
+        let tail = wait_tail(&engine, handle, Deliver::Durable, 2, &mut wait)
+            .await
+            .unwrap();
+        assert_eq!(tail, (0, false, 0));
+        assert!(
+            wait.is_zero(),
+            "past-tail wait should park until deadline, left {wait:?}"
+        );
+        engine.begin_close();
+    }
+}

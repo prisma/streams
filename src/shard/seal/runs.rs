@@ -1,7 +1,7 @@
 //! Reading run-index objects (layout 6, DESIGN-6A §2.3-§2.4): a footer by
-//! the exact range its pointer row names, one stream's run by the range
+//! the exact range its pointer row names, and one stream's run by the range
 //! its footer entry names, each decoded, checked and kept in the index
-//! cache (`spill::cache`), and the candidates a sealed read tiles from.
+//! cache (`spill::cache`), used by pointer-based purge reclamation and tests.
 //!
 //! A 404 for an object the set names is retryable (a merge may have just
 //! retired it after the reader took the set: the reader's next attempt

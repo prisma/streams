@@ -243,8 +243,30 @@ async fn a_sweep_evicts_to_its_cutoff_and_then_to_the_cap() {
     assert_eq!(resident(&engine, 0..8), [0, 5, 6, 7]);
     assert_eq!(sweep(None, 1), (3, 1), "every one nothing holds");
     assert_eq!(resident(&engine, 0..8), [0]);
+    let before_forget = engine.streams.lock().unwrap().evictions(&stream(0));
     engine.forget_stream(&stream(0));
+    assert_eq!(
+        engine.streams.lock().unwrap().evictions(&stream(0)),
+        before_forget + 1,
+        "a purged stream bumps its eviction counter"
+    );
     assert_eq!(sweep(None, 8), (0, 0), "a purged stream leaves the queue");
+    engine.begin_close();
+}
+
+/// A backward clock step on an unheld handle (`touched < queued`) still lets
+/// the next cold load evict it instead of re-queuing it behind newer streams.
+#[tokio::test(crate = "crate::test_rt")]
+async fn a_backward_touch_clock_still_evicts_the_unheld_handle() {
+    let engine = engine(4, 0).await;
+    burst(&engine, 0..4).await;
+    engine
+        .resident_handle(&stream(0))
+        .unwrap()
+        .last_touch_ms
+        .store(0, Ordering::Relaxed);
+    drop(load(&engine, 4).await);
+    assert_eq!(resident(&engine, 0..5), [1, 2, 3, 4]);
     engine.begin_close();
 }
 

@@ -468,7 +468,7 @@ impl ShardEngine {
     /// A purged stream leaves the engine: its handle and its hold.
     pub(crate) fn forget_stream(&self, hash: &[u8; 16]) {
         if let Ok(mut map) = self.streams.lock() {
-            map.remove(hash);
+            map.evict(hash);
         }
         self.layout.forget_unsealed(hash);
     }

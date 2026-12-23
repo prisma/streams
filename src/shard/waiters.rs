@@ -88,7 +88,7 @@ impl StreamWaiters {
         if let Some(held) = table.held(&hash) {
             return held;
         }
-        if table.by_stream.len() >= table.sweep_at {
+        if table.by_stream.len() == table.sweep_at {
             table.by_stream.retain(|_, w| w.strong_count() > 0);
             let live = table.by_stream.len();
             table.sweep_at = live + (live / 4).max(MIN_SWEEP);

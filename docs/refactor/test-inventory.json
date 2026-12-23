@@ -556,6 +556,17 @@
     "scenarios": []
   },
   {
+    "name": "a_close_at_start_resumes_without_taking_read_memory",
+    "attributes": [
+      "#[tokio::test(crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "470895b9d6969a850a874e5fc2153fa5f812fd69c91ecd2c84aea2fb70a427d8",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/parked_handles.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_close_that_reaches_the_rollup_after_february_closed_reverses_february",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

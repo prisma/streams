@@ -388,7 +388,7 @@ OWNERS = (
     owner('bootstrap_tests', 'src/bootstrap/tests.rs', 'bootstrap::'),
     # A long-poll's parked wait, which holds its stream's waiter and not its handle.
     owner('read_wait', 'src/application/read_wait.rs',
-          'dst_tests::parked_handles:: dst_tests::reads_applied:: dst_tests::read_memory_wakes:: '
+          'application::read_wait:: dst_tests::parked_handles:: dst_tests::reads_applied:: dst_tests::read_memory_wakes:: '
           'dst_tests::read_memory::a_woken_long_poll dst_tests::read_application::'),
     owner('read_request', 'src/application/read_request.rs', 'dst_tests::read_application:: dst_tests::reads_applied:: dst_tests::reads_applied_history:: dst_tests::read_memory::a_woken_long_poll dst_tests::read_memory_wakes:: dst_tests::reads_engine_closed:: dst_tests::fleet_handoff_reads::'),
     owner('http_serve', 'src/http/serve.rs', 'http::serve::'),

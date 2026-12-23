@@ -255,7 +255,7 @@ impl Tail {
     }
 
     /// What a woken read may render: the payload appended since it armed
-    /// and its framing (as a woken long-poll measures, `read_request.rs`),
+    /// and its framing (as a woken long-poll measures, `read_wait.rs`),
     /// or `None`, the whole share, for an unarmed tail or an evicted one.
     pub(super) fn appended(&self) -> Option<u64> {
         let Wait::Armed(armed) = &self.wait else {

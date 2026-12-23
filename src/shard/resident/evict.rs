@@ -72,6 +72,7 @@ impl ResidentMap {
         self.map.get(hash)
     }
 
+    #[cfg(test)]
     pub(in crate::shard) fn remove(&mut self, hash: &[u8; 16]) -> Option<Arc<StreamHandle>> {
         self.map.remove(hash)
     }
@@ -96,7 +97,7 @@ impl ResidentMap {
         self.evictions[counter(hash)]
     }
 
-    fn evict(&mut self, hash: &[u8; 16]) {
+    pub(in crate::shard) fn evict(&mut self, hash: &[u8; 16]) {
         self.map.remove(hash);
         let evictions = &mut self.evictions[counter(hash)];
         *evictions = evictions.wrapping_add(1);
@@ -202,7 +203,7 @@ impl ShardEngine {
         hash: [u8; 16],
         prefer_queue: bool,
     ) -> Result<Arc<StreamHandle>, slatedb::Error> {
-        loop {
+        for _ in 0..64 {
             let evictions = self.streams.lock().map_err(poisoned)?.evictions(&hash);
             let loaded = self.load_tail(&hash, prefer_queue).await?;
             let handle = self.new_handle(hash, loaded);
@@ -210,6 +211,9 @@ impl ShardEngine {
                 return Ok(resident);
             }
         }
+        Err(slatedb::Error::unavailable(
+            "resident load overtaken repeatedly; retry".to_owned(),
+        ))
     }
 
     /// `ResidentMap::keep` at the shard's cap. With the map past it and no

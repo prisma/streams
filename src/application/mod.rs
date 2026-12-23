@@ -27,6 +27,8 @@ pub(crate) mod lineage;
 
 pub(crate) mod read_budget;
 mod read_wait;
+#[cfg(test)]
+pub(crate) use read_wait::resumed_for_test;
 mod read_wire;
 
 pub(crate) mod read_keys;

@@ -274,3 +274,47 @@ async fn a_close_wakes_the_wait_of_an_evicted_stream() {
     assert_eq!(polled.0, 204, "{}", String::from_utf8_lossy(&polled.2));
     engine_shutdown(&state).await;
 }
+
+/// A stream closing at `start` (`state.0 == start && state.1`) returns its
+/// closed tail without taking read memory, even when the instance's read
+/// memory budget is full and a wake past `start` would time out.
+#[tokio::test(crate = "crate::test_rt")]
+async fn a_close_at_start_resumes_without_taking_read_memory() {
+    use crate::admission::park::{ReadReservation, park, reserve_read, try_reserve_read};
+    use crate::admission::{AdmissionController, AdmissionKnobs, SubscriptionCapacity};
+    use axum::response::IntoResponse;
+
+    let ctl = AdmissionController::new(AdmissionKnobs {
+        max_inflight: 0,
+        per_stream_cap: 0,
+        rss_shed_mb: 1,
+        project_memory_pressure_bytes: 0,
+        project_memory_release_pct: 75,
+        subscriptions: SubscriptionCapacity {
+            effective: 0,
+            configured: 0,
+        },
+        record_ceiling_bytes: 0,
+    });
+    let ticket = ctl.enter(true);
+    let _ = ticket
+        .serve(false, async {
+            reserve_read(16 * 1024).await.unwrap();
+            let _parked = park();
+            let full = try_reserve_read(256 * 1024);
+            assert!(matches!(full, ReadReservation::Reserved(_)));
+            let now = tokio::time::Instant::now();
+            assert_eq!(
+                crate::application::resumed_for_test((6, true, 6), 5, now, || Some(4096)).await,
+                (5, false, 5),
+                "records past start require read memory"
+            );
+            assert_eq!(
+                crate::application::resumed_for_test((5, true, 5), 5, now, || Some(4096)).await,
+                (5, true, 5),
+                "close at start returns without taking read memory"
+            );
+            axum::http::StatusCode::OK.into_response()
+        })
+        .await;
+}

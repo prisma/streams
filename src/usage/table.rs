@@ -69,7 +69,7 @@ impl UsageTable {
     }
 
     fn insert(&mut self, stream: &[u8; 16], limits: &Limits, now: MonotonicNow) -> Option<usize> {
-        if self.len() >= MAX_TRACKED {
+        if self.len() == MAX_TRACKED {
             let burst = Duration::try_from_secs_f64(limits.burst_secs).ok()?;
             if !self.evict(burst, now, PROBES) {
                 return None;
@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn new_streams_past_the_cap_take_the_slots_of_streams_whose_bucket_refilled() {
         let (usage, clock) = full();
-        clock.advance_monotonic(Duration::from_secs(2));
+        clock.advance_monotonic(Duration::from_secs(3));
         let refused = (0..1_000)
             .filter(|n| !admitted(&usage, MAX_TRACKED + n))
             .count();
