@@ -215,9 +215,14 @@ A forwarded wait is held on two instances (`docs/SCALE-VALIDATION.md` §1.6), so
     4,340 s of that, about 8%. Allow a quarter over that before calling the
     drain failed.
 - **What drives the splits.** A leaf splits at 70% of `HANDLE_MAX_RESIDENT`,
-  16,384 resident handles on the 1 GiB profile (edge change #294, raised from
-  8,192), so 11,468 streams. A handle stays resident `HANDLE_IDLE_EVICT_SECS`
-  (600 s) after its touch. `SHARD_APPENDS_CEILING`, 5,000 a second, never binds
+  16,384 handles on the 1 GiB profile (edge change #294, raised from 8,192),
+  so 11,468 streams. Since edge change #312 a leaf counts only the handles
+  nothing can evict: streams appended to since the last seal, which comes at
+  most 45 s after a record, and streams a request holds. Before it, a leaf
+  counted every resident handle, and a handle stays resident
+  `HANDLE_IDLE_EVICT_SECS` (600 s) after its touch. The table below is that
+  older count, which the new one never exceeds, so its leaves are now upper
+  bounds. `SHARD_APPENDS_CEILING`, 5,000 a second, never binds
   here: 10,000,000 hourly touches are 2,778 a second. With an hourly touch,
   about one stream in six is resident at a time:
 
@@ -283,10 +288,10 @@ Each step first settles. Its streams are touched in 60 s chunks until the
 shards, which instance owns each, the topology version and the live count
 have held still for `--settle-secs`, then the step is measured. The bound,
 `--settle-max-secs auto`, is 300 s plus one cooldown and 30 s per leaf the
-step adds, counting every stream resident, as the creation burst leaves them
-(§5): 300 s at 10,000 streams (fits on 1 leaf at 16,384 handles; 340 s at
-12,000 with a 10 s cooldown), and at most 900 s at 100,000 (16 leaves). It
-is not a check, the bar is. Every
+step adds, counting three streams in four, the most a 60 s chunk leaves
+unsealed under a 45 s seal (§5, edge change #312): 300 s at 12,000 streams
+(9,000, on 1 leaf at 16,384 handles; 340 s at 16,000 with a 10 s cooldown),
+and 580 s at 100,000 (8 leaves). It is not a check, the bar is. Every
 chunk's served share, p99, errors by code and sheds are kept beside the
 settled figures. The bar applies to the chunks too: the step's served share
 counts every chunk's touches and the measured window's, against the touches
@@ -335,7 +340,8 @@ through Habanero (§1 to §5).
 ### 6.1 What the local run cannot show
 
 At 100,000 streams with a 10 s idle-out about 16,700 streams are resident,
-so the cell reaches about **2 leaves** (§5's table). The local run shows the
+so the cell reaches at most about **2 leaves** (§5's table, an upper bound
+since edge change #312). The local run shows the
 whole loop at that depth: one shard and one instance at the low steps,
 splits and scale-outs by the cell's own triggers, the merge back and the
 scale-in after the load. It cannot show:

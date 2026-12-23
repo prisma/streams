@@ -66,6 +66,8 @@ WARMUP_SECS = 30
 SERVER_LOG = ("warn,streams_slate::topology=info,streams_slate::fleet=info,"
               "streams_slate::native_queue::compaction_guard=info,streams_slate::shard::open_index=info")
 FAILED = []  # the counts of failed steps: a failed step keeps the host store for its analysis
+SEAL_AGE_SECS = 45  # shard::seal::AGE_SEAL: no record stays unsealed longer than a seal after it
+CHUNK_SECS = 60  # a settle chunk touches every stream of the step once
 POLICY_PASS_SECS = 10  # topology::policy_loop::PERIOD: one pass co-locates a pair, the next merges it
 STORE = []  # the run's rig.HostStore, once started (s3lite on the host: a ramp's store outgrows the VM)
 
@@ -612,14 +614,15 @@ def knob(a, key, default):
 def settle_budget(a, count, posture):
     """--settle-max-secs auto: 300 s plus one topology operation per leaf the step will add, each a
     cooldown plus about 30 s. The leaves the step needs follow the streams axis: a leaf splits at 70%
-    of its resident handles (HANDLE_MAX_RESIDENT, 16,384 on the 1 GiB profiles; edge change #294).
-    In steady state a stream stays resident for HANDLE_IDLE_EVICT_SECS after its touch, but the
-    creation chunk touches every stream within one minute and the burst leaves them all resident
-    (10,003 at the 10,000 step), so the leaves count every stream; doublings to the next power of
-    two, at most 64 leaves. Not a check: the bar is."""
+    of HANDLE_MAX_RESIDENT (16,384 on the 1 GiB profiles; edge change #294), counting the handles
+    nothing can evict (edge change #312): those of streams appended to since the last seal. A chunk
+    touches every stream once in its 60 s and a seal comes at most 45 s after the oldest unsealed
+    record, so at most three streams in four count at once; doublings to the next power of two, at
+    most 64 leaves. Not a check: the bar is."""
     if a.settle_max_secs != "auto":
         return int(a.settle_max_secs)
-    need = max(1, -(-count // int(0.7 * knob(a, "HANDLE_MAX_RESIDENT", 16384))))
+    unsealed = -(-count * SEAL_AGE_SECS // CHUNK_SECS)
+    need = max(1, -(-unsealed // int(0.7 * knob(a, "HANDLE_MAX_RESIDENT", 16384))))
     leaves = 1
     while leaves < need and leaves < 64:
         leaves *= 2

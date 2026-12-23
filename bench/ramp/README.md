@@ -218,9 +218,9 @@ arm's verdict part of the step's (the queue arm sends nothing again).
 `docs/SCALE-VALIDATION-149.md` §6 has the command. Its top step is 100,000
 streams. At 1,000,000 the 60x compression asks 16,667 touches a second,
 which the driver, the router and the Mac's cores do not carry
-(`meas-149-rig`, 2026-11-10). The local run therefore reaches about 2 leaves
-(at `HANDLE_MAX_RESIDENT = 16,384`, edge change #294), and §6.1 says what it
-cannot show.
+(`meas-149-rig`, 2026-11-10). The local run therefore reaches at most about 2
+leaves (at `HANDLE_MAX_RESIDENT = 16,384`, edge change #294; a leaf counts only
+the handles nothing can evict since #312), and §6.1 says what it cannot show.
 
 The driver sizes its workers from the rate (32 s a worker, so a touch whose
 append and read each wait out the client's 15 s ride-through keeps its next

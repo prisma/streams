@@ -25,9 +25,10 @@ pub(crate) struct ShardLoad {
     /// The committer's serial work (encode and write) as a percent of the span: its occupancy.
     #[serde(default)]
     pub committer_busy_pct: u64,
-    /// The most stream handles the shard held since the previous beat, of its
-    /// `HANDLE_MAX_RESIDENT` (0: eviction off): an idle sweep between two beats cannot hide a shard
-    /// that is filling again (the lead's ruling L3, edge change #277).
+    /// The most stream handles nothing could evict that the shard held since the previous beat
+    /// (`resident::peak`), of its `HANDLE_MAX_RESIDENT` (0: eviction off): those of streams with
+    /// unsealed records and those requests held, not the clean ones it caches (edge change #312,
+    /// superseding #277's count of all).
     #[serde(default)]
     pub resident_streams: u64,
     #[serde(default)]
@@ -173,7 +174,7 @@ pub(super) fn of_engines(
                 appends_per_s,
                 append_bytes_per_s,
                 committer_busy_pct,
-                resident_streams: engine.resident_streams_peak() as u64,
+                resident_streams: engine.unevictable_streams_peak() as u64,
                 handle_max_resident: handle_max_resident as u64,
                 top_stream_appends_per_s: top.top_of(prefix, appends_per_s),
                 lesser_child_appends_per_s: top.lesser_of(prefix, appends_per_s),
@@ -347,45 +348,77 @@ mod tests {
         assert_eq!(loads, [load]);
     }
 
-    /// **A beat reports the most handles its shard held since the previous beat** (the lead's
-    /// ruling L3, edge change #277). On confirm-020827982 at 40k, leaf 0's beat read 50-89% of its
-    /// 8,192 handles under the rig's 10 s idle window, as the sealer's sweep (every 5 s) emptied and
-    /// the load refilled it, and its owner's split sustain never completed. Here an engine whose
-    /// idle window is 300 ms holds 12 handles; the sealer's sweep drops them; the next beat reports
-    /// 12, not the 0 left, and the beat after it the count then.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-    async fn a_beat_reports_the_most_handles_its_shard_held_since_the_previous_beat() {
+    /// What `engine`'s next beat reports on the `streams` axis.
+    fn beat(engine: &Arc<crate::shard::ShardEngine>) -> u64 {
+        let engines = [("01".to_owned(), engine.clone())];
+        let top = TopStreams::default();
+        of_engines(&engines, 16, NOW, 15_000, &top)[0].resident_streams
+    }
+
+    /// Twelve streams of one unsealed record each on an engine whose tail ring holds them all and
+    /// whose sealer waits.
+    async fn twelve_dirty() -> Arc<crate::shard::ShardEngine> {
         let config = crate::shard::ShardConfig {
-            handle_idle_evict: std::time::Duration::from_millis(300),
+            tail_ring_bytes: 1 << 20,
             ..crate::shard::ShardConfig::default()
         };
         let engine = open_engine_with("01", config).await;
-        let top = TopStreams {
-            shares: BTreeMap::new(),
-        };
-        let beat = || {
-            of_engines(&[("01".to_owned(), engine.clone())], 9, NOW, 15_000, &top)[0]
-                .resident_streams
-        };
-        assert_eq!(beat(), 0, "a first beat");
+        engine.pause_seal(true);
         for n in 0..12_u8 {
-            engine.stream_handle([n; 16]).await.unwrap();
+            append(&engine, [n; 16], 1).await;
         }
         assert_eq!(engine.resident_streams(), 12);
+        engine
+    }
+
+    /// **A beat counts the handles nothing can evict** (edge change #312): twelve streams with
+    /// unsealed records are twelve of a shard's sixteen, past its 70% split line. Sealed, their
+    /// handles are a cache, resident still and each pinned by the tail ring, and a split would
+    /// relieve the shard of nothing: they count for none, and a stream a request holds for one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+    async fn a_beat_counts_the_handles_nothing_can_evict_and_not_the_ones_it_caches() {
+        let engine = twelve_dirty().await;
+        assert_eq!(beat(&engine), 12, "unsealed");
+        while engine.seal_requested().await.unwrap().streams > 0 {}
+        assert_eq!(beat(&engine), 12, "the most since the beat before");
+        assert_eq!((engine.resident_streams(), beat(&engine)), (12, 0));
+        let held = engine.stream_handle([0; 16]).await.unwrap();
+        assert_eq!(beat(&engine), 1, "a request holds it");
+        drop(held);
+        engine.begin_close();
+    }
+
+    /// **A beat reports the most handles its shard held since the previous beat** (the lead's
+    /// ruling L3, edge change #277). On confirm-020827982 at 40k, leaf 0's count sawed between two
+    /// beats and its owner's split sustain never completed. The count saws with every seal, which
+    /// lets every unsealed stream go: the sealer notes it as a seal starts and at its idle sweep,
+    /// so the next beat reports it, and the beat after that the count then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+    async fn a_beat_reports_the_most_handles_its_shard_held_since_the_previous_beat() {
+        let engine = twelve_dirty().await;
+        engine.configure_seal(|s| {
+            s.auto = true;
+            s.age_seal = std::time::Duration::from_millis(1);
+            s.tick = std::time::Duration::from_millis(20);
+        });
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-        while engine.resident_streams() > 0 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the sealer's sweep drops them"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        while engine.unevictable_streams() > 0 {
+            let now = tokio::time::Instant::now();
+            assert!(now < deadline, "the sealer seals them");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert_eq!(
-            beat(),
-            12,
-            "the most the shard held since the previous beat"
-        );
-        assert_eq!(beat(), 0, "then the count");
+        assert_eq!(beat(&engine), 12, "noted as the seal started");
+        assert_eq!(beat(&engine), 0, "then the count");
+
+        let mut held = Vec::new();
+        for n in 0..5_u8 {
+            held.push(engine.stream_handle([n; 16]).await.unwrap());
+        }
+        engine.evict_idle_noting(std::time::Duration::ZERO, 0);
+        drop(held);
+        assert_eq!(beat(&engine), 5, "noted at the sweep");
+        assert_eq!(beat(&engine), 0);
+        engine.begin_close();
     }
 
     /// `records` appends of one record each to `stream`, each acked before the next.

@@ -374,9 +374,9 @@ pub(crate) struct SealState {
     pub(crate) fold: fold::FoldState,
     /// Physical reclamation (`gc`).
     pub(crate) gc: gc::GcState,
-    /// The most stream handles the shard held since the last beat (`resident::peak`): the idle
-    /// sweep notes the count it finds.
-    pub(crate) resident_peak: super::resident::peak::ResidentPeak,
+    /// The most handles nothing could evict that the shard held since the last beat
+    /// (`resident::peak`).
+    pub(crate) unevictable_peak: super::resident::peak::UnevictablePeak,
     #[cfg(test)]
     pub(crate) hooks: test_hooks::SealHooks,
 }
@@ -696,6 +696,8 @@ impl ShardEngine {
     /// One seal a trigger started.
     async fn seal_triggered(self: &Arc<Self>, trigger: Trigger) {
         let sp = self.seal_state();
+        // The seal lets the unsealed streams' handles go.
+        self.note_unevictable();
         let result = self.seal_once(trigger).await;
         sp.after_seal(result.is_ok());
         match &result {

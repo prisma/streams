@@ -86,6 +86,11 @@ impl ResidentMap {
         self.map.values()
     }
 
+    /// The handles something besides this map and the tail ring holds.
+    fn unevictable(&self) -> usize {
+        self.map.values().filter(|handle| handle.held()).count()
+    }
+
     /// The evictions counted against `hash`.
     fn evictions(&self, hash: &[u8; 16]) -> u32 {
         self.evictions[counter(hash)]
@@ -179,6 +184,17 @@ impl ResidentMap {
 }
 
 impl ShardEngine {
+    /// How many resident handles no eviction can take: those of streams with
+    /// unsealed records, and those a request holds. A handle the tail ring
+    /// alone pins is not one: the ring gives it up (`keep_resident`). A
+    /// count, so a poisoned map is still counted.
+    pub(crate) fn unevictable_streams(&self) -> usize {
+        self.streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unevictable()
+    }
+
     /// `hash`'s handle, loaded from the store and resident from now;
     /// `prefer_queue` as `load_tail` takes it.
     pub(in crate::shard) async fn load_resident(

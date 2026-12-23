@@ -481,7 +481,7 @@ OWNERS = (
     owner('shard_resident_evict', 'src/shard/resident/evict.rs',
           'shard::resident::evict:: shard::seal::lifecycle_tests::the_sealer_loop '
           'shard::seal::lifecycle_tests::a_load_overtaken dst_tests::history_recovery:: '
-          'dst_tests::reads_ring::'),
+          'dst_tests::reads_ring:: fleet::heartbeat::shard_load::'),
     # What parked readers wait on, whether or not the stream's handle is resident: its unit, and
     # reads that a durable and an applied group wake.
     owner('shard_waiters', 'src/shard/waiters.rs',

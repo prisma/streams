@@ -154,7 +154,10 @@ low:
   `REGISTRY_CACHE_MAX`) and the projects its quota tracker holds
   (`tracked_projects`, of 32,768); its resident handles, summed and in the
   fullest shard (`resident_streams`, `resident_streams_max_shard`, of the
-  per-shard `HANDLE_MAX_RESIDENT`), which are a shard's fill for split.
+  per-shard `HANDLE_MAX_RESIDENT`). A shard's fill for split is not these but
+  its own `shard_loads[].resident_streams`: the most handles it held that
+  nothing could evict, since a clean one is a cache entry it gives up at its
+  cap (edge change #312).
 - **Store wait**: the touch path's store-read p50/p99 over 15 s
   (`store_read_p50_ms`; GETs of SSTs, segments and registry objects, not WAL,
   manifest or fleet documents; 0 below 20 reads).

@@ -114,8 +114,8 @@ pub(crate) struct Heartbeat {
     #[serde(default)]
     pub cached_streams: u64,
     /// Stream handles resident across the owned shards, and in the fullest
-    /// one (of `HANDLE_MAX_RESIDENT`, a per-shard limit): a shard's fill,
-    /// which shard split (item 7) reads.
+    /// one (of `HANDLE_MAX_RESIDENT`, a per-shard limit), the clean ones they
+    /// cache included. What shard split reads is `shard_loads`' own count.
     #[serde(default)]
     pub resident_streams: u64,
     #[serde(default)]

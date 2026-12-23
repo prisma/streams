@@ -223,8 +223,10 @@ class Bookkeeping(unittest.TestCase):
         self.assertEqual(ramp.last_change(topo[:2], [(95, 2)], 90), 95)
 
     def test_the_settle_budget_counts_the_leaves_the_creation_burst_forces(self):
-        # At HANDLE_MAX_RESIDENT = 16,384 (edge change #294), 70% is 11,468 a leaf:
-        # 10,000 stays on 1 leaf, 12,000 forces 2 leaves, and 100,000 forces 16 leaves.
+        # At HANDLE_MAX_RESIDENT = 16,384 (edge change #294), 70% is 11,468 a leaf, and a leaf
+        # counts the streams whose handles nothing can evict (edge change #312): of a chunk's 60 s,
+        # at most the 45 s before a seal. 12,000 streams (9,000) stay on 1 leaf, 16,000 (12,000)
+        # force 2, and 100,000 (75,000) force 8.
         class Posture:
             def debug(self, k, path):
                 raise OSError("no cell")
@@ -232,8 +234,9 @@ class Bookkeeping(unittest.TestCase):
         a = type("A", (), {"settle_max_secs": "auto", "period": 60,
                            "set": ["HANDLE_IDLE_EVICT_SECS=10", "SHARD_TOPOLOGY_COOLDOWN_SECS=10"]})()
         self.assertEqual(ramp.settle_budget(a, 10_000, Posture()), 300)
-        self.assertEqual(ramp.settle_budget(a, 12_000, Posture()), 300 + 1 * (10 + 30))
-        self.assertEqual(ramp.settle_budget(a, 100_000, Posture()), 300 + (16 - 1) * (10 + 30))
+        self.assertEqual(ramp.settle_budget(a, 12_000, Posture()), 300)
+        self.assertEqual(ramp.settle_budget(a, 16_000, Posture()), 300 + 1 * (10 + 30))
+        self.assertEqual(ramp.settle_budget(a, 100_000, Posture()), 300 + (8 - 1) * (10 + 30))
 
     def test_servers_log_topology_and_fleet_at_info(self):
         self.assertEqual(

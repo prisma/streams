@@ -3998,6 +3998,8 @@ None of these changes alters a status or code on a path that worked before, and 
 
 ### #277 (this record's commit) — A heartbeat's per-shard `resident_streams` is the most stream handles the shard held since the previous beat
 
+> Superseded by #312: the field counts only the handles nothing can evict. Its peak stays.
+
 - **Program item:** prisma/streams#149. The lead's ruling L3 on GATE-DECISION-s22-join-2026-11-20, under the owner's delegation of 2026-12-01 (fix A of package 1's pkg1-70k-owner-steady-2026-12-02.md). On confirm-020827982 at 40k, leaf 0's published resident count sawed between about 50% and 89% of its 8,192 handles, under the rig's 10 s idle window (`HANDLE_IDLE_EVICT_SECS=10`, the ramp's compression of time; RULES.md item 2) and the sealer's sweep every 5 s. Its owner's 20 s split sustain never saw three passes over its line, while two peers judging older copies of its beat did; only the owner acts, so leaf 0 split only in 70k's burst and its member shed 42,653.
 - **Surface:** fleet-internal (the heartbeat document), shown to operators by `GET /operator/data.json`'s `fleet.heartbeats`.
 - **Endpoint:** each member's heartbeat, `shard_loads[].resident_streams` (#261), read by every member's topology policy as the `streams` axis.
@@ -4604,6 +4606,28 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Pinning tests:** `usage::table::tests::*`; `usage::tests::past_the_cap_limits_still_apply_and_counters_aggregate` (the shared bucket still limits); `usage::runtime_tests::a_full_usage_tracker_fits_its_budget_line` (11,403,336 B, 13,238,344 before, of a 14 MiB line).
 - **Risk grade and reason:** low. A refusal goes away only where the stream's own bucket admits the append; every limit a stream has stays exact.
 - **Status:** to be ratified (the owner approved the change with the Wave 2 plan on 2026-12-23; this record was not before them).
+- **Check against commit:** written with the change.
+
+### #312 (this record's commit) — A heartbeat's per-shard `resident_streams` counts the stream handles nothing can evict, so a shard no longer splits for the clean handles it caches
+
+- **Program item:** Wave 2 performance and cost reduction (W2.2d, the owner's decision OD-1). Supersedes #277 (what the field counts; its peak stays) and amends #261 (the `streams` axis) and #294 (what 70% of `HANDLE_MAX_RESIDENT` is a line for).
+- **Surface:** fleet-internal (the heartbeat document) and operator (`GET /operator/data.json`, `fleet.heartbeats[].shard_loads[].resident_streams`). No data-plane change.
+- **Endpoint:** `src/fleet/heartbeat/shard_load.rs` (`of_engines`), `src/shard/resident/evict.rs` (`ShardEngine::unevictable_streams`), `src/shard/resident/peak.rs` (`unevictable_streams_peak`), `src/shard/seal.rs` (`seal_triggered` notes the count). Read, unchanged, by the topology policy's `streams` axis (`src/topology/policy_loop.rs`) and by scale-in's split check (`src/fleet/planning.rs`).
+- **Condition:** every beat with open shards.
+- **Before:** The field was the most stream handles the shard held since the previous beat, clean ones included. A clean handle is a cache entry the shard gives up at its next load past the cap, so a shard whose clients touched more than 11,468 streams (70% of 16,384) within `HANDLE_IDLE_EVICT_SECS` split, however little of it was live, and each child filled its own cache and split again: 100,000 to 10,000,000 mostly idle streams multiplied shards and instances.
+- **After:**
+  - The field is the most handles the shard held since the previous beat that no eviction could take: those of streams with unsealed records, and those a request holds (`Arc::strong_count` past the resident map's and the tail ring's own). A handle only the ring pins is not one, because the ring gives its batch up when a load needs the room.
+  - The count is noted as each seal starts, when it is highest, and at the sealer's idle sweep, so the field stays the interval's peak (#277): a seal between two beats does not hide a full shard.
+  - A shard splits on this axis when streams with unsealed records reach its line. The appends and committer axes are unchanged.
+  - The field keeps its name, type and place, so a fleet of mixed versions reads every beat; a member of the older version still publishes its older count.
+  - The instance-level `resident_streams` and `resident_streams_max_shard`, which `post_split_warming` reads, still count every resident handle.
+- **Retry semantics:** none.
+- **Who is affected:** the topology policy and scale-in of every member: fewer shards, and on a cell that split for its cache, its idle siblings fall under the merge line and merge back after the merge sustain. Operators and tools reading `shard_loads` see the smaller count. In the repository, the ramp's settle budget counts three streams in four of a step, not all (`bench/ramp/ramp.py`).
+- **Given up:** a scan of the resident map (two atomic loads a handle, under its lock) at each beat, sweep and triggered seal; the count of all was a length.
+- **Deployment comparison:** Not applicable: no setting changes.
+- **Pinning tests:** `fleet::heartbeat::shard_load::tests::{a_beat_counts_the_handles_nothing_can_evict_and_not_the_ones_it_caches, a_beat_reports_the_most_handles_its_shard_held_since_the_previous_beat, each_engines_load_reads_its_ring_its_handles_and_its_busiest_stream}`, `shard::resident::peak::tests::*`, `bench/ramp/test_ramp.py::Bookkeeping::test_the_settle_budget_counts_the_leaves_the_creation_burst_forces`.
+- **Risk grade and reason:** medium. No client sees it, but fewer splits put more streams on a shard: a shard's memory for clean handles is bounded by its cap at every load (`resident::evict`), and what the cap does not bound is what this axis now counts.
+- **Status:** RATIFIED in substance by the owner's decision OD-1 (2026-12-23, "Approve all."); this text was written with the change.
 - **Check against commit:** written with the change.
 
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
