@@ -757,7 +757,7 @@ OWNERS = (
           'product::tests:: dst_tests::append_application:: dst_tests::producer_protocol:: '
           'dst_tests::quota_enforcement::'),
     owner('product_consumers', 'src/product/consumers.rs',
-          'dst_tests::consumer_product:: dst_tests::security_operations:: product::answers:: '
+          'product::consumers:: dst_tests::consumer_product:: dst_tests::security_operations:: product::answers:: '
           'product::queues::failure_tests:: dst_tests::security_modes::'),
     owner('product_internal', 'src/product/internal.rs',
           'product::tests:: dst_tests::runtime_sweep:: dst_tests::read_peer_compatibility:: '

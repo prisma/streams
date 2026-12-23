@@ -266,3 +266,48 @@ async fn a_group_reads_its_consumers_rows_together_each_once() {
     assert_eq!(created, names.len());
     rig.stop().await;
 }
+
+/// `ShardEngine::durable_cursor` reads at `DurabilityLevel::Remote`: an
+/// unflushed memtable write is invisible until `db.flush()` makes it durable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn durable_cursor_ignores_unflushed_memtable_writes() {
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let db = crate::keyspace::db_builder("cursor-durable-filter", store.clone())
+        .with_settings(slatedb::config::Settings {
+            flush_interval: None,
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let db = Arc::new(db);
+    let engine = ShardEngine::start(
+        "cursor-durable-filter".into(),
+        db.clone(),
+        store,
+        ShardConfig::default(),
+        None,
+        Default::default(),
+    );
+    let gate = engine.test_hold_dispatch().await;
+    let (op, reply) = cursor_request(STREAM, "c", put(EPOCH, 42, Some("k")));
+    engine.commit_group(vec![op]).await;
+    assert_eq!(
+        engine.durable_cursor(&STREAM, "c").await.unwrap(),
+        None,
+        "unflushed consumer cursor must not be served as durable"
+    );
+    db.flush().await.unwrap();
+    drop(gate);
+    answer(reply).await.unwrap();
+    assert_eq!(
+        engine.durable_cursor(&STREAM, "c").await.unwrap(),
+        Some(row(EPOCH, 42, Some("k"))),
+        "flushed consumer cursor is served as durable"
+    );
+    engine.begin_close();
+    engine
+        .await_terminated(std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+}

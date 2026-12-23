@@ -36,23 +36,27 @@ interface Sub {
   cursor?: string;
 }
 
-/** The consumer every group stream needs (idempotent PUT, as `group`). */
-async function consumers(http: Http, names: string[], group: string, cfg: string, signal: AbortSignal): Promise<Set<string>> {
-  const bytes = new Set<string>();
+/** The durable cursor consumer every group stream needs (idempotent layout-10 PUT). */
+async function consumers(http: Http, names: string[], group: string, signal: AbortSignal): Promise<Map<string, string>> {
+  const cursors = new Map<string, string>();
   await pool(names.length, 8, async (i) => {
     const name = names[i]!;
-    const md = await http.call("GET", `/v1/streams/${encName(name)}`);
-    if (md.status === 200) {
-      const j = JSON.parse(new TextDecoder().decode(md.body)) as { contentType?: string };
-      if (!(j.contentType ?? "application/json").startsWith("application/json")) bytes.add(name);
-    }
+    await http.call("GET", `/v1/streams/${encName(name)}`);
     for (let a = 0; a < 6 && !signal.aborted; a++) {
-      const r = await http.call("PUT", `/v1/streams/${encName(name)}/consumers/${encodeURIComponent(group)}`, { body: cfg, contentType: "application/json" });
-      if (r.status === 200 || r.status === 201 || (r.status === 409 && errCode(r) === "consumer_config_conflict")) return;
+      const r = await http.call("PUT", `/v1/streams/${encName(name)}/consumers/${encodeURIComponent(group)}`, { body: "{}", contentType: "application/json" });
+      if (r.status === 200 || r.status === 201) {
+        try {
+          const j = JSON.parse(new TextDecoder().decode(r.body)) as { cursor?: string };
+          cursors.set(name, j.cursor ?? "beginning");
+        } catch {
+          cursors.set(name, "beginning");
+        }
+        return;
+      }
       await sleep(backoffMs(r), stop.signal);
     }
   });
-  return bytes;
+  return cursors;
 }
 
 export async function mux(ctx: Ctx, signal: AbortSignal): Promise<Record<string, unknown>> {
@@ -69,11 +73,10 @@ export async function mux(ctx: Ctx, signal: AbortSignal): Promise<Record<string,
   const key = ctx.http.hdrs.key();
   const names = Array.from({ length: ctx.streams }, (_, i) => streamName(ctx.prefix, i));
   const grouped = names.slice(0, Math.min(groupStreams, names.length));
-  const cfg = JSON.stringify({ maxBatchRecords: pull, visibilityTimeoutMs: visibilityMs });
-  const bytesStreams = grouped.length ? await consumers(http, grouped, group, cfg, signal) : new Set<string>();
+  const groupCursors = grouped.length ? await consumers(http, grouped, group, signal) : new Map<string, string>();
   const subs: Sub[] = [
     ...names.map((stream, i): Sub => ({ id: `t${i}`, kind: "tail", stream, cursor: "now" })),
-    ...grouped.map((stream, i): Sub => ({ id: `g${i}`, kind: "group", stream })),
+    ...grouped.map((stream, i): Sub => ({ id: `g${i}`, kind: "group", stream, cursor: groupCursors.get(stream) ?? "beginning" })),
   ];
   const byId = new Map(subs.map((s) => [s.id, s]));
   const spec = produceSpec(o, false);
@@ -85,12 +88,10 @@ export async function mux(ctx: Ctx, signal: AbortSignal): Promise<Record<string,
     while (!signal.aborted) {
       const body = JSON.stringify({
         waitMs,
-        subs: subs.map((s) => s.kind === "tail"
-          ? { id: s.id, kind: "tail", stream: s.stream, key, cursor: s.cursor }
-          : { id: s.id, kind: "group", stream: s.stream, key, group, max: pull, visibilityMs }),
+        subs: subs.map((s) => ({ id: s.id, kind: "tail", stream: s.stream, key, cursor: s.cursor })),
       });
-      // Not cancelled at the deadline: an answer that leased messages is
-      // always read and settled, so the run's delivery count is exact.
+      // Not cancelled at the deadline: an answer that delivered records is
+      // always counted and checkpointed, so the run's delivery count is exact.
       const r = await http.call("POST", path, { body, contentType: "application/json", timeoutMs: waitMs + 30_000 });
       if (r.status !== 200) {
         if (signal.aborted) return done();
@@ -109,33 +110,23 @@ export async function mux(ctx: Ctx, signal: AbortSignal): Promise<Record<string,
           meter.errorCode(`${entry.status ?? 0}:${entry.error.code}`);
           continue;
         }
+        sub.cursor = entry.cursor ?? sub.cursor;
+        const recs = entry.records ?? [];
         if (sub.kind === "tail") {
-          sub.cursor = entry.cursor ?? sub.cursor;
-          const recs = entry.records ?? [];
           if (ctx.owner) countOracle(meter, ctx.owner, recs);
           deliver(meter, sub.stream, recs.length, recs.reduce<number>((n, v) => n + Buffer.byteLength(JSON.stringify(v)), 0));
           meter.add("tail_answers");
           continue;
         }
-        const msgs = entry.messages ?? [];
-        if (msgs.length === 0) continue;
+        if (recs.length === 0) continue;
         meter.add("pulls");
-        const isBytes = bytesStreams.has(sub.stream);
-        if (ctx.owner && !isBytes) countOracle(meter, ctx.owner, msgs.map((m) => m.value));
-        let n = 0;
-        for (const m of msgs) {
-          n += isBytes && typeof m.value === "string" ? b64Len(m.value) : Buffer.byteLength(JSON.stringify(m.value));
-          if (m.attempts > 1) meter.add("redelivered_records");
-        }
-        deliver(meter, sub.stream, msgs.length, n);
-        if (settle !== "every") continue;
-        const sb = JSON.stringify({ acks: msgs.map((m) => ({ leaseToken: m.leaseToken })), retries: [], extends: [] });
-        const s = await http.call("POST", `/v1/streams/${encName(sub.stream)}/consumers/${encodeURIComponent(group)}:settle`, { body: sb, contentType: "application/json" });
+        if (ctx.owner) countOracle(meter, ctx.owner, recs);
+        deliver(meter, sub.stream, recs.length, recs.reduce<number>((n, v) => n + Buffer.byteLength(JSON.stringify(v)), 0));
+        if (settle !== "every" || !sub.cursor) continue;
+        const sb = JSON.stringify({ cursor: sub.cursor });
+        const s = await http.call("PUT", `/v1/streams/${encName(sub.stream)}/consumers/${encodeURIComponent(group)}`, { body: sb, contentType: "application/json" });
         meter.add("settles");
-        if (s.status === 200) {
-          const sj = parseJson<Record<string, number>>(s, meter, "settle") ?? {};
-          for (const k of ["acked", "retried", "extended", "dlq", "stale"]) meter.add(`settle_${k}`, sj[k] ?? 0);
-        }
+        if (s.status === 200 || s.status === 201) meter.add("settle_acked", recs.length);
       }
     }
   } finally {

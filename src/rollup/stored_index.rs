@@ -102,7 +102,9 @@ impl Pending {
 
 impl StoredRow {
     /// One log's gauge going from `held` to `now`: an increase is stored and
-    /// written, a decrease given back.
+    /// written, a decrease given back. Across a shard split or merge, the
+    /// child log's initial gauge increase also increments the operator-only
+    /// `written` counter while `bytes` nets cleanly across the pair.
     fn step(&mut self, held: u64, now: u64, project: &ProjectId) -> anyhow::Result<()> {
         if let Some(grown) = now.checked_sub(held) {
             self.bytes = self.bytes.saturating_add(grown);

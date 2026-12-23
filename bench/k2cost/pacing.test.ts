@@ -59,7 +59,7 @@ test("group --stagger starts stream i's consumer, and then its pulls, i x SECS a
   const span = performance.now() - t0;
   const reads = [0, 1, 2].map((i) => arrivals("GET", new RegExp(`^/v1/streams/g/0000${i}$`)));
   const configs = [0, 1, 2].map((i) => arrivals("PUT", new RegExp(`^/v1/streams/g/0000${i}/consumers/`)));
-  const pulls = [0, 1, 2].map((i) => arrivals("POST", new RegExp(`^/v1/streams/g/0000${i}/consumers/[^/]+:pull$`)));
+  const pulls = [0, 1, 2].map((i) => arrivals("GET", new RegExp(`^/v1/streams/g/0000${i}/records:long-poll$`)));
   cell.trace = null;
   expect([r.group, reads.map((x) => x.length), configs.map((x) => x.length)])
     .toEqual([expect.objectContaining({ streams: 3, config_conflicts: 0 }), [1, 1, 1], [1, 1, 1]]);

@@ -464,88 +464,51 @@ export async function group(ctx: Ctx, signal: AbortSignal): Promise<Record<strin
   const staggerMs = o.num("stagger", 0) * 1000;
   if (!(staggerMs >= 0)) throw new Error("--stagger must be >= 0 seconds");
   const paced = (i: number, t0: number) => sleep(t0 + i * staggerMs - performance.now(), signal);
-  const rng = new Rng(ctx.seed, 5);
   const ts: Target[] = Array.from({ length: ctx.streams }, (_, i) => {
     const n = streamName(ctx.prefix, i);
     return { name: n, key: "", id: n };
   });
-  const bytesStream = new Map<string, boolean>();
-  const cfg = JSON.stringify({ maxBatchRecords: pull, visibilityTimeoutMs: visibilityMs, maxAttempts, deadLetterStream: dlq });
-  let conflicts = 0;
+  const cursors = new Map<string, string>();
   const setupAt = performance.now();
   await pool(ts.length, staggerMs > 0 ? 1 : 8, async (i) => {
     await paced(i, setupAt);
     const t = ts[i]!;
-    const md = await http.call("GET", `/v1/streams/${encName(t.name)}`);
-    if (md.status === 200) {
-      const j = parseJson<{ contentType?: string }>(md, meter, "metadata");
-      bytesStream.set(t.name, !(j?.contentType ?? "application/json").startsWith("application/json"));
-    }
+    await http.call("GET", `/v1/streams/${encName(t.name)}`);
     for (let a = 0; a < 6; a++) {
-      const r = await http.call("PUT", `/v1/streams/${encName(t.name)}/consumers/${encodeURIComponent(name)}`, { body: cfg, contentType: "application/json" });
-      if (r.status === 200 || r.status === 201) return;
-      if (r.status === 409 && errCode(r) === "consumer_config_conflict") {
-        conflicts++;
-        process.stderr.write(`[k2gen group] ${t.name}/${name}: existing config differs; pulls clamp to it\n`);
+      const r = await http.call("PUT", `/v1/streams/${encName(t.name)}/consumers/${encodeURIComponent(name)}`, { body: "{}", contentType: "application/json" });
+      if (r.status === 200 || r.status === 201) {
+        const j = parseJson<{ cursor?: string }>(r, meter, "consumer");
+        cursors.set(t.name, j?.cursor ?? "beginning");
         return;
       }
       await sleep(backoffMs(r), stop.signal);
     }
   });
+  const rd = new Reader(http, meter, o.int("record-bytes", 1024), ctx.owner);
   const prod = startProducer(ctx, signal);
   const base = (t: Target) => `/v1/streams/${encName(t.name)}/consumers/${encodeURIComponent(name)}`;
   const loop = async (t: Target): Promise<void> => {
-    const isBytes = bytesStream.get(t.name) ?? false;
-    const body = JSON.stringify({ max: pull, waitMs });
+    let cursor = cursors.get(t.name) ?? "beginning";
     while (!signal.aborted) {
-      // Not cancelled at the deadline: a pull that leased messages is
-      // always read and settled, so the run's delivery count is exact.
-      const r = await http.call("POST", `${base(t)}:pull`, { body, contentType: "application/json", timeoutMs: waitMs + 30_000 });
-      if (r.status !== 200) {
+      // Not cancelled at the deadline: a page already read is always counted
+      // and checkpointed, so the run's delivery count matches server metering.
+      const pg = await rd.page(t, cursor, { live: true, waitMs });
+      if (!pg.ok) {
         if (signal.aborted) return;
-        await sleep(backoffMs(r), signal);
+        await sleep(backoffMs(pg.r), signal);
         continue;
       }
-      meter.readMs(r.ms);
       meter.add("pulls");
-      const j = parseJson<{ messages: PullMsg[]; backlog: number }>(r, meter, "pull");
-      if (!j) {
-        if (ctx.owner && !isBytes) countOracle(meter, ctx.owner, [null]); // a corrupt delivery, as a page
-        await sleep(1000, signal);
+      if (pg.next) cursor = pg.next;
+      if (pg.records === 0) {
+        if (untilEmpty && pg.upToDate && !prod) return;
         continue;
       }
-      const msgs = j.messages ?? [];
-      if (msgs.length === 0) {
-        meter.add("empty_polls");
-        if (untilEmpty && j.backlog === 0 && !prod) return;
-        continue;
-      }
-      if (ctx.owner && !isBytes) countOracle(meter, ctx.owner, msgs.map((m) => m.value));
-      let bytes = 0;
-      for (const m of msgs) {
-        bytes += isBytes && typeof m.value === "string" ? b64Len(m.value) : Buffer.byteLength(JSON.stringify(m.value));
-        if (m.attempts > 1) meter.add("redelivered_records");
-      }
-      const tl = meter.tally(t.id);
-      tl.delivered_records += msgs.length;
-      tl.delivered_bytes += bytes;
-      meter.add("delivered_records", msgs.length);
-      meter.add("delivered_payload_bytes", bytes);
       if (settleMode !== "every") continue;
-      const acks: object[] = [], retries: object[] = [], extendsList: object[] = [];
-      for (const m of msgs) {
-        const u = rng.next();
-        if (u < retryFrac) retries.push({ leaseToken: m.leaseToken, delayMs: 1000 });
-        else if (u < retryFrac + extendFrac) extendsList.push({ leaseToken: m.leaseToken, visibilityMs });
-        else acks.push({ leaseToken: m.leaseToken });
-      }
-      const sb = JSON.stringify({ acks, retries, extends: extendsList });
-      const s = await http.call("POST", `${base(t)}:settle`, { body: sb, contentType: "application/json" });
+      const sb = JSON.stringify({ cursor });
+      const s = await http.call("PUT", base(t), { body: sb, contentType: "application/json" });
       meter.add("settles");
-      if (s.status === 200) {
-        const sj = parseJson<Record<string, number>>(s, meter, "settle") ?? {};
-        for (const k of ["acked", "retried", "extended", "dlq", "stale"]) meter.add(`settle_${k}`, sj[k] ?? 0);
-      }
+      if (s.status === 200 || s.status === 201) meter.add("settle_acked", pg.records);
     }
   };
   const loops: Promise<void>[] = [];
@@ -554,7 +517,7 @@ export async function group(ctx: Ctx, signal: AbortSignal): Promise<Record<strin
   await Promise.all(loops);
   const producer = prod ? await prod.done : {};
   return {
-    group: { name, pull, consumers_per_stream: consumers, settle: settleMode, wait_ms: waitMs, visibility_ms: visibilityMs, retry_frac: retryFrac, extend_frac: extendFrac, dlq: dlq ?? null, max_attempts: maxAttempts ?? null, until_empty: untilEmpty, config_conflicts: conflicts, streams: ts.length, stagger_secs: staggerMs / 1000 },
+    group: { name, pull, consumers_per_stream: consumers, settle: settleMode, wait_ms: waitMs, visibility_ms: visibilityMs, retry_frac: retryFrac, extend_frac: extendFrac, dlq: dlq ?? null, max_attempts: maxAttempts ?? null, until_empty: untilEmpty, config_conflicts: 0, streams: ts.length, stagger_secs: staggerMs / 1000 },
     ...producer,
   };
 }

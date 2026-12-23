@@ -199,15 +199,13 @@ async fn rollup_cache_policy_admits_compacted_hot_prefixes_and_excludes_ops_raw(
     let store = Arc::new(TableGets::default());
     let cache = Arc::new(BlockCache::with_capacity(16 << 20));
     let (db, metrics) = open_fast_compacting_rollup(store.clone(), cache.clone()).await;
-    let hot_keys: [&[u8]; 9] = [
+    let hot_keys: [&[u8]; 7] = [
         b"container/2026-10/p1",
         b"meta/usage-cursor",
         b"month/2026-10",
-        b"name/2026-10/p1/s1",
         b"ops/m1/2026-10-01T00:00",
-        b"segment/2026-10/h1",
+        b"shard-proj/p1/1",
         b"source/2026-10/src1",
-        b"stored-seg/p1/h1",
         b"stored/p1",
     ];
     let flush = slatedb::config::FlushOptions {

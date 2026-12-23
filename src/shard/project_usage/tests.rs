@@ -413,3 +413,95 @@ fn acknowledged_changes_only_grow() {
     acks.note(1, 6);
     assert_eq!(acks.through(1), 6);
 }
+
+/// Two concurrent `count_project_usage` callers (for instance the usage
+/// drainer racing a split or merge prepare) count the inherited streams
+/// strictly once: neither `owned_bytes` nor `storage_byte_ms_month` doubles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn concurrent_count_project_usage_counts_once() {
+    let now = month_start_ms(2026, 5) + 1_000_000;
+    let _clock = Clock::at(now).await;
+    let split = now - 60_000;
+    let rows = vec![project_usage::mark_row(split)];
+    let rig = Rig::over("usage-concurrent-count", store(), rows).await;
+    let mut tails = slatedb::WriteBatch::new();
+    seed_billed(&mut tails, &A, ("p", 400), &TailFields::default());
+    rig.db.write(tails).await.unwrap();
+
+    let held = rig.engine.test_hold_commit().await;
+    let (first, _reply) = billed(B, None, b"first");
+    rig.engine.tx.try_send(first).unwrap();
+    queued(&rig, 0).await;
+    let release = async {
+        queued(&rig, 1).await;
+        drop(held);
+    };
+    let ((a, b), ()) = futures_util::future::join(
+        futures_util::future::join(
+            rig.engine.count_project_usage(),
+            rig.engine.count_project_usage(),
+        ),
+        release,
+    )
+    .await;
+    a.unwrap();
+    b.unwrap();
+    let page = rig.engine.unsent_usage(0, 10).await.unwrap().unwrap();
+    let p = page
+        .snapshots
+        .iter()
+        .find(|s| s.identity.container_id == "p")
+        .unwrap();
+    assert_eq!(
+        (figures(p).4, p.storage_byte_ms_month.as_str()),
+        (400, "24000000")
+    );
+    rig.stop().await;
+}
+
+/// Duplicate `CountStep` operations arriving in one commit group or after the
+/// count has already published are ignored by `GroupUsage::count`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn duplicate_count_steps_in_one_or_later_group_are_ignored() {
+    use super::CountStep;
+    use crate::shard::seal::SealCommit;
+    use crate::tenant::ProjectId;
+    use std::collections::HashMap;
+
+    let now = month_start_ms(2026, 5) + 1_000_000;
+    let _clock = Clock::at(now).await;
+    let split = now - 60_000;
+    let rig = Rig::over(
+        "usage-dup-step",
+        store(),
+        vec![project_usage::mark_row(split)],
+    )
+    .await;
+    rig.engine.read_usage().await.unwrap();
+    let make = || {
+        let (resp, _rx) = tokio::sync::oneshot::channel();
+        let mut owned = HashMap::new();
+        owned.insert(ProjectId::new("p").unwrap(), 500);
+        CommitOp::Seal(Box::new(SealCommit::Count(CountStep {
+            since_ms: split,
+            owned,
+            resp,
+        })))
+    };
+    // Two CountSteps in one group (hits `self.counted == true`).
+    rig.group(vec![make(), make()]).await;
+    // A third CountStep after `since_ms` is cleared (hits `since_ms.is_none()`).
+    rig.group(vec![make()]).await;
+    rig.db.flush().await.unwrap();
+    let page = rig.engine.unsent_usage(0, 10).await.unwrap().unwrap();
+    let p = page
+        .snapshots
+        .iter()
+        .find(|s| s.identity.container_id == "p")
+        .unwrap();
+    assert_eq!(
+        (figures(p).4, p.storage_byte_ms_month.as_str()),
+        (500, "30000000")
+    );
+    rig.stop().await;
+}

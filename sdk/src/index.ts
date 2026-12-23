@@ -7,8 +7,8 @@
  *
  * Zero dependencies; Node 18+, Bun, Deno, browsers. Authentication
  * (token) belongs to the client; encryption (encryptionKey) belongs to
- * the stream handle. All cursors, message ids, and lease tokens are
- * opaque signed strings minted by the server.
+ * the stream handle. All cursors and message ids are opaque signed
+ * strings minted by the server.
  *
  *   const client = new StreamsClient({ url, token });
  *   const orders = await client.createStream("orders", {
@@ -63,9 +63,7 @@ export interface StreamsClientOptions {
    * also sent again after them until 15 s have passed since the first, whatever
    * `transport` says); a producer append is sent again with the same
    * sequence, which the server deduplicates (a replay it refuses rejects
-   * with `AppendOutcomeUnknownError`), and a batch settlement with
-   * the same decisions (an ack the lost attempt applied counts `stale`; a
-   * retry or an extend it applied is applied again). Plain appends, stream
+   * with `AppendOutcomeUnknownError`). Plain appends, stream
    * deletion and a subscription's reads (its loop reconnects) are never
    * replayed this way. Set it to `false` when a `fetch` failure means
    * configuration (a wrong URL, a blocked origin) rather than a restart;
@@ -73,9 +71,9 @@ export interface StreamsClientOptions {
    */
   retry?: { transport?: boolean };
   /**
-   * `true` (the default): every `subscribe()` tail past its catch-up,
-   * consumer iterator (`messages()`) and watch subscription of this client
-   * waits through ONE multiplexed long-poll (`POST
+   * `true` (the default): every `subscribe()` tail past its catch-up
+   * (including a durable consumer's `subscribe()`) and watch subscription of
+   * this client waits through ONE multiplexed long-poll (`POST
    * /v1/containers/{container}/live:wait`) instead of one long-poll each, when
    * the client knows its `container` and has a token. A cell without that
    * route answers `404`, and the client then waits per stream for the rest

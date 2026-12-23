@@ -364,6 +364,37 @@ async fn non_owner_skips_deleted_queue_and_locally_owned_split_streams() {
         "local split seg: {}",
         String::from_utf8_lossy(&body)
     );
+    assert_consumer_routes_refused_early(addr_a, &spl_url, &s_hdr).await;
     super::fixture_http::engine_shutdown(&a).await;
     super::fixture_http::engine_shutdown(&b).await;
+}
+
+/// Consumer rows stay on the root shard, so owning a child segment does not
+/// exempt consumer routes from early `409 not_stream_owner` refusal.
+async fn assert_consumer_routes_refused_early(
+    addr: std::net::SocketAddr,
+    stream_url: &str,
+    headers: &[(&str, &str)],
+) {
+    let opt = [headers[0], headers[1], ("streams-forwarded", "opt-out")];
+    for method in ["PUT", "GET", "DELETE"] {
+        let (st, _, body) = super::fixture_requests::preq(
+            addr,
+            method,
+            &format!("{stream_url}/consumers/w"),
+            &opt,
+            if method == "PUT" {
+                &b"{}"[..]
+            } else {
+                &b""[..]
+            },
+        )
+        .await;
+        let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (st, err["error"]["code"].as_str()),
+            (409, Some("not_stream_owner")),
+            "{method} consumer on child-segment owner must be refused early: {err}"
+        );
+    }
 }

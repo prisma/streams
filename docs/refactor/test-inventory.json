@@ -697,7 +697,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "da62fb7d569f19c76986e65f8a51ae332abe3a28488cd7d22ba8138e1097f9c4",
+    "function_sha256": "fd1fc91beb8768f6aef6ec49ff581b97b52464872932307612c4073f243261a7",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_product.rs",
@@ -713,7 +713,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7bf23e5863a9b7273ef5da2ff40c25eabdc126c399590b20491773c8f255409b",
+    "function_sha256": "f4c8474ccdaa091f6bf3470de1de71d6a7090321c04c5ee8b293fdad6b721d87",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_product.rs",
@@ -4459,7 +4459,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "02f787312fae1c18cb2b3f1982c3ccf8f1bd009e2c1c47b5d2e6d29dfa62f469",
+    "function_sha256": "f3267c67ef70e8ee28fc6fd8b4219665e48a4d00d444c691ffe7841d9e07aa66",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_product.rs",
@@ -7963,6 +7963,17 @@
     "scenarios": []
   },
   {
+    "name": "debug_load_sums_seal_fence_entries",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "7bef873b56ece5b3363ead0a631c6c2c9cf805f8e24dba1870dcad67e286b115",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/security_usage.rs",
+    "scenarios": []
+  },
+  {
     "name": "debug_store_reports_the_count_bounds_pools",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -9999,7 +10010,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7c648fda5b438410629249093dd62d562bba86883c4224e1c0f22c8927831194",
+    "function_sha256": "e1a9c6aab5a1cc957af8b4352b82cd309b5b80adc1fca8f1bae333af1f486107",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/quota_tracker.rs",
@@ -14167,6 +14178,21 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_workload.rs",
+    "scenarios": []
+  },
+  {
+    "name": "unsent_usage_and_emit_error_levels_reflect_shard_state",
+    "attributes": [
+      "#[tokio::test(crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "b9e1536fca712d633f07a0c24a2f435b9348c8d4e07b30d2016b5a7dd1cfbbf6",
+    "mechanisms": [],
+    "configuration": [
+      "let (seed, _) = http_rig(closed_store.clone()).await;",
+      "let seed_engine = seed",
+      "engine_shutdown(&seed).await;"
+    ],
+    "file": "src/dst/tests/billing_usage.rs",
     "scenarios": []
   },
   {

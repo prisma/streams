@@ -516,12 +516,10 @@ pub(crate) fn rollup_cache_policy() -> slatedb::BlockCachePolicy {
         CacheTarget::data::<&[u8], _>(b"container/".as_slice()..b"container0".as_slice()),
         CacheTarget::data::<&[u8], _>(b"meta/".as_slice()..b"meta0".as_slice()),
         CacheTarget::data::<&[u8], _>(b"month/".as_slice()..b"month0".as_slice()),
-        CacheTarget::data::<&[u8], _>(b"name/".as_slice()..b"name0".as_slice()),
         CacheTarget::data::<&[u8], _>(b"ops/m1/".as_slice()..b"ops/m10".as_slice()),
-        CacheTarget::data::<&[u8], _>(b"segment/".as_slice()..b"segment0".as_slice()),
+        CacheTarget::data::<&[u8], _>(b"shard-proj/".as_slice()..b"shard-proj0".as_slice()),
         CacheTarget::data::<&[u8], _>(b"source/".as_slice()..b"source0".as_slice()),
-        // `'-'` (0x2D) < `'/'` (0x2F) < `'0'` (0x30): spans both `stored-seg/` and `stored/`.
-        CacheTarget::data::<&[u8], _>(b"stored-seg/".as_slice()..b"stored0".as_slice()),
+        CacheTarget::data::<&[u8], _>(b"stored/".as_slice()..b"stored0".as_slice()),
     ];
     slatedb::BlockCachePolicy::default()
         .with_flush_targets(&targets)

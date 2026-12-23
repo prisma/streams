@@ -152,3 +152,33 @@ pub(super) fn failed(error: ConsumerFailure) -> Response {
     }
     answers::retry_unavailable(error.code, response)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::failed;
+    use crate::application::consumer::{ConsumerFailure, FailureClass};
+
+    #[test]
+    fn only_a_wrong_key_is_tagged_for_the_audit() {
+        let make = |class, code| ConsumerFailure {
+            class,
+            code,
+            message: "m".to_owned(),
+            retryable: false,
+            owner: None,
+            auth: None,
+        };
+        let tag = |r: &axum::response::Response| {
+            r.extensions()
+                .get::<crate::audit::DenialTag>()
+                .map(|t| t.code)
+        };
+        let wrong = failed(make(FailureClass::Denied, "wrong_key"));
+        let missing = failed(make(FailureClass::Missing, "consumer_not_found"));
+        assert_eq!(
+            (wrong.status().as_u16(), tag(&wrong)),
+            (403, Some("wrong_key"))
+        );
+        assert_eq!((missing.status().as_u16(), tag(&missing)), (404, None));
+    }
+}

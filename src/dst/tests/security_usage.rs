@@ -131,3 +131,32 @@ async fn a_signed_month_is_refused_on_the_usage_route() {
     }
     engine_shutdown(&state).await;
 }
+
+/// `/v1/debug/load` sums `seal_fence_entries` across open shard engines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn debug_load_sums_seal_fence_entries() {
+    let (state, addr) = super::fixture_http::http_rig(super::fixture_storage::mem()).await;
+    let engine = state
+        .shards
+        .resolve(&[0u8; 16], crate::shard_directory::Adoption::External)
+        .await
+        .unwrap();
+    let (resp, rx) = tokio::sync::oneshot::channel();
+    engine
+        .try_seal_fence(crate::shard::SealFenceReq {
+            hash: [0xAB; 16],
+            generation: 7,
+            resp,
+        })
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    let (st, _, b) = preq(addr, "GET", "/v1/debug/load", &[], b"").await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+    let doc: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(doc["cardinality"]["seal_fence_entries"].as_u64(), Some(1));
+    assert_eq!(
+        doc["cardinality"]["seal_fence_max_generation"].as_u64(),
+        Some(7)
+    );
+    engine_shutdown(&state).await;
+}

@@ -80,7 +80,7 @@ export class FakeCell {
   /** Pages are metered when rendered and sent this many ms later (a slow
    * transfer): a reader that abandons one leaves it metered, uncounted. */
   pageDelayMs = 0;
-  groups = new Map<string, number>();
+  groups = new Map<string, { cursor: string; routingKey: string | null; updatedAt: number }>();
   /** A descriptor slot's freshness (the server's is 5 s). */
   slotTtlMs = 5000;
   /** A store fetch's latency. */
@@ -338,62 +338,54 @@ export class FakeCell {
           out.push({ id: sub.id, status: 404, error: { code: "stream_not_found", message: "stream_not_found", retryable: false } });
           continue;
         }
-        if (sub.kind === "tail") {
-          const from = offsetOf(sub.cursor ?? "beginning", recs.length);
-          if (sub.cursor === "now" || from < recs.length) {
-            const page = recs.slice(from);
-            const m = this.meter(project);
-            m.readRecords += page.length;
-            m.readPayloadBytes += page.reduce((n, r) => n + r.length, 0);
-            out.push({ id: sub.id, records: page.map((r) => JSON.parse(r)), cursor: cursorOf(recs.length), upToDate: true, sealed: false });
-          }
-          continue;
+        if (sub.kind !== "tail") {
+          return null;
         }
-        const key = `${project}/${sub.stream}/${sub.group}`;
-        const at = this.groups.get(key) ?? 0;
-        if (at >= recs.length) continue;
-        const leased = recs.slice(at, at + (sub.max ?? 10));
-        this.groups.set(key, at + leased.length);
-        const m = this.meter(project);
-        const messages = leased.map((r, i) => {
-          const value = JSON.parse(r);
-          m.readRecords++;
-          m.readPayloadBytes += Buffer.byteLength(JSON.stringify(value));
-          return { id: `${at + i}`, routingKey: "", leaseToken: `${key}:${at + i}`, attempts: 1, value };
-        });
-        out.push({ id: sub.id, backlog: recs.length - at - leased.length, messages });
+        const from = offsetOf(sub.cursor ?? "beginning", recs.length);
+        if (sub.cursor === "now" || from < recs.length) {
+          const page = recs.slice(from);
+          const m = this.meter(project);
+          m.readRecords += page.length;
+          m.readPayloadBytes += page.reduce((n, r) => n + r.length, 0);
+          out.push({ id: sub.id, records: page.map((r) => JSON.parse(r)), cursor: cursorOf(recs.length), upToDate: true, sealed: false });
+        }
       }
       return out;
     };
     let results = ready();
+    if (results === null) return error(400, "invalid_request");
     if (results.length === 0) {
       await this.waitAppend(Math.min(body.waitMs ?? 25_000, 25_000), req.signal);
-      results = ready();
+      results = ready() ?? [];
     }
     return json(200, { results });
   }
 
-  private async consumer(project: string, name: string, op: string, recs: string[], req: Request): Promise<Response> {
-    const key = `${project}/${name}/${op.split("/")[2]!.split(":")[0]}`;
-    if (op.endsWith(":settle")) {
-      const body = (await req.json()) as { acks?: unknown[] };
-      return json(200, { acked: body.acks?.length ?? 0, retried: 0, extended: 0, dlq: 0, stale: 0 });
+  private async consumer(project: string, name: string, op: string, _recs: string[], req: Request): Promise<Response> {
+    if (op.endsWith(":pull") || op.endsWith(":settle")) return error(405, "method_not_allowed");
+    const consumer = decodeURIComponent(op.split("/")[2]!);
+    const key = `${project}/${name}/${consumer}`;
+    if (req.method === "GET") {
+      const row = this.groups.get(key);
+      return row ? json(200, { name: consumer, ...row }) : error(404, "consumer_not_found");
     }
-    if (!op.endsWith(":pull")) return json(201, {});
-    const { max, waitMs } = (await req.json()) as { max: number; waitMs?: number };
-    // Nothing to lease: wait up to waitMs for an append, as the server does.
-    if ((this.groups.get(key) ?? 0) >= recs.length && waitMs) await this.waitAppend(waitMs, req.signal);
-    const at = this.groups.get(key) ?? 0;
-    const out = recs.slice(at, at + max);
-    this.groups.set(key, at + out.length);
-    const meter = this.meter(project);
-    const messages = out.map((r, i) => {
-      const value = JSON.parse(r);
-      meter.readRecords++;
-      meter.readPayloadBytes += Buffer.byteLength(JSON.stringify(value));
-      return { leaseToken: `${key}:${at + i}`, attempts: 1, value };
-    });
-    return json(200, { messages, backlog: recs.length - at - out.length });
+    if (req.method === "DELETE") {
+      return this.groups.delete(key) ? new Response(null, { status: 204 }) : error(404, "consumer_not_found");
+    }
+    if (req.method !== "PUT") return error(405, "method_not_allowed");
+    const text = await req.text();
+    const input = (text.trim() ? JSON.parse(text) : {}) as Record<string, unknown>;
+    for (const k of Object.keys(input)) {
+      if (k !== "cursor" && k !== "routingKey") return error(400, "invalid_config");
+    }
+    const prev = this.groups.get(key);
+    const row = {
+      cursor: typeof input.cursor === "string" ? input.cursor : (prev?.cursor ?? "beginning"),
+      routingKey: typeof input.routingKey === "string" ? input.routingKey : (prev?.routingKey ?? null),
+      updatedAt: Date.now(),
+    };
+    this.groups.set(key, row);
+    return json(prev ? 200 : 201, { name: consumer, ...row });
   }
 }
 

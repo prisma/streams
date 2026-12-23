@@ -791,3 +791,138 @@ async fn read_batches_survive_crash_in_the_spool() {
     assert_eq!(state.billing.read_spool().unwrap().depth().await, 0);
     engine_shutdown(&state).await;
 }
+
+/// Captures the `tracing::Level` of every event emitted on this thread.
+struct DrainLevelLog {
+    levels: std::sync::Arc<std::sync::Mutex<Vec<tracing::Level>>>,
+    _guard: tracing::subscriber::DefaultGuard,
+    _peer: tracing::Dispatch,
+}
+
+impl DrainLevelLog {
+    fn capture() -> Self {
+        use tracing_subscriber::layer::{Context, SubscriberExt};
+        struct Layer(std::sync::Arc<std::sync::Mutex<Vec<tracing::Level>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Layer {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                self.0.lock().unwrap().push(*event.metadata().level());
+            }
+        }
+        let peer = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let levels = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Layer(std::sync::Arc::clone(&levels))),
+        );
+        Self {
+            levels,
+            _guard: guard,
+            _peer: peer,
+        }
+    }
+
+    fn take(&self) -> Vec<tracing::Level> {
+        std::mem::take(&mut *self.levels.lock().unwrap())
+    }
+}
+
+/// `AppState::unsent_usage` reports `(0, false)` when clean, `(N, false)` for
+/// dirty project rows, and `(_, true)` when a shard's rows are unreadable;
+/// `drain_once` logs `ERROR` for an open-engine read error and `DEBUG` once closed.
+#[tokio::test(crate = "crate::test_rt")]
+async fn unsent_usage_and_emit_error_levels_reflect_shard_state() {
+    use crate::billing::project_usage::{self, ProjectUsage};
+
+    let store = mem();
+    let (state, _addr) = http_rig(store.clone()).await;
+    let engine = state
+        .shards
+        .resolve(&[0u8; 16], crate::shard_directory::Adoption::External)
+        .await
+        .unwrap();
+    assert_eq!(state.unsent_usage().await, (0, false));
+
+    let mut u = ProjectUsage::opened(1_000);
+    u.stamp(1);
+    for project in ["p1", "p2"] {
+        engine
+            .db
+            .put(project_usage::key(engine.home(), project), u.encode())
+            .await
+            .unwrap();
+    }
+    let bad_key = project_usage::key(engine.home(), "corrupt");
+    engine.db.put(&bad_key, b"{").await.unwrap();
+    engine.db.flush().await.unwrap();
+    engine_shutdown(&state).await;
+
+    let (faulted, _fault_addr) = http_rig(store).await;
+    let fault_engine = faulted
+        .shards
+        .resolve(&[0u8; 16], crate::shard_directory::Adoption::External)
+        .await
+        .unwrap();
+    assert_eq!(faulted.unsent_usage().await, (0, true));
+
+    let log = DrainLevelLog::capture();
+    assert_eq!(crate::billing::drain_once(&faulted).await.unwrap(), 0);
+    let open_levels = log.take();
+    assert!(
+        open_levels.contains(&tracing::Level::ERROR),
+        "open-engine usage read error must log ERROR: {open_levels:?}"
+    );
+
+    fault_engine.db.delete(&bad_key).await.unwrap();
+    fault_engine.db.flush().await.unwrap();
+    assert_eq!(faulted.unsent_usage().await, (2, false));
+    engine_shutdown(&faulted).await;
+
+    // Closing an engine while `emit_shard_usage` is counting its inherited
+    // streams hits `Err(error) if engine.is_closed()` and logs DEBUG only.
+    let closed_store = mem();
+    let (seed, _) = http_rig(closed_store.clone()).await;
+    let seed_engine = seed
+        .shards
+        .resolve(&[0u8; 16], crate::shard_directory::Adoption::External)
+        .await
+        .unwrap();
+    let (mark_k, mark_v) = project_usage::mark_row(1);
+    seed_engine.db.put(&mark_k, &mark_v).await.unwrap();
+    seed_engine.db.flush().await.unwrap();
+    engine_shutdown(&seed).await;
+
+    let (closing, _) = http_rig(closed_store).await;
+    let close_engine = closing
+        .shards
+        .resolve(&[0u8; 16], crate::shard_directory::Adoption::External)
+        .await
+        .unwrap();
+    let held = close_engine.test_hold_commit().await;
+    let (resp, _rx) = tokio::sync::oneshot::channel();
+    close_engine
+        .try_seal_fence(crate::shard::SealFenceReq {
+            hash: [1u8; 16],
+            generation: 1,
+            resp,
+        })
+        .unwrap();
+    let _ = log.take();
+    let close = async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while close_engine.queued_ops() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(close_engine.queued_ops() > 0, "count op never queued");
+        close_engine.begin_close();
+        drop(held);
+    };
+    let (drained, ()) =
+        futures_util::future::join(crate::billing::drain_once(&closing), close).await;
+    assert_eq!(drained.unwrap(), 0);
+    let closed_levels = log.take();
+    assert!(
+        !closed_levels.contains(&tracing::Level::ERROR)
+            && closed_levels.contains(&tracing::Level::DEBUG),
+        "closed-engine usage read error must log DEBUG only: {closed_levels:?}"
+    );
+    engine_shutdown(&closing).await;
+}

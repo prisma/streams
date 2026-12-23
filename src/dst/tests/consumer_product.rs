@@ -156,6 +156,9 @@ async fn a_consumer_refuses_a_cursor_that_is_not_its_own() {
     let long = serde_json::json!({"routingKey": "r".repeat(1025)}).to_string();
     let (st, refused) = consumer(addr, "PUT", path, long.as_bytes()).await;
     assert_eq!((st, code(&refused)), (400, "invalid_routing_key"));
+    let max_rk = format!(r#"{{"routingKey":"{}"}}"#, "r".repeat(1024));
+    let (st, _) = consumer(addr, "PUT", "mine/consumers/maxrk", max_rk.as_bytes()).await;
+    assert_eq!(st, 201, "a 1024-byte routing key is within MAX_ROUTING_KEY");
     assert_eq!(consumer(addr, "GET", path, b"").await, (200, stored));
     engine_shutdown(&state).await;
 }
@@ -188,6 +191,16 @@ async fn a_consumer_is_created_once_and_leases_nothing() {
     let (st, _, b) = preq(addr, "POST", &wait, &[], body.as_bytes()).await;
     let refused: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!((st, code(&refused)), (400, "invalid_request"), "{refused}");
+    // An unavailable failure on a closed shard is reported retryable.
+    for engine in state.shards.engines() {
+        engine.begin_close();
+    }
+    let (st, unavail) = consumer(addr, "PUT", path, b"{}").await;
+    assert_eq!(
+        (st, unavail["error"]["retryable"].as_bool()),
+        (503, Some(true)),
+        "closed-shard consumer PUT must be retryable: {unavail}"
+    );
     engine_shutdown(&state).await;
 }
 
@@ -201,6 +214,12 @@ async fn a_replaced_streams_consumer_is_not_the_replacements() {
     assert_eq!(consumer(addr, "PUT", path, b"{}").await.0, 201);
     let (st, _, _) = preq(addr, "DELETE", "/v1/streams/again", &KEY, b"").await;
     assert_eq!(st, 204);
+    let (st, gone) = consumer(addr, "GET", path, b"").await;
+    assert_eq!(
+        (st, code(&gone)),
+        (404, "not_found"),
+        "a tombstoned stream refuses consumer reads before recreation"
+    );
     create_json_stream(addr, "again").await;
     let (st, missing) = consumer(addr, "GET", path, b"").await;
     assert_eq!((st, code(&missing)), (404, "consumer_not_found"));

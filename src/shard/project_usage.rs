@@ -25,6 +25,7 @@ use std::sync::Mutex;
 #[derive(Default)]
 pub(crate) struct ShardUsage {
     read: tokio::sync::OnceCell<()>,
+    counting: tokio::sync::Mutex<()>,
     rows: Mutex<Rows>,
 }
 
@@ -219,6 +220,7 @@ impl ShardEngine {
     /// are not counted yet: one scan of the log at one snapshot, whose rows
     /// and tails agree, then the committer adds what it found.
     pub(crate) async fn count_project_usage(&self) -> anyhow::Result<()> {
+        let _counting = self.layout.usage.counting.lock().await;
         self.read_usage().await?;
         if self
             .layout
@@ -321,8 +323,19 @@ impl GroupUsage {
         self.of(engine, project, now_ms).own(now_ms, -freed);
     }
 
-    /// The streams `count_project_usage` found.
+    /// The streams `count_project_usage` found. Idempotent if a second step
+    /// arrives in the same group or after the count already published.
     pub(super) fn count(&mut self, engine: &ShardEngine, step: &CountStep) {
+        if self.counted
+            || engine
+                .layout
+                .usage
+                .rows
+                .lock()
+                .is_ok_and(|rows| rows.since_ms.is_none())
+        {
+            return;
+        }
         let now_ms = billing_now_ms();
         for (project, bytes) in step.owned.iter().filter(|(_, bytes)| **bytes != 0) {
             let usage = self.of(engine, project, now_ms);

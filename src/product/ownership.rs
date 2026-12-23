@@ -141,9 +141,18 @@ async fn foreign_stream_op(
         return Some(not_stream_owner(&owner));
     }
     let desc = state.registry.get(&sref).await.ok().flatten()?;
+    // Consumer rows always live on the root shard (`desc.route_hash()`), so
+    // owning a child segment does not exempt consumer routes from early
+    // foreign-owner refusal before project admission.
+    let root_only = matches!(
+        op,
+        ProductOperation::ConsumerPut
+            | ProductOperation::ConsumerGet
+            | ProductOperation::ConsumerDelete
+    );
     if !crate::application::creation::desc_alive(&desc)
         || crate::native_queue::is_queue_kind(&desc.content_type)
-        || owns_any_segment(state, &desc)
+        || (!root_only && owns_any_segment(state, &desc))
     {
         return None;
     }
