@@ -196,7 +196,7 @@ impl PullPark {
             // read goes unnoticed.
             let notified: Vec<_> = watched
                 .iter()
-                .map(|w| Box::pin(w.handle.notify.notified()))
+                .map(|w| Box::pin(w.handle.waiter().durable.notified()))
                 .collect();
             let Some((mut views, lease)) = observe(watched, waits.consumer) else {
                 return pause(deadline).await;
@@ -276,7 +276,7 @@ pub(super) async fn shown(
     let deadline = Instant::now() + Duration::from_millis(request.wait_ms.min(25_000));
     let seen = request.seen.map(View::of);
     loop {
-        let notified = handle.notify.notified();
+        let notified = handle.waiter().durable.notified();
         let (views, lease) = observe(&watched, &request.consumer)?;
         let view = *views.first()?;
         if seen != Some(view) || Instant::now() >= deadline {
@@ -470,7 +470,7 @@ impl LineageWatch {
     pub(crate) fn notified(&self) -> Vec<tokio::sync::futures::Notified<'_>> {
         self.watched
             .iter()
-            .map(|w| w.handle.notify.notified())
+            .map(|w| w.handle.waiter().durable.notified())
             .collect()
     }
 }

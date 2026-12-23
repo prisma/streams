@@ -12,10 +12,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::Notify;
-
 use super::{ShardEngine, StreamHandle, StreamState, TailFields, TailRing, now_ms};
 
+/// Which handles are resident, and which leave (`evict`).
+pub(super) mod evict;
 /// What each stream took between two beats (`growth`).
 pub(super) mod growth;
 /// The most handles a shard held between two beats (`peak`, the lead's ruling L3).
@@ -274,9 +274,9 @@ impl ShardEngine {
                 hot: HotRows::default(),
                 pending,
             }),
-            notify: Notify::new(),
-            applied_notify: Notify::new(),
+            waiter: super::waiters::HandleWaiter::of(&self.layout.waiters, &hash),
             ring: Mutex::new(TailRing::default()),
+            ring_pins: 0.into(),
             last_touch_ms: now_ms().unsigned_abs().into(),
             pressure: std::sync::OnceLock::new(),
             native_queue: native_queue.into(),
@@ -350,6 +350,13 @@ impl StreamHandle {
     /// Whether this handle's container pressure attribution is already bound.
     pub(crate) fn has_pressure(&self) -> bool {
         self.pressure.get().is_some()
+    }
+
+    /// Whether anything but the resident map and the tail ring holds this
+    /// handle: a reader, a commit group, or the unsealed set.
+    pub(super) fn held(self: &Arc<Self>) -> bool {
+        let pins = self.ring_pins.load(std::sync::atomic::Ordering::Relaxed);
+        Arc::strong_count(self) > 1 + pins as usize
     }
 
     /// Run `f` on the handle's hot rows under its state lock. A poisoned

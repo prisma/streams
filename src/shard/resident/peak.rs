@@ -31,8 +31,8 @@ impl ResidentPeak {
 
 impl ShardEngine {
     /// The sealer's idle sweep (`ShardEngine::evict_idle_handles`), noting the count it found
-    /// first: between sweeps the count only grows, so that is the most the shard held since the
-    /// sweep before. How many it dropped.
+    /// first: between sweeps a load takes at most one handle out for the one it brings, so that is
+    /// about the most the shard held since the sweep before. How many it dropped.
     pub(crate) fn evict_idle_noting(
         &self,
         idle: std::time::Duration,

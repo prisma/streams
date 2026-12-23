@@ -440,8 +440,8 @@ async fn a_seal_wakes_no_waiter_of_the_stream() {
         append_lane(&rig.engine, hash, "", vec![random_bytes(&mut rng, 300)]).await;
     }
     let handle = rig.engine.stream_handle(hash).await.unwrap();
-    let durable = handle.notify.notified();
-    let applied = handle.applied_notify.notified();
+    let durable = handle.waiter().durable.notified();
+    let applied = handle.waiter().applied.notified();
     tokio::pin!(durable, applied);
     durable.as_mut().enable();
     applied.as_mut().enable();

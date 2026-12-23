@@ -177,8 +177,8 @@ pub struct CliArgs {
 
     /// Capacity cap on resident per-stream handles per shard (0 =
     /// uncapped). Time-based eviction alone lets a cardinality burst
-    /// accumulate rate × idle-window handles; past this cap the ticker
-    /// evicts oldest-touched unreferenced handles immediately.
+    /// accumulate rate × idle-window handles; past this cap each load
+    /// evicts the oldest-touched unreferenced handle at hand.
     #[arg(long, env = "HANDLE_MAX_RESIDENT", default_value_t = 65_536)]
     pub(crate) handle_max_resident: usize,
 

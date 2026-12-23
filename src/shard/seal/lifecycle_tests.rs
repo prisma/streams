@@ -238,8 +238,9 @@ async fn the_open_loads_only_streams_holding_unsealed_pages() {
     append(&rig.engine, streams[0], vec![random_bytes(&mut rng, 500)]).await;
     settle(&rig.engine).await;
     rig = reopen(rig).await;
-    let resident: Vec<[u8; 16]> = rig.engine.streams.lock().unwrap().keys().copied().collect();
-    assert_eq!(resident, vec![streams[0]], "only the unsealed stream");
+    let is_resident = |hash: &&[u8; 16]| rig.engine.resident_handle(hash).is_some();
+    let resident: Vec<_> = streams.iter().filter(is_resident).collect();
+    assert_eq!(resident, [&streams[0]], "only the unsealed stream");
     rig.engine.begin_close();
 }
 
@@ -390,8 +391,43 @@ async fn a_handle_load_racing_a_seal_reads_one_state() {
         assert_eq!(report.pages, 1, "the seal took the page");
         hold.release();
     };
-    let (loaded, ()) = futures_util::future::join(rig.engine.load_tail(&hash), drive).await;
+    let (loaded, ()) = futures_util::future::join(rig.engine.load_tail(&hash, false), drive).await;
     loaded.expect("the load reads one state");
+    rig.engine.begin_close();
+}
+
+/// **A load never makes an older tail resident than the engine committed.** A
+/// cold load parked on the tail it read, while a commit appends to the stream,
+/// a seal takes the page and the stream's clean handle is evicted: the load
+/// serves the tail as it is now. The one it read would give the next append an
+/// offset a record already has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_load_overtaken_by_a_commit_and_an_eviction_reads_the_tail_again() {
+    // No tail ring: one would pin the handle.
+    let rig = rig_with("load-overtaken", manual(), 0, Duration::from_millis(2)).await;
+    let mut rng = StdRng::seed_from_u64(0x57A1);
+    let hash = hashes(&mut rng, 1)[0];
+    let page = random_bytes(&mut rng, 300);
+    let append_and_evict = async || {
+        append(&rig.engine, hash, vec![page.clone()]).await;
+        rig.engine.seal_once(Trigger::Requested).await.unwrap();
+        settle(&rig.engine).await;
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        rig.engine.evict_idle_handles(Duration::from_millis(1), 0);
+        assert!(rig.engine.resident_handle(&hash).is_none(), "evicted");
+    };
+    append_and_evict().await;
+    let hold = Hold::new();
+    *rig.engine.layout.seal.hooks.load_hold.lock().unwrap() = Some(hold.clone());
+    let drive = async {
+        hold.wait_entered().await;
+        *rig.engine.layout.seal.hooks.load_hold.lock().unwrap() = None;
+        append_and_evict().await;
+        hold.release();
+    };
+    let (loaded, ()) = futures_util::future::join(rig.engine.stream_handle(hash), drive).await;
+    let next = loaded.unwrap().state.lock().unwrap().durable.next;
+    assert_eq!(next, 2, "the tail the load serves");
     rig.engine.begin_close();
 }
 
@@ -550,12 +586,11 @@ async fn the_sealer_holds_only_the_handle_the_engine_serves() {
     }
     settle(&rig.engine).await;
     rig = reopen(rig).await;
-    let served = rig.engine.streams.lock().unwrap().clone();
     let held = rig.engine.layout.unsealed();
     assert_eq!(held.len(), streams.len(), "every stream with pages is held");
     for handle in held {
         assert!(
-            std::sync::Arc::ptr_eq(&handle, &served[&handle.hash]),
+            std::sync::Arc::ptr_eq(&handle, &rig.engine.resident_handle(&handle.hash).unwrap()),
             "the sealer holds the served handle"
         );
     }
@@ -624,8 +659,8 @@ async fn the_sealer_loop_evicts_an_idle_handle() {
 }
 
 /// **With idle eviction off, the cap still evicts.** An engine that never
-/// evicts by age but keeps at most one resident handle: of three loaded
-/// streams, the loop's next round leaves one.
+/// evicts by age but keeps at most one resident handle: of three streams
+/// held together and let go, the loop's next round leaves one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn the_sealer_loop_evicts_down_to_the_cap_with_idle_eviction_off() {
     let engine = eviction_engine(
@@ -637,10 +672,12 @@ async fn the_sealer_loop_evicts_down_to_the_cap_with_idle_eviction_off() {
         },
     )
     .await;
+    let mut held = Vec::new();
     for hash in hashes(&mut StdRng::seed_from_u64(0xCA9), 3) {
-        drop(engine.stream_handle(hash).await.unwrap());
+        held.push(engine.stream_handle(hash).await.unwrap());
     }
-    assert_eq!(engine.resident_streams(), 3, "the loads made them resident");
+    assert_eq!(engine.resident_streams(), 3, "a held handle stays");
+    drop(held);
     evicted_down_to(&engine, 1).await;
     engine.begin_close();
 }

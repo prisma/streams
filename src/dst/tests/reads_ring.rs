@@ -10,6 +10,11 @@ use object_store::ObjectStore;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+/// What the stream's next durable group wakes.
+fn durable_wake(handle: &crate::shard::StreamHandle) -> tokio::sync::futures::Notified<'_> {
+    handle.waiter().durable.notified()
+}
+
 /// The durable scan window `[from, to)` a ring read serves within `max_bytes`.
 fn window(from: u64, to: u64, max_bytes: usize) -> crate::shard::RingScan {
     crate::shard::RingScan {
@@ -84,7 +89,7 @@ async fn ring_ordering_paging_and_duplicates_at_offset_level() {
         .await;
     assert!(matches!(o, Outcome::Acked { .. }));
     let handle = engine.stream_handle(hash).await.expect("handle");
-    let notified = handle.notify.notified();
+    let notified = durable_wake(&handle);
     let before_next = handle.state.lock().unwrap().durable.next;
     let e2 = engine.clone();
     let k2 = key.clone();
@@ -443,7 +448,7 @@ async fn woken_read_table_gets(tail_ring_bytes: usize) -> (Vec<u64>, u64) {
     let key = skey();
     let handle = engine.stream_handle(STREAM).await.expect("handle");
     let tail = handle.state.lock().unwrap().durable.next;
-    let woken = handle.notify.notified();
+    let woken = durable_wake(&handle);
     append_sized(&engine, STREAM, &key, "", 1024).await;
     tokio::time::timeout(std::time::Duration::from_secs(10), woken)
         .await
@@ -593,13 +598,14 @@ async fn the_tail_ring_pins_no_more_handles_than_the_resident_cap() {
             "stream {i} reads back"
         );
     }
-    // Dirty handles: 64 more streams, left unsealed, stay resident.
+    // Dirty handles: 64 more streams, left unsealed, stay resident; the
+    // clean ones leave as those load.
     engine.evict_idle_handles(std::time::Duration::ZERO, 16);
     for i in 64..128 {
         append_sized(&engine, capped_stream(i), &key, "", 64).await;
     }
-    assert_eq!(engine.evict_idle_handles(std::time::Duration::ZERO, 16), 16);
     assert_eq!(engine.resident_streams(), 64, "every dirty handle stays");
+    assert_eq!(engine.evict_idle_handles(std::time::Duration::ZERO, 16), 0);
     engine.begin_close();
 }
 

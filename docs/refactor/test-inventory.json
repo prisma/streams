@@ -13087,7 +13087,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c91bd95dc7b6cb5653bbf867c5dd2a3a425d16b4b98e90879f6a7cfff2cbe3ad",
+    "function_sha256": "6a11c146d76ea33ead2b49e1fe810d73040a9f4a1ba2d336db50bdf320bca0ec",
     "mechanisms": [],
     "configuration": [
       "let store = FaultStore::uniform(inner.clone(), 93, FaultPlan::CLEAN);"
@@ -14764,7 +14764,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "355d4302256192612af0fe6224356fcf6b3e80b33c7fd25edf0849d23c608090",
+    "function_sha256": "33188151ef8255df10184e591dbcf2009037a7d80f1890131d1f0694f4122978",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_ring.rs",

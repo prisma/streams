@@ -19,6 +19,8 @@
 //!   counters.
 //! - **The L0 watermark** (`l0_watermark`): the shard log's L0 count, the
 //!   collector's yield and the write shed it decides.
+//! - **The waiters** (`shard::waiters`): what each stream's parked readers
+//!   wait on, whether or not its handle is resident.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -70,6 +72,8 @@ pub(crate) struct LayoutState {
     pub(crate) queue_debt: queue_debt::QueueDebtSummary,
     /// What each stream took since the last heartbeat (`resident::growth`).
     pub(crate) append_growth: super::resident::growth::AppendGrowth,
+    /// What each stream's waiting readers wait on (`shard::waiters`).
+    pub(super) waiters: std::sync::Arc<super::waiters::StreamWaiters>,
     /// The next trim hint's sequence (`native_queue::hints`); 0 until the
     /// committer seeds it from the shard log.
     pub(crate) trim_seq: std::sync::atomic::AtomicU64,

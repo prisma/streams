@@ -650,8 +650,8 @@ async fn wait_tail_measuring(
     let mut parked_at = None;
     let appended = |parked_at| move || appended_since(handle, visibility, start, parked_at);
     let tail = loop {
-        let durable = handle.notify.notified();
-        let applied = handle.applied_notify.notified();
+        let durable = handle.waiter().durable.notified();
+        let applied = handle.waiter().applied.notified();
         // Read before the tail is checked, so a tail found at most `start`
         // proves nothing past `start` is counted in it.
         let before = measured.then(|| tail_payload(handle, visibility)).flatten();

@@ -181,7 +181,7 @@ impl StreamOverlay {
     /// was a seal, which changes nothing they wait for (layout 6).
     pub(super) fn notify_applied(&self) {
         if !self.frames.seal_only {
-            self.handle.applied_notify.notify_waiters();
+            self.handle.wake_applied();
         }
     }
 }

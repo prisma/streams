@@ -126,7 +126,7 @@ impl FeedSourceRead for SingleSource {
     }
 
     fn advance_notify(&self) -> &tokio::sync::Notify {
-        &self.handle.notify
+        &self.handle.waiter().durable
     }
 
     fn cut_off(&self) -> Option<super::feed::SourceCutoff> {
@@ -210,6 +210,17 @@ enum SpanReader {
         engine: Arc<ShardEngine>,
         handle: Arc<StreamHandle>,
     },
+}
+
+impl SpanReader {
+    /// What fires when a live span's durable tail moves; `sealed` for a
+    /// sealed one.
+    fn live_notify<'a>(&'a self, sealed: &'a tokio::sync::Notify) -> &'a tokio::sync::Notify {
+        match self {
+            Self::LiveLocal { handle, .. } => &handle.waiter().durable,
+            Self::Sealed { .. } => sealed,
+        }
+    }
 }
 
 /// Is this instance the effective owner of `route`'s shard? None-ring
@@ -712,12 +723,9 @@ impl FeedSourceRead for LineageSource {
     }
 
     fn advance_notify(&self) -> &tokio::sync::Notify {
-        match &self.tail().reader {
-            SpanReader::LiveLocal { handle, .. } => &handle.notify,
-            // A sealed tail never advances: park on a notify nothing
-            // fires (the session's other wakeups drive closure).
-            SpanReader::Sealed { .. } => &self.idle_notify,
-        }
+        // A sealed tail never advances: park on a notify nothing
+        // fires (the session's other wakeups drive closure).
+        self.tail().reader.live_notify(&self.idle_notify)
     }
 
     fn cut_off(&self) -> Option<super::feed::SourceCutoff> {

@@ -77,6 +77,41 @@ async fn gap_reset_keeps_the_other_streams_eviction_slots() {
         "the other stream's slot was evicted first"
     );
     assert_eq!(engine.ring_resident_bytes(), 3 * 1024);
+    assert_eq!((pins(&a), pins(&b)), (2, 0), "one a batch left");
+}
+
+/// The FIFO entries counted on `handle`.
+fn pins(handle: &StreamHandle) -> u32 {
+    handle.ring_pins.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// **The oldest unheld batch is given up for a load past the cap**, of the
+/// sixteen oldest: with those held none is, and with one let go, its is.
+#[tokio::test(crate = "crate::test_rt")]
+async fn the_oldest_unheld_batch_of_sixteen_is_given_up() {
+    let engine = engine(1 << 20).await;
+    let mut held = Vec::new();
+    for n in 0..17 {
+        let handle = engine.stream_handle([n; 16]).await.unwrap();
+        engine.ring_publish(&handle, &frames(0, 1, 1024));
+        held.push(handle);
+    }
+    held.truncate(16);
+    assert!(engine.ring_release_one().is_none(), "the seventeenth");
+    drop(held.remove(5));
+    let given = engine.ring_release_one().unwrap();
+    assert_eq!((given.hash, pins(&given)), ([5; 16], 0));
+    assert_eq!(ring_bytes(&given), (0, 0));
+    assert_eq!(engine.ring_resident_bytes(), 16 * 1024);
+    let next = engine.ring_release_one().unwrap();
+    assert_eq!(next.hash, [16; 16], "now among the sixteen oldest");
+    assert!(engine.ring_release_one().is_none(), "the rest are held");
+    assert_eq!(
+        engine
+            .ring_evicted
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
 }
 
 /// The bytes the ring of `handle` counts and the bytes of its batches.
@@ -114,6 +149,7 @@ async fn an_idle_release_empties_only_the_rings_of_unheld_idle_handles() {
         "the unheld idle handle's ring is empty"
     );
     assert_eq!(ring_bytes(&idle), (0, 0));
+    assert_eq!((pins(&idle), pins(&held), pins(&touched)), (0, 2, 2));
     assert_eq!(
         batch_starts(&held),
         vec![0, 1],

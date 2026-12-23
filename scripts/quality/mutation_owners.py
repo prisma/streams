@@ -471,6 +471,16 @@ OWNERS = (
     # beat's shard-load units (a real engine whose sweep empties it, read by the next beat).
     owner('shard_resident_peak', 'src/shard/resident/peak.rs',
           'shard::resident::peak:: fleet::heartbeat::shard_load::'),
+    # Which handles are resident and which leave: its unit, and the loads, seals and rings that
+    # hold a handle or bring one (the ring's own DST and the capacity DST).
+    owner('shard_resident_evict', 'src/shard/resident/evict.rs',
+          'shard::resident::evict:: shard::seal::lifecycle_tests::the_sealer_loop '
+          'shard::seal::lifecycle_tests::a_load_overtaken dst_tests::history_recovery:: '
+          'dst_tests::reads_ring::'),
+    # What parked readers wait on, whether or not the stream's handle is resident: its unit, and
+    # reads that a durable and an applied group wake.
+    owner('shard_waiters', 'src/shard/waiters.rs',
+          'shard::waiters:: dst_tests::reads_ring:: dst_tests::reads_applied::'),
     owner('shard_resident', 'src/shard/resident.rs',
           'shard:: dst_tests::topology_policy::one_stream_carrying'),
     owner('transaction_publish', 'src/shard/transaction/publish.rs', 'shard::'),

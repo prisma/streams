@@ -35,6 +35,7 @@ mod resident;
 mod storage_close;
 mod tail_ring;
 mod transaction;
+pub(crate) mod waiters;
 pub(crate) use commit_plan::{AppendFinish, CloseReq, EnqueueError, SealFenceReq, UsageAckScope};
 use commit_plan::{
     BillingAckDecision, ConsumerGeneration, DurableEffects, ProducerDecision, decide_billing_ack,
@@ -136,18 +137,15 @@ pub(crate) struct StreamHandle {
     owner: std::sync::Weak<Db>,
     pub hash: [u8; 16],
     pub state: Mutex<StreamState>,
-    pub notify: Notify,
-    /// Fired by the committer at write success (apply), before the
-    /// durability barrier — the wake for `Deliver::Applied` waiters.
-    /// Durable waiters keep `notify` (fired only at durable dispatch);
-    /// the separate wake keeps the pinned durable read path free of
-    /// spurious wakeups.
-    pub applied_notify: Notify,
+    /// What this stream's waiting readers wait on (`StreamHandle::waiter`).
+    waiter: waiters::HandleWaiter,
     /// Durable-tail ring: recently-durable frames, published by
     /// dispatch_durable BEFORE acks go out, so a reader woken by an ack
     /// (or by tail notify) finds the record here without a DB scan.
     /// Empty unless ShardConfig.tail_ring_bytes > 0.
     pub ring: Mutex<TailRing>,
+    /// This handle's entries in the ring's FIFO, each a clone of it.
+    ring_pins: std::sync::atomic::AtomicU32,
     /// Millisecond timestamp of the last lookup — feeds idle eviction
     /// (resident handles previously lived forever; a wide shard held
     /// 100k of them, the largest per-stream memory term).
@@ -451,13 +449,11 @@ pub(crate) struct ShardConfig {
     /// referenced by nothing but the map). Zero disables. A handle holding
     /// unsealed pages is held by the sealer's set, so it is never idle.
     pub handle_idle_evict: std::time::Duration,
-    /// Capacity cap on resident stream handles (0 disables): when the
-    /// map exceeds this, the sealer's loop evicts oldest-touched unreferenced
-    /// handles down to the cap WITHOUT waiting for the idle threshold —
-    /// a cardinality burst can otherwise accumulate rate × idle-window
-    /// handles before the first one ages out. Referenced handles
-    /// (strong_count > 1) are never evicted, so the map can exceed the
-    /// cap by the number of streams actively in use.
+    /// Capacity cap on resident stream handles (0 disables): a load past it
+    /// evicts the oldest-touched unreferenced handle at hand, without
+    /// waiting for the idle threshold (`resident::evict`). Referenced handles
+    /// are never evicted, so the map can exceed the cap by the number of
+    /// streams actively in use.
     pub handle_max_resident: usize,
     pub shared_ops: Option<Arc<crate::ops::OpsService>>,
 }
@@ -537,7 +533,7 @@ pub(crate) struct ShardEngine {
     data_store: Arc<dyn object_store::ObjectStore>,
     /// Per-shard backpressure latch (hysteresis lives with the shard).
     pub maintenance_shard_shed: std::sync::atomic::AtomicBool,
-    streams: Mutex<HashMap<[u8; 16], Arc<StreamHandle>>>,
+    streams: Mutex<resident::evict::ResidentMap>,
     /// Seal fences by segment identity: a cache of the durable
     /// [`seal_fence_key`] rows, ENGINE-level because a queued AppendReq
     /// holds only the stream hash (an evictable handle would forget it)
@@ -611,7 +607,7 @@ pub(crate) struct ShardEngine {
     /// so popping its front always evicts the globally oldest batch.
     ring_enabled: bool,
     ring_budget: std::sync::atomic::AtomicI64,
-    ring_fifo: Mutex<std::collections::VecDeque<Arc<StreamHandle>>>,
+    ring_fifo: Mutex<tail_ring::RingFifo>,
     pub ring_published: AtomicU64,
     pub ring_hits: AtomicU64,
     pub ring_misses: AtomicU64,
@@ -703,7 +699,7 @@ impl ShardEngine {
             maintenance: std::sync::RwLock::new(initial_maintenance),
             maintenance_shard_shed: std::sync::atomic::AtomicBool::new(false),
             data_store,
-            streams: Mutex::new(HashMap::new()),
+            streams: Mutex::default(),
             seal_fences: Mutex::new(HashMap::new()),
             #[cfg(test)]
             commit_gate: tokio::sync::Mutex::new(()),
@@ -735,7 +731,7 @@ impl ShardEngine {
             epoch: std::time::Instant::now(),
             ring_enabled: cfg.tail_ring_bytes > 0,
             ring_budget: std::sync::atomic::AtomicI64::new(cfg.tail_ring_bytes as i64),
-            ring_fifo: Mutex::new(std::collections::VecDeque::new()),
+            ring_fifo: Mutex::default(),
             ring_published: AtomicU64::new(0),
             ring_hits: AtomicU64::new(0),
             ring_misses: AtomicU64::new(0),
@@ -926,15 +922,7 @@ impl ShardEngine {
         // notifying — the parked session then held keep-alives
         // forever (round-11.4 fleet finding; the guarded-skip variant
         // reproduced only on slow CI runners).
-        for h in self
-            .streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-        {
-            h.notify.notify_waiters();
-            h.applied_notify.notify_waiters();
-        }
+        self.layout.waiters.wake_all();
         if !first {
             return; // already closing
         }
@@ -1151,65 +1139,7 @@ impl ShardEngine {
                 .store(now_ms() as u64, std::sync::atomic::Ordering::Relaxed);
             return Ok(h.clone());
         }
-        let handle = self.new_handle(hash, self.load_tail(&hash).await?);
-        let mut map = self.streams.lock().unwrap();
-        Ok(map.entry(hash).or_insert(handle).clone())
-    }
-
-    /// Evict resident handles idle at least `idle` and referenced by
-    /// nobody but the map (strong_count == 1 — in-flight readers,
-    /// waiters, ring publication and committer batches all hold clones,
-    /// so anything in use is untouchable by construction). Then, if the
-    /// map still exceeds `max_resident` (0 = uncapped), evict the
-    /// OLDEST-touched unreferenced handles down to the cap regardless of
-    /// idle age — time-based eviction alone lets a cardinality burst
-    /// accumulate rate × idle-window handles before the first ages out.
-    /// Referenced handles are never evicted, so the map can exceed the
-    /// cap by the number of streams actively in use. Returns how many
-    /// were dropped. A later touch reloads durable state from the shard
-    /// DB, and the dirty-stream index keeps unabsorbed evictees
-    /// discoverable.
-    #[expect(
-        clippy::unwrap_used,
-        reason = "ShardEngine::evict_idle_handles; a poisoned shard state may hold a partially applied tail, ring, fence, debt or maintenance update; recovering it could publish an offset or boundary that was never committed"
-    )]
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "ShardEngine::evict_idle_handles; the cutoff is a non-negative Unix millisecond stamp less an idle window that fits u64; checked conversions would only restate the clock"
-    )]
-    pub(crate) fn evict_idle_handles(
-        &self,
-        idle: std::time::Duration,
-        max_resident: usize,
-    ) -> usize {
-        let mut map = self.streams.lock().unwrap();
-        let before = map.len();
-        if !idle.is_zero() {
-            let cutoff = (now_ms() as u64).saturating_sub(idle.as_millis() as u64);
-            map.retain(|_, h| {
-                std::sync::Arc::strong_count(h) > 1
-                    || h.last_touch_ms.load(std::sync::atomic::Ordering::Relaxed) > cutoff
-            });
-        }
-        if max_resident > 0 && map.len() > max_resident {
-            let mut evictable: Vec<(u64, [u8; 16])> = map
-                .iter()
-                .filter(|(_, h)| std::sync::Arc::strong_count(h) == 1)
-                .map(|(k, h)| {
-                    (
-                        h.last_touch_ms.load(std::sync::atomic::Ordering::Relaxed),
-                        *k,
-                    )
-                })
-                .collect();
-            evictable.sort_unstable();
-            let excess = map.len() - max_resident;
-            for (_, k) in evictable.into_iter().take(excess) {
-                map.remove(&k);
-            }
-        }
-        before - map.len()
+        self.load_resident(hash, false).await
     }
 
     #[expect(

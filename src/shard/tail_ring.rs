@@ -5,8 +5,60 @@
 //! page it inspects again and slices it to the window.
 use super::{FrameReadResult, RingBatch, ShardEngine, StreamHandle, TailRing, record};
 use crate::crypto_page::CheckedPage;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+/// The oldest batches `RingFifo::pop_unheld` looks at.
+const PROBES: usize = 16;
+
+/// The handle of every batch the ring holds, in publish order. Each entry is
+/// counted on its handle (`StreamHandle::ring_pins`), so a holder of a handle
+/// is told from the ring.
+#[derive(Default)]
+pub(super) struct RingFifo(VecDeque<Arc<StreamHandle>>);
+
+impl RingFifo {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Arc<StreamHandle>> {
+        self.0.iter()
+    }
+
+    fn push_back(&mut self, handle: Arc<StreamHandle>) {
+        handle.ring_pins.fetch_add(1, Ordering::Relaxed);
+        self.0.push_back(handle);
+    }
+
+    fn pop_front(&mut self) -> Option<Arc<StreamHandle>> {
+        self.pop(0)
+    }
+
+    fn pop(&mut self, at: usize) -> Option<Arc<StreamHandle>> {
+        let handle = self.0.remove(at)?;
+        handle.ring_pins.fetch_sub(1, Ordering::Relaxed);
+        Some(handle)
+    }
+
+    /// The first of the oldest batches whose handle only the ring and the
+    /// resident map hold.
+    fn pop_unheld(&mut self) -> Option<Arc<StreamHandle>> {
+        let mut oldest = self.0.iter().take(PROBES);
+        self.pop(oldest.position(|handle| !handle.held())?)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Arc<StreamHandle>) -> bool) {
+        self.0.retain(|handle| {
+            let kept = keep(handle);
+            if !kept {
+                handle.ring_pins.fetch_sub(1, Ordering::Relaxed);
+            }
+            kept
+        });
+    }
+}
 
 /// One durable scan window served from the ring: offsets `[from, to)` up to
 /// `max_bytes` of stored frames, the same window the canonical scan honours.
@@ -101,17 +153,30 @@ impl ShardEngine {
             pinned.into_values().collect()
         };
         for (handle, batches) in &released {
-            let Ok(mut ring) = handle.ring.lock() else {
-                continue;
-            };
-            let oldest = (*batches).min(ring.batches.len());
-            let bytes: usize = ring.batches.drain(..oldest).map(|batch| batch.bytes).sum();
-            ring.bytes -= bytes;
-            let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
-            self.ring_budget.fetch_add(bytes, Ordering::Relaxed);
-            let oldest = u64::try_from(oldest).unwrap_or(u64::MAX);
-            self.ring_evicted.fetch_add(oldest, Ordering::Relaxed);
+            self.ring_give_up(handle, *batches);
         }
+    }
+
+    /// Give up the oldest batch whose handle only the ring and the resident map hold, of the few
+    /// oldest, for a load that found the map past its cap (`resident::evict`): its handle.
+    pub(super) fn ring_release_one(&self) -> Option<Arc<StreamHandle>> {
+        let handle = self.ring_fifo.lock().ok()?.pop_unheld()?;
+        self.ring_give_up(&handle, 1);
+        Some(handle)
+    }
+
+    /// Drop the `batches` oldest batches of `handle`'s ring, whose FIFO entries are gone.
+    fn ring_give_up(&self, handle: &StreamHandle, batches: usize) {
+        let Ok(mut ring) = handle.ring.lock() else {
+            return;
+        };
+        let oldest = batches.min(ring.batches.len());
+        let bytes: usize = ring.batches.drain(..oldest).map(|batch| batch.bytes).sum();
+        ring.bytes -= bytes;
+        let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
+        self.ring_budget.fetch_add(bytes, Ordering::Relaxed);
+        let oldest = u64::try_from(oldest).unwrap_or(u64::MAX);
+        self.ring_evicted.fetch_add(oldest, Ordering::Relaxed);
     }
 
     /// Record the ring's resident bytes once the budget reads `after`.

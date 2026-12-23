@@ -14,19 +14,7 @@ pub(super) struct LoadedTail {
 }
 
 impl ShardEngine {
-    /// A stream's stored state: its tail from the stream segment, else the
-    /// queue segment (the default tail when neither holds one), and, for a
-    /// stream or queue with unsealed records, its pending row, whose pages must tile
-    /// `[absorbed, next)` exactly or the load fails (layout 6). Both are read
-    /// from one snapshot: a seal that commits between two plain reads would
-    /// pair the tail from before it with the pending row from after it.
-    pub(super) async fn load_tail(&self, hash: &[u8; 16]) -> Result<LoadedTail, slatedb::Error> {
-        self.load_tail_ordered(hash, false).await
-    }
-
-    /// Cold-load a native queue handle, probing `queue_tail_key` before
-    /// `tail_key` so queue opens avoid a guaranteed negative lookup across
-    /// stream-segment SSTs.
+    /// `hash`'s handle, a native queue's: resident, or loaded as one.
     pub(crate) async fn queue_stream_handle(
         &self,
         hash: [u8; 16],
@@ -34,15 +22,18 @@ impl ShardEngine {
         if let Some(h) = self.resident_handle(&hash) {
             return Ok(h);
         }
-        let handle = self.new_handle(hash, self.load_tail_ordered(&hash, true).await?);
-        let mut map = self
-            .streams
-            .lock()
-            .map_err(|_| slatedb::Error::internal("shard streams lock poisoned".to_owned()))?;
-        Ok(map.entry(hash).or_insert(handle).clone())
+        self.load_resident(hash, true).await
     }
 
-    async fn load_tail_ordered(
+    /// A stream's stored state: its tail from the stream segment, else the
+    /// queue segment (the default tail when neither holds one), and, for a
+    /// stream or queue with unsealed records, its pending row, whose pages must tile
+    /// `[absorbed, next)` exactly or the load fails (layout 6). Both are read
+    /// from one snapshot: a seal that commits between two plain reads would
+    /// pair the tail from before it with the pending row from after it.
+    /// With `prefer_queue` the queue segment is probed first, so a queue's
+    /// open avoids a guaranteed negative lookup across stream-segment SSTs.
+    pub(super) async fn load_tail(
         &self,
         hash: &[u8; 16],
         prefer_queue: bool,
@@ -118,7 +109,7 @@ impl StreamHandle {
     pub(super) fn publish_durable(&self, fields: &TailFields, wake: bool) {
         self.state.lock().unwrap().durable = fields.clone();
         if wake {
-            self.notify.notify_waiters();
+            self.wake_durable();
         }
     }
 }
