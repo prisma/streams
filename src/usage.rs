@@ -15,54 +15,23 @@
 //! as records on one internal stream (BILLING_STREAM / BILLING_STREAM_KEY).
 
 use crate::runtime::{Clock, MonotonicNow};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use std::time::Instant;
 mod capacity;
+mod table;
 pub(crate) use capacity::CapacityRefusal;
 
 /// Bound on distinct streams tracked (same discipline as the per-stream
 /// admission map). Beyond the cap the module must NEVER fail open
 /// (static audit P0: limits silently stopped applying and counters
-/// vanished into unregistered Arcs past 65,536 streams). Overflow
-/// traffic instead shares ONE conservative bucket and ONE aggregate
-/// counter set, and idle tracked entries are opportunistically evicted
-/// to make room for new streams.
+/// vanished into unregistered Arcs past 65,536 streams). A new stream
+/// past it takes the slot of one whose bucket has refilled (`table`),
+/// and with none at hand shares ONE conservative bucket and ONE
+/// aggregate counter set. Billing reads neither: it counts from the
+/// durable segment metas.
 pub(crate) const MAX_TRACKED: usize = 65_536;
-
-/// A tracked entry idle at least this long may be evicted at cap. The
-/// billing emitter runs every minute, so anything idle this long has
-/// had its last nonzero delta emitted many intervals ago; the emitter
-/// additionally treats a shrinking cumulative counter as a reset.
-const EVICT_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
-
-/// Scan for evictable entries only every Nth overflow admission — a
-/// full-map scan on every hot-path admit at cap would be O(65k).
-const EVICT_SCAN_EVERY: u64 = 64;
-
-/// Evict one entry idle >= `idle` from a full map. Returns whether a
-/// slot was freed. Cumulative counters for an evicted stream restart at
-/// zero if it returns; the billing emitter handles that as a counter
-/// reset.
-fn evict_one_idle_at(
-    m: &mut HashMap<[u8; 16], StreamUsage>,
-    idle: std::time::Duration,
-    now: MonotonicNow,
-) -> bool {
-    let victim = m
-        .iter()
-        .find(|(_, u)| now.since(u.bucket.last) >= idle)
-        .map(|(h, _)| *h);
-    match victim {
-        Some(h) => {
-            m.remove(&h);
-            true
-        }
-        None => false,
-    }
-}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Limits {
@@ -78,6 +47,9 @@ struct Bucket {
     recs: f64,
     last: MonotonicNow,
 }
+
+/// The buckets and counters of every tracked stream.
+type StreamUsage = table::UsageTable;
 
 #[derive(Default)]
 pub(crate) struct Counters {
@@ -108,11 +80,6 @@ impl Counters {
             ..Default::default()
         })
     }
-}
-
-struct StreamUsage {
-    bucket: Bucket,
-    counters: std::sync::Arc<Counters>,
 }
 
 /// Cumulative per-code rate-limit refusals (R26-7). A campaign must be
@@ -242,11 +209,10 @@ fn admit_on(
 pub(crate) struct UsageService {
     limits: Limits,
     clock: Arc<dyn Clock>,
-    map: Mutex<HashMap<[u8; 16], StreamUsage>>,
+    map: Mutex<StreamUsage>,
     overflow_bucket: Mutex<Bucket>,
     overflow_counters: Arc<Counters>,
     overflow_admits: AtomicU64,
-    overflow_scan_tick: AtomicU64,
 }
 impl std::fmt::Debug for UsageService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -277,10 +243,9 @@ impl UsageService {
             limits,
             clock,
             overflow_bucket,
-            map: Mutex::new(HashMap::new()),
+            map: Mutex::default(),
             overflow_counters: Counters::fresh(),
             overflow_admits: AtomicU64::new(0),
-            overflow_scan_tick: AtomicU64::new(0),
         }
     }
     pub(crate) fn limits(&self) -> &Limits {
@@ -306,7 +271,8 @@ impl UsageService {
 
     #[cfg(test)]
     pub(crate) fn evict_idle_for_test(&self, idle: std::time::Duration) -> bool {
-        evict_one_idle_at(&mut self.map.lock().unwrap(), idle, self.clock.monotonic())
+        let now = self.clock.monotonic();
+        self.map.lock().unwrap().evict(idle, now, MAX_TRACKED)
     }
 
     /// A request larger than a FRESH bucket can never be admitted, so every
@@ -353,7 +319,7 @@ impl UsageService {
     )]
     fn admit_append_in(
         &self,
-        map: &Mutex<HashMap<[u8; 16], StreamUsage>>,
+        map: &Mutex<StreamUsage>,
         overflow: &Mutex<Bucket>,
         hash: &[u8; 16],
         bytes: u64,
@@ -361,35 +327,19 @@ impl UsageService {
     ) -> Result<std::sync::Arc<Counters>, LimitHit> {
         let l = self.limits();
         let mut m = map.lock().unwrap();
-        let n = m.len();
-        if !m.contains_key(hash) && n >= MAX_TRACKED {
-            let tick = self.overflow_scan_tick.fetch_add(1, Ordering::Relaxed);
-            let freed = tick.is_multiple_of(EVICT_SCAN_EVERY)
-                && evict_one_idle_at(&mut m, EVICT_IDLE, self.clock.monotonic());
-            if !freed {
-                drop(m);
-                admit_on(
-                    &mut overflow.lock().unwrap(),
-                    l,
-                    bytes,
-                    records,
-                    self.clock.monotonic(),
-                )?;
-                self.overflow_admits.fetch_add(1, Ordering::Relaxed);
-                return Ok(self.overflow_counters.clone());
-            }
-        }
-        let u = m.entry(*hash).or_insert_with(|| StreamUsage {
-            bucket: Bucket {
-                bytes: l.bytes_per_sec * l.burst_secs,
-                reqs: l.reqs_per_sec * l.burst_secs,
-                recs: l.recs_per_sec * l.burst_secs,
-                last: self.clock.monotonic(),
-            },
-            counters: Counters::fresh(),
-        });
-        admit_on(&mut u.bucket, l, bytes, records, self.clock.monotonic())?;
-        Ok(u.counters.clone())
+        let u = m.admit(hash, l, (bytes, records), self.clock.monotonic());
+        drop(m);
+        u.unwrap_or_else(|| {
+            admit_on(
+                &mut overflow.lock().unwrap(),
+                l,
+                bytes,
+                records,
+                self.clock.monotonic(),
+            )?;
+            self.overflow_admits.fetch_add(1, Ordering::Relaxed);
+            Ok(self.overflow_counters.clone())
+        })
     }
 
     /// Resolve a counter without charging tokens, for read/deferred/close paths.
@@ -400,26 +350,12 @@ impl UsageService {
     pub(crate) fn counters(&self, hash: &[u8; 16]) -> std::sync::Arc<Counters> {
         let l = self.limits();
         let mut m = self.map.lock().unwrap();
-        let n = m.len();
-        match m.get(hash) {
+        match m.track(hash, l, self.clock.monotonic()) {
             Some(u) => u.counters.clone(),
             // Past the cap, all untracked streams account into ONE shared
             // aggregate — both hot-path counters() calls resolve to the same
             // Arc, so nothing vanishes into unrelated temporaries.
-            None if n >= MAX_TRACKED => self.overflow_counters.clone(),
-            None => m
-                .entry(*hash)
-                .or_insert_with(|| StreamUsage {
-                    bucket: Bucket {
-                        bytes: l.bytes_per_sec * l.burst_secs,
-                        reqs: l.reqs_per_sec * l.burst_secs,
-                        recs: l.recs_per_sec * l.burst_secs,
-                        last: self.clock.monotonic(),
-                    },
-                    counters: Counters::fresh(),
-                })
-                .counters
-                .clone(),
+            None => self.overflow_counters.clone(),
         }
     }
 
@@ -470,8 +406,8 @@ fn overflow_counters() -> &'static Arc<Counters> {
     &test_usage().overflow_counters
 }
 #[cfg(test)]
-fn evict_one_idle(m: &mut HashMap<[u8; 16], StreamUsage>, idle: std::time::Duration) -> bool {
-    evict_one_idle_at(m, idle, test_usage().clock.monotonic())
+fn evict_one_idle(m: &mut StreamUsage, idle: std::time::Duration) -> bool {
+    m.evict(idle, test_usage().clock.monotonic(), MAX_TRACKED)
 }
 #[cfg(test)]
 pub(crate) fn overflow_stats() -> (u64, u64, u64, u64) {
@@ -489,7 +425,7 @@ pub(crate) fn admit_append(
 
 #[cfg(test)]
 fn admit_append_in(
-    map: &Mutex<HashMap<[u8; 16], StreamUsage>>,
+    map: &Mutex<StreamUsage>,
     overflow: &Mutex<Bucket>,
     hash: &[u8; 16],
     bytes: u64,
@@ -599,31 +535,26 @@ mod tests {
         // production entrypoint is a thin binding of the statics onto
         // admit_append_in.
         let l0 = limits();
-        let tmap: Mutex<HashMap<[u8; 16], StreamUsage>> = Mutex::new(HashMap::new());
+        let tmap: Mutex<StreamUsage> = Mutex::default();
         let tover: Mutex<Bucket> = Mutex::new(Bucket {
             bytes: l0.bytes_per_sec * l0.burst_secs,
             reqs: l0.reqs_per_sec * l0.burst_secs,
             recs: l0.recs_per_sec * l0.burst_secs,
             last: test_usage().clock.monotonic(),
         });
-        // Fill the map to the cap with distinct hashes.
+        // Fill the map to the cap with distinct hashes, each charged an hour
+        // from now, so none refills while this test runs on a slow host.
         {
             let l = limits();
+            let ahead = crate::runtime::ManualClock::at(0);
+            ahead.advance_monotonic(std::time::Duration::from_secs(3600));
             let mut m = tmap.lock().unwrap();
             let mut h = [0u8; 16];
             while m.len() < MAX_TRACKED {
                 let i = m.len() as u64;
                 h[..8].copy_from_slice(&i.to_le_bytes());
                 h[8] = 0xCA;
-                m.entry(h).or_insert_with(|| StreamUsage {
-                    bucket: Bucket {
-                        bytes: l.bytes_per_sec * l.burst_secs,
-                        reqs: l.reqs_per_sec * l.burst_secs,
-                        recs: l.recs_per_sec * l.burst_secs,
-                        last: test_usage().clock.monotonic(),
-                    },
-                    counters: Default::default(),
-                });
+                m.track(&h, l, ahead.monotonic());
             }
         }
         assert!(tmap.lock().unwrap().len() >= MAX_TRACKED);
@@ -700,7 +631,7 @@ mod tests {
 }
 
 /// The usage tracker's line in the budget sum under the shed line
-/// (`config::tests`), in MiB: its 65,536 rows measured 13,238,344 B
+/// (`config::tests`), in MiB: its 65,536 rows measured 11,403,336 B
 /// (`runtime_tests`), rounded up for the allocator's size classes.
 #[cfg(test)]
 pub(crate) const TRACKER_BUDGET_MIB: u64 = 14;

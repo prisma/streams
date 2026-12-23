@@ -4591,6 +4591,21 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by owner approval (2026-12-23; Wave 1 Carbon Post-Review 1).
 - **Check against commit:** written with the change.
 
+### #311 (this record's commit) — An append of a stream past the 65,536 an instance tracks is held to its own limits, not refused by one bucket all such streams share
+
+- **Program item:** Wave 2 performance and cost reduction (W2.2b).
+- **Surface:** data plane, both surfaces: every append.
+- **Endpoint:** `src/usage/table.rs` (`UsageTable::track`), called by `UsageService::{admit_append, counters}`.
+- **Condition:** an instance that met more than 65,536 streams (appends, reads, opens) within ten minutes, and an append to one it does not track.
+- **Before:** A tracked stream kept its slot until it was ten minutes idle, and only one untracked append in 64 looked for such a slot. Every other append of an untracked stream was charged to one bucket of one stream's rate (1,000 requests a second, 5,000 records, 5 MB; twice that in a burst), so streams far below their own limits were answered `429 limit_requests_per_sec` / `limit_records_per_sec` / `limit_bytes_per_sec` (product `429 rate_limited`).
+- **After:** An untracked stream takes the slot of a stream no append charged for `LIMIT_BURST_SECS` (2 s): that bucket is full again, as a new stream's is, so neither stream's limit changes. Each untracked append or read looks at 16 slots, going on from where the last one stopped. Only when all 16 were charged within the burst (over 65,536 streams appending within 2 s) does the append share the one bucket, as before.
+- **Retry semantics:** unchanged; the refusals named above come only from the stream's own bucket, except in the case above.
+- **Who is affected:** clients of an instance with more than 65,536 streams active within ten minutes, who stop getting those refusals. Operators: past the cap, a stream's row in `GET /v1/debug/usage` restarts at zero (under a new `generation`) once another stream took its slot, after 2 s without an append rather than ten minutes; alert 26 (`r26_usage_overflow`) fires only in the case above. Billing does not read these counters.
+- **Pinning tests:** `usage::table::tests::*`; `usage::tests::past_the_cap_limits_still_apply_and_counters_aggregate` (the shared bucket still limits); `usage::runtime_tests::a_full_usage_tracker_fits_its_budget_line` (11,403,336 B, 13,238,344 before, of a 14 MiB line).
+- **Risk grade and reason:** low. A refusal goes away only where the stream's own bucket admits the append; every limit a stream has stays exact.
+- **Status:** to be ratified (the owner approved the change with the Wave 2 plan on 2026-12-23; this record was not before them).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

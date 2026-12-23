@@ -203,7 +203,7 @@
     "record_pages": 14,
     "record_scan_tests": 0,
     "registry_cache": 156,
-    "registry_cache_retained": 163,
+    "registry_cache_retained": 176,
     "registry_catalog": 80,
     "registry_lineage_archive": 83,
     "registry_replaced": 26,
@@ -375,7 +375,8 @@
     "transaction_prepare": 18,
     "transaction_publish": 1,
     "transaction_seal": 31,
-    "transaction_tests": 0
+    "transaction_tests": 0,
+    "usage_table": 28
   },
   "schema": 1,
   "tool": "cargo-mutants 27.1.0"
