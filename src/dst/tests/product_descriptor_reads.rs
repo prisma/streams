@@ -1,12 +1,12 @@
 //! A product handler's own descriptor read (NEXT-WORK item 3's remainder,
 //! edge change #64): a store failure is retryable, corruption is not.
-use super::fixture_http::{engine_shutdown, http_rig, install_rollup};
+use super::fixture_http::{engine_shutdown, http_rig};
 use super::fixture_requests::{PRISMA_KEY, preq};
 use super::fixture_storage::mem;
 
 /// Every product route whose handler reads the descriptor itself: metadata,
-/// seal, scan, append, the keyed read and usage.
-const ROUTES: [(&str, &str, &[u8]); 6] = [
+/// seal, scan, append and the keyed read.
+const ROUTES: [(&str, &str, &[u8]); 5] = [
     ("GET", "/v1/streams/typed-product-read", b""),
     ("POST", "/v1/streams/typed-product-read:seal", b"{}"),
     ("GET", "/v1/streams/typed-product-read:scan", b""),
@@ -16,7 +16,6 @@ const ROUTES: [(&str, &str, &[u8]); 6] = [
         br#"{"n":1}"#,
     ),
     ("GET", "/v1/streams/typed-product-read/records", b""),
-    ("GET", "/v1/streams/typed-product-read/usage/current", b""),
 ];
 
 /// What a route answered: status, error code, retryable, Retry-After.
@@ -55,11 +54,6 @@ async fn answer(
 async fn a_product_descriptor_read_the_store_fails_is_retryable_and_corruption_is_not() {
     use object_store::ObjectStoreExt;
     let (state, addr) = http_rig(mem()).await;
-    // The usage route refuses before its descriptor read without a rollup.
-    let rollup = crate::rollup::UsageRollup::open(state.data_store.clone(), "", &state.config)
-        .await
-        .unwrap();
-    install_rollup(&state, rollup).await;
     let name = "typed-product-read";
     let (status, _, _) = preq(
         addr,

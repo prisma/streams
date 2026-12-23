@@ -7,6 +7,7 @@
 //! an ambiguous CAS (D5) and the giver's death before and after its write (the failure table).
 
 use super::billing_closure_debts::JSON;
+use super::fixture_billing::{ClockReset, drain_log, project_row, set_clock};
 use super::fixture_http::{HttpRig, HttpRigOptions, engine_shutdown, http_rig_build};
 use super::fixture_requests::hreq;
 use super::fixture_runtime::RigRuntime;
@@ -652,155 +653,67 @@ async fn a_giver_that_dies_after_its_write_leaves_the_shard_to_its_target() {
 const DAY: i64 = 86_400_000;
 
 /// Resets the injected billing clock, also on a panic.
-struct ClockReset;
-
-impl Drop for ClockReset {
-    fn drop(&mut self) {
-        crate::billing::BILLING_CLOCK_OVERRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// **A month final the giver did not drain is written by the shard's next owner, exactly** (H6). A
-/// stream in `00` closes September with an append in October, so the giver stores September's
-/// final; a planned move closes the giver's engine before any drain round. A final read there now
-/// fails on the closed engine and is logged at DEBUG (on an open engine it stays ERROR).
-/// `streams-2`, the shard's next owner, drains the row: the ledger holds September's final, every
-/// September record of the stream a byte-identical copy of the final the giver stored under its
-/// one event id (the drain is at-least-once into `_usage`: a round that runs before an earlier
-/// round's acknowledgement applies emits it again; the rollup bills it once,
-/// `billing_final_dedupe`), and no final is left.
+/// **Usage the giver did not drain is sent by the shard's next owner, exactly** (H6). A stream in
+/// `00` closes September with an append in October, so its project's row holds September's final;
+/// a planned move closes the giver's engine before any drain round. `streams-2`, the shard's next
+/// owner, reads the row and sends it: the ledger holds September's final as the giver stored it,
+/// once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_month_final_the_giver_left_is_written_by_the_next_owner() {
     let _clock = crate::billing::billing_clock_lock().write().await;
     let _reset = ClockReset;
-    let set = |ms: i64| {
-        crate::billing::BILLING_CLOCK_OVERRIDE.store(ms, std::sync::atomic::Ordering::Relaxed)
-    };
     let sep = crate::billing::month_start_ms(2026, 9);
     let (data, fleet) = (mem(), mem());
     let rig = member(&data, fleet.clone(), "streams-1", RigRuntime::first(), true).await;
-    set(sep + 14 * DAY);
+    set_clock(sep + 14 * DAY);
     let name = stream_in_00(&rig).await;
     appended(&rig, &name, 0..1).await;
-    set(sep + 39 * DAY);
+    set_clock(sep + 39 * DAY);
     appended(&rig, &name, 1..2).await;
     let giver = rig.state.shards.open("00").expect("00 is open");
-    let finals = giver.usage_month_finals().await.unwrap();
-    let [(_, september)] = finals.as_slice() else {
-        panic!("one final: {finals:?}");
-    };
+    let row = project_row(&giver, "proj-test").await.expect("a row");
+    let stored = row.snapshots(giver.home(), "proj-test", 0);
     assert_eq!(
         (
-            september.month.as_str(),
-            september.identity.stream_name.as_str()
+            stored.len(),
+            stored[0].month.as_str(),
+            stored[0].month_final
         ),
-        ("2026-09", name.as_str())
+        (2, "2026-09", true)
     );
-    let sref = rig.state.deployment.raw_adapter_sref(&name);
-    let hash = super::billing_closure_debts::stored(&rig.state, &sref)
-        .await
-        .resolve_segment("")
-        .identity;
-    let moved = hand_off(
-        &rig.state.fleet,
-        "00",
-        Change::To("streams-2".to_string()),
-        false,
-    )
-    .await;
+    let to = Change::To("streams-2".to_string());
+    let moved = hand_off(&rig.state.fleet, "00", to, false).await;
     assert_eq!(moved, Outcome::Moved);
-    let failed = giver
-        .usage_month_finals_page(hash, 32)
-        .await
-        .expect_err("a closed engine's read fails");
-    assert!(
-        !giver.note_month_final_failure(&failed),
-        "a closed engine's failure is DEBUG"
-    );
     drop(giver);
     stop(rig).await;
     let target = member(&data, fleet, "streams-2", RigRuntime::incarnation(1), false).await;
-    target
-        .state
-        .ownership
-        .set_view(vec!["streams-2".to_string()], Default::default());
-    let opened = target
-        .state
-        .shards
-        .open_or_wait("00", Duration::from_secs(5))
-        .await;
+    let ring = vec!["streams-2".to_string()];
+    target.state.ownership.set_view(ring, Default::default());
+    let shards = &target.state.shards;
+    let opened = shards.open_or_wait("00", Duration::from_secs(5)).await;
     let crate::sharddir::OpenOutcome::Ready(engine) = opened else {
         panic!("streams-2 opens 00");
     };
-    let injected = anyhow::anyhow!("injected");
-    assert!(
-        engine.note_month_final_failure(&injected),
-        "an open engine's failure stays ERROR"
-    );
-    drained(&target, &engine).await;
-    let ledger = september_rows(&target, &name).await;
-    let stored = (
-        september.deterministic_event_id(),
-        serde_json::to_value(september).unwrap(),
-    );
-    assert!(!ledger.is_empty(), "September's final reaches `_usage`");
-    assert!(
-        ledger.iter().all(|row| *row == stored),
-        "every September record is the stored final under its one event id: {ledger:?}"
+    drain_log(&target.state, &engine).await;
+    assert_eq!(
+        sent(&target).await,
+        stored,
+        "as the giver stored them, once"
     );
     stop(target).await;
 }
 
-/// Drain `rig`'s usage until `engine` holds no final and no dirty row, bounded. A round counts only
-/// while the row is in the drain's dirty set; once an ack has cleared it, the wait is for the ack's
-/// write to delete the final (`past_ack_window`).
-async fn drained(rig: &HttpRig, engine: &crate::shard::ShardEngine) {
-    use super::fixture_billing::{DRAINED_WITHIN, DrainWait, Rows, past_ack_window};
-    let mut wait = DrainWait::default();
-    let deadline = tokio::time::Instant::now() + DRAINED_WITHIN;
-    loop {
-        wait.round(&rig.state).await;
-        let rows = past_ack_window(deadline, "September's final", || final_rows(engine)).await;
-        if rows == Rows::Clean {
-            return;
-        }
-        wait.still_dirty(&rig.state, "September's final");
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the next owner drains the final"
-        );
-    }
-}
-
-/// Where `engine`'s September final stands: its row in the drain's dirty set, or the final stored
-/// with the row cleared (an ack staged, its delete not yet landed), or neither.
-async fn final_rows(engine: &crate::shard::ShardEngine) -> super::fixture_billing::Rows {
-    use super::fixture_billing::Rows;
-    if !engine.usage_dirty_scan().await.unwrap().is_empty() {
-        return Rows::Dirty;
-    }
-    if engine.usage_month_finals().await.unwrap().is_empty() {
-        Rows::Clean
-    } else {
-        Rows::Staged
-    }
-}
-
-/// The `_usage` ledger's September snapshots of `stream`, as stored, each with its event id.
-async fn september_rows(rig: &HttpRig, stream: &str) -> Vec<(String, serde_json::Value)> {
+/// The project snapshots `rig`'s `_usage` ledger holds.
+async fn sent(rig: &HttpRig) -> Vec<crate::billing::ShardProjectSnapshot> {
     let key = rig.state.billing.usage_key().expect("the rig meters usage");
     let read = crate::billing::system_read(&rig.state, crate::billing::USAGE_STREAM, &key, None);
     let (body, _) = read.await.unwrap().expect("the ledger exists");
     let envelopes: Vec<crate::billing::UsageEnvelope> = serde_json::from_slice(&body).unwrap();
-    let september = |e: &crate::billing::UsageEnvelope| match &e.payload {
-        crate::billing::UsagePayload::SegmentSnapshot(s)
-            if s.identity.stream_name == stream && s.month == "2026-09" =>
-        {
-            Some((e.event_id.clone(), serde_json::to_value(s).unwrap()))
-        }
+    let snapshots = envelopes.into_iter().filter_map(|e| match e.payload {
+        crate::billing::UsagePayload::ShardProject(snapshot) => Some(snapshot),
         _ => None,
-    };
-    envelopes.iter().filter_map(september).collect()
+    });
+    snapshots.collect()
 }
 
 /// **A move of a claimed engine does not start, and nor does a move of a live intent's source**

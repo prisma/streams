@@ -20,7 +20,7 @@
 //! seeded tables at the open and its GETs would be counted with the scans'); nothing else of the
 //! profile changes. No wall-clock assertion: the time follows from the rounds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -542,9 +542,7 @@ async fn run_index(store: &Arc<dyn ObjectStore>, path: &str) -> Scanned {
 }
 
 async fn tails(store: &Arc<dyn ObjectStore>, path: &str) -> Scanned {
-    let dirty_prefix = sentinel_prefix(crate::keyspace::tag::USAGE_DIRTY);
     let unsealed_prefix = sentinel_prefix(crate::keyspace::tag::UNSEALED);
-    let (dirty_rows, dirty) = default_rows(store, path, &dirty_prefix).await;
     let (unsealed_rows, unsealed) = default_rows(store, path, &unsealed_prefix).await;
     let engine = opened(store, path).await;
     let (tails, open) = spanned(engine.scan_tails()).await;
@@ -553,33 +551,19 @@ async fn tails(store: &Arc<dyn ObjectStore>, path: &str) -> Scanned {
     let expected = members(&unsealed_rows, &unsealed_prefix);
     assert!(!expected.is_empty(), "the last round left streams unsealed");
     assert_eq!(tails, expected, "the unsealed index's members");
-    let marked: HashMap<[u8; 16], u64> = engine
-        .layout
-        .usage_page(None, usize::MAX)
-        .0
-        .into_iter()
-        .collect();
-    let dirty_expected: HashMap<[u8; 16], u64> = dirty_rows
-        .iter()
-        .filter_map(|(key, value)| {
-            let hash: [u8; 16] = key.get(dirty_prefix.len()..)?.try_into().ok()?;
-            Some((hash, u64::from_be_bytes(value.as_slice().try_into().ok()?)))
-        })
-        .collect();
-    assert_eq!(marked, dirty_expected, "the usage-dirty index's members");
     stop(&engine).await;
-    Scanned::new("scan_tails", open, &[dirty, unsealed])
+    Scanned::new("scan_tails", open, &[unsealed])
 }
 
 /// **Every scan of the sealer's open reads ahead and builds what the serial open builds**
 /// (Addendum 86 §1, its pin as Addendum 91 rules it). A leaf of 12,000 streams sealed in four
 /// rounds (the first folded), its directory over at least 32 blocks, opened cold once per scan
 /// function: `probe_heads`, `rebuild_directory`, `rebuild_run_index` (pointer and orphan rows)
-/// and `scan_tails` (the usage-dirty and unsealed indexes), each counted by its own span.
+/// and `scan_tails` (the unsealed index), each counted by its own span.
 /// Asserted for each, against the same prefixes scanned on the defaults: at most half the
 /// defaults' table GETs where those read more than one block, and at most the read-ahead cap;
 /// more than one GET in flight at peak wherever it makes more than one; and the directory, the
-/// run-index set and orphans, the heads probe and the two indexes' members equal those built from
+/// run-index set and orphans, the heads probe and the index's members equal those built from
 /// the rows the defaults read. Red before Addendum 86 by its text: `rebuild_directory`: N
 /// `get:sst`, ... a bound of N/2 ... and of 2.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]

@@ -1,8 +1,6 @@
-//! The sealer's open (layout 6; its reads layout 8's indexes, S3a §4.1): the in-memory directory
-//! from the `'K'` rows, every stream the unsealed index `'W'` names held through its handle (its
-//! pending row tiled against its tail), and every stream the usage-dirty index `'M'` names marked
-//! in the usage dirty set at its version (the drain re-emits each once; the rollup deduplicates by
-//! version). No read scans the shard's tails. A stream whose tail or pending row does not decode
+//! The sealer's open (layout 6; it reads layout 8's index, S3a §4.1): the in-memory directory
+//! from the `'K'` rows, and every stream the unsealed index `'W'` names held through its handle (its
+//! pending row tiled against its tail). No read scans the shard's tails. A stream whose tail or pending row does not decode
 //! fails alone: it is counted and logged, and its own reads and appends meet the corruption when
 //! they load it; every other stream is served.
 
@@ -117,13 +115,9 @@ impl ShardEngine {
         Ok(dir)
     }
 
-    /// The streams the unsealed index names (S3a §4.1), and every stream the usage-dirty index
-    /// names marked dirty at its version, so the drain re-emits only those. A store error fails the
-    /// open (and it retries).
+    /// The streams the unsealed index names (S3a §4.1). A store error fails the open (and it
+    /// retries).
     async fn scan_tails(&self) -> anyhow::Result<Vec<[u8; 16]>> {
-        for (hash, version) in crate::shard::open_index::dirty_members(&self.db).await? {
-            self.layout.mark_usage(hash, version);
-        }
         Ok(crate::shard::open_index::unsealed_members(&self.db).await?)
     }
 

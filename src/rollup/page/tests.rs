@@ -1,11 +1,11 @@
 use crate::billing::{
     BillingIdentity, MeterSource, ReadBatch, ReadRow, UsageEnvelope, UsagePayload, month_start_ms,
 };
-use crate::rollup::{UsageRollup, k_container, k_month, k_name, k_source, read_faults};
+use crate::rollup::{UsageRollup, k_container, k_month, k_source, read_faults};
 use slatedb::Db;
 use std::sync::Arc;
 
-fn batch(seq: u64, stream_id: &str) -> UsageEnvelope {
+fn batch(seq: u64, container: &str) -> UsageEnvelope {
     UsageEnvelope {
         v: 1,
         event_id: format!("read/boot/{seq}"),
@@ -23,9 +23,7 @@ fn batch(seq: u64, stream_id: &str) -> UsageEnvelope {
             to_ms: month_start_ms(2026, 7) + 100,
             rows: vec![ReadRow {
                 identity: BillingIdentity {
-                    container_id: "p".into(),
-                    stream_id: stream_id.into(),
-                    stream_name: "orders".into(),
+                    container_id: container.into(),
                 },
                 read_payload_bytes: 101,
                 read_records: 3,
@@ -66,40 +64,34 @@ async fn one_page_shares_dedupe_month_and_aggregate_state() {
     ];
     rollup.apply_page(&envelopes, "all-three").await.unwrap();
     assert_eq!(rollup.cursor().await.unwrap().as_deref(), Some("all-three"));
-    let first = rollup
-        .month_row("2026-07", "p", "first")
-        .await
-        .unwrap()
-        .unwrap();
-    let second = rollup
-        .month_row("2026-07", "p", "second")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (first.read_payload_bytes, second.read_payload_bytes),
-        (202, 101)
-    );
-    let name = rollup
-        .name_row("2026-07", "p", "orders")
-        .await
-        .unwrap()
-        .unwrap();
-    let project = rollup.container_row("2026-07", "p").await.unwrap().unwrap();
-    for row in [&name, &project] {
-        assert_eq!(
-            (
-                row.read_payload_bytes,
-                row.read_records,
-                row.read_operations,
-                row.queue_operations,
-                row.append_requests
-            ),
-            (303, 9, 6, 12, 15)
-        );
+    for (container, batches) in [("first", 2), ("second", 1)] {
+        let month = rollup
+            .month_row("2026-07", container)
+            .await
+            .unwrap()
+            .unwrap();
+        let served = rollup
+            .container_row("2026-07", container)
+            .await
+            .unwrap()
+            .unwrap();
+        let reads = [101, 3, 2, 4, 5].map(|meter| meter * batches);
+        let of_month = [
+            month.read_payload_bytes,
+            month.read_records,
+            month.read_operations,
+            month.queue_operations,
+            month.append_requests,
+        ];
+        let of_served = [
+            served.read_payload_bytes,
+            served.read_records,
+            served.read_operations,
+            served.queue_operations,
+            served.append_requests,
+        ];
+        assert_eq!((of_month, of_served), (reads, reads), "{container}");
     }
-    assert_eq!(name.incarnations, ["first", "second"]);
-    assert!(project.incarnations.is_empty());
     let before = database_rows(&db).await;
     rollup.apply_page(&envelopes, "all-three").await.unwrap();
     assert_eq!(database_rows(&db).await, before);
@@ -133,8 +125,7 @@ async fn a_later_envelope_failure_discards_all_earlier_staged_rows() {
     read.rows[0].identity.container_id = "later-project".into();
     for key in [
         k_source("later-boot"),
-        k_month("2026-07", "later-project", "late"),
-        k_name("2026-07", "later-project", "orders"),
+        k_month("2026-07", "later-project"),
         k_container("2026-07", "later-project"),
     ] {
         read_faults()
@@ -156,7 +147,7 @@ async fn a_later_envelope_failure_discards_all_earlier_staged_rows() {
     assert_eq!(rollup.cursor().await.unwrap().as_deref(), Some("after"));
     assert_eq!(
         rollup
-            .month_row("2026-07", "p", "original")
+            .month_row("2026-07", "original")
             .await
             .unwrap()
             .unwrap()
@@ -168,8 +159,8 @@ async fn a_later_envelope_failure_discards_all_earlier_staged_rows() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn page_prefetch_loads_unique_keys_for_read_snapshot_and_correction_envelopes() {
-    use crate::billing::{SegmentSnapshot, UsageCorrection};
-    use crate::rollup::k_segment;
+    use crate::billing::{ShardProjectSnapshot, UsageCorrection};
+    use crate::rollup::{k_shard, stored_index::k_stored};
 
     let db = Arc::new(
         Db::builder(
@@ -186,13 +177,11 @@ async fn page_prefetch_loads_unique_keys_for_read_snapshot_and_correction_envelo
         event_time_ms: 0,
         emitted_ms: 0,
         cell: "c".into(),
-        payload: UsagePayload::SegmentSnapshot(SegmentSnapshot {
+        payload: UsagePayload::ShardProject(ShardProjectSnapshot {
             identity: BillingIdentity {
                 container_id: "p2".into(),
-                stream_id: "s2".into(),
-                stream_name: "sn".into(),
             },
-            segment_id: 7,
+            shard_home: 7,
             month: "2026-08".into(),
             month_final: false,
             usage_version: 1,
@@ -201,7 +190,6 @@ async fn page_prefetch_loads_unique_keys_for_read_snapshot_and_correction_envelo
             storage_byte_ms_month: "0".into(),
             owned_frame_bytes_current: 10,
             storage_accounted_through_ms: 1_000,
-            retained_by_forks: false,
         }),
     };
     let corr = UsageEnvelope {
@@ -213,8 +201,6 @@ async fn page_prefetch_loads_unique_keys_for_read_snapshot_and_correction_envelo
         payload: UsagePayload::UsageCorrection(UsageCorrection {
             identity: BillingIdentity {
                 container_id: "p3".into(),
-                stream_id: "s3".into(),
-                stream_name: "cn".into(),
             },
             month: "2026-09".into(),
             reason: "adj".into(),
@@ -238,15 +224,13 @@ async fn page_prefetch_loads_unique_keys_for_read_snapshot_and_correction_envelo
     page.prefetch(&envelopes).await.unwrap();
     for expected in [
         k_source("boot"),
-        k_month("2026-07", "p", "first"),
-        k_name("2026-07", "p", "orders"),
-        k_container("2026-07", "p"),
-        k_segment("p2", "s2", 7),
-        k_month("2026-08", "p2", "s2"),
-        k_name("2026-08", "p2", "sn"),
+        k_month("2026-07", "first"),
+        k_container("2026-07", "first"),
+        k_shard("p2", 7),
+        k_stored("p2"),
+        k_month("2026-08", "p2"),
         k_container("2026-08", "p2"),
-        k_month("2026-09", "p3", "s3"),
-        k_name("2026-09", "p3", "cn"),
+        k_month("2026-09", "p3"),
         k_container("2026-09", "p3"),
     ] {
         assert!(

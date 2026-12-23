@@ -41,6 +41,12 @@ impl CommitTransaction<'_> {
         let seal = match commit {
             SealCommit::Seal(seal) => seal,
             SealCommit::Purge(step) => return self.stage_purge(step).await,
+            SealCommit::Count(step) => {
+                self.rows.usage.count(self.engine, &step);
+                self.extra_writes = true;
+                self.effects.seals.push(step.resp);
+                return;
+            }
             // A second barrier in one group, dropped: its split sees `Closed`.
             SealCommit::Barrier(_) => return,
         };
@@ -123,7 +129,7 @@ impl CommitTransaction<'_> {
             .stream_handle(hash)
             .await
             .map_err(|e| e.to_string())?;
-        let mut local = StreamOverlay::new(handle, self.rows.billing.remove(&hash).flatten());
+        let mut local = StreamOverlay::new(handle);
         local.frames.seal_only = true;
         Ok(local)
     }
@@ -165,16 +171,21 @@ impl CommitTransaction<'_> {
     /// pending rows deleted and its `'H'` row Purged at its live next
     /// offset, in this group; its handle leaves the engine, and a later
     /// load of it fails. Refused, changing nothing, while the stream has
-    /// another op in this group (it would put the tail back), while its
-    /// usage awaits the ledger (the counters live on the tail). Its
-    /// unsealed bytes leave the maintenance ledger with its pending row. A
+    /// another op in this group (it would put the tail back). Its unsealed
+    /// bytes leave the maintenance ledger with its pending row, and the
+    /// bytes it owned leave its project's usage in this group too. A
     /// native queue is purged the same way (S3b-DESIGN §5.9 step 4.2): its
     /// tail is the queue segment's, and its delete left no other queue row
     /// but its released intervals, which the purge's second step deletes.
     pub(super) async fn stage_purge(&mut self, step: PurgeStep) {
         let PurgeStep { hash, prior, resp } = step;
         match self.purge_refusal(hash).await {
-            Ok((next, unsealed, queue)) => {
+            Ok(Purged {
+                next,
+                unsealed,
+                queue,
+                usage,
+            }) => {
                 let purged = crate::spill::gc::Head {
                     state: crate::spill::gc::HeadState::Purged,
                     head: next.max(prior.head),
@@ -189,13 +200,16 @@ impl CommitTransaction<'_> {
                 self.batch.delete(crate::spill::pending::pending_key(&hash));
                 self.batch
                     .delete(crate::shard::open_index::unsealed_key(&hash));
-                self.batch
-                    .delete(crate::shard::open_index::dirty_key(&hash));
                 self.maintenance_retired = self.maintenance_retired.saturating_add(unsealed);
                 self.batch.put(
                     crate::spill::gc::head_key(&hash),
                     crate::spill::gc::encode_head(&purged),
                 );
+                if let Some(usage) = usage {
+                    self.rows
+                        .usage
+                        .purge(self.engine, &usage.project, usage.owned_bytes);
+                }
                 self.extra_writes = true;
                 self.engine.gc_state().note_purged(hash);
                 self.engine.forget_stream(&hash);
@@ -209,14 +223,10 @@ impl CommitTransaction<'_> {
         }
     }
 
-    /// The stream's live next offset, its unsealed bytes and whether it is
-    /// a native queue, or why it cannot be purged now.
-    async fn purge_refusal(&mut self, hash: [u8; 16]) -> Result<(u64, u64, bool), String> {
+    /// What a purge of the stream takes, or why it cannot be purged now.
+    async fn purge_refusal(&mut self, hash: [u8; 16]) -> Result<Purged, String> {
         if self.streams.contains_key(&hash) {
             return Err("the stream has another op in this group".into());
-        }
-        if self.engine.layout.usage_pending(&hash) {
-            return Err("the stream's usage awaits the ledger".into());
         }
         let handle = self
             .engine
@@ -229,6 +239,20 @@ impl CommitTransaction<'_> {
             .lock()
             .map_err(|_| "a purged stream's state is poisoned".to_owned())?;
         let unsealed = st.applied.unabsorbed_bytes;
-        Ok((st.applied.next.max(st.durable.next), unsealed, queue))
+        Ok(Purged {
+            next: st.applied.next.max(st.durable.next),
+            unsealed,
+            queue,
+            usage: st.applied.usage.clone(),
+        })
     }
+}
+
+/// What a purge takes of its stream: its live next offset, its unsealed bytes,
+/// whether it is a native queue, and its usage.
+struct Purged {
+    next: u64,
+    unsealed: u64,
+    queue: bool,
+    usage: Option<crate::billing::tail_usage::TailUsage>,
 }

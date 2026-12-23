@@ -1648,13 +1648,6 @@
     {
       "category": "global",
       "count": 1,
-      "owner": "crate::billing_read_faults::FAULTS",
-      "path": "src/shard.rs",
-      "syntax": "std :: sync :: OnceLock < Mutex < HashMap < String , () > > >"
-    },
-    {
-      "category": "global",
-      "count": 1,
       "owner": "crate::sse_stats::BELOW_FLOOR_CATCHUPS",
       "path": "src/sse/auth.rs",
       "syntax": "AtomicU64"
@@ -2854,13 +2847,6 @@
       "count": 1,
       "owner": "crate",
       "path": "src/fleet/repository/document_tests.rs",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate::billing",
-      "path": "src/golden_tests.rs",
       "syntax": "compiler-resolved import; syntax cannot infer exports"
     },
     {

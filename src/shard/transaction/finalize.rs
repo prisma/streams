@@ -1,13 +1,11 @@
 use super::*;
-use crate::billing::stored_meta::{UsageCounters, encode_static};
-use crate::shard::layout::StaticBilling;
 use crate::spill::pending::{concat_pages, pending_key};
 impl CommitTransaction<'_> {
     pub(super) async fn finish(mut self) {
         self.flush_all_open_lanes();
-        self.sync_usage();
         self.stage_stream_rows();
         self.stage_pending_rows();
+        self.rows.usage.stage(self.engine, &mut self.batch);
         if let Some(message) = &self.accounting_diverged {
             tracing::error!("maintenance accounting diverged: {message}");
             self.reject("maintenance accounting diverged");
@@ -40,38 +38,18 @@ impl CommitTransaction<'_> {
         self.keep_hot_rows();
         #[cfg(test)]
         let (engine, sealed) = (self.engine, !self.effects.seals.is_empty());
+        std::mem::take(&mut self.rows.usage).publish(self.engine);
         self.write(maintenance).await;
         #[cfg(test)]
         if sealed {
             ledger_check::check(engine, "a seal's commit");
         }
     }
-    /// Every stream whose billing meta this group read takes its usage
-    /// counters into the tail it stages, and one whose billing it changed
-    /// its static meta too, and marks it in the usage dirty set (layout 6,
-    /// f3): the applied tail carries both for the next group, the durable
-    /// tail for the usage drain.
-    fn sync_usage(&mut self) {
-        for (hash, local) in &mut self.streams {
-            if let Some(usage) = local.billing.meta.as_ref().and_then(UsageCounters::of) {
-                local.fields.usage = Some(usage);
-            }
-            // Marked before the write: a write that fails retires the
-            // engine and its set with it, and a mark is never lost.
-            if local.billing.dirty
-                && let Some(bm) = &local.billing.meta
-            {
-                local.fields.billing = StaticBilling::Read(Some(bm.clone()));
-                self.engine.layout.mark_usage(*hash, bm.usage_version);
-            }
-        }
-    }
     /// Every stream that took pages in this group takes them as one merge
     /// operand on its pending row, and is held for the sealer (layout 6
     /// b1). A stream this group seals instead takes a put of its remainder
-    /// (`transaction::seal`, REVIEW-6A F1). Held before the write, like a
-    /// usage mark: a write that fails retires the engine and its set with
-    /// it, and a held stream with no unsealed page is released by the
+    /// (`transaction::seal`, REVIEW-6A F1). Held before the write: a
+    /// write that fails retires the engine and its set with it, and a held stream with no unsealed page is released by the
     /// sealer.
     fn stage_pending_rows(&mut self) {
         for (hash, local) in &mut self.streams {
@@ -148,7 +126,6 @@ impl CommitTransaction<'_> {
                 self.changed = true;
             }
             stage_index_rows(&mut self.batch, local, b, f);
-            self.changed |= stage_billing_rows(&mut self.batch, hash, local, b);
             self.effects
                 .tails
                 .push((local.handle.clone(), f.clone(), !local.frames.seal_only));
@@ -263,60 +240,16 @@ impl CommitTransaction<'_> {
     }
 }
 
-/// A billed stream's rows beside its tail (layout 6, f3): its static row,
-/// only when its identity, month or retention flag changed from the static
-/// meta the group started from (`base`'s), and the month finals the group
-/// closed. Whether anything was staged.
-fn stage_billing_rows(
-    batch: &mut WriteBatch,
-    hash: &[u8; 16],
-    local: &StreamOverlay,
-    base: &TailFields,
-) -> bool {
-    let billing = &local.billing;
-    if !billing.dirty {
-        return false;
-    }
-    let mut staged = false;
-    if let Some(bm) = &billing.meta {
-        let row = encode_static(bm);
-        let current = base.billing.clone().into_meta().as_ref().map(encode_static);
-        if current.as_deref() != Some(&row[..]) {
-            #[cfg(test)]
-            crate::shard::test_support::count_static_row_staged(local.handle.owner.as_ptr());
-            batch.put(crate::billing::billing_meta_key(hash), row);
-            staged = true;
-        }
-    }
-    for snap in &billing.month_finals {
-        if let Some((y, m)) = crate::billing::parse_month(&snap.month) {
-            batch.put(
-                crate::billing::usage_month_final_key(hash, y, m),
-                serde_json::to_vec(snap).unwrap_or_default(),
-            );
-            // Every final puts its stream on the debt index (idempotent).
-            batch.put(crate::billing::usage_debt_key(hash), []);
-            staged = true;
-        }
-    }
-    staged
-}
-
-/// A stream's open-index rows for this group (S3a §4.1), from its base and staged tails: `'W'`
+/// A stream's open-index row for this group (S3a §4.1), from its base and staged tails: `'W'`
 /// when the stream gains or loses unsealed pages (a native queue's tail never does: its send and
-/// admin writers keep `absorbed == next`), and `'M'` at the staged usage version whenever the
-/// group changes it.
+/// admin writers keep `absorbed == next`).
 fn stage_index_rows(batch: &mut WriteBatch, local: &StreamOverlay, b: &TailFields, f: &TailFields) {
-    use crate::shard::open_index::{IndexOp, dirty_key, unsealed_key, unsealed_op};
+    use crate::shard::open_index::{IndexOp, unsealed_key, unsealed_op};
     let hash = &local.handle.hash;
     match unsealed_op((b.absorbed, b.next), (f.absorbed, f.next)) {
         Some(IndexOp::Put) => batch.put(unsealed_key(hash), []),
         Some(IndexOp::Delete) => batch.delete(unsealed_key(hash)),
         None => {}
-    }
-    let version = |t: &TailFields| t.usage.as_ref().map(|u| u.usage_version);
-    if let Some(staged) = version(f).filter(|v| version(b) != Some(*v)) {
-        batch.put(dirty_key(hash), staged.to_be_bytes());
     }
 }
 

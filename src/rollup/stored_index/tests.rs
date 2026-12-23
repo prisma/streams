@@ -1,46 +1,42 @@
 //! T3 (stored-cap B3): the rollup's stored index. Each test
-//! applies real ledger pages of segment snapshots; the figures a page
+//! applies real ledger pages of snapshots; the figures a page
 //! answers are what the rollup step publishes to admission's table.
 #![cfg(test)]
 
-use super::{StoredRow, k_stored, k_stored_seg};
+use super::{StoredRow, k_stored};
 use crate::billing::{
-    BillingIdentity, SegmentSnapshot, UsageEnvelope, UsagePayload, month_start_ms,
+    BillingIdentity, ShardProjectSnapshot, UsageEnvelope, UsagePayload, month_start_ms,
 };
 use crate::quota::stored::{StoredFigure, StoredTable};
-use crate::rollup::{SegmentState, UsageRollup, decode_json, k_segment, read_faults, read_json};
+use crate::rollup::{ShardState, UsageRollup, decode_json, k_shard, read_faults, read_json};
 use crate::tenant::ProjectId;
 use rand::{Rng, SeedableRng};
 use slatedb::Db;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// One segment of one stream of one container.
+/// One container's usage in one shard log.
 #[derive(Clone, Copy)]
-struct Seg {
+struct Log {
     project: &'static str,
-    stream: &'static str,
-    segment: u32,
+    home: u32,
 }
 
-/// Segment 0 of container p's stream s.
-const P0: Seg = Seg {
+/// Container p's in the log of home 0.
+const P0: Log = Log {
     project: "p",
-    stream: "s",
-    segment: 0,
+    home: 0,
 };
 
-impl Seg {
+impl Log {
     /// The live July snapshot `version`: its storage clock `through` ms
     /// into July and its gauge.
-    fn at(self, version: u64, through: i64, gauge: u64) -> SegmentSnapshot {
-        SegmentSnapshot {
+    fn at(self, version: u64, through: i64, gauge: u64) -> ShardProjectSnapshot {
+        ShardProjectSnapshot {
             identity: BillingIdentity {
                 container_id: self.project.into(),
-                stream_id: self.stream.into(),
-                stream_name: format!("name-{}", self.stream),
             },
-            segment_id: self.segment,
+            shard_home: self.home,
             usage_version: version,
             month: "2026-07".into(),
             month_final: false,
@@ -49,14 +45,13 @@ impl Seg {
             owned_frame_bytes_current: gauge,
             storage_byte_ms_month: "0".into(),
             storage_accounted_through_ms: month_start_ms(2026, 7) + through,
-            retained_by_forks: false,
         }
     }
 }
 
 /// July's final snapshot, accounted through August's start.
-fn july_final(snapshot: SegmentSnapshot) -> SegmentSnapshot {
-    SegmentSnapshot {
+fn july_final(snapshot: ShardProjectSnapshot) -> ShardProjectSnapshot {
+    ShardProjectSnapshot {
         month_final: true,
         storage_accounted_through_ms: month_start_ms(2026, 8),
         ..snapshot
@@ -64,8 +59,8 @@ fn july_final(snapshot: SegmentSnapshot) -> SegmentSnapshot {
 }
 
 /// An August live snapshot, accounted `ms` past August's start.
-fn august(snapshot: SegmentSnapshot, ms: i64) -> SegmentSnapshot {
-    SegmentSnapshot {
+fn august(snapshot: ShardProjectSnapshot, ms: i64) -> ShardProjectSnapshot {
+    ShardProjectSnapshot {
         month: "2026-08".into(),
         storage_accounted_through_ms: month_start_ms(2026, 8) + ms,
         ..snapshot
@@ -96,7 +91,7 @@ async fn rollup(name: &str) -> UsageRollup {
 /// Applies one page of `snapshots` and answers the figures it changed.
 async fn apply(
     r: &UsageRollup,
-    snapshots: impl IntoIterator<Item = SegmentSnapshot>,
+    snapshots: impl IntoIterator<Item = ShardProjectSnapshot>,
     cursor: &str,
 ) -> anyhow::Result<Vec<StoredFigure>> {
     let envelopes: Vec<UsageEnvelope> = snapshots
@@ -107,7 +102,7 @@ async fn apply(
             event_time_ms: 0,
             emitted_ms: 0,
             cell: "c".into(),
-            payload: UsagePayload::SegmentSnapshot(s),
+            payload: UsagePayload::ShardProject(s),
         })
         .collect();
     Ok(by_project(r.apply_page(&envelopes, cursor).await?))
@@ -129,56 +124,38 @@ async fn rows(db: &Db) -> Vec<(Vec<u8>, Vec<u8>)> {
     rows
 }
 
-/// Every `segment/` row of the database: (project, stream, segment, state).
-async fn segment_rows(db: &Db) -> Vec<(String, String, String, SegmentState)> {
+/// Every `shard-proj/` row of the database: (project, state).
+async fn shard_rows(db: &Db) -> Vec<(String, ShardState)> {
     let mut out = Vec::new();
-    let mut scan = db.scan_prefix(&b"segment/"[..], ..).await.unwrap();
+    let mut scan = db.scan_prefix(&b"shard-proj/"[..], ..).await.unwrap();
     while let Some(kv) = scan.next().await.unwrap() {
         let key = String::from_utf8(kv.key.to_vec()).unwrap();
-        let [_, project, stream, segment] = key.splitn(4, '/').collect::<Vec<_>>()[..] else {
+        let [_, project, _home] = key.splitn(3, '/').collect::<Vec<_>>()[..] else {
             panic!("{key}");
         };
-        let state: SegmentState = decode_json(&kv.value).unwrap();
-        out.push((project.into(), stream.into(), segment.into(), state));
+        out.push((project.into(), decode_json(&kv.value).unwrap()));
     }
     out
 }
 
-/// (project, stream, segment).
-type SegmentKey = (String, String, String);
-
-/// The test oracle (the design's derivation, never production code): the
-/// `segment/` rows deduplicated by (project, stream, segment), keeping the
-/// greatest (version, storage clock), their gauges summed per project.
-async fn derive_from_segments(db: &Db) -> BTreeMap<String, u64> {
-    let mut latest: BTreeMap<SegmentKey, (u64, i64, u64)> = BTreeMap::new();
-    for (project, stream, segment, state) in segment_rows(db).await {
-        let seen = (
-            state.usage_version,
-            state.storage_accounted_through_ms,
-            state.owned_frame_bytes_current,
-        );
-        let held = latest.entry((project, stream, segment)).or_insert(seen);
-        if (seen.0, seen.1) > (held.0, held.1) {
-            *held = seen;
-        }
-    }
+/// The test oracle: the gauges of each project's `shard-proj/` rows, summed.
+async fn derive_from_shards(db: &Db) -> BTreeMap<String, u64> {
     let mut sums = BTreeMap::new();
-    for ((project, ..), (.., gauge)) in latest {
-        *sums.entry(project).or_default() += gauge;
+    for (project, state) in shard_rows(db).await {
+        *sums.entry(project).or_default() += state.owned_frame_bytes_current;
     }
     sums
 }
 
-/// T3(a): a project's figure is the latest gauge of each of its live
-/// segments. A replayed snapshot and an older version change nothing and
+/// T3(a): a project's figure is the latest gauge of each of its
+/// logs. A replayed snapshot and an older version change nothing and
 /// publish nothing, nor does a newer one that moves no gauge; on a version
 /// tie the later storage clock wins, in either order of a rollover's
 /// month-final and live snapshot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn the_figure_is_the_latest_gauge_of_each_live_segment() {
+async fn the_figure_is_the_latest_gauge_of_each_log() {
     let r = rollup("stored-latest").await;
-    let p1 = Seg { segment: 1, ..P0 };
+    let p1 = Log { home: 1, ..P0 };
     let first = apply(&r, [P0.at(1, 10, 100), p1.at(1, 10, 50)], "c1");
     assert_eq!(first.await.unwrap(), [figure("p", 150, 150)]);
     let newer = apply(&r, [P0.at(3, 30, 300)], "c2").await.unwrap();
@@ -205,24 +182,24 @@ async fn the_figure_is_the_latest_gauge_of_each_live_segment() {
     r.db.close().await.unwrap();
 }
 
-/// T3(b): the index counts a segment once, by its latest snapshot, in
-/// order and in one page out of order, and so do the segment rows. A
+/// T3(b): the index counts a log once, by its latest snapshot, in
+/// order and in one page out of order, and so do the shard rows. A
 /// snapshot that is not later than the one the index holds (the same
 /// version and clock) moves nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_segment_counts_once_by_its_latest_snapshot() {
+async fn a_log_counts_once_by_its_latest_snapshot() {
     let r = rollup("stored-latest").await;
     let first = apply(&r, [P0.at(3, 30, 300)], "c1").await.unwrap();
     assert_eq!(first, [figure("p", 300, 300)]);
     let later = apply(&r, [P0.at(4, 40, 400)], "c2").await;
     assert_eq!(later.unwrap(), [figure("p", 400, 400)], "400, not 700");
-    let summed: u64 = segment_rows(&r.db)
+    let summed: u64 = shard_rows(&r.db)
         .await
         .iter()
         .map(|(.., state)| state.owned_frame_bytes_current)
         .sum();
-    assert_eq!(summed, 400, "one segment row");
-    let q0 = Seg { project: "q", ..P0 };
+    assert_eq!(summed, 400, "one shard row");
+    let q0 = Log { project: "q", ..P0 };
     let reordered = [q0.at(4, 40, 400), q0.at(3, 30, 300)];
     let page = apply(&r, reordered, "c3").await.unwrap();
     assert_eq!(page, [figure("q", 400, 400)], "the older arrives last");
@@ -237,7 +214,7 @@ async fn a_segment_counts_once_by_its_latest_snapshot() {
     r.db.close().await.unwrap();
 }
 
-/// T3(c): a close gives its segment's bytes back and `written` keeps them:
+/// T3(c): a close gives its log's bytes back and `written` keeps them:
 /// on the live path, and as a late close of a month already closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_close_gives_its_bytes_back_and_written_keeps_them() {
@@ -245,7 +222,7 @@ async fn a_close_gives_its_bytes_back_and_written_keeps_them() {
     // billing clock holds the write lock while it does.
     let _clock = crate::billing::billing_clock_lock().read().await;
     let r = rollup("stored-close").await;
-    let p1 = Seg { segment: 1, ..P0 };
+    let p1 = Log { home: 1, ..P0 };
     let opened = apply(&r, [P0.at(1, 10, 100), p1.at(1, 10, 40)], "c1");
     assert_eq!(opened.await.unwrap(), [figure("p", 140, 140)]);
     let closed = apply(&r, [P0.at(2, 20, 0)], "c2").await.unwrap();
@@ -262,8 +239,8 @@ async fn a_close_gives_its_bytes_back_and_written_keeps_them() {
 }
 
 /// T3(g): `written` adds each gauge increase among the snapshots one page
-/// holds of a segment (a rollup behind its ledger reads several drain
-/// rounds at once), in the segment state's order: a growth and its close,
+/// holds of a log (a rollup behind its ledger reads several drain
+/// rounds at once), in the state row's order: a growth and its close,
 /// and a fall between two growths.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn written_adds_each_increase_one_page_holds() {
@@ -271,17 +248,17 @@ async fn written_adds_each_increase_one_page_holds() {
     let grown_and_closed = apply(&r, [P0.at(1, 10, 100), P0.at(2, 20, 0)], "c1");
     assert_eq!(grown_and_closed.await.unwrap(), [figure("p", 0, 100)]);
     assert_eq!(row(&r, "p").await, (0, 100));
-    let r0 = Seg { project: "r", ..P0 };
+    let r0 = Log { project: "r", ..P0 };
     let page = [r0.at(1, 10, 50), r0.at(2, 20, 30), r0.at(3, 30, 80)];
     let fell = apply(&r, page, "c3").await.unwrap();
     assert_eq!(fell, [figure("r", 80, 100)], "50 + (80 - 30)");
     r.db.close().await.unwrap();
 }
 
-/// One segment's ledger as its drain rounds emit it: versions 1 to n in
+/// One log's ledger as its drain rounds emit it: versions 1 to n in
 /// order, each with its gauge (0 a close). Answers it, the last gauge and
 /// the sum of the gauge's increases.
-fn random_history(rng: &mut rand::rngs::StdRng, seg: Seg) -> (Vec<SegmentSnapshot>, u64, u64) {
+fn random_history(rng: &mut rand::rngs::StdRng, log: Log) -> (Vec<ShardProjectSnapshot>, u64, u64) {
     let versions = rng.random_range(1..=6u64);
     let (mut gauge, mut written) = (0, 0);
     let mut history = Vec::new();
@@ -290,15 +267,15 @@ fn random_history(rng: &mut rand::rngs::StdRng, seg: Seg) -> (Vec<SegmentSnapsho
         written += now.saturating_sub(gauge);
         gauge = now;
         let through = i64::try_from(version).unwrap() * 1000;
-        history.push(seg.at(version, through, now));
+        history.push(log.at(version, through, now));
     }
     (history, gauge, written)
 }
 
-/// T3(h): over seeded random ledgers of eight segments, their histories
+/// T3(h): over seeded random ledgers of eight logs, their histories
 /// interleaved with replays and cut into pages of one to six snapshots,
 /// each project's durable and last published figures are the sum of its
-/// segments' last gauges and of their gauge increases, wherever the pages
+/// logs' last gauges and of their gauge increases, wherever the pages
 /// cut.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn written_does_not_depend_on_where_pages_cut_the_ledger() {
@@ -321,24 +298,20 @@ async fn written_does_not_depend_on_where_pages_cut_the_ledger() {
 /// Each project's (bytes, written).
 type Figures = BTreeMap<String, (u64, u64)>;
 
-/// A ledger of every segment's random history, interleaved, one snapshot in
+/// A ledger of every log's random history, interleaved, one snapshot in
 /// five followed by a replay of an earlier one, and each project's expected
 /// (bytes, written).
-fn random_ledger(rng: &mut rand::rngs::StdRng) -> (Vec<SegmentSnapshot>, Figures) {
+fn random_ledger(rng: &mut rand::rngs::StdRng) -> (Vec<ShardProjectSnapshot>, Figures) {
     let mut expected = Figures::new();
     let mut histories = Vec::new();
-    for (project, stream, segment) in every_segment() {
-        let seg = Seg {
-            project,
-            stream,
-            segment,
-        };
-        let (history, last, written) = random_history(rng, seg);
+    for log in every_log() {
+        let project = log.project;
+        let (history, last, written) = random_history(rng, log);
         let figures = expected.entry(project.to_owned()).or_default();
         *figures = (figures.0 + last, figures.1 + written);
         histories.push(std::collections::VecDeque::from(history));
     }
-    let mut ledger: Vec<SegmentSnapshot> = Vec::new();
+    let mut ledger: Vec<ShardProjectSnapshot> = Vec::new();
     while let Some(next) = next_of(rng, &mut histories) {
         ledger.push(next);
         if rng.random_range(0..5) == 0 {
@@ -353,7 +326,7 @@ fn random_ledger(rng: &mut rand::rngs::StdRng) -> (Vec<SegmentSnapshot>, Figures
 async fn apply_cut(
     r: &UsageRollup,
     rng: &mut rand::rngs::StdRng,
-    ledger: &[SegmentSnapshot],
+    ledger: &[ShardProjectSnapshot],
 ) -> Figures {
     let mut published = BTreeMap::new();
     let mut rest = ledger;
@@ -370,23 +343,17 @@ async fn apply_cut(
     published
 }
 
-/// Every (project, stream, segment) of projects p and q, streams s and t,
-/// segments 0 and 1.
-fn every_segment() -> Vec<(&'static str, &'static str, u32)> {
-    let mut all = Vec::new();
-    for project in ["p", "q"] {
-        for stream in ["s", "t"] {
-            all.extend([(project, stream, 0), (project, stream, 1)]);
-        }
-    }
-    all
+/// Projects p and q in the logs of homes 0 to 3.
+fn every_log() -> impl Iterator<Item = Log> {
+    let projects = ["p", "q"].into_iter();
+    projects.flat_map(|project| (0..4).map(move |home| Log { project, home }))
 }
 
 /// The next snapshot of a random history that has one left.
 fn next_of(
     rng: &mut rand::rngs::StdRng,
-    histories: &mut [std::collections::VecDeque<SegmentSnapshot>],
-) -> Option<SegmentSnapshot> {
+    histories: &mut [std::collections::VecDeque<ShardProjectSnapshot>],
+) -> Option<ShardProjectSnapshot> {
     let left: Vec<usize> = (0..histories.len())
         .filter(|&i| !histories[i].is_empty())
         .collect();
@@ -401,7 +368,7 @@ async fn a_failed_page_stages_nothing_and_publishes_nothing() {
     let r = rollup("stored-fault").await;
     apply(&r, [P0.at(1, 10, 100)], "c1").await.unwrap();
     let before = rows(&r.db).await;
-    for key in [k_stored_seg("p", "s", 0), k_stored("p")] {
+    for key in [k_shard("p", 0), k_stored("p")] {
         let fault = (Arc::as_ptr(&r.db) as usize, key.clone());
         read_faults().lock().unwrap().insert(fault);
         let failed = apply(&r, [P0.at(2, 20, 300)], "c2").await;
@@ -413,17 +380,17 @@ async fn a_failed_page_stages_nothing_and_publishes_nothing() {
     r.db.close().await.unwrap();
 }
 
-/// A project row holding less than a closing segment gives back is corrupt:
+/// A project row holding less than a log gives back is corrupt:
 /// the page fails whole and its rows stay as they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_project_row_below_a_closing_segment_fails_the_page() {
+async fn a_project_row_below_what_a_log_gives_back_fails_the_page() {
     let r = rollup("stored-corrupt").await;
     apply(&r, [P0.at(1, 10, 100)], "c1").await.unwrap();
     let corrupt = br#"{"bytes":10,"written":100}"#;
     r.db.put(k_stored("p"), corrupt).await.unwrap();
     let before = rows(&r.db).await;
     let refused = apply(&r, [P0.at(2, 20, 0)], "c2").await.unwrap_err();
-    let expected = "stored-seg/p/s/0 gives back 100 stored bytes; its project holds 10";
+    let expected = "a shard gives back 100 stored bytes of p; it holds 10";
     assert_eq!(refused.to_string(), expected);
     assert_eq!(rows(&r.db).await, before);
     r.db.close().await.unwrap();
@@ -434,7 +401,7 @@ async fn a_project_row_below_a_closing_segment_fails_the_page() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_snapshot_of_no_project_id_is_reported_and_not_indexed() {
     let r = rollup("stored-bad-id").await;
-    let bad = Seg {
+    let bad = Log {
         project: "no project",
         ..P0
     };
@@ -446,34 +413,28 @@ async fn a_snapshot_of_no_project_id_is_reported_and_not_indexed() {
     let not_indexed = "identifier contains a byte outside [A-Za-z0-9_-] at offset 2";
     assert_eq!(causes, [not_indexed]);
     let keys: Vec<Vec<u8>> = rows(&r.db).await.into_iter().map(|(k, _)| k).collect();
-    assert!(!keys.contains(&k_stored_seg("no project", "s", 0)));
     assert!(!keys.contains(&k_stored("no project")));
     r.db.close().await.unwrap();
 }
 
 /// A version determines its snapshot: one gauge (0 is a close) and one
-/// storage clock per segment and version.
-fn random_snapshot(rng: &mut rand::rngs::StdRng) -> SegmentSnapshot {
+/// storage clock per log and version.
+fn random_snapshot(rng: &mut rand::rngs::StdRng) -> ShardProjectSnapshot {
     let project = ["p", "q"][rng.random_range(0..2)];
-    let stream = ["s", "t"][rng.random_range(0..2)];
-    let segment = rng.random_range(0..2u32);
+    let home = rng.random_range(0..4u32);
     let version = rng.random_range(1..=8u64);
-    let salt = u64::from(segment) * 11 + u64::from(project == "q") * 5 + u64::from(stream == "t");
+    let salt = u64::from(home) * 11 + u64::from(project == "q") * 5;
     let gauge = (version * 37 + salt) % 50;
-    let seg = Seg {
-        project,
-        stream,
-        segment,
-    };
-    seg.at(version, i64::try_from(version).unwrap() * 1000, gauge)
+    let log = Log { project, home };
+    log.at(version, i64::try_from(version).unwrap() * 1000, gauge)
 }
 
 /// T3(e): over seeded random snapshot sequences (replays, older versions,
 /// closes, pages of one to five snapshots), each
 /// project's durable and last published figure equals the derivation from
-/// the segment rows.
+/// the shard rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn the_index_equals_the_segment_rows_derivation() {
+async fn the_index_equals_the_shard_rows_derivation() {
     for seed in 0..16u64 {
         let r = rollup(&format!("stored-random-{seed}")).await;
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
@@ -487,7 +448,7 @@ async fn the_index_equals_the_segment_rows_derivation() {
                     .map(|f| (f.project.as_str().to_owned(), f.bytes)),
             );
         }
-        let derived = derive_from_segments(&r.db).await;
+        let derived = derive_from_shards(&r.db).await;
         let mut durable = BTreeMap::new();
         for project in derived.keys() {
             durable.insert(project.clone(), row(&r, project).await.0);
@@ -504,7 +465,7 @@ async fn the_index_equals_the_segment_rows_derivation() {
 async fn a_reopened_rollup_publishes_its_durable_figures() {
     let store = Arc::new(object_store::memory::InMemory::new());
     let first = rollup_on(store.clone(), "stored-reopen").await;
-    let q0 = Seg { project: "q", ..P0 };
+    let q0 = Log { project: "q", ..P0 };
     apply(&first, [P0.at(1, 10, 100), q0.at(1, 10, 30)], "c1")
         .await
         .unwrap();
@@ -516,67 +477,5 @@ async fn a_reopened_rollup_publishes_its_durable_figures() {
     let published = by_project(table.figures());
     assert_eq!(published, [figure("p", 0, 100), figure("q", 30, 30)]);
     assert!(table.published_ms() > 0);
-    reopened.db.close().await.unwrap();
-}
-
-/// D3: a database with segment rows and no index predates the index. Its
-/// install publishes nothing and says so; it is never backfilled. A
-/// database with the index, or with no rows, says nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_database_that_predates_the_index_is_reported_never_backfilled() {
-    let r = rollup("stored-predates").await;
-    let table = StoredTable::default();
-    let log = crate::sse::test_log::ErrorLog::capture();
-    r.publish_stored_into(&table).await.unwrap();
-    assert_eq!(log.causes(), Vec::<String>::new(), "an empty database");
-    let state = SegmentState {
-        owned_frame_bytes_current: 100,
-        ..Default::default()
-    };
-    let key = k_segment("p", "s", 0);
-    r.db.put(key, serde_json::to_vec(&state).unwrap())
-        .await
-        .unwrap();
-    let before = rows(&r.db).await;
-    r.publish_stored_into(&table).await.unwrap();
-    let predates = "\"segment rows and no stored index: this database predates the index\"";
-    assert_eq!(log.causes(), [predates]);
-    assert_eq!(table.figures(), Vec::new(), "nothing is published");
-    assert_eq!(rows(&r.db).await, before, "nothing is backfilled");
-    let q0 = Seg { project: "q", ..P0 };
-    apply(&r, [q0.at(1, 10, 5)], "c1").await.unwrap();
-    r.publish_stored_into(&table).await.unwrap();
-    let causes = log.causes();
-    drop(log);
-    assert_eq!(causes, [predates], "a database with the index");
-    assert_eq!(table.figures(), [figure("q", 5, 5)]);
-    r.db.close().await.unwrap();
-}
-
-/// D3's guard asks whether the index exists, not whether a project moved:
-/// a database whose index holds only gauge-0 snapshots (a stream created
-/// and deleted before any append, the close its segment's first snapshot)
-/// has `segment/` and `stored-seg/` rows and no `stored/` row, and its
-/// reopened install publishes nothing and says nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn an_index_of_closes_alone_is_not_reported_as_predating_it() {
-    let store = Arc::new(object_store::memory::InMemory::new());
-    let first = rollup_on(store.clone(), "stored-closes-only").await;
-    let closed = apply(&first, [P0.at(1, 10, 0)], "c1").await.unwrap();
-    assert_eq!(closed, Vec::<StoredFigure>::new());
-    let keys: Vec<Vec<u8>> = rows(&first.db).await.into_iter().map(|(k, _)| k).collect();
-    assert!(keys.contains(&k_stored_seg("p", "s", 0)));
-    assert!(keys.contains(&k_segment("p", "s", 0)));
-    assert!(!keys.contains(&k_stored("p")));
-    first.db.close().await.unwrap();
-    let reopened = rollup_on(store, "stored-closes-only").await;
-    let table = StoredTable::default();
-    let log = crate::sse::test_log::ErrorLog::capture();
-    reopened.publish_stored_into(&table).await.unwrap();
-    let causes = log.causes();
-    drop(log);
-    assert_eq!(causes, Vec::<String>::new());
-    assert_eq!(table.figures(), Vec::new());
-    assert!(table.published_ms() > 0, "it still dates the table");
     reopened.db.close().await.unwrap();
 }

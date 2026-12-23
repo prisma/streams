@@ -399,14 +399,7 @@ async fn r17b_late_successful_write_settles_without_publishing_retired_effects()
         .hold_class(crate::dst::StoreOp::Put, crate::dst::ObjClass::Wal, 1);
     let commit = engine.test_hold_commit().await;
     let (mut request, result) = fixture.append();
-    request.billing = Some(Arc::new(crate::billing::BillingRef {
-        identity: crate::billing::BillingIdentity {
-            container_id: "project".into(),
-            stream_id: "incarnation".into(),
-            stream_name: "stream".into(),
-        },
-        segment_id: 0,
-    }));
+    request.billing = Some(project.clone());
     let first = test_support::first_checkpoint();
     let (op, config) = test_support::cursor_request(HASH, "c", first);
     let (close_tx, closed) = oneshot::channel();
@@ -501,19 +494,29 @@ async fn r17b_late_successful_write_settles_without_publishing_retired_effects()
             .unwrap()
             .closed
     );
-    let billing = stored_billing(&replacement, &HASH).await.unwrap();
+    let usage = stored_usage(&replacement).await;
+    let [
+        crate::billing::project_usage::StoredUsage::Project {
+            home,
+            project,
+            usage,
+        },
+    ] = &usage[..]
+    else {
+        panic!("one project row, not {usage:?}");
+    };
+    let sent = usage.snapshots(*home, project.as_str(), 0);
     assert_eq!(
         (
-            billing.usage_version,
-            billing.ingest_records_total,
-            billing.ingest_payload_bytes_total
+            sent[0].ingest_records_month,
+            sent[0].ingest_payload_bytes_month
         ),
-        (1, 1, 7)
+        (1, 7)
     );
     let pending = replacement.get(pending_key(&HASH)).await.unwrap().unwrap();
     let pages = parse_pages(&pending).unwrap();
     assert_eq!(pages.iter().map(|(last, _)| *last).collect::<Vec<_>>(), [0]);
-    assert_eq!(billing.owned_frame_bytes_current, pending.len() as u64);
+    assert_eq!(sent[0].owned_frame_bytes_current, pending.len() as u64);
     replacement.close().await.unwrap();
 }
 

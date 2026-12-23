@@ -1,7 +1,6 @@
-//! A stream's billing meta stays on its resident handle once a commit group
-//! read or staged it: the next group takes it from there, not from the store
-//! (on the applied tail, layout 6 f3), and so a native queue's hot rows
-//! (`HotRows`). A group refused before its write leaves nothing behind.
+//! What a group's cold streams load before it stages, and what stays on a
+//! resident handle for the next group: a native queue's hot rows (`HotRows`)
+//! among it. A group refused before its write leaves nothing behind.
 #![cfg(test)]
 use super::*;
 
@@ -9,11 +8,6 @@ const SEGMENT: [u8; 16] = [0x5e; 16];
 
 struct Rig {
     engine: Arc<ShardEngine>,
-    db: Arc<Db>,
-    /// The static-row reads already counted at this log's address when the
-    /// rig opened it: the counters are keyed by the `Db`'s address, which a
-    /// log another test freed may have used before.
-    reads_before: u64,
 }
 
 impl Rig {
@@ -29,18 +23,13 @@ impl Rig {
         let maintenance = load_or_rebuild_maintenance(&db).await.unwrap();
         let engine = ShardEngine::start(
             prefix.into(),
-            db.clone(),
+            db,
             store,
             ShardConfig::default(),
             None,
             maintenance,
         );
-        let reads_before = super::test_support::billing_row_io_on(&db).1;
-        Self {
-            engine,
-            db,
-            reads_before,
-        }
+        Self { engine }
     }
 
     /// One billed append of `payload` to `SEGMENT` as its own group; its reply.
@@ -53,39 +42,12 @@ impl Rig {
             .unwrap()
     }
 
-    /// A group that loads `SEGMENT`'s handle and bills nothing.
-    async fn unbilled(&self) {
-        let (fence, reply) = fence_op();
-        self.engine.commit_group(vec![fence]).await;
-        reply.await.unwrap().unwrap();
-    }
-
-    /// The stored billing meta of `hash`: its static row with the usage
-    /// counters its tail carries (layout 6, f3).
-    async fn billing_of(&self, hash: &[u8; 16]) -> crate::billing::SegmentBillingMetaV1 {
-        super::test_support::stored_billing(&self.db, hash)
-            .await
-            .expect("a stored billing row")
-    }
-
-    /// The stored billing meta of `SEGMENT`.
-    async fn billing_row(&self) -> crate::billing::SegmentBillingMetaV1 {
-        self.billing_of(&SEGMENT).await
-    }
-
-    /// How many static billing rows the engine read from the store since
-    /// the rig opened its log.
-    fn static_reads(&self) -> u64 {
-        super::test_support::billing_row_io_on(&self.db).1 - self.reads_before
-    }
-
-    /// Store `planted_row()` as `hash`'s billing meta, before any engine
-    /// group touches the stream: its static row and a tail carrying its
-    /// counters.
-    async fn plant(&self, hash: &[u8; 16]) {
-        let mut batch = WriteBatch::new();
-        super::test_support::seed_billing(&mut batch, hash, &planted_row(), &TailFields::default());
-        self.db.write(batch).await.unwrap();
+    /// The usage of the one project the rig's appends are billed to: its
+    /// records and the bytes it owns.
+    async fn billed(&self) -> (u64, u64) {
+        let page = self.engine.unsent_usage(0, 10).await.unwrap().unwrap();
+        let usage = &page.snapshots[0];
+        (usage.ingest_records_month, usage.owned_frame_bytes_current)
     }
 
     async fn stop(self) {
@@ -121,14 +83,7 @@ fn append_op_to(hash: [u8; 16], payload: &'static [u8]) -> (CommitOp, AppendRepl
         seq: None,
         bytes: payload.len(),
         finish: AppendFinish::Open,
-        billing: Some(Arc::new(crate::billing::BillingRef {
-            identity: crate::billing::BillingIdentity {
-                container_id: "proj".into(),
-                stream_id: "epoch-1".into(),
-                stream_name: "orders".into(),
-            },
-            segment_id: 0,
-        })),
+        billing: Some(project("proj")),
         seal_gen: None,
         producer: None,
         deferred_error: None,
@@ -151,60 +106,13 @@ fn fence_op() -> (CommitOp, AppendReply) {
     (CommitOp::SealFence(fence), reply)
 }
 
-/// A valid stored billing row of `SEGMENT`: five records, version 8.
-fn planted_row() -> crate::billing::SegmentBillingMetaV1 {
-    crate::billing::SegmentBillingMetaV1 {
-        v: 1,
-        project_id: "proj".into(),
-        stream_id: "epoch-1".into(),
-        stream_name: "orders".into(),
-        usage_version: 8,
-        ingest_payload_bytes_total: 35,
-        ingest_records_total: 5,
-        ..Default::default()
-    }
-}
-
-/// The second billed group never reads the row the first one staged, nor
-/// does a group between them that bills nothing let go of it: the engine
-/// reads the stream's static row from the store once, and the second
-/// group's counters carry both appends' totals. Its month counter needs
-/// both appends in one billing month, so it holds the billing clock
-/// against the tests that inject one.
+/// A group refused before its write leaves the handle and the project's usage
+/// as the last written group left them: the next group stages at the same
+/// offset and bills two appends, not three.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_group_bills_on_the_row_its_predecessor_left_on_the_handle() {
+async fn a_refused_group_leaves_nothing_on_the_handle() {
     let _clock = crate::billing::billing_clock_lock().read().await;
-    let rig = Rig::start("resident-billing").await;
-    assert_eq!(rig.append(b"payload").await.unwrap().next_offset, 1);
-    let first = rig.billing_row().await;
-    assert_eq!(
-        (first.ingest_records_total, first.usage_version),
-        (1, 1),
-        "the first group staged the row"
-    );
-    let reads = rig.static_reads();
-    rig.unbilled().await;
-    assert_eq!(rig.append(b"payload").await.unwrap().next_offset, 2);
-    assert_eq!(rig.static_reads(), reads, "the second group read no row");
-    let second = rig.billing_row().await;
-    assert_eq!(
-        (
-            second.ingest_records_total,
-            second.ingest_payload_bytes_total,
-            second.month_ingest_records,
-            second.usage_version,
-            second.stream_id.as_str(),
-        ),
-        (2, 14, 2, 2, "epoch-1")
-    );
-    rig.stop().await;
-}
-
-/// A group refused before its write leaves the handle's rows as the last
-/// written group left them: the next group bills two appends, not three.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_refused_group_leaves_no_billing_row_on_the_handle() {
-    let rig = Rig::start("resident-billing-refused").await;
+    let rig = Rig::start("resident-refused").await;
     rig.append(b"payload").await.unwrap();
     assert_eq!(
         rig.engine
@@ -213,79 +121,32 @@ async fn a_refused_group_leaves_no_billing_row_on_the_handle() {
         "a handle a group just used is not idle"
     );
     assert_eq!(rig.engine.resident_streams(), 1);
+    let first = rig.billed().await;
     rig.engine.fail_next_group_for(SEGMENT);
     let (append, appended) = append_op(b"payload");
     let (fence, fenced) = fence_op();
     rig.engine.commit_group(vec![append, fence]).await;
     assert!(appended.await.unwrap().is_err(), "the group is refused");
     assert!(fenced.await.unwrap().is_err(), "with all its ops");
-    assert_eq!(rig.billing_row().await.ingest_records_total, 1);
+    assert_eq!(rig.billed().await, first);
     assert_eq!(rig.append(b"payload").await.unwrap().next_offset, 2);
-    let row = rig.billing_row().await;
-    assert_eq!((row.ingest_records_total, row.usage_version), (2, 2));
+    assert_eq!(rig.billed().await, (2, 2 * first.1));
     rig.stop().await;
 }
 
-/// A group that writes nothing still leaves the row it read on the handle:
-/// the next group reads no row and bills on the planted totals.
+/// A group of cold streams loads their handles together, not one after
+/// another on the serial commit path: with every load held, all eight are in
+/// flight at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_group_that_writes_nothing_leaves_its_billing_row_on_the_handle() {
-    let rig = Rig::start("resident-billing-no-write").await;
-    rig.plant(&SEGMENT).await;
-    rig.engine
-        .commit_group(vec![CommitOp::UsageAck {
-            hash: SEGMENT,
-            scope: UsageAckScope::ThroughVersion(7),
-            month_final_keys: vec![],
-        }])
-        .await;
-    assert_eq!(rig.billing_row().await.usage_version, 8, "nothing written");
-    let reads = rig.static_reads();
-    assert_eq!(reads, 1, "the acknowledgement read the row");
-    rig.append(b"payload").await.unwrap();
-    assert_eq!(rig.static_reads(), reads, "the append read no row");
-    let row = rig.billing_row().await;
-    assert_eq!((row.ingest_records_total, row.usage_version), (6, 9));
-    rig.stop().await;
-}
-
-/// A handle made resident by a group that bills nothing holds no billing
-/// meta: the first billed group reads the stream's static row, once, and
-/// bills from it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_resident_handle_without_a_billing_row_reads_the_store() {
-    let rig = Rig::start("resident-billing-unheld").await;
-    rig.plant(&SEGMENT).await;
-    rig.unbilled().await;
-    assert_eq!(rig.engine.resident_streams(), 1);
-    assert_eq!(rig.static_reads(), 0, "the fence read no billing row");
-    rig.append(b"payload").await.unwrap();
-    rig.append(b"payload").await.unwrap();
-    assert_eq!(rig.static_reads(), 1, "read once, then held");
-    let row = rig.billing_row().await;
-    assert_eq!(
-        (
-            row.ingest_records_total,
-            row.ingest_payload_bytes_total,
-            row.usage_version
-        ),
-        (7, 49, 10)
-    );
-    rig.stop().await;
-}
-
-/// A group of cold streams reads their billing rows together, not one
-/// after another on the serial commit path: with every read held open,
-/// all eight are in flight at once, and each stream bills on its own row.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_group_reads_its_cold_streams_billing_rows_together() {
+async fn a_group_loads_its_cold_streams_together() {
     const STREAMS: u8 = 8;
     let rig = Rig::start("resident-cold").await;
     let hashes: Vec<[u8; 16]> = (0..STREAMS).map(|n| [0x60 + n; 16]).collect();
     for hash in &hashes {
-        rig.plant(hash).await;
+        rig.engine.seed_fork_tail(*hash, *hash, 0).await.unwrap();
     }
-    let held = super::test_support::hold_billing_reads("resident-cold");
+    let load = super::seal::test_hooks::Hold::new();
+    *rig.engine.layout.seal.hooks.load_hold.lock().unwrap() = Some(load.clone());
     let (ops, replies): (Vec<_>, Vec<_>) = hashes
         .iter()
         .map(|hash| append_op_to(*hash, b"payload"))
@@ -293,95 +154,21 @@ async fn a_group_reads_its_cold_streams_billing_rows_together() {
     let group = rig.engine.commit_group(ops);
     let watch = async {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while held.in_flight() < usize::from(STREAMS) && std::time::Instant::now() < deadline {
+        while load.entered.load(Ordering::Acquire) < u64::from(STREAMS)
+            && std::time::Instant::now() < deadline
+        {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        let together = held.most_in_flight();
-        held.release();
+        let together = load.entered.load(Ordering::Acquire);
+        load.release();
         together
     };
-    let ((), together) = tokio::join!(group, watch);
-    assert_eq!(
-        together,
-        usize::from(STREAMS),
-        "every cold row in flight at once"
-    );
-    assert_eq!(
-        rig.engine.resident_streams(),
-        usize::from(STREAMS),
-        "each cold stream's handle is resident"
-    );
+    let ((), together) = futures_util::future::join(group, watch).await;
+    assert_eq!(together, u64::from(STREAMS), "every load in flight at once");
+    assert_eq!(rig.engine.resident_streams(), usize::from(STREAMS));
     for reply in replies {
         assert_eq!(reply.await.unwrap().unwrap().next_offset, 1);
     }
-    for hash in &hashes {
-        let row = rig.billing_of(hash).await;
-        assert_eq!((row.ingest_records_total, row.usage_version), (6, 9));
-    }
-    rig.stop().await;
-}
-
-/// **A cold billed stream's billing row is read beside its tail**, not after
-/// it: with the tail's read held, the row's is already in flight. It is read
-/// once, and the group bills on it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_cold_streams_billing_row_is_read_beside_its_tail() {
-    let rig = Rig::start("resident-beside").await;
-    rig.plant(&SEGMENT).await;
-    let load = super::seal::test_hooks::Hold::new();
-    *rig.engine.layout.seal.hooks.load_hold.lock().unwrap() = Some(load.clone());
-    let rows = super::test_support::hold_billing_reads("resident-beside");
-    let (append, reply) = append_op(b"payload");
-    let group = rig.engine.commit_group(vec![append]);
-    let watch = async {
-        load.wait_entered().await;
-        let beside = released_at(&rows, 1).await;
-        load.release();
-        beside
-    };
-    let ((), beside) = futures_util::future::join(group, watch).await;
-    assert_eq!(beside, 1, "billing rows read while the tail's read is held");
-    assert_eq!(reply.await.unwrap().unwrap().next_offset, 1);
-    assert_eq!(rows.total(), 1, "billing rows read");
-    let row = rig.billing_of(&SEGMENT).await;
-    assert_eq!((row.ingest_records_total, row.usage_version), (6, 9));
-    rig.stop().await;
-}
-
-/// A cold billed stream whose billing row fails to read refuses its group on
-/// that one read, and the stream bills once the row reads.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_cold_streams_failed_billing_read_refuses_its_group() {
-    let rig = Rig::start("resident-beside-fault").await;
-    rig.plant(&SEGMENT).await;
-    let fault = ("resident-beside-fault".to_owned(), ());
-    billing_read_faults().lock().unwrap().extend([fault]);
-    assert!(rig.append(b"refused").await.is_err());
-    assert_eq!(rig.static_reads(), 0, "no second read");
-    assert_eq!(rig.append(b"payload").await.unwrap().next_offset, 1);
-    assert_eq!(rig.static_reads(), 1);
-    rig.stop().await;
-}
-
-/// A group reads no billing row for a stream it does not bill: with every
-/// read held open, an unbilled append and a fence still complete.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_group_reads_no_billing_row_for_a_stream_it_does_not_bill() {
-    let rig = Rig::start("resident-unbilled").await;
-    let held = super::test_support::hold_billing_reads("resident-unbilled");
-    let (mut append, appended) = append_op(b"payload");
-    if let CommitOp::Append(request) = &mut append {
-        request.billing = None;
-    }
-    let (fence, fenced) = fence_op();
-    let group = rig.engine.commit_group(vec![append, fence]);
-    tokio::time::timeout(std::time::Duration::from_secs(2), group)
-        .await
-        .expect("no billing read held the group");
-    assert_eq!(appended.await.unwrap().unwrap().next_offset, 1);
-    assert!(fenced.await.unwrap().is_ok());
-    assert_eq!(held.most_in_flight(), 0);
-    held.release();
     rig.stop().await;
 }
 
@@ -409,23 +196,10 @@ async fn a_group_notes_the_records_it_adds_to_each_stream() {
         reply.await.unwrap().unwrap();
     }
     assert_eq!(taken(), Some([Some(2), Some(1)]), "one group");
-    rig.unbilled().await;
     rig.engine.fail_next_group_for(SEGMENT);
     assert!(rig.append(b"refused").await.is_err());
     assert_eq!(taken(), Some([None, None]), "a read and a refused group");
     rig.stop().await;
-}
-
-/// Once `n` reads are held, or after 2 s, the most held at once; then every
-/// held read goes through.
-async fn released_at(held: &super::test_support::HeldReads, n: usize) -> usize {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while held.in_flight() < n && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    let most = held.most_in_flight();
-    held.release();
-    most
 }
 
 async fn native_group(
@@ -756,29 +530,5 @@ async fn keep_hot_rows_tracks_staged_native_queue_debt_deltas_and_clears_prev() 
     rig.engine.layout.queue_debt.finish_capture(epoch, 0, None);
     assert_eq!(rig.engine.layout.queue_debt.bound(), Some((0, None)));
 
-    rig.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn cold_billed_load_still_rejects_corrupt_billing_month() {
-    let rig = Rig::start("resident-bad-month").await;
-    let mut bad = planted_row();
-    bad.storage_accounted_through_ms = 1_000;
-    bad.month_month = 13;
-    let mut batch = WriteBatch::new();
-    super::test_support::seed_billing(&mut batch, &SEGMENT, &bad, &TailFields::default());
-    rig.db.write(batch).await.unwrap();
-    let err1 = rig.append(b"first").await.unwrap_err();
-    assert!(
-        format!("{err1:?}").contains("invalid billing month"),
-        "{err1:?}"
-    );
-    let err2 = rig.append(b"second").await.unwrap_err();
-    assert!(
-        format!("{err2:?}").contains("invalid billing month"),
-        "{err2:?}"
-    );
-    let err3 = rig.engine.load_billing_meta(SEGMENT).await.unwrap_err();
-    assert!(err3.to_string().contains("invalid billing month"), "{err3}");
     rig.stop().await;
 }

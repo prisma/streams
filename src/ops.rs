@@ -601,14 +601,6 @@ pub(crate) struct AlertState {
     clippy::unwrap_used,
     reason = "evaluate_alerts; a poisoned ops journal may hold a partially appended event or alert, the fork-debt rule included; recovering it could emit or report a half-written record"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "evaluate_alerts; every alert rule, fork-debt staleness included, reads the same snapshot and publishes into the same alert map in one pass; splitting the rules would hide which rule cleared or raised each alert"
-)]
-#[expect(
-    clippy::excessive_nesting,
-    reason = "evaluate_alerts; the debt count nests the threshold and page verdicts inside the per-engine page loop, while the fork-debt rule stays flat; flattening them would separate the verdicts from the page they read"
-)]
 pub(crate) async fn evaluate_alerts(
     state: &std::sync::Arc<crate::http::AppState>,
     snap: &OpsSnapshot,
@@ -616,44 +608,7 @@ pub(crate) async fn evaluate_alerts(
     let g = |k: &str| snap.gauges.get(k).copied().unwrap_or(0);
     // (fingerprint, breached, human summary)
     let threshold = usage_outbox_alert_threshold(&state.config.billing);
-    let (dirty_total, debt_unknown) = {
-        let mut n = 0u64;
-        let mut unknown = false;
-        'engines: for engine in state.shards.engines() {
-            let mut after = None;
-            loop {
-                if n > threshold {
-                    break 'engines;
-                }
-                if n >= 4096 {
-                    unknown = true;
-                    break 'engines;
-                }
-                let limit = (threshold.saturating_add(1).saturating_sub(n))
-                    .min(256)
-                    .min(4096 - n) as usize;
-                match engine.usage_dirty_page(after, limit).await {
-                    Ok((rows, more)) => {
-                        n += rows.len() as u64;
-                        after = rows.last().map(|(hash, _)| *hash);
-                        if !more {
-                            break;
-                        }
-                        if after.is_none() {
-                            unknown = true;
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "usage debt unreadable; alert remains open");
-                        unknown = true;
-                        break;
-                    }
-                }
-            }
-        }
-        (n, unknown)
-    };
+    let (dirty_total, debt_unknown) = state.unsent_usage().await;
     let rules: Vec<(String, bool, String)> = vec![
         (
             "usage_outbox_lag".into(),

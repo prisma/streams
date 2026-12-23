@@ -10,7 +10,6 @@
 use super::*;
 mod append;
 pub(in crate::shard) mod barrier;
-mod billing;
 mod consumer_cursor;
 mod finalize;
 mod hot;
@@ -118,15 +117,10 @@ impl<'a> CommitTransaction<'a> {
             CommitOp::Cursor(CursorReq { resp, .. }) => {
                 let _ = resp.send(Err(error));
             }
-            // A billing op answers its own refusal as it drops here
-            // (`BillingReply`); the other ops carry no reply.
+            // The other ops carry no reply.
             _ => {}
         }
     }
-    #[expect(
-        clippy::match_same_arms,
-        reason = "CommitTransaction::stage; the hash arms stay separate so the mutation harness never selects the whole stage as one mutant, whose blank form hangs every waiting reply instead of failing a test; folding the arms would put the dispatch under a mutant the harness cannot bound"
-    )]
     async fn stage(&mut self, op: CommitOp) {
         let op = match op {
             CommitOp::Seal(seal) => return self.stage_seal(*seal).await,
@@ -138,9 +132,6 @@ impl<'a> CommitTransaction<'a> {
             CommitOp::Close(r) => r.hash,
             CommitOp::SealFence(r) => r.hash,
             CommitOp::NativeQueue { hash, .. } => *hash,
-            CommitOp::UsageAck { hash, .. } => *hash,
-            CommitOp::BillingClose { hash, .. } => *hash,
-            CommitOp::BillingRetained { hash, .. } => *hash,
             CommitOp::Seal(_) | CommitOp::Cursor(_) => return,
         };
 
@@ -149,7 +140,7 @@ impl<'a> CommitTransaction<'a> {
         let mut local = match self.streams.remove(&hash) {
             Some(local) => local,
             None => match self.engine.stream_handle(hash).await {
-                Ok(handle) => StreamOverlay::new(handle, self.rows.billing.remove(&hash).flatten()),
+                Ok(handle) => StreamOverlay::new(handle),
                 Err(error) => {
                     Self::reject_op(op, AppendErr::Internal(error.to_string()));
                     return;
@@ -162,17 +153,6 @@ impl<'a> CommitTransaction<'a> {
             CommitOp::SealFence(req) => self.fence(&mut local, hash, req).await,
             CommitOp::NativeQueue { op, resp, .. } => {
                 self.native_queue(&mut local, hash, op, resp).await
-            }
-            CommitOp::UsageAck {
-                scope,
-                month_final_keys: keys,
-                ..
-            } => self.usage_ack(&mut local, hash, scope, keys).await,
-            CommitOp::BillingClose { close_ms, resp, .. } => {
-                self.billing_close_answered(&mut local, close_ms, resp)
-            }
-            CommitOp::BillingRetained { retained, resp, .. } => {
-                self.billing_retained_answered(&mut local, retained, resp)
             }
             CommitOp::Seal(_) | CommitOp::Cursor(_) => {}
         }

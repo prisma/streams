@@ -235,22 +235,19 @@ async fn an_engine_names_its_objects_with_its_logs_home() {
     engine.begin_close();
 }
 
-/// The index triggers (S3a §4.1, KANI-107): `'W'` from the base and staged tails alone, over the
-/// four combinations; `'M'` cleared only by an acknowledgement covering the durable version.
+/// The unsealed index's trigger (S3a §4.1, KANI-107): `'W'` from the base and staged tails alone,
+/// over the four combinations.
 #[test]
-fn the_index_triggers_follow_base_and_staged_tails() {
+fn the_unsealed_trigger_follows_base_and_staged_tails() {
     use super::IndexOp::{Delete, Put};
-    use super::{dirty_cleared, unsealed_op};
+    use super::unsealed_op;
     assert_eq!(unsealed_op((3, 3), (3, 4)), Some(Put), "gains a page");
     assert_eq!(unsealed_op((3, 4), (4, 4)), Some(Delete), "loses its last");
     assert_eq!(unsealed_op((3, 4), (3, 5)), None, "stays unsealed");
     assert_eq!(unsealed_op((3, 3), (5, 5)), None, "stays sealed");
-    assert!(!dirty_cleared(7, Some(8)));
-    assert!(dirty_cleared(8, Some(8)) && dirty_cleared(9, Some(8)) && dirty_cleared(0, None));
 }
 
-/// The rows of a seeded log for the repair tests: `unsealed` tails holding `bytes` unsealed bytes,
-/// a billed tail at `version`, and the index rows given.
+/// A log seeded with `rows`, for the repair tests.
 async fn seeded(path: &str, rows: &[(Vec<u8>, Vec<u8>)]) -> slatedb::Db {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     seed(&store, path, rows).await;
@@ -260,30 +257,25 @@ async fn seeded(path: &str, rows: &[(Vec<u8>, Vec<u8>)]) -> slatedb::Db {
         .unwrap()
 }
 
-fn tail(absorbed: u64, next: u64, bytes: u64, version: Option<u64>) -> Vec<u8> {
+fn tail(absorbed: u64, next: u64, bytes: u64) -> Vec<u8> {
     crate::shard::encode_tail(&crate::shard::TailFields {
         absorbed,
         next,
         unabsorbed_bytes: bytes,
-        usage: version.map(|v| crate::billing::stored_meta::UsageCounters {
-            usage_version: v,
-            ..Default::default()
-        }),
         ..Default::default()
     })
 }
 
-/// An open of a log carrying the repair marker recomputes both indexes from every tail (S3a §4.1):
-/// the unsealed stream gains its 'W' row, the billed one its 'M' row at its version, a dirty row
-/// with no tail goes, and so does the marker. Without the marker the same log's open reads only
-/// the index: the missing rows stay missing and the ledger has no bytes.
+/// An open of a log carrying the repair marker recomputes the unsealed index from every tail (S3a
+/// §4.1): the unsealed stream gains its 'W' row, the sealed one none, and the marker goes. Without
+/// the marker the same log's open reads only the index: the missing row stays missing and the
+/// ledger has no bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn an_open_repairs_the_indexes_the_marker_asks_for() {
-    let (unsealed, billed, gone) = ([1; 16], [2; 16], [3; 16]);
+async fn an_open_repairs_the_index_the_marker_asks_for() {
+    let (unsealed, sealed) = ([1; 16], [2; 16]);
     let mut rows = vec![
-        (crate::shard::tail_key(&unsealed), tail(4, 10, 300, None)),
-        (crate::shard::tail_key(&billed), tail(5, 5, 0, Some(5))),
-        (super::dirty_key(&gone), 9u64.to_be_bytes().to_vec()),
+        (crate::shard::tail_key(&unsealed), tail(4, 10, 300)),
+        (crate::shard::tail_key(&sealed), tail(5, 5, 0)),
     ];
     let plain = seeded("repair-plain", &rows).await;
     let ledger = super::load_or_rebuild_maintenance(&plain).await.unwrap();
@@ -297,7 +289,6 @@ async fn an_open_repairs_the_indexes_the_marker_asks_for() {
     let ledger = super::load_or_rebuild_maintenance(&marked).await.unwrap();
     assert_eq!(ledger.unabsorbed_frame_bytes, 300);
     assert_eq!(super::unsealed_members(&marked).await.unwrap(), [unsealed]);
-    assert_eq!(super::dirty_members(&marked).await.unwrap(), [(billed, 5)]);
     assert_eq!(
         marked.get(&super::repair_key()).await.unwrap(),
         None,
@@ -305,16 +296,16 @@ async fn an_open_repairs_the_indexes_the_marker_asks_for() {
     );
 }
 
-/// An open that finds an unsealed-index member whose tail is sealed or gone repairs both
-/// indexes before it serves: the stale rows go and the unindexed unsealed stream gains its row.
+/// An open that finds an unsealed-index member whose tail is sealed or gone repairs the index
+/// before it serves: the stale rows go and the unindexed unsealed stream gains its row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn an_open_repairs_a_stale_unsealed_member() {
     let (sealed, gone, missing) = ([1; 16], [2; 16], [3; 16]);
     let rows = [
-        (crate::shard::tail_key(&sealed), tail(10, 10, 0, None)),
+        (crate::shard::tail_key(&sealed), tail(10, 10, 0)),
         (super::unsealed_key(&sealed), Vec::new()),
         (super::unsealed_key(&gone), Vec::new()),
-        (crate::shard::tail_key(&missing), tail(0, 3, 70, None)),
+        (crate::shard::tail_key(&missing), tail(0, 3, 70)),
     ];
     let db = seeded("repair-stale", &rows).await;
     let ledger = super::load_or_rebuild_maintenance(&db).await.unwrap();
@@ -330,7 +321,7 @@ async fn an_open_repairs_a_stale_unsealed_member() {
 async fn an_open_and_a_repair_read_a_queues_tail_as_they_read_a_streams() {
     let (indexed, unindexed) = ([4; 16], [5; 16]);
     let mut rows = vec![
-        (crate::shard::queue_tail_key(&indexed), tail(0, 3, 90, None)),
+        (crate::shard::queue_tail_key(&indexed), tail(0, 3, 90)),
         (super::unsealed_key(&indexed), Vec::new()),
     ];
     let plain = seeded("queue-open", &rows).await;
@@ -343,10 +334,7 @@ async fn an_open_and_a_repair_read_a_queues_tail_as_they_read_a_streams() {
         (90, vec![indexed]),
         "the queue's row stays and its bytes are counted"
     );
-    rows.push((
-        crate::shard::queue_tail_key(&unindexed),
-        tail(2, 6, 40, None),
-    ));
+    rows.push((crate::shard::queue_tail_key(&unindexed), tail(2, 6, 40)));
     let marked = seeded("queue-repair", &rows).await;
     let repair = super::repair_indexes(&marked).await.unwrap();
     assert_eq!(
@@ -364,47 +352,39 @@ async fn an_open_and_a_repair_read_a_queues_tail_as_they_read_a_streams() {
     assert_eq!(ledger.unabsorbed_frame_bytes, 130);
 }
 
-/// The open indexes' keys and the repair marker's, byte for byte (S3a §2.4): the sentinel, the
-/// tag, then the stream's hash ('W', 'M') or nothing ('X').
+/// The open index's key and the repair marker's, byte for byte (S3a §2.4): the sentinel, the
+/// tag, then the stream's hash ('W') or nothing ('X').
 #[test]
 fn the_index_and_marker_keys_are_pinned() {
     let hash = [0x07; 16];
     let sentinel = [0xFF; 16];
     let key = |tag: &[u8], rest: &[u8]| [sentinel.as_slice(), tag, rest].concat();
     assert_eq!(super::unsealed_key(&hash), key(b"W", &hash));
-    assert_eq!(super::dirty_key(&hash), key(b"M", &hash));
     assert_eq!(super::repair_key(), key(b"X", &[]));
 }
 
-/// A repair reports exactly what it changed, per index and direction (its `warn` line is what an
-/// operator reads after calling the route): two streams gain 'W', three billed tails gain 'M', a
-/// 'W' row and two 'M' rows that name no tail go, and rows already right are left alone.
+/// A repair reports exactly what it changed, per direction (its `warn` line is what an operator
+/// reads after calling the route): two streams gain 'W', a 'W' row that names no tail and one of a
+/// sealed tail go, and a row already right is left alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_repair_counts_each_row_it_adds_and_removes() {
     let mut rows = Vec::new();
-    for hash in [[1; 16], [2; 16]] {
-        rows.push((crate::shard::tail_key(&hash), tail(4, 10, 300, None)));
+    for hash in [[1; 16], [2; 16], [9; 16]] {
+        rows.push((crate::shard::tail_key(&hash), tail(4, 10, 300)));
     }
-    for hash in [[3; 16], [4; 16], [5; 16]] {
-        rows.push((crate::shard::tail_key(&hash), tail(5, 5, 0, Some(5))));
+    rows.push((crate::shard::tail_key(&[3; 16]), tail(5, 5, 0)));
+    for hash in [[3; 16], [6; 16], [9; 16]] {
+        rows.push((super::unsealed_key(&hash), Vec::new()));
     }
-    rows.push((super::unsealed_key(&[6; 16]), Vec::new()));
-    for hash in [[7; 16], [8; 16]] {
-        rows.push((super::dirty_key(&hash), 9u64.to_be_bytes().to_vec()));
-    }
-    let settled = [9; 16];
-    rows.push((crate::shard::tail_key(&settled), tail(4, 10, 300, Some(2))));
-    rows.push((super::unsealed_key(&settled), Vec::new()));
-    rows.push((super::dirty_key(&settled), 2u64.to_be_bytes().to_vec()));
     let db = seeded("repair-counts", &rows).await;
     let repair = super::repair_indexes(&db).await.unwrap();
-    let expected = super::Repair {
+    let want = super::Repair {
         unsealed_added: 2,
-        unsealed_removed: 1,
-        dirty_set: 3,
-        dirty_removed: 2,
+        unsealed_removed: 2,
     };
-    assert_eq!(repair, expected);
+    assert_eq!(repair, want);
+    let members = super::unsealed_members(&db).await.unwrap();
+    assert_eq!(members, [[1; 16], [2; 16], [9; 16]]);
 }
 
 /// An open whose one stale unsealed-index member is a sealed tail (absorbed == next, its tail
@@ -413,7 +393,7 @@ async fn a_repair_counts_each_row_it_adds_and_removes() {
 async fn an_open_repairs_an_index_row_whose_tail_is_sealed() {
     let sealed = [4; 16];
     let rows = vec![
-        (crate::shard::tail_key(&sealed), tail(10, 10, 0, None)),
+        (crate::shard::tail_key(&sealed), tail(10, 10, 0)),
         (super::unsealed_key(&sealed), Vec::new()),
     ];
     let db = seeded("repair-sealed-only", &rows).await;
@@ -459,13 +439,13 @@ async fn churned(store: &Arc<dyn ObjectStore>, path: &str, streams: u32, kept: u
         let mut put = slatedb::WriteBatch::new();
         for n in 0..streams {
             put.put(super::unsealed_key(&hash(n)), b"");
-            put.put(crate::shard::tail_key(&hash(n)), tail(0, 3, 70, None));
+            put.put(crate::shard::tail_key(&hash(n)), tail(0, 3, 70));
         }
         flushed(&db, put).await;
         let mut deleted = slatedb::WriteBatch::new();
         for n in kept..streams {
             deleted.delete(super::unsealed_key(&hash(n)));
-            deleted.put(crate::shard::tail_key(&hash(n)), tail(3, 3, 0, None));
+            deleted.put(crate::shard::tail_key(&hash(n)), tail(3, 3, 0));
         }
         // Every stream kept: nothing sealed, so no batch of deletions (SlateDB refuses an empty one).
         if kept < streams {
@@ -659,9 +639,9 @@ async fn the_ranged_tail_reads_find_what_the_point_gets_find() {
             _ => crate::shard::tail_key(&hash(n)),
         };
         let value = match n % 7 {
-            0 => tail(3, 3, 0, None),
+            0 => tail(3, 3, 0),
             1 => b"not a tail".to_vec(),
-            _ => tail(0, 3, u64::from(n), None),
+            _ => tail(0, 3, u64::from(n)),
         };
         if n % 11 != 0 {
             batch.put(key, value);

@@ -2,20 +2,20 @@
 //! Layout 8's key families on one shard (S3a-DESIGN §1, §2, §4.1, §6): streams and queues created
 //! through the product path, interleaved by hash, with appends, sends, claims, a seal, a fold and
 //! further appends. Scanning the whole log afterwards:
-//! - every key is an entity's row (`hash ‖ 'S' | 'Q' | 'V' ‖ …`) or a sentinel row of a tag with a
+//! - every key is an entity's row (`hash ‖ 'S' | 'Q' ‖ …`) or a sentinel row of a tag with a
 //!   split rule, and the entity hashes are exactly the created streams' and queues';
-//! - the unsealed index names exactly the streams whose durable tail holds unsealed pages, and the
-//!   usage-dirty index's versions are the tails' own;
-//! - the usage debt index covers every stream holding a month final.
+//! - the unsealed index names exactly the streams whose durable tail holds unsealed pages;
+//! - the log's usage is one row for the project, owning what the streams' tails own.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::billing_closure_debts::{JSON, ROW, raw_put, stored};
+use super::fixture_billing::owned_bytes;
 use super::fixture_http::{HttpRigOptions, engine_shutdown, http_rig_build};
 use super::fixture_requests::{PRISMA_KEY, hreq, preq};
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::mem;
-use crate::keyspace::{FINALS, QUEUE_TAG, SENTINEL, STREAM};
+use crate::keyspace::{QUEUE_TAG, SENTINEL, STREAM};
 use serde_json::{Value, json};
 
 const STREAMS: usize = 50;
@@ -113,7 +113,6 @@ async fn every_key_family_lies_in_its_range_and_the_indexes_are_exact() {
 
     let log = rows(engine).await;
     let mut entities = BTreeSet::new();
-    let mut finals = BTreeSet::new();
     for (key, _) in &log {
         let (lead, rest) = key.split_first_chunk::<16>().expect("a 16-byte lead");
         let family = rest.first().copied();
@@ -128,30 +127,17 @@ async fn every_key_family_lies_in_its_range_and_the_indexes_are_exact() {
             continue;
         }
         assert!(
-            matches!(family, Some(STREAM | QUEUE_TAG | FINALS)),
+            matches!(family, Some(STREAM | QUEUE_TAG)),
             "an entity key of family {family:?}: {}",
             crate::crypto::hex(key)
         );
         entities.insert(*lead);
-        if family == Some(FINALS) {
-            finals.insert(*lead);
-        }
     }
     let db = &engine.db;
     let unsealed: BTreeSet<[u8; 16]> = crate::shard::open_index::unsealed_members(db)
         .await
         .unwrap()
         .into_iter()
-        .collect();
-    let dirty: BTreeMap<[u8; 16], u64> = crate::shard::open_index::dirty_members(db)
-        .await
-        .unwrap()
-        .into_iter()
-        .collect();
-    let debt_prefix = crate::billing::usage_debt_key(&[0; 16])[..17].to_vec();
-    let debts: BTreeSet<[u8; 16]> = log
-        .iter()
-        .filter_map(|(key, _)| key.strip_prefix(&debt_prefix[..])?.try_into().ok())
         .collect();
     let stream_hashes: BTreeSet<[u8; 16]> = streams.keys().copied().collect();
     assert!(stream_hashes.is_subset(&entities), "every stream has rows");
@@ -160,27 +146,22 @@ async fn every_key_family_lies_in_its_range_and_the_indexes_are_exact() {
         STREAMS + QUEUES,
         "the streams' and the queues' hashes, no other"
     );
-    assert!(
-        finals.is_subset(&debts),
-        "the usage debt index covers every final"
-    );
 
-    let mut expected = BTreeSet::new();
-    for (hash, name) in &streams {
+    let (mut expected, mut owned) = (BTreeSet::new(), 0);
+    for hash in streams.keys() {
         let handle = engine.stream_handle(*hash).await.unwrap();
         let tail = handle.state.lock().unwrap().durable.clone();
         if tail.absorbed < tail.next {
             expected.insert(*hash);
         }
-        if let Some(version) = dirty.get(hash) {
-            let usage = tail.usage.as_ref().map(|u| u.usage_version);
-            assert_eq!(
-                usage,
-                Some(*version),
-                "{name}'s usage-dirty row is its tail's version"
-            );
-        }
+        owned += tail.usage.map_or(0, |usage| usage.owned_bytes);
     }
+    let usage = crate::shard::stored_usage(db).await;
+    assert_eq!(usage.len(), 1, "one row for the project: {usage:?}");
+    assert_eq!(
+        owned_bytes(&state, "proj-test").await,
+        i64::try_from(owned).unwrap()
+    );
     assert!(
         !expected.is_empty(),
         "the appends after the fold left unsealed pages"

@@ -566,7 +566,9 @@ def stream_usage(args) -> dict:
     closes), so after the last append it stands still. The per-stream
     answer is provisional: the recorded integral plus each open segment's
     gauge extrapolated to now (src/rollup.rs storage_byte_ms_provisional).
-    price.py sums these, backed off to the run's end snapshot."""
+    price.py sums these, backed off to the run's end snapshot.
+    A server from edge change #315 on has no per-stream answer (404): the
+    rows keep their status, and price.py uses the project's integral."""
     names = live_stream_names(args.run)
     out = {"names": len(names), "capped": len(names) > STREAM_USAGE_CAP, "streams": {}}
     hdrs = read_headers(args.headers_file)

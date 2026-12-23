@@ -50,6 +50,8 @@ pub(crate) enum SealCommit {
     Seal(SealBatch),
     /// A dead stream's purge (`seal::gc::purge`).
     Purge(super::gc::purge::PurgeStep),
+    /// The streams a split or a merge brought into this log (`shard::project_usage`).
+    Count(crate::shard::project_usage::CountStep),
     /// A split's barrier (`transaction::barrier`): taken out of its group, never staged. Tests
     /// until the split sends it (S4 step 11).
     Barrier(crate::shard::transaction::barrier::BarrierReq),

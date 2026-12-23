@@ -50,12 +50,12 @@ Limits, error answers and retry rules are in
   `StreamKey::fingerprint` in `src/crypto.rs`, which does not reveal the
   key). Object names and sizes are visible in the bucket. Routing keys
   are metadata, not secrets (`SPEC.md` C10).
-- **Usage data.** Metering records (`_usage`) name the project and the
-  stream; they, the operations journals and the audit journal are
+- **Usage data.** Metering records (`_usage`) name the project and no
+  stream (edge change #315); they, the operations journals and the audit journal are
   encrypted under the cell's own key, `USAGE_STREAM_KEY`, which the
   operator holds (`src/billing.rs`, `RUNBOOK.md` §12). The usage rollup
   and the read spool are databases in the same bucket that hold metering
-  figures by project and stream; they are not encrypted under a customer
+  figures by project; they are not encrypted under a customer
   key.
 - **Catalog cursors.** `STREAMS_CURSOR_KEY` signs the cursors of stream
   listings (`src/product.rs`, `product_list`). It encrypts nothing.
@@ -108,24 +108,24 @@ Limits, error answers and retry rules are in
   key completes the erasure.
 - **Later:** the stream's rows in its shard log (tail, unsealed pages,
   producers, sequence lanes) are deleted about 10 minutes after the delete,
-  once its usage reached the ledger, and each encrypted segment object is
+  and each encrypted segment object is
   deleted once none of its chunks is live, after a further 10-minute grace
   (edge change #230; layout 6A package 6). An object that also holds other
   streams' live chunks stays until the segment cleaner rewrites it (once dead
   bytes exceed half the object and pay for the copy) or those sibling chunks
-  die (`src/shard/seal/gc/clean.rs`). The descriptor's tombstone and
-  the stream's billing row stay: they are Prisma's record. An expired
+  die (`src/shard/seal/gc/clean.rs`). The descriptor's tombstone
+  stays: it is Prisma's record. An expired
   stream becomes a deleted tombstone about 10 minutes after its expiry and
   is removed the same way (edge change #231). Until
   removal, the stream's name, routing keys and sizes stay visible to the
   operator (`SPEC.md` G8).
-- Usage records about a deleted stream stay in the usage ledgers and the
-  rollup: they are Prisma's metering record.
+- A project's usage records stay in the usage ledgers and the rollup: they
+  are Prisma's metering record. None names a stream.
 - *To be reviewed by Prisma legal:* whether the built erasure path above
   (immediate crypto-erasure and API tombstone, ~10-minute shard-log purge,
   10-minute segment-object grace, dead chunks in shared segment objects
   that stay encrypted until the segment cleaner rewrites them or sibling
-  chunks die, and retained tombstones/billing rows) meets a deletion
+  chunks die, and retained tombstones) meets a deletion
   request under GDPR or a DPA.
 
 ## Availability and backups

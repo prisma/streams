@@ -306,13 +306,8 @@ async fn a_queue_tail_holds_its_unsealed_pages_and_the_index_names_it_until_its_
         (2, 2, 0, false),
         "after the seal: every page in a chunk"
     );
-    for gone in [
-        crate::spill::pending::pending_key(&HASH),
-        crate::billing::billing_meta_key(&HASH),
-        crate::billing::usage_debt_key(&HASH),
-    ] {
-        assert!(db.get(&gone).await.unwrap().is_none(), "{gone:?}");
-    }
+    let pending = db.get(crate::spill::pending::pending_key(&HASH)).await;
+    assert!(pending.unwrap().is_none(), "sealed away");
     op(&e, send_op(vec![msg("c")])).await.unwrap();
     assert!(tail_and_index(&db).await.1, "a send after the seal");
     op(&e, NqOp::BeginDelete).await.unwrap();

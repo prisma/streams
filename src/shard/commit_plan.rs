@@ -262,24 +262,3 @@ mod tests {
         assert!(seal_authorized(Some(2), true, 2));
     }
 }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum UsageAckScope {
-    ThroughVersion(u64),
-    FinalRowsOnly,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum BillingAckDecision {
-    ClearDirty,
-    RetainDirty,
-}
-pub(super) fn decide_billing_ack(current: Option<u64>, scope: UsageAckScope) -> BillingAckDecision {
-    match scope {
-        UsageAckScope::ThroughVersion(version)
-            if current.is_none_or(|current| current <= version) =>
-        {
-            BillingAckDecision::ClearDirty
-        }
-        _ => BillingAckDecision::RetainDirty,
-    }
-}

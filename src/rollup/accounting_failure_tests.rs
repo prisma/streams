@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use super::{
-    K_CURSOR, K_OPS_CURSOR, SegmentState, UsageRollup, k_container, k_month, k_name, k_source,
+    K_CURSOR, K_OPS_CURSOR, ShardState, UsageRollup, k_container, k_month, k_source,
     month_start_ms, read_faults,
 };
 use crate::billing::UsageEnvelope;
@@ -28,8 +28,6 @@ fn batch(seq: u64) -> UsageEnvelope {
             rows: vec![ReadRow {
                 identity: crate::billing::BillingIdentity {
                     container_id: "p".into(),
-                    stream_id: "s".into(),
-                    stream_name: "orders".into(),
                 },
                 read_payload_bytes: 101,
                 read_records: 3,
@@ -63,8 +61,7 @@ async fn r14_required_read_failures_leave_every_row_and_checkpoint_unchanged() {
     let before = snapshot(&db).await;
     for key in [
         k_source("boot"),
-        k_month("2026-07", "p", "s"),
-        k_name("2026-07", "p", "orders"),
+        k_month("2026-07", "p"),
         k_container("2026-07", "p"),
     ] {
         read_faults()
@@ -85,7 +82,7 @@ async fn r14_required_read_failures_leave_every_row_and_checkpoint_unchanged() {
     r.apply_page(&[batch(1)], "c1").await.unwrap();
     assert_eq!(snapshot(&db).await, after, "replay must be exact");
     assert_eq!(
-        r.month_row("2026-07", "p", "s")
+        r.month_row("2026-07", "p")
             .await
             .unwrap()
             .unwrap()
@@ -118,7 +115,7 @@ async fn r14_corrupt_watermarks_rows_and_close_keys_block_progress() {
         assert_eq!(snapshot(&db).await, before);
     }
     db.put(k_source("boot"), 0u64.to_le_bytes()).await.unwrap();
-    db.put(k_month("2026-07", "p", "s"), b"malformed json")
+    db.put(k_month("2026-07", "p"), b"malformed json")
         .await
         .unwrap();
     let before = snapshot(&db).await;
@@ -126,8 +123,8 @@ async fn r14_corrupt_watermarks_rows_and_close_keys_block_progress() {
     assert!(r.close_month(2026, 7, 0).await.is_err());
     assert_eq!(snapshot(&db).await, before);
     db.put(
-        b"segment/p/s/not-a-number",
-        serde_json::to_vec(&SegmentState {
+        b"shard-proj/p/not-a-number",
+        serde_json::to_vec(&ShardState {
             ..Default::default()
         })
         .unwrap(),
@@ -160,34 +157,6 @@ fn decimal_validation_preserves_nested_and_legacy_zero_rules() {
             "accepted invalid accounting data: {invalid}"
         );
     }
-}
-
-#[test]
-fn provisional_storage_handles_the_full_signed_clock_range() {
-    let end = month_start_ms(2026, 8);
-    let mut row = super::MonthRow {
-        segments: [(
-            0,
-            super::SegMonth {
-                storage_byte_ms: "7".into(),
-                gauge_bytes: 3,
-                accounted_through_ms: i64::MIN,
-                ..Default::default()
-            },
-        )]
-        .into(),
-        ..Default::default()
-    };
-    let expected = 7 + u128::from(end.abs_diff(i64::MIN)) * 3;
-    assert_eq!(
-        row.storage_byte_ms_provisional("2026-07", i64::MAX),
-        expected
-    );
-    row.segments.get_mut(&0).unwrap().final_seen = true;
-    assert_eq!(row.storage_byte_ms_provisional("2026-07", i64::MAX), 7);
-    row.segments.get_mut(&0).unwrap().final_seen = false;
-    row.segments.get_mut(&0).unwrap().accounted_through_ms = end;
-    assert_eq!(row.storage_byte_ms_provisional("2026-07", i64::MAX), 7);
 }
 
 /// Review item 49: the ops checkpoint is read through the same repository
@@ -230,32 +199,29 @@ async fn an_ops_checkpoint_read_failure_is_an_error_never_the_start_of_the_ledge
 }
 
 /// Item 27: byte-time has two zeros on the wire. An unwritten field stays
-/// the empty string beside a computed "0", on month rows, aggregates,
-/// snapshots and corrections alike; a typed decimal must keep both.
+/// the empty string beside a computed "0", on month rows, aggregates and
+/// corrections alike; a typed decimal must keep both.
 #[test]
 fn an_unwritten_byte_time_keeps_its_empty_wire() {
     let raw = concat!(
-        r#"{"segments":{"0":{"storage_byte_ms":""},"1":{"storage_byte_ms":"0"},"#,
+        r#"{"shards":{"0":{"storage_byte_ms":""},"1":{"storage_byte_ms":"0"},"#,
         r#""2":{"storage_byte_ms":"340282366920938463463374607431768211455"}},"#,
         r#""frozen":{"storage_byte_ms":""}}"#,
     );
     let row: super::MonthRow = serde_json::from_str(raw).unwrap();
     assert_eq!(row.storage_byte_ms(), u128::MAX);
     let encoded = serde_json::to_value(&row).unwrap();
-    assert_eq!(encoded["segments"]["0"]["storage_byte_ms"], "");
-    assert_eq!(encoded["segments"]["1"]["storage_byte_ms"], "0");
+    assert_eq!(encoded["shards"]["0"]["storage_byte_ms"], "");
+    assert_eq!(encoded["shards"]["1"]["storage_byte_ms"], "0");
     let max = "340282366920938463463374607431768211455";
-    assert_eq!(encoded["segments"]["2"]["storage_byte_ms"], max);
+    assert_eq!(encoded["shards"]["2"]["storage_byte_ms"], max);
     assert_eq!(encoded["frozen"]["storage_byte_ms"], "");
     assert_eq!(encoded["corr"]["storage_byte_ms_delta"], "");
     let aggregate = serde_json::to_value(super::AggRow::default()).unwrap();
     assert_eq!(aggregate["storage_byte_ms"], "");
-    let meta = crate::billing::SegmentBillingMetaV1::default();
-    let snapshot = serde_json::to_value(meta.to_snapshot(false)).unwrap();
-    assert_eq!(snapshot["storage_byte_ms_month"], "");
     let correction: crate::billing::UsageCorrection = serde_json::from_str(concat!(
-        r#"{"container_id":"p","stream_id":"s","#,
-        r#""stream_name":"orders","month":"2026-07","reason":"r"}"#,
+        r#"{"container_id":"p","#,
+        r#""month":"2026-07","reason":"r"}"#,
     ))
     .unwrap();
     let correction = serde_json::to_value(&correction).unwrap();
@@ -274,9 +240,7 @@ async fn a_late_read_correction_carries_a_written_zero_byte_time() {
     );
     let r = UsageRollup::over(db.clone());
     let finalized = br#"{"finalized_at_ms":1}"#;
-    db.put(k_month("2026-07", "p", "s"), finalized)
-        .await
-        .unwrap();
+    db.put(k_month("2026-07", "p"), finalized).await.unwrap();
     r.apply_page(&[batch(0)], "c0").await.unwrap();
     let raw = |key: Vec<u8>| {
         let db = db.clone();
@@ -285,7 +249,7 @@ async fn a_late_read_correction_carries_a_written_zero_byte_time() {
             serde_json::from_slice::<serde_json::Value>(&value).unwrap()
         }
     };
-    let month = raw(k_month("2026-07", "p", "s")).await;
+    let month = raw(k_month("2026-07", "p")).await;
     assert_eq!(month["corrections"][0]["storage_byte_ms_delta"], "0");
     assert_eq!(month["corr"]["storage_byte_ms_delta"], "0");
     let project = raw(k_container("2026-07", "p")).await;
@@ -294,7 +258,7 @@ async fn a_late_read_correction_carries_a_written_zero_byte_time() {
     db.close().await.unwrap();
 }
 
-/// A late segment snapshot for a/p/s segment 0 (item 27).
+/// A late snapshot of `p` in the log of home 0 (item 27).
 fn late_snapshot(usage_version: u64, storage_byte_ms_month: String) -> UsageEnvelope {
     UsageEnvelope {
         v: 1,
@@ -302,13 +266,11 @@ fn late_snapshot(usage_version: u64, storage_byte_ms_month: String) -> UsageEnve
         event_time_ms: 0,
         emitted_ms: 0,
         cell: "c".into(),
-        payload: UsagePayload::SegmentSnapshot(crate::billing::SegmentSnapshot {
+        payload: UsagePayload::ShardProject(crate::billing::ShardProjectSnapshot {
             identity: crate::billing::BillingIdentity {
                 container_id: "p".into(),
-                stream_id: "s".into(),
-                stream_name: "orders".into(),
             },
-            segment_id: 0,
+            shard_home: 0,
             usage_version,
             month: "2026-07".into(),
             month_final: false,
@@ -317,7 +279,6 @@ fn late_snapshot(usage_version: u64, storage_byte_ms_month: String) -> UsageEnve
             owned_frame_bytes_current: 0,
             storage_byte_ms_month,
             storage_accounted_through_ms: 0,
-            retained_by_forks: false,
         }),
     }
 }
@@ -337,11 +298,9 @@ async fn a_late_byte_time_no_correction_can_carry_fails_its_page() {
     let r = UsageRollup::over(db.clone());
     let finalized = concat!(
         r#"{"finalized_at_ms":1,"#,
-        r#""segments":{"0":{"usage_version":1,"storage_byte_ms":"5"}}}"#,
+        r#""shards":{"0":{"usage_version":1,"storage_byte_ms":"5"}}}"#,
     );
-    db.put(k_month("2026-07", "p", "s"), finalized)
-        .await
-        .unwrap();
+    db.put(k_month("2026-07", "p"), finalized).await.unwrap();
     let before = snapshot(&db).await;
     let late = late_snapshot(2, u128::MAX.to_string());
     assert!(
@@ -349,7 +308,7 @@ async fn a_late_byte_time_no_correction_can_carry_fails_its_page() {
         "a byte-time difference no correction can carry must fail its page"
     );
     assert_eq!(snapshot(&db).await, before);
-    let month = r.month_row("2026-07", "p", "s").await;
+    let month = r.month_row("2026-07", "p").await;
     month.expect("the finalized row stays readable");
     db.close().await.unwrap();
 }
@@ -369,11 +328,11 @@ async fn an_undecodable_pending_artifact_is_logged_and_stays_pending() {
         .unwrap(),
     );
     let r = UsageRollup::over(db.clone());
-    let not_json = "artifact-pending/2026-07/p/not-json";
+    let not_json = "artifact-pending/2026-07/not-json";
     for (key, body) in [
-        ("artifact-pending/2026-07/p/good", "{}"),
+        ("artifact-pending/2026-07/good", "{}"),
         (not_json, "not json"),
-        ("artifact-pending/2026-07/short", "{}"),
+        ("artifact-pending/short", "{}"),
     ] {
         db.put(key, body).await.unwrap();
     }
@@ -383,7 +342,7 @@ async fn an_undecodable_pending_artifact_is_logged_and_stays_pending() {
     drop(log);
     let streams: Vec<&str> = pending
         .iter()
-        .map(|(.., stream, _)| stream.as_str())
+        .map(|(.., container, _)| container.as_str())
         .collect();
     assert_eq!(streams, ["good"]);
     let logged = |needle: &str| causes.iter().filter(|c| c.contains(needle)).count();
@@ -416,11 +375,11 @@ async fn the_outbox_count_stops_where_the_publisher_scan_stops() {
     );
     let r = UsageRollup::over(db.clone());
     for (key, body) in [
-        ("artifact-pending/2026-07/p/s1", "{}"),
-        ("artifact-pending/2026-07/p/s2", "not json"),
-        ("artifact-pending/2026-07/p/s3", "{}"),
-        ("artifact-pending/2026-07/p/s4", "{}"),
-        ("artifact-pending/2026-07/short", "{}"),
+        ("artifact-pending/2026-07/s1", "{}"),
+        ("artifact-pending/2026-07/s2", "not json"),
+        ("artifact-pending/2026-07/s3", "{}"),
+        ("artifact-pending/2026-07/s4", "{}"),
+        ("artifact-pending/short", "{}"),
     ] {
         db.put(key, body).await.unwrap();
     }
@@ -439,7 +398,7 @@ async fn the_outbox_count_stops_where_the_publisher_scan_stops() {
         .await
         .unwrap()
         .into_iter()
-        .map(|(.., stream, _)| stream)
+        .map(|(.., container, _)| container)
         .collect();
     assert_eq!(published, ["s1", "s3"], "the publisher's scan stops at s3");
     assert_eq!(r.artifact_outbox(64).await.unwrap(), outbox(3, 2, 5));

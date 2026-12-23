@@ -1,16 +1,12 @@
 //! Settling replaced incarnations' closure debts (`registry/replaced.rs`):
 //! the tombstone walk's counterpart for an incarnation whose descriptor a
-//! recreation replaced. Every instance runs it and closes only the segments
-//! it owns, at the persisted instant the debt carries, exactly as the walk
-//! closes a terminal descriptor it can still find.
+//! recreation replaced. Every instance runs it and purges only the segments
+//! it owns, from the persisted instant the debt carries, exactly as the walk
+//! purges a terminal descriptor it can still find.
 use super::walk::{Pass, walk_engine_budgeted};
-use super::{
-    AppState, SegmentBillingMetaV1, WALK_CLOSE_SUBMITS, sweep_resident_budget, walk_settle,
-};
+use super::{AppState, sweep_resident_budget, walk_settle};
 use crate::registry::StreamDesc;
 use crate::registry::replaced::DebtEntry;
-use crate::shard::ShardEngine;
-use crate::tenant::TenantStreamRef;
 use std::sync::Arc;
 
 /// Debts one sweep examines; the rest wait for the next sweep.
@@ -20,11 +16,10 @@ const DEBTS_PER_SWEEP: usize = 64;
 /// still the stored one is judged by the stored descriptor: live (or
 /// retained for its forks) means the recreation that wrote it lost to a
 /// renewal and replaced nothing, so the debt is dropped; dead means the
-/// walk's terminal path closes it, so the debt waits. Otherwise the
-/// incarnation was replaced: each segment this instance owns is closed at
-/// the debt's instant while its gauge is open, and marked settled once its
-/// owner finds nothing of that incarnation left open. The last segment's
-/// settlement removes the debt.
+/// walk's terminal path purges it, so the debt waits. Otherwise the
+/// incarnation was replaced: each segment this instance owns is asked to
+/// purge from the debt's instant, and marked settled once it was. The last
+/// segment's settlement removes the debt.
 pub(crate) async fn settle_replaced(state: &Arc<AppState>) {
     if state.billing.usage_key().is_none() {
         return;
@@ -75,7 +70,7 @@ async fn settle_debt(state: &Arc<AppState>, entry: &DebtEntry) -> Pass {
         return Pass::Next;
     }
     // The whole lineage: the segments the dead incarnation's map archived
-    // are closed and purged like the ones it still held.
+    // are purged like the ones it still held.
     let dead = match state.registry.replaced_lineage(&entry.debt).await {
         Ok(whole) => whole,
         Err(error) => {
@@ -97,7 +92,7 @@ async fn settle_debt(state: &Arc<AppState>, entry: &DebtEntry) -> Pass {
 
 /// The debt's incarnation is still stored: nothing replaced it yet. Live
 /// or retained, the recreation lost and the debt is spurious; dead, the
-/// walk's terminal path closes it and the debt waits for a replacement.
+/// walk's terminal path purges it and the debt waits for a replacement.
 async fn judge_unreplaced(state: &Arc<AppState>, entry: &DebtEntry, stored: &StreamDesc) {
     let now = super::billing_now_ms();
     let terminal = stored.deleted || stored.expires_at_ms.is_some_and(|e| now >= e);
@@ -132,86 +127,15 @@ async fn settle_segment(
         Err(pass) => return pass,
     };
     let hash = dead.dynamic_segment_identity(sid);
-    let pass = match engine.load_billing_meta(hash).await {
-        Ok(Some(meta))
-            if meta.stream_id == dead.stream_epoch && meta.owned_frame_bytes_current > 0 =>
-        {
-            tracing::info!(
-                "closure debt: closing replaced {}#{sid} ({} B) at persisted {}",
-                dead.sref(),
-                meta.owned_frame_bytes_current,
-                entry.debt.close_ms
-            );
-            match engine.submit_billing_close(hash, entry.debt.close_ms).await {
-                Ok(()) => {
-                    WALK_CLOSE_SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Pass::Next
-                }
-                Err(error) => {
-                    // Refused unapplied: the pass stops here and the next
-                    // sweep resumes at this debt.
-                    tracing::warn!("closure-debt close refused, the pass replays it: {error}");
-                    Pass::Stop
-                }
-            }
-        }
-        Ok(_) => match super::walk::request_purge(&engine, hash, Some(entry.debt.close_ms)).await {
-            Pass::Next => {
-                if let Err(error) = state.registry.settle_replaced(&entry.key, sid).await {
-                    tracing::warn!("closure debt {} not settled: {error}", entry.key);
-                }
-                Pass::Next
-            }
-            Pass::Stop => Pass::Stop,
-        },
-        Err(error) => {
-            tracing::error!("closure-debt metadata read failed: {error}");
-            Pass::Stop
-        }
-    };
-    // A shard this step cold-opened is settled now. A submitted close is
-    // already durable here (its answer waits for its group), so the settle
-    // keeps the shard as an indebted resident while it holds the close's
-    // dirty row (`walk_engine_budgeted`).
+    let pass = super::walk::request_purge(&engine, hash, Some(entry.debt.close_ms)).await;
+    if pass == Pass::Next
+        && let Err(error) = state.registry.settle_replaced(&entry.key, sid).await
+    {
+        tracing::warn!("closure debt {} not settled: {error}", entry.key);
+    }
+    // A shard this step cold-opened is settled now (`walk_engine_budgeted`).
     if ours {
         walk_settle(state, &state.shards.prefix_for(&route)).await;
     }
     pass
-}
-
-/// The drain's close of a dirty row whose name no longer holds its
-/// incarnation (gone, or recreated under a new epoch). A recreation records
-/// the incarnation's closure debt before it replaces the descriptor, so the
-/// row closes at the instant the debt persisted, whichever closer meets it
-/// first; only a row no debt names closes at the drain's clock. `false`
-/// leaves the row dirty for the next round (a failed debt read or submit).
-pub(super) async fn close_replaced_row(
-    state: &Arc<AppState>,
-    engine: &ShardEngine,
-    hash: [u8; 16],
-    row_ref: &TenantStreamRef,
-    meta: &SegmentBillingMetaV1,
-) -> bool {
-    let close_ms = match state
-        .registry
-        .replaced_close_ms(row_ref, &meta.stream_id)
-        .await
-    {
-        Ok(close_ms) => close_ms.unwrap_or_else(super::billing_now_ms),
-        Err(error) => {
-            tracing::warn!(
-                "closure-debt read failed for {} (row stays dirty): {error}",
-                meta.stream_name
-            );
-            return false;
-        }
-    };
-    if let Err(error) = engine.submit_billing_close(hash, close_ms).await {
-        tracing::warn!(
-            "billing close submit failed for {} (row stays dirty): {error}",
-            meta.stream_name
-        );
-        return false;
-    }
-    true
 }

@@ -110,6 +110,7 @@ mod claim;
 mod deletion;
 #[cfg(test)]
 pub(crate) use deletion::EXPIRY_TOMBSTONE_DELAY_MS;
+pub(crate) use deletion::expired_for_tombstone;
 mod fork;
 mod initialization;
 mod product;

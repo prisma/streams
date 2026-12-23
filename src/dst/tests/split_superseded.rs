@@ -8,11 +8,10 @@
 //! every split of the shard would roll back until a fold stripped the old entries.
 
 use super::billing_closure_debts::stored;
-use super::fixture_billing::ack_clean;
 use super::fixture_http::engine_shutdown;
 use super::fixture_requests::hreq;
 use super::fixture_split::{Cell, append, cell, records};
-use super::purge_lifecycle::{drive, loop_closed, sweep_until_purged};
+use super::purge_lifecycle::{drive, sweep_until_purged};
 use super::split_k::tagged;
 use super::split_purged::counted;
 use crate::keyspace::tag::POINTER;
@@ -59,10 +58,8 @@ async fn a_split_after_a_cleaners_copy_counts_the_copy_not_its_original() {
     let folded = counted(parent).await;
     let desc = stored(state, &state.deployment.raw_adapter_sref(&cell.low)).await;
     let id = desc.dynamic_segment_identity(0);
-    ack_clean(state, parent, &[id]).await;
     let path = format!("/v1/stream/{}", cell.low);
     assert_eq!(hreq(addr, "DELETE", &path, &[], b"").await.0, 204, "delete");
-    loop_closed(state, parent, id).await;
     sweep_until_purged(state, parent, id).await;
     // The collector's passes run the cleaner too; a pass of its own copies what they left.
     parent.clean_pass().await.expect("clean");

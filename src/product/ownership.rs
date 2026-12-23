@@ -86,7 +86,6 @@ fn shard_bound_stream(route: &super::ProductRoute, op: ProductOperation) -> Opti
         super::ProductRoute::Collection { name }
         | super::ProductRoute::Records { name }
         | super::ProductRoute::Consumer { name, .. } => Some(name.as_str()),
-        _ => None,
     }
 }
 
@@ -308,7 +307,6 @@ mod tests {
             name: "s".into(),
             consumer: "c".into(),
         };
-        let usage = R::Usage { name: "s".into() };
         for (route, op) in [
             (&recs, Op::Append),
             (&recs, Op::AppendBatch),
@@ -326,8 +324,6 @@ mod tests {
             (&col, Op::Metadata),
             (&col, Op::Delete),
             (&col, Op::Seal),
-            (&usage, Op::Usage),
-            (&usage, Op::Append),
         ] {
             assert_eq!(shard_bound_stream(route, op), None, "{op:?}");
         }

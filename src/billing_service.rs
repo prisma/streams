@@ -25,13 +25,12 @@ struct Inner {
     /// it finished, so debts that keep waiting cannot starve later ones
     /// (`billing::replaced`). An async lock: nothing to poison.
     debt_cursor: tokio::sync::Mutex<Option<String>>,
+    usage_acks: crate::shard::project_usage::UsageAcks,
 }
 
 #[derive(Default)]
 struct DrainProgress {
     engine_after: Option<String>,
-    // mt-lint: allow(name-keyed-map): keys are shard engine path prefixes, tracking bounded outbox scan cursors, never customer stream names.
-    rows_after: std::collections::HashMap<String, [u8; 16]>,
 }
 
 /// Volatile batches remain owned until the spool or optional-mode ledger
@@ -79,11 +78,17 @@ impl BillingService {
                 sweep: SweepSched::default(),
                 drain_progress: Default::default(),
                 debt_cursor: tokio::sync::Mutex::new(None),
+                usage_acks: Default::default(),
             }),
         }
     }
 
     /// The usage ledger's stream key — `None` means billing is off.
+    /// What the ledger holds of each log this instance drained.
+    pub(crate) fn usage_acks(&self) -> &crate::shard::project_usage::UsageAcks {
+        &self.inner.usage_acks
+    }
+
     pub(crate) fn usage_key(&self) -> Option<String> {
         self.inner.usage_key.clone()
     }
@@ -100,16 +105,6 @@ impl BillingService {
     }
 
     /// Meter one delivered live chunk (§4.2: what actually left the body).
-    pub(crate) fn meter_read_chunk(
-        &self,
-        id: &crate::billing::BillingIdentity,
-        payload_bytes: u64,
-        records: u64,
-    ) {
-        crate::billing::meter_read_chunk(&self.inner.reads, id, payload_bytes, records);
-    }
-
-    /// Seal the open read window once it is older than `max_age_ms`.
     pub(crate) fn seal_aged_reads(&self, max_age_ms: i64) {
         self.inner.reads.seal_if_aged(max_age_ms);
     }
@@ -130,10 +125,7 @@ impl BillingService {
         max: usize,
     ) -> Vec<Arc<crate::shard::ShardEngine>> {
         engines.sort_by(|a, b| a.prefix.cmp(&b.prefix));
-        let mut progress = self.inner.drain_progress.lock().unwrap();
-        progress
-            .rows_after
-            .retain(|prefix, _| engines.iter().any(|e| &e.prefix == prefix));
+        let progress = self.inner.drain_progress.lock().unwrap();
         if let Some(after) = &progress.engine_after {
             let split = engines.partition_point(|engine| &engine.prefix <= after);
             engines.rotate_left(split);
@@ -150,34 +142,6 @@ impl BillingService {
         self.inner.drain_progress.lock().unwrap().engine_after = Some(prefix.to_string());
     }
 
-    #[expect(
-        clippy::unwrap_used,
-        reason = "BillingService::drain_row_cursor; poisoned scheduler or outbox cursor state cannot be trusted; recovery or a lock wrapper would change the failure contract"
-    )]
-    pub(crate) fn drain_row_cursor(&self, prefix: &str) -> Option<[u8; 16]> {
-        self.inner
-            .drain_progress
-            .lock()
-            .unwrap()
-            .rows_after
-            .get(prefix)
-            .copied()
-    }
-
-    #[expect(
-        clippy::unwrap_used,
-        reason = "BillingService::set_drain_row_cursor; poisoned scheduler or outbox cursor state cannot be trusted; recovery or a lock wrapper would change the failure contract"
-    )]
-    pub(crate) fn set_drain_row_cursor(&self, prefix: &str, after: Option<[u8; 16]>) {
-        let mut progress = self.inner.drain_progress.lock().unwrap();
-        if let Some(after) = after {
-            progress.rows_after.insert(prefix.to_string(), after);
-        } else {
-            progress.rows_after.remove(prefix);
-        }
-    }
-
-    /// Tests only: inspect/remove sealed batches without a guarded handoff.
     #[cfg(test)]
     pub(crate) fn drain_sealed_reads(&self, max: usize) -> Vec<ReadBatch> {
         self.inner.reads.drain_sealed(max)
@@ -441,7 +405,7 @@ mod tests {
     fn poisoned_outbox_progress_cannot_publish_a_cursor() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         let service = BillingService::new(None, reads());
-        service.set_drain_row_cursor("001", Some([1; 16]));
+        service.begin_drain_engine("001");
         assert!(
             catch_unwind(AssertUnwindSafe(|| {
                 let _guard = service.inner.drain_progress.lock().unwrap();
@@ -450,7 +414,7 @@ mod tests {
             .is_err()
         );
         assert!(service.inner.drain_progress.is_poisoned());
-        assert!(catch_unwind(AssertUnwindSafe(|| service.drain_row_cursor("001"))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| service.drain_engines(Vec::new(), 4))).is_err());
     }
 
     #[test]

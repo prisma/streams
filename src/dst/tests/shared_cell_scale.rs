@@ -382,16 +382,6 @@ async fn usage_matches_the_ledger(cell: &Cell, ledger: &Ledger, i: usize) {
         "{} probing {neighbour}: {v}",
         project(i)
     );
-    let v = cell
-        .json(i, "GET", "/v1/streams/orders/usage/current")
-        .await;
-    let orders = ledger.stream(i, 0).len() as u64;
-    assert_eq!(
-        v["ingestRecords"].as_u64(),
-        Some(orders),
-        "{} orders usage: {v}",
-        project(i)
-    );
 }
 
 /// The eight hostile projects (index 8h + 6): hostile `h` floods one

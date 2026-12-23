@@ -10,9 +10,8 @@
      reads   — every key walks to EXACTLY its acked count via the LB
                and DIRECTLY on each instance (instance-side fan-out)
      scan    — full snapshot pages to the acked total on all bases
-     pull    — messages deliver through a cross-owner lineage
-     settle  — acks land (single-segment batch through the router)
-     saga    — versioned DELETE completes (relayed per-segment sweep)
+     consumer — a checkpoint is stored, read back and deleted through the
+               router, whichever instance owns the stream's root
 
 Exit 0 = all pass. Env: AUTH_TOKEN, STREAM_KEY, LB, A, B.
 

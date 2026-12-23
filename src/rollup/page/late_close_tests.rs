@@ -6,9 +6,9 @@
 //! closure-debt DST: 81 B from Jan 15, closed at Jan 31 12:00.
 #![cfg(test)]
 
-use crate::billing::{BillingIdentity, SegmentSnapshot, UsageEnvelope, UsagePayload};
+use crate::billing::{BillingIdentity, ShardProjectSnapshot, UsageEnvelope, UsagePayload};
 use crate::rollup::{
-    MonthRow, SegmentState, UsageRollup, eff_u128, k_month, k_segment, month_start_ms, read_faults,
+    MonthRow, ShardState, UsageRollup, eff_u128, k_month, k_shard, month_start_ms, read_faults,
     read_json,
 };
 use slatedb::Db;
@@ -17,8 +17,6 @@ use std::sync::Arc;
 const DAY: i64 = 86_400_000;
 /// What January owes: 81 B from Jan 15 to the close at Jan 31 12:00.
 const OWED: u128 = 115_473_600_000;
-/// January as its carry billed it: 81 B from Jan 15 to Feb 1.
-const JAN_CARRIED: u128 = 118_972_800_000;
 /// February carried at 81 B: 28 days.
 const FEB_CARRIED: u128 = 195_955_200_000;
 /// The bystander segment's carries: 10 B from Jan 15, then whole months.
@@ -34,14 +32,18 @@ fn expiry() -> i64 {
 
 /// Segment 0's snapshot `version` of `month`: its byte-time so far, its
 /// gauge and its storage clock. Live; `month_final` marks a final.
-fn live(version: u64, month: &str, byte_ms: u128, gauge: u64, through: i64) -> SegmentSnapshot {
-    SegmentSnapshot {
+fn live(
+    version: u64,
+    month: &str,
+    byte_ms: u128,
+    gauge: u64,
+    through: i64,
+) -> ShardProjectSnapshot {
+    ShardProjectSnapshot {
         identity: BillingIdentity {
             container_id: "p".into(),
-            stream_id: "s".into(),
-            stream_name: "orders".into(),
         },
-        segment_id: 0,
+        shard_home: 0,
         usage_version: version,
         month: month.into(),
         month_final: false,
@@ -50,31 +52,30 @@ fn live(version: u64, month: &str, byte_ms: u128, gauge: u64, through: i64) -> S
         owned_frame_bytes_current: gauge,
         storage_byte_ms_month: byte_ms.to_string(),
         storage_accounted_through_ms: through,
-        retained_by_forks: false,
     }
 }
 
-fn month_final(snapshot: SegmentSnapshot) -> SegmentSnapshot {
-    SegmentSnapshot {
+fn month_final(snapshot: ShardProjectSnapshot) -> ShardProjectSnapshot {
+    ShardProjectSnapshot {
         month_final: true,
         ..snapshot
     }
 }
 
 /// The last snapshot before any close: 81 B, accounted through Jan 15.
-fn opened() -> SegmentSnapshot {
+fn opened() -> ShardProjectSnapshot {
     live(1, "2026-01", 0, 81, jan15())
 }
 
 /// The shard's close at the January expiry, reported at `version`.
-fn closed(version: u64) -> SegmentSnapshot {
+fn closed(version: u64) -> ShardProjectSnapshot {
     live(version, "2026-01", OWED, 0, expiry())
 }
 
 /// Segment 1 of the same stream: 10 B from Jan 15, never closed.
-fn bystander() -> SegmentSnapshot {
-    SegmentSnapshot {
-        segment_id: 1,
+fn bystander() -> ShardProjectSnapshot {
+    ShardProjectSnapshot {
+        shard_home: 1,
         ..live(1, "2026-01", 0, 10, jan15())
     }
 }
@@ -87,7 +88,7 @@ async fn rollup(name: &str) -> UsageRollup {
 
 async fn apply(
     r: &UsageRollup,
-    snapshots: impl IntoIterator<Item = SegmentSnapshot>,
+    snapshots: impl IntoIterator<Item = ShardProjectSnapshot>,
     cursor: &str,
 ) -> anyhow::Result<Vec<crate::quota::stored::StoredFigure>> {
     let envelopes: Vec<UsageEnvelope> = snapshots
@@ -98,7 +99,7 @@ async fn apply(
             event_time_ms: 0,
             emitted_ms: 0,
             cell: "c".into(),
-            payload: UsagePayload::SegmentSnapshot(s),
+            payload: UsagePayload::ShardProject(s),
         })
         .collect();
     r.apply_page(&envelopes, cursor).await
@@ -120,7 +121,7 @@ async fn closed_through_february(name: &str) -> UsageRollup {
 }
 
 async fn row(r: &UsageRollup, month: &str) -> MonthRow {
-    let row = r.month_row(month, "p", "s").await.unwrap();
+    let row = r.month_row(month, "p").await.unwrap();
     row.expect("a month row")
 }
 
@@ -128,7 +129,7 @@ async fn row(r: &UsageRollup, month: &str) -> MonthRow {
 /// historical empty representation of zero).
 async fn floor(r: &UsageRollup, month: &str, seg: u32) -> u128 {
     let row = row(r, month).await;
-    match row.segments[&seg].storage_byte_ms.as_str() {
+    match row.shards[&seg].storage_byte_ms.as_str() {
         "" => 0,
         figure => figure.parse().unwrap(),
     }
@@ -141,24 +142,20 @@ async fn invoiced(r: &UsageRollup, month: &str) -> u128 {
     eff_u128(frozen.parse().unwrap(), &row.corr.storage_byte_ms_delta)
 }
 
-/// The (name, project) aggregates' storage, each base plus corrections.
-async fn aggregates(r: &UsageRollup, month: &str) -> (u128, u128) {
-    let name = r.name_row(month, "p", "orders").await.unwrap();
-    let project = r.container_row(month, "p").await.unwrap();
-    let effective = |row: Option<crate::rollup::AggRow>| {
-        let row = row.unwrap_or_default();
-        eff_u128(
-            row.storage_byte_ms.parse().unwrap_or(0),
-            &row.corr.storage_byte_ms_delta,
-        )
-    };
-    (effective(name), effective(project))
+/// The container aggregate's storage, base plus corrections.
+async fn aggregate(r: &UsageRollup, month: &str) -> u128 {
+    let row = r.container_row(month, "p").await.unwrap();
+    let row = row.unwrap_or_default();
+    eff_u128(
+        row.storage_byte_ms.parse().unwrap_or(0),
+        &row.corr.storage_byte_ms_delta,
+    )
 }
 
 /// Segment 0's state as every later carry reads it: (version, gauge, through).
 async fn state(r: &UsageRollup) -> (u64, u64, i64) {
-    let key = k_segment("p", "s", 0);
-    let st: SegmentState = read_json(&r.db, &key).await.unwrap().unwrap();
+    let key = k_shard("p", 0);
+    let st: ShardState = read_json(&r.db, &key).await.unwrap().unwrap();
     (
         st.usage_version,
         st.owned_frame_bytes_current,
@@ -175,19 +172,12 @@ async fn corrections(r: &UsageRollup, month: &str) -> Vec<String> {
         .collect()
 }
 
-/// One closed month's books: the stream's invoice, and the name and
-/// project aggregates, all equal; the storage identity; and reconciliation
-/// wherever the month has an aggregate. A month whose only row is a carry
-/// of gauge 0 has none (the carry credits no aggregate), which
-/// reconciliation reports on its own, as it does for an on-time close.
+/// One closed month's books: the container's invoice and its aggregate are
+/// equal, the storage identity holds, and the month reconciles.
 async fn assert_books(r: &UsageRollup, month: &str, owed: u128) {
-    let stream = row(r, month).await;
-    stream.assert_storage_telescopes();
-    let (name, project) = aggregates(r, month).await;
-    assert_eq!(
-        (invoiced(r, month).await, name, project),
-        (owed, owed, owed)
-    );
+    row(r, month).await.assert_storage_telescopes();
+    let books = (invoiced(r, month).await, aggregate(r, month).await);
+    assert_eq!(books, (owed, owed));
     if r.container_row(month, "p").await.unwrap().is_some() {
         let report = r.reconcile_month(month).await.unwrap();
         assert!(report.ok, "{month}: {report:?}");
@@ -213,7 +203,7 @@ async fn a_close_after_two_closed_months_corrects_the_first_and_reverses_the_car
     let r = rollup("late-two").await;
     apply(&r, [opened(), bystander()], "opened").await.unwrap();
     close(&r, &[1, 2]).await;
-    let untouched = |row: MonthRow| serde_json::to_vec(&row.segments[&1]).unwrap();
+    let untouched = |row: MonthRow| serde_json::to_vec(&row.shards[&1]).unwrap();
     let before = [
         untouched(row(&r, "2026-01").await),
         untouched(row(&r, "2026-02").await),
@@ -237,11 +227,11 @@ async fn a_close_after_two_closed_months_corrects_the_first_and_reverses_the_car
     assert_eq!(after, before, "the bystander segment is untouched");
     assert_eq!(
         corrections(&r, "2026-01").await,
-        ["corr/snap/snap/s/0/2026-01/2/2026-01 -3499200000"]
+        ["corr/snap/p/0/2026-01/2/2026-01 -3499200000"]
     );
     assert_eq!(
         corrections(&r, "2026-02").await,
-        ["corr/snap/snap/s/0/2026-01/2/2026-02 -195955200000"]
+        ["corr/snap/p/0/2026-01/2/2026-02 -195955200000"]
     );
     assert!(corrections(&r, "2026-03").await.is_empty());
     for month in ["2026-01", "2026-02"] {
@@ -282,10 +272,7 @@ async fn a_late_close_corrects_once_whatever_its_delivery() {
         "a replay writes nothing"
     );
     close(&r, &[3]).await;
-    let toggled = SegmentSnapshot {
-        retained_by_forks: true,
-        ..closed(3)
-    };
+    let toggled = ShardProjectSnapshot { ..closed(3) };
     apply(&r, [toggled], "toggled").await.unwrap();
     assert_eq!(
         (
@@ -308,10 +295,7 @@ async fn a_late_close_corrects_once_whatever_its_delivery() {
 async fn a_later_zero_gauge_version_first_settles_the_same_books() {
     let _clock = crate::billing::billing_clock_lock().read().await;
     let r = closed_through_february("late-toggle-first").await;
-    let toggled = SegmentSnapshot {
-        retained_by_forks: true,
-        ..closed(3)
-    };
+    let toggled = ShardProjectSnapshot { ..closed(3) };
     apply(&r, [toggled], "toggled").await.unwrap();
     let settled = database_rows(&r.db).await;
     apply(&r, [closed(2)], "closed").await.unwrap();
@@ -355,16 +339,13 @@ async fn a_close_between_a_months_carry_and_its_freeze_lowers_that_month_in_plac
     assert!(feb.finalized_at_ms.is_none(), "the freeze is still pending");
     assert_eq!(
         (
-            feb.segments[&0].storage_byte_ms.as_str(),
-            aggregates(&r, "2026-02").await
+            feb.shards[&0].storage_byte_ms.as_str(),
+            aggregate(&r, "2026-02").await
         ),
-        ("0", (0, 0)),
+        ("0", 0),
         "the carry is reversed in place"
     );
-    assert_eq!(
-        (feb.segments[&0].gauge_bytes, feb.corrections.len()),
-        (0, 0)
-    );
+    assert_eq!((feb.shards[&0].gauge_bytes, feb.corrections.len()), (0, 0));
     let staged = r.pending_correction_artifacts(64).await.unwrap();
     assert_eq!(staged.len(), 1, "only January's correction is staged");
     assert_eq!(r.close_month(2026, 2, 0).await.unwrap(), 1);
@@ -397,10 +378,10 @@ async fn a_close_inside_its_own_months_carry_window_lowers_the_aggregates_too() 
     assert_eq!(
         (
             jan.frozen.unwrap().storage_byte_ms.parse::<u128>().unwrap(),
-            aggregates(&r, "2026-01").await,
+            aggregate(&r, "2026-01").await,
         ),
-        (OWED, (OWED, OWED)),
-        "the carry's excess stays in the name and project aggregates"
+        (OWED, OWED),
+        "the carry's excess stays in the aggregate"
     );
     assert!(corrections(&r, "2026-01").await.is_empty());
     close(&r, &[2]).await;
@@ -452,7 +433,7 @@ async fn a_carried_month_the_page_cannot_read_fails_the_late_close_whole() {
     let _clock = crate::billing::billing_clock_lock().read().await;
     let r = closed_through_february("late-read-fault").await;
     let before = database_rows(&r.db).await;
-    let fault = (Arc::as_ptr(&r.db) as usize, k_month("2026-02", "p", "s"));
+    let fault = (Arc::as_ptr(&r.db) as usize, k_month("2026-02", "p"));
     read_faults().lock().unwrap().insert(fault.clone());
     let failed = apply(&r, [closed(2)], "closed").await;
     let unread = read_faults().lock().unwrap().remove(&fault);
@@ -470,8 +451,8 @@ async fn a_carried_month_the_page_cannot_read_fails_the_late_close_whole() {
 
 /// The gauge rose after the carry's knowledge (120 B from Jan 20), then the
 /// segment closed: January's correction is positive, and both delivery
-/// orders settle the same books. The rise alone still keeps the upward-only
-/// rule and the carried gauge (owner follow-up (c) is not in this change).
+/// orders settle the same books. The rise alone restates what was carried:
+/// January's last twelve days and February whole, at 120 B.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_gauge_rise_and_a_close_settle_the_same_books_in_either_order() {
     let _clock = crate::billing::billing_clock_lock().read().await;
@@ -487,13 +468,25 @@ async fn a_gauge_rise_and_a_close_settle_the_same_books_in_either_order() {
             invoiced(&first, "2026-02").await,
             state(&first).await,
         ),
-        (JAN_CARRIED, FEB_CARRIED, (1, 81, month_start_ms(2026, 3))),
-        "a late rise alone keeps the carried books"
+        (
+            34_992_000_000 + 12 * 120 * 86_400_000,
+            28 * 120 * 86_400_000,
+            (2, 120, month_start_ms(2026, 3))
+        ),
+        "a late rise restates the months carried from the gauge before it"
     );
     apply(&first, [close_v3.clone()], "closed").await.unwrap();
     let second = closed_through_february("late-rise-reordered").await;
     apply(&second, [close_v3], "closed").await.unwrap();
     apply(&second, [rose], "rose").await.unwrap();
+    // The rise was billed and taken back, or never billed: one correction each.
+    let raised = [
+        "corr/snap/p/0/2026-01/2/2026-01 40435200000",
+        "corr/snap/p/0/2026-01/3/2026-01 -5184000000",
+    ];
+    let closed = ["corr/snap/p/0/2026-01/3/2026-01 35251200000"];
+    assert_eq!(corrections(&first, "2026-01").await, raised);
+    assert_eq!(corrections(&second, "2026-01").await, closed);
     for r in [&first, &second] {
         assert_eq!(
             (
@@ -503,41 +496,58 @@ async fn a_gauge_rise_and_a_close_settle_the_same_books_in_either_order() {
             ),
             (owed, 0, 0)
         );
-        assert_eq!(
-            corrections(r, "2026-01").await,
-            ["corr/snap/snap/s/0/2026-01/3/2026-01 35251200000"]
-        );
         assert_books(r, "2026-01", owed).await;
         assert_books(r, "2026-02", 0).await;
     }
 }
 
-/// A late snapshot that still owns bytes is not a close: a lower figure
-/// corrects no storage, keeps the carried floor and leaves the state the
-/// carries read, so February is carried as before.
+/// A late snapshot that still owns bytes is as exact as a close: January
+/// becomes its figure extended to the month's end from its own gauge, below
+/// what the carry billed, and each month carried since is stated again from
+/// that gauge, as the ones after it are carried.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_late_snapshot_that_does_not_close_keeps_the_upward_only_rule() {
+async fn a_late_snapshot_restates_every_month_carried_from_the_gauge_it_supersedes() {
     let _clock = crate::billing::billing_clock_lock().read().await;
-    let r = rollup("late-open").await;
-    apply(&r, [opened()], "opened").await.unwrap();
-    close(&r, &[1]).await;
-    let lower = live(2, "2026-01", 40_000, 40, jan15() + DAY);
-    apply(&r, [lower], "lower").await.unwrap();
-    assert_eq!(
-        (
-            floor(&r, "2026-01", 0).await,
+    for gauge in [40u64, 200] {
+        let r = closed_through_february(&format!("late-open-{gauge}")).await;
+        let late = live(2, "2026-01", 40_000, gauge, jan15() + DAY);
+        apply(&r, [late.clone()], "late").await.unwrap();
+        apply(&r, [late], "late-again").await.unwrap();
+        let days = |n: i64| u128::try_from(n * DAY).unwrap() * u128::from(gauge);
+        assert_books(&r, "2026-01", 40_000 + days(16)).await;
+        assert_books(&r, "2026-02", days(28)).await;
+        assert_eq!(state(&r).await, (2, gauge, month_start_ms(2026, 3)));
+        close(&r, &[3]).await;
+        assert_books(&r, "2026-03", days(31)).await;
+        let listed = [
             corrections(&r, "2026-01").await,
-            state(&r).await,
-        ),
-        (
-            JAN_CARRIED,
-            Vec::<String>::new(),
-            (1, 81, month_start_ms(2026, 2))
-        )
+            corrections(&r, "2026-02").await,
+        ];
+        assert_eq!(
+            listed.map(|c| c.len()),
+            [1, 1],
+            "a replay corrects nothing more"
+        );
+    }
+}
+
+/// Bytes owned again after a gauge of zero, both late: the later snapshot is
+/// the last word on every month carried since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_gauge_that_rises_again_after_zero_is_carried_from_there() {
+    let _clock = crate::billing::billing_clock_lock().read().await;
+    let r = closed_through_february("late-rise").await;
+    let risen = live(
+        3,
+        "2026-01",
+        OWED + 7,
+        10,
+        month_start_ms(2026, 2) - DAY / 4,
     );
-    close(&r, &[2]).await;
-    assert_eq!(invoiced(&r, "2026-02").await, FEB_CARRIED);
-    assert!(corrections(&r, "2026-02").await.is_empty());
+    apply(&r, [closed(2), risen], "both").await.unwrap();
+    let rest = u128::try_from(DAY / 4).unwrap() * 10;
+    assert_books(&r, "2026-01", OWED + 7 + rest).await;
+    assert_books(&r, "2026-02", u128::try_from(28 * DAY).unwrap() * 10).await;
 }
 
 /// A state accounted more than 600 months past the close's month is not a
@@ -549,13 +559,12 @@ async fn a_carried_span_beyond_the_month_close_cap_fails_the_late_close() {
     let r = rollup("late-cap").await;
     apply(&r, [opened()], "opened").await.unwrap();
     close(&r, &[1]).await;
-    let far = SegmentState {
+    let far = ShardState {
         usage_version: 1,
         owned_frame_bytes_current: 81,
         storage_accounted_through_ms: month_start_ms(2076, 3),
-        stream_name: "orders".into(),
     };
-    let key = k_segment("p", "s", 0);
+    let key = k_shard("p", 0);
     r.db.put(&key, serde_json::to_vec(&far).unwrap())
         .await
         .unwrap();
@@ -573,9 +582,9 @@ async fn a_carried_month_whose_floor_the_carry_did_not_bill_fails_the_late_close
     let _clock = crate::billing::billing_clock_lock().read().await;
     let r = closed_through_february("late-foreign-floor").await;
     let mut feb = row(&r, "2026-02").await;
-    let segment = feb.segments.get_mut(&0).unwrap();
+    let segment = feb.shards.get_mut(&0).unwrap();
     segment.storage_byte_ms = (FEB_CARRIED + 1).to_string();
-    let key = k_month("2026-02", "p", "s");
+    let key = k_month("2026-02", "p");
     r.db.put(&key, serde_json::to_vec(&feb).unwrap())
         .await
         .unwrap();

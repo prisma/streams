@@ -150,12 +150,12 @@ environment, and their flags are refused on the command line.
 | `BILLING_MODE` | `off` | `required` = refuse to serve without ledger key, real identities, an open read spool (and rollup DB on the rollup owner) |
 | `CONTAINER_ID` / `CELL_ID` | `proj_local`/`local` | the deployment's own reserved project (the raw surface's tenant) and the cell; placeholders are refused in required mode. There is no account: usage names its container (edge #253) |
 | `ROLLUP` | — | `1` = this instance runs the usage rollup consumer + month closer |
-| `TELEMETRY_DRAIN_SECS` | 8 | drain cadence: sealed reads + dirty snapshots -> `_usage`, and the ops, audit and fleet-event journals; usage reaches the usage answers up to one cadence (plus the rollup's 2 s poll) after it is metered, reads only once their 10 s window has sealed. A graceful stop's terminal round gets one cadence and at most 5 s (edge change #122), so any value stays inside the 10 s supervisor grace. 2 before the write tier (edge change #117) |
+| `TELEMETRY_DRAIN_SECS` | 8 | drain cadence: sealed reads + the usage rows the ledger lacks -> `_usage`, and the ops, audit and fleet-event journals; usage reaches the usage answers up to one cadence (plus the rollup's 2 s poll) after it is metered, reads only once their 10 s window has sealed. A graceful stop's terminal round gets one cadence and at most 5 s (edge change #122), so any value stays inside the 10 s supervisor grace. 2 before the write tier (edge change #117) |
 | `OUTBOX_SWEEP_SECS` | 300 | owned-shard outbox sweep + billing tombstone walk cadence |
 | `FORK_DEBT_SWEEP_SECS` | 300 | pause between fork-debt reconciler circles (releases source references deleted forks still owe; a backlog, and the one-time backfill, drain back to back); alert `fork_debt_stale` fires after 3 periods (§8) |
 | `MONTH_CLOSE_GRACE_MS` | 86400000 | wait after a month boundary before closing it |
 | `METRICS_INTERVAL_SECS` | 60 | `_ops_metrics` point cadence, checked by the drain round (64 s at the 8 s default). The alert rules keep their own 15 s cadence (16 s on the drain round) on a snapshot of their own, which `/operator/data.json` serves and the ledger does not store. 15 before the cost report of 2026-10-24 (edge change #187) |
-| `ALERT_USAGE_OUTBOX_DIRTY` | 1000 | unacked usage snapshots that open the outbox-lag alert |
+| `ALERT_USAGE_OUTBOX_DIRTY` | 1000 | the usage rows (one a container in each shard log) the ledger has not taken that open the outbox-lag alert |
 | `TELEMETRY_CACHE_BYTES` | 16777216 | ONE bounded cache shared by the read-spool and rollup SlateDB DBs (they must never inherit SlateDB's per-DB defaults) |
 | `SLATEDB_RT_THREADS` | 4 | worker threads of the dedicated SlateDB runtime (two-runtime split). 4 is what every deployed family runs; 2 was the default until 2026-09-29. Tests that open storage directly run on 2 |
 
@@ -467,10 +467,10 @@ OOM-killed container under load otherwise stays down.
 | `POST /v1/containers/{container}/live:wait` | bearer | multiplexed long-poll across tails (`src/product/live_wait.rs`) |
 | `PUT / POST / GET / HEAD / DELETE /v1/stream/{*name}` | deployment/workload bearer + `Stream-Encryption-Key` (internal-only under enforce) | pinned Durable Streams raw standards surface (`CONFORMANCE.md`): default routing key only, stream forking (`Stream-Forked-From`); `POST` takes raw bytes or JSON array per `Content-Type` (not `{"events":[…]}`) |
 | `GET /v1/segments/{*name}` | deployment/workload bearer (`segment-read`, internal-only under enforce) | segment map inspection |
-| `/v1/internal/*` | workload/fleet bearer (scoped `InternalOperation`) | fleet-internal peer relay routes (`segment-read`, `segment-scan`, `segment-close`, `seal-fence`, `sweep-segment`, `queue-cursor`, `telemetry-append`, `segment-lanes`, `segment-receive`, `segment-settle`, `segment-ready`, `segment-append`, `segment-heat`; `src/http/internal_routes.rs`) |
+| `/v1/internal/*` | workload/fleet bearer (scoped `InternalOperation`) | fleet-internal peer relay routes (`segment-read`, `segment-scan`, `segment-close`, `seal-fence`, `telemetry-append`, `segment-lanes`, `segment-heat`; `src/http/internal_routes.rs`) |
 | `GET /operator`, `/operator/data.json`, `/operator/runbook`, `/operator/billing.json` | deployment bearer | cell-wide operator dashboard, JSON snapshot, compiled-in runbook (`src/operator.rs`, §8), and billing/rollup readiness (`src/http.rs`) |
 | `GET /operator/topology.json`, `POST /operator/topology/{split,merge}` | deployment bearer | inspect shard topology + active intent, or trigger manual shard split/merge (`src/operator.rs`, edge #251) |
-| `POST /operator/shards/{prefix}/repair-indexes` | deployment bearer | rebuild a shard's unsealed and usage-dirty open indexes (`src/operator.rs`, §11) |
+| `POST /operator/shards/{prefix}/repair-indexes` | deployment bearer | rebuild a shard's unsealed open index (`src/operator.rs`, §11) |
 | `GET /v1/debug/timings` | deployment bearer | per-shard commit-pipeline rings (`queue_wait_us`, `encode_us`, `write_us`, `durable_wait_us`), pump, tail ring, and `seal` counters (seals, failures, objects, page/remainder bytes, deadline flushes, directory/fold/GC stats) |
 | `GET /v1/debug/load` | deployment bearer | `inflight_now`, `inflight_peak` (swap-on-read), `rss_mb`, `admit_shed`, maintenance/L0 shard state |
 | `GET /v1/debug/store?window=60&swap=1` | deployment bearer | per-(op,class) object-store latency cells (`put:wal`, `get:manifest`, …), slow-op ring (≥300 ms), outbound in-flight gauge, **timer sentinels** (`timer_thread`, `timer_tokio` drift), and `steal_pct`. `swap=1` resets peak — samplers only |
@@ -978,8 +978,8 @@ anything listed in `$SOAK_HOME/preserve.txt`.
 - **Usage databases**: the read spool and the rollup are SlateDB databases
   inside the prefixed data store, and their own paths repeat the prefix:
   `PATH_PREFIX/PATH_PREFIX/telemetry/read-spool/<instance>/…` and
-  `PATH_PREFIX/PATH_PREFIX/telemetry/usage-rollup/v3/p0/…` (with no prefix:
-  `telemetry/read-spool/<instance>/…`, `telemetry/usage-rollup/v3/p0/…`; `src/rollup.rs`, edge #253).
+  `PATH_PREFIX/PATH_PREFIX/telemetry/usage-rollup/v4/p0/…` (with no prefix:
+  `telemetry/read-spool/<instance>/…`, `telemetry/usage-rollup/v4/p0/…`; `src/rollup.rs`, edge #253).
   Both follow the one resolved prefix, whether it came from the variable or
   from `--path-prefix`. A binary before this rule read the spool's prefix
   from the variable only: a deployment that gave the prefix on argv alone
@@ -992,7 +992,7 @@ anything listed in `$SOAK_HOME/preserve.txt`.
   retired by compaction. Segment objects are reclaimed by reference count
   (`src/shard/seal/gc.rs`, edge changes #230/#231; §5 `/v1/debug/store`
   and alert rows 31–32): dead incarnations are purged ~10 min after delete
-  or expiry once usage reaches the ledger, each seal writes a refcount row
+  or expiry, and their bytes leave the container's usage then, each seal writes a refcount row
   (`'R'`) decremented on consolidation, purge, or queue trim, an object with
   zero live chunks is deleted after a 10-min grace, the segment cleaner
   rewrites fragmented objects once dead bytes exceed half the object and pay
@@ -1016,8 +1016,8 @@ anything listed in `$SOAK_HOME/preserve.txt`.
   shard's number in the topology) in its own identity row, and a log of
   another layout or home fails its open ("this cell must be recreated"):
   recreate the cell the same way, on a fresh `PATH_PREFIX` or bucket.
-- **Index repair** (layout 8): an open reads the shard's unsealed and
-  usage-dirty indexes, not every tail. When `/v1/debug/timings` shows a
+- **Index repair** (layout 8): an open reads the shard's unsealed index,
+  not every tail. When `/v1/debug/timings` shows a
   shard's `seal.index_faults` above 0, or the indexes are suspect, call
   `POST /operator/shards/{prefix}/repair-indexes` (`root` for the root
   shard) on the instance that owns it, with the deployment bearer. It
@@ -1169,14 +1169,14 @@ owner) is open.
 | `spool.open=false` | read spool failed to open (required mode refuses to boot in this state) | check store credentials/path; restart; reads meter in memory only in non-required mode |
 | `spool.depth` climbing | `_usage` ledger unreachable — sealed read batches accumulating durably | check the rollup/owner instance and store health; depth drains automatically on recovery |
 | `spool.quarantined > 0` (alert `read_spool_corruption`) | corrupt spool rows moved to `quarantine/` — those reads are NOT billed | inspect the quarantine rows of the spool database (`telemetry/read-spool/<instance>` under the path prefix, §11); recover or write off explicitly; the counter persists across restarts until the quarantine is cleared |
-| alert `usage_outbox_lag` | dirty segment snapshots not acknowledged (threshold `ALERT_USAGE_OUTBOX_DIRTY`) | ledger append path down or committer wedged; see `drain.lastOkAgeSecs` |
+| alert `usage_outbox_lag` | more usage rows the ledger has not taken than `ALERT_USAGE_OUTBOX_DIRTY`, or a shard whose rows cannot be read. A log holds one row a container (edge change #315), so a cell with fewer containers times shards than the threshold opens it on an unreadable shard only: `drain.lastOkAgeSecs` is the drain's own signal | ledger append path down, or the named shard's log unreadable; see `drain.lastOkAgeSecs` |
 | `drain.lastOkAgeSecs` large (healthy: below `TELEMETRY_DRAIN_SECS`, 8) | no successful drain round — ledger unreachable or scans failing CLOSED | financial scans defer on error by design; fix the store fault, drains self-heal |
-| `rollup.lastApplyAgeSecs` large with traffic | rollup consumer stalled (cursor not progressing); the stored cap is stale: admission judges the figure published before the stall, so an under-cap project can store past its `max_stored_bytes` by what it writes meanwhile, and an at-cap project that deleted stays refused until the rollup resumes (alert above 600 s: "What to alert on", Shared cells) | check the ROLLUP=1 instance; the ledger retains everything, catch-up is automatic |
+| `rollup.lastApplyAgeSecs` large with traffic | rollup consumer stalled (cursor not progressing); the stored cap is stale: admission judges the figure published before the stall, so an under-cap project can store past its `max_stored_bytes` by what it writes meanwhile, and an at-cap project whose deleted streams were purged stays refused until the rollup resumes (alert above 600 s: "What to alert on", Shared cells) | check the ROLLUP=1 instance; the ledger retains everything, catch-up is automatic |
 | `rollup.oldestUnclosedMonth` far behind | month closes are overdue | closes catch up IN ORDER automatically each tick; investigate close errors in logs if the marker stays put |
 | `rollup.pendingArtifacts`/`pendingCorrectionArtifacts` stuck > 0 | create-only PUTs failing, or a content mismatch | see next row; transient store faults retry every tick. `pendingArtifacts` counts the monthly rows the publisher can publish, `pendingArtifactsBlockedCorrupt` the rows it cannot (two rows down) and `pendingArtifactsTotal` both; the three stop at the same row, the 1,000th publishable one |
 | `artifactContentMismatches > 0` | an immutable artifact path holds bytes we did not stage — POTENTIAL TAMPERING | the row stays pending on purpose; diff the object against the rollup row, resolve manually, never overwrite without recording why |
 | `rollup.pendingArtifactsBlockedCorrupt > 0` | pending monthly artifact rows whose key or body does not decode: the publisher skips them on every pass, so they never publish on their own; every scan logs `pending monthly artifact stays unpublished` with the key and the error | operator repair: restore each logged row from the frozen `month/` row it was staged from, or record why it is written off; never delete one silently. The month's invoice inputs are incomplete until the count is 0 |
-| `tombstoneWalkCloseSubmits` climbing steadily | closures being recovered by the walk rather than the delete path | acceptable under crash churn; investigate if it grows without deletes |
+| `tombstoneWalkCloseSubmits` climbing steadily | purges asked for by the walk and the closure-debt pass (every expiry and every replaced stream; a delete asks for its own) | acceptable under crash churn; investigate if it grows without deletes |
 | invoice readiness check | before export: `ready=true`, no open alerts, `oldestUnclosedMonth` = previous month, pending artifact queues empty (`pendingArtifactsTotal` and `pendingCorrectionArtifacts` 0), mismatches 0 | then the frozen rows + correction artifacts under `telemetry/usage-monthly/` are the invoice inputs |
 
 
@@ -1402,7 +1402,7 @@ NOTIFY, while every other row pages from the first deploy;
 | 29 | `r29_bytes_put_growth` | NOTIFY | `/operator/data.json` `local.store.totals.bytes_put` (every byte the process put since `totals.since_ms`: the WAL, L0 flushes, compaction and the sealer's segment objects included; a restart starts it again) | grew by more than 8 × G (400 GiB at G = 50 GiB) over the trailing 24 h: the bound from above on the bucket's growth, which sees what row 23 cannot (bytes stored and deleted between two drain rounds of a shard; the owner's call stored-cap #1 (c) of 2026-10-14). Cell-wide and unattributed, and raised by the store's own rewrites as much as by writes: the factor 8 is the lead's, uncalibrated until the certification cell measures `bytes_put` per stored byte. With row 23 quiet, look for a tenant that deletes what it writes: `rollup.stored.largest` and the projects' append and delete rates | cell-watch to `<notify channel>` |
 | 30 | `r30_sealed_index_corrupt` | PAGE | `local.sealed_index_corrupt_rows` (seal-index rows, directory, run-index pointer or orphan, that the local engines' opens and folds skipped because they do not decode; edge #222) | above 0: a stream whose chunks only that row named answers its reads through the hole with a corruption error (`sealed range corrupt`), every other stream is served. The shard's log says `skipped a directory row that does not decode` (or `pointer`, `orphan`) with the key; `GET /v1/debug/timings` each shard's `seal.fold.corrupt_rows`. The row stays in place for repair; a restart counts it again | cell-watch to `<on-call>` |
 | 31 | `r31_gc_inexact` | PAGE | `local.gc_inexact_decrements` (decrements of a segment object's refcount row the local collectors refused because the row cannot take them; edge #230) | above 0: an index entry no seal counted, so the shard's storage accounting is wrong and the collector stops reclaiming that stream or consolidation. The shard's log names the object (`inexact refcount`); `GET /v1/debug/timings` each shard's `seal.gc.inexact`. Nothing is deleted on a refused decrement | cell-watch to `<on-call>` |
-| 32 | `r32_gc_reclaim_lag` | NOTIFY | `local.gc_oldest_unreclaimed_late_secs` (how long the oldest dead incarnation, deleted or replaced, has waited past its purge's due instant, at the local collectors' last recount; `local.gc_unreclaimed_incarnations` counts them; edge #230) | above 3,600 s: deleted data is still stored past the stated delay. A purge waits while the stream's usage awaits the ledger (`seal.gc.purges_refused` grows; check row 18) or while its shard is not open on this instance; `GET /v1/debug/timings` each shard's `seal.gc` | cell-watch to `<notify channel>` |
+| 32 | `r32_gc_reclaim_lag` | NOTIFY | `local.gc_oldest_unreclaimed_late_secs` (how long the oldest dead incarnation, deleted or replaced, has waited past its purge's due instant, at the local collectors' last recount; `local.gc_unreclaimed_incarnations` counts them; edge #230) | above 3,600 s: deleted data is still stored past the stated delay. A purge waits while another operation of the stream is in its commit group (`seal.gc.purges_refused` grows) or while its shard is not open on this instance; `GET /v1/debug/timings` each shard's `seal.gc` | cell-watch to `<notify channel>` |
 | 33 | `r33_l0_watermark` (level) | PAGE / NOTIFY | `local.l0_max` against `local.l0_line` (the most L0 SSTs any local shard log holds, and its `l0_max_ssts`); `local.l0_shards_shedding`, `local.l0_write_sheds` (edge #234) | a shard shedding, or `l0_write_sheds` growth: PAGE (from three quarters of the line, 24 of 32, that shard's appends and queue sends answer `503 shard_l0_backpressure` with `Retry-After: 2` until its L0s drain below half the line; reads, claims, settles, deletes and the control plane are served); `l0_max` at five eighths of the line (20 of 32): NOTIFY, compaction is falling behind the flushes (from half the line the queue collector starts no pass, `local.l0_collector_yields`). At the line itself SlateDB stalls every write of the shard. `GET /v1/debug/load` `maintenance_shards.shards[].l0` names the shard; its log says `L0 watermark shed ENGAGED` | cell-watch to `<on-call>` / `<notify channel>` |
 
 **The canary (rows 19 and 22).** The watch probes the cell as a

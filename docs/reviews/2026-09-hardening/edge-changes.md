@@ -4670,6 +4670,31 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by owner approval (2026-12-23), the unconditional `PUT` included.
 - **Check against commit:** written with the change.
 
+### #315 (this record's commit) — Usage is counted by container in each shard log, not by stream; a dead stream's stored bytes are its container's until its purge; `GET /v1/streams/{name}/usage` is gone
+
+- **Program item:** Wave 3 performance, cost and simplification program (W3.2). Retires what #53, #59 (the stream route), #66, #72, #118 and #121 changed about a stream's own usage.
+- **Surface:** product, operator, the `_usage` ledger, the rollup database and the monthly artifacts; the stored layout (10, unreleased: #314).
+- **Endpoint:** `GET /v1/streams/{name}/usage[?month=][&streamId=]` and `…/usage/current`; `GET /v1/containers/{project}/usage`; `429 stored_bytes_limit` (#158); `src/billing/project_usage.rs`, `src/shard/project_usage.rs`, `src/topology/usage.rs`, `src/rollup.rs`; `/operator/data.json` and `/operator/billing.json`.
+- **Condition:** every billed append, purge, split, merge and usage drain; every request to the stream usage route.
+- **Before:** Every segment had its own counters on its tail, a static row, a usage-dirty row, a usage-debt row and a final a month. The drain sent one snapshot a dirty segment, then wrote an acknowledgement back to the shard for each. The rollup kept a row a segment, a month row a stream and an aggregate a name, and the stream usage route answered from them. A deletion, an expiry or a replacement closed the segments' gauges at once with a committer operation, and the purge waited until the ledger had taken the close.
+- **After:**
+  - A shard log holds one usage row a container, written in the batch of the records or the purge it counts; a stream's tail names its container and the bytes it owns. The drain reads the rows the ledger has not acknowledged and writes nothing back. An instance that starts sends each log's rows once more; the rollup keeps the greatest version, so nothing is billed twice.
+  - `GET /v1/streams/{name}/usage` and `…/usage/current` answer `404 unknown_route`, before authentication like every unknown subresource. `streams.usage.read` stays, for the container route.
+  - `GET /v1/containers/{project}/usage` answers the same members with the same meaning, `ownedStoredBytesNow` and storage excepted (next).
+  - **A deleted, replaced or expired stream's stored bytes are its container's until its purge**: they bill, they are in `ownedStoredBytesNow`, and they count against `STORED_BYTES_LIMIT` for the 10 minutes after the deletion or the replacement; an expired one is made a tombstone 10 minutes after its expiry and purged by the sweep after that. An expired source that forks still read bills until the last of them is gone (it stopped at its expiry before). A shard the sweep opened with a purge due is kept open until the purge ran.
+  - A split or a merge closes each source's rows at its one instant and hands them to a child, which sends and deletes them; every child counts its own streams from that instant. A container's stored bytes over the cell are the same before and after.
+  - `_usage` carries `shard_project` and `read_batch` envelopes: no `segment_snapshot`, no `stream_lifecycle`. The rollup is a new database (`telemetry/usage-rollup/v4`), and a monthly artifact is one a container: `telemetry/usage-monthly/<container>/<YYYY-MM>.json`.
+  - A snapshot that reaches the rollup after its month was finalized corrects the month either way, and restates the months carried since from the gauge it supersedes; an open segment's late snapshot corrected upward only before.
+  - `/operator/billing.json` keeps `tombstoneWalkCloseSubmits`, which counts the purges the walk and the closure-debt pass asked for. The alert on the usage backlog counts the rows the ledger has not acknowledged.
+- **Retry semantics:** none new. A `stored_bytes_limit` refusal after a delete clears about 10 minutes later than it did; it is not retryable, as before.
+- **Who is affected:** a client of the stream usage route (none of the SDK's calls it); a container at its stored cap that deletes to make room; billing consumers of `_usage` or of the monthly artifacts (Console), none of which is in production. No customer cell exists; every cell is recreated for the layout.
+- **Given up:** usage by stream, name or incarnation. `GET /v1/debug/usage` still counts each live stream's requests since boot.
+- **Deployment comparison:** Not applicable: a cell is recreated at layout 10.
+- **Pinning tests:** `billing::project_usage::tests::*`, `billing::tail_usage::tests::*`, `shard::project_usage::tests::*`, `rollup::page::late_close_tests::*`, `dst::dst_tests::billing_usage::{project_usage_is_exact_and_runs_on_server_time, a_streams_usage_is_an_unknown_route, usage_pipeline_end_to_end_exactly_once}`, `dst::dst_tests::billing_restart::a_restart_sends_each_row_again_and_the_rollup_bills_it_once`, `dst::dst_tests::billing_walk_custody::a_cold_shard_whose_purge_is_due_is_kept_until_the_purge_ran`, `dst::dst_tests::billing_topology::a_split_and_a_merge_leave_a_containers_stored_bytes_as_they_were`, `dst::dst_tests::quota_stored_cap::a_project_at_its_stored_cap_is_refused_and_its_neighbour_is_not`, `dst::dst_tests::billing_closure_debts::an_expired_source_its_fork_reads_is_never_replaced_and_keeps_billing`.
+- **Risk grade and reason:** high: the figures an invoice is made of have a new owner. Each figure is in the batch of the records it counts, and the whole path is pinned end to end; what a container pays more is a dead stream's last 10 minutes.
+- **Status:** RATIFIED by owner approval of the Wave 3 sign-offs (2026-12-23) for the counters, the retired route and the split and merge hand-over. The 10 minutes a dead stream still bills and counts follow from giving the bytes back at the purge; recorded here for the owner's confirmation.
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

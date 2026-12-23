@@ -405,12 +405,7 @@ async fn execute_once(
         sealed_reject_new: close_plan.sealed_reject_new,
         touch: None,
         seal_gen: close_plan.generation,
-        billing: (!crate::billing::is_reserved_stream(&desc.name)).then(|| {
-            std::sync::Arc::new(crate::billing::BillingRef {
-                identity: crate::billing::identity_with_capabilities(&state.auth, &desc, true),
-                segment_id: seg.seg_id,
-            })
-        }),
+        billing: desc.billed_project(&state.auth),
         resp: tx,
     };
     let seg_id = seg.seg_id;

@@ -2,7 +2,7 @@
 //! starts with the `'S'` segment tag, a native queue's tail with the queue
 //! segment's prefix (`crate::keyspace`, layout 6).
 
-use crate::billing::stored_meta::UsageCounters;
+use crate::billing::tail_usage::TailUsage;
 
 pub(crate) fn tail_key(hash: &[u8; 16]) -> Vec<u8> {
     let mut k = crate::keyspace::stream_row(hash, 1);
@@ -20,14 +20,14 @@ pub(crate) fn queue_tail_key(hash: &[u8; 16]) -> Vec<u8> {
 }
 
 /// Tail value v4 (layout 6):
-/// `[ver u8=4][next u64][last_ts i64][logical u64][absorbed u64][flags u8][seq_len u16][seq][route16][unabsorbed_bytes u64][usage counters?]`
+/// `[ver u8=4][next u64][last_ts i64][logical u64][absorbed u64][flags u8][seq_len u16][seq][route16][unabsorbed_bytes u64][usage?]`
 ///
 /// `flags` bit 0 is closed; no other bit is defined. `absorbed` is the
 /// sealed boundary: every page below it is in a segment object, every page
 /// at or above it in the stream's pending row. `route` is the
 /// shard-routing hash; `unabsorbed_bytes` the exact stored page bytes in
-/// `[absorbed, next)` (the pending row's size). A billed segment's usage
-/// counters (`UsageCounters`, f3) may follow, whole; nothing else may.
+/// `[absorbed, next)` (the pending row's size). A billed stream's usage
+/// (`TailUsage`) may follow, whole; nothing else may.
 /// `seq` only copies the lane's Stream-Seq (its `s` row owns it): a copy past the
 /// u16 length is not written, since a wrapped length wedges every later load.
 pub(super) fn encode_tail(t: &TailFields) -> Vec<u8> {
@@ -51,7 +51,7 @@ pub(super) fn encode_tail(t: &TailFields) -> Vec<u8> {
 }
 
 const TAIL_VERSION: u8 = 4;
-/// A tail with an empty seq and no usage counters.
+/// A tail with an empty seq and no usage.
 const TAIL_MIN_LEN: usize = 60;
 
 pub(super) fn decode_tail(v: &[u8]) -> Option<TailFields> {
@@ -78,7 +78,7 @@ pub(super) fn decode_tail(v: &[u8]) -> Option<TailFields> {
     let unabsorbed_bytes = u64::from_le_bytes(le8(route_at + 16)?);
     let usage = match v.get(route_at + 24..) {
         None | Some([]) => None,
-        Some(counters) => Some(UsageCounters::decode(counters)?),
+        Some(usage) => Some(TailUsage::decode(usage)?),
     };
     Some(TailFields {
         next,
@@ -90,7 +90,6 @@ pub(super) fn decode_tail(v: &[u8]) -> Option<TailFields> {
         route,
         unabsorbed_bytes,
         usage,
-        billing: super::layout::StaticBilling::Unread,
     })
 }
 
@@ -161,22 +160,14 @@ pub(crate) struct TailFields {
     /// committer (appends add page lengths; a seal subtracts the bytes it
     /// sealed): the stream's share of the shard's unsealed ledger.
     pub unabsorbed_bytes: u64,
-    /// A billed segment's cumulative usage counters (layout 6, f3): they
-    /// ride the tail every billed group writes, and its static billing row
-    /// is written only when its identity, month or retention flag changes
-    /// (`crate::billing::stored_meta`). `None` for an unbilled stream.
-    pub usage: Option<UsageCounters>,
-    /// The segment's static billing meta as this tail's group left it
-    /// (layout 6, f3), with zero counters. Not part of the stored tail: its
-    /// row is `billing_meta_key`; the applied and durable tails carry it so
-    /// a group stages on the applied one and the usage drain meters the
-    /// durable one.
-    pub billing: super::layout::StaticBilling,
+    /// A billed stream's project and the stored bytes it owns; `None` for
+    /// an unbilled stream.
+    pub usage: Option<TailUsage>,
 }
 
 impl TailFields {
     /// Whether this tail's stored row differs from `base`'s: the fields a
-    /// group writes the tail for, the usage counters included (layout 6, f3).
+    /// group writes the tail for, its usage included.
     pub(super) fn stored_differs(&self, base: &TailFields) -> bool {
         self.next != base.next
             || self.absorbed != base.absorbed

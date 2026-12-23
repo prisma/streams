@@ -1,11 +1,11 @@
 //! R12: corrupt storage refuses to open without overwriting records.
 #![cfg(test)]
 use super::*;
-use crate::billing::stored_meta::UsageCounters;
+use crate::billing::tail_usage::TailUsage;
 use crate::spill::pending::pending_key;
 
 /// The v4 tail contract (layout 6): version 4 only, exactly its fields
-/// and seq, optionally followed by whole usage counters; flag bit 0
+/// and seq, optionally followed by a billed stream's usage; flag bit 0
 /// (closed) is the only defined flag; a boundary past `next` is refused.
 #[test]
 fn r12_supported_tail_versions_and_extensions() {
@@ -19,10 +19,9 @@ fn r12_supported_tail_versions_and_extensions() {
     let base = encode_tail(&tail);
     assert_eq!(base.len(), 60 + 4);
     let billed = encode_tail(&TailFields {
-        usage: Some(UsageCounters {
-            usage_version: 300,
-            ingest_records_total: 2,
-            ..Default::default()
+        usage: Some(TailUsage {
+            project: crate::shard::project("p"),
+            owned_bytes: 300,
         }),
         ..tail
     });
@@ -44,15 +43,15 @@ fn r12_supported_tail_versions_and_extensions() {
         stored_tail(&billed)
             .unwrap()
             .usage
-            .map(|u| (u.usage_version, u.ingest_records_total)),
-        Some((300, 2))
+            .map(|u| (u.project.to_string(), u.owned_bytes)),
+        Some(("p".to_owned(), 300))
     );
     for len in (0..billed.len()).filter(|len| *len != base.len()) {
         assert!(stored_tail(&billed[..len]).is_err(), "len={len}");
     }
     let mut trailing = billed;
-    trailing.push(0);
-    assert!(stored_tail(&trailing).is_err(), "a byte past the counters");
+    trailing.push(0xFF);
+    assert!(stored_tail(&trailing).is_err(), "a byte no project holds");
     for version in [0, 2, 3, 5, 99] {
         let mut other = base.clone();
         other[0] = version;
@@ -370,7 +369,7 @@ async fn a_seeded_fork_tail_holds_its_boundary_and_route() {
 }
 
 /// A tail's stored row differs from its base when any one stored field
-/// does, each alone; the static billing meta is not part of the row.
+/// does, each alone.
 #[test]
 fn each_stored_tail_field_alone_makes_the_row_differ() {
     let base = TailFields {
@@ -403,9 +402,9 @@ fn each_stored_tail_field_alone_makes_the_row_differ() {
             ..base.clone()
         },
         TailFields {
-            usage: Some(UsageCounters {
-                usage_version: 1,
-                ..Default::default()
+            usage: Some(TailUsage {
+                project: crate::shard::project("p"),
+                owned_bytes: 0,
             }),
             ..base.clone()
         },

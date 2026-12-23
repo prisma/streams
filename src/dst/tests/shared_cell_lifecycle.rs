@@ -409,15 +409,6 @@ async fn per_project_state_is_bounded_and_released() {
     engine_shutdown(&cell.state).await;
 }
 
-/// Resets the injected billing clock even when the test fails.
-struct BillingClockReset;
-
-impl Drop for BillingClockReset {
-    fn drop(&mut self) {
-        crate::billing::BILLING_CLOCK_OVERRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 /// Every descriptor the tombstone walk pages, cell-wide.
 async fn descriptors(state: &std::sync::Arc<crate::http::AppState>) -> usize {
     let (mut count, mut after) = (0, None::<String>);
@@ -436,9 +427,12 @@ async fn descriptors(state: &std::sync::Arc<crate::http::AppState>) -> usize {
 }
 
 /// Six streams in every project, and in every active project an `exp`
-/// stream that expires in a minute and holds one record; the open
-/// billing gauges of the `exp` streams.
-async fn expiring_cell(cell: &Cell) -> Vec<(std::sync::Arc<crate::shard::ShardEngine>, [u8; 16])> {
+/// stream that expires in a minute and holds one record, then is as if it
+/// had expired longer ago than the walk waits; the engine, the segment and
+/// the expiry of each.
+async fn expired_cell(
+    cell: &Cell,
+) -> Vec<(std::sync::Arc<crate::shard::ShardEngine>, [u8; 16], i64)> {
     let at = chrono::DateTime::from_timestamp_millis(crate::shard::now_ms() + 60_000)
         .unwrap()
         .to_rfc3339();
@@ -461,73 +455,66 @@ async fn expiring_cell(cell: &Cell) -> Vec<(std::sync::Arc<crate::shard::ShardEn
         }
     })
     .await;
-    let mut gauges = Vec::new();
+    let delay = crate::application::creation::EXPIRY_TOMBSTONE_DELAY_MS;
+    let at = crate::shard::now_ms() - delay - 60_000;
+    let mut dead = Vec::new();
     for i in (0..cell.projects).filter(|i| active(*i)) {
         let sref = ProjectId::new(&project(i)).unwrap().stream_ref("exp");
+        super::billing_closure_debts::expire(&[&cell.state], &sref, at).await;
         let d = cell.state.registry.get(&sref).await.unwrap().unwrap();
         let route = d.segment_route_by_id(0).unwrap();
         let engine = cell.state.engine_for(&route).await.unwrap();
-        let identity = d.dynamic_segment_identity(0);
-        let meta = engine.billing_meta(identity).await.unwrap();
-        assert!(
-            meta.owned_frame_bytes_current > 0,
-            "{} exp gauge",
-            project(i)
-        );
-        gauges.push((engine, identity));
+        dead.push((engine, d.dynamic_segment_identity(0), at));
     }
-    gauges
+    dead
 }
 
-/// Expire every `exp` stream on the billing clock, then run tombstone
-/// walk passes until every gauge is closed (one pass past `bound` at
-/// most): the closes land within `bound(D)` passes, D being the
-/// descriptors the walk pages.
-async fn closes_within(bound: fn(usize) -> usize) {
-    let _clock = crate::billing::billing_clock_lock().write().await;
-    let _reset = BillingClockReset;
+/// Run tombstone walk passes until every expired stream was asked to purge
+/// from its expiry (one pass past `bound` at most): it is within `bound(D)`
+/// passes, D being the descriptors the walk pages.
+async fn purged_within(bound: fn(usize) -> usize) {
+    let _clock = crate::billing::billing_clock_lock().read().await;
     let cell = open_cell(CellSpec::open(cell_scale())).await;
-    let mut open = expiring_cell(&cell).await;
+    let mut waiting = expired_cell(&cell).await;
+    assert!(!waiting.is_empty());
     let d = descriptors(&cell.state).await;
-    let expired = crate::shard::now_ms() + 120_000;
-    crate::billing::BILLING_CLOCK_OVERRIDE.store(expired, std::sync::atomic::Ordering::Relaxed);
     let mut passes = 0;
-    while !open.is_empty() && passes <= bound(d) {
+    while !waiting.is_empty() && passes <= bound(d) {
         crate::billing::tombstone_walk(&cell.state).await;
         passes += 1;
         let mut still = Vec::new();
-        for (engine, identity) in open {
-            let meta = engine.billing_meta(identity).await.unwrap();
-            if meta.owned_frame_bytes_current > 0 {
-                still.push((engine, identity));
+        for (engine, id, at) in waiting {
+            match super::billing_closure_debts::purge_asked(&engine, id).await {
+                Some(from) => assert_eq!(from, at),
+                None => still.push((engine, id, at)),
             }
         }
-        open = still;
+        waiting = still;
     }
-    let shown = (open.len(), passes, d, bound(d));
+    let shown = (waiting.len(), passes, d, bound(d));
     assert!(
-        open.is_empty() && passes <= bound(d),
-        "(open gauges, walk passes, descriptors, bound) = {shown:?}"
+        waiting.is_empty() && passes <= bound(d),
+        "(streams kept, walk passes, descriptors, bound) = {shown:?}"
     );
     engine_shutdown(&cell.state).await;
 }
 
-/// A4 (R6): an expired stream nobody touches is closed by the tombstone
+/// A4 (R6): an expired stream nobody touches is purged by the tombstone
 /// walk, which pages 256 descriptors per pass across every project: on
-/// a cell of D descriptors every close lands within ceil(D / 256) + 1
+/// a cell of D descriptors every purge is asked for within ceil(D / 256) + 1
 /// passes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn expired_streams_close_within_one_walk_circle() {
-    closes_within(|d| d.div_ceil(256) + 1).await;
+async fn expired_streams_are_purged_within_one_walk_circle() {
+    purged_within(|d| d.div_ceil(256) + 1).await;
 }
 
-/// A4 (L4): one project's closes do not wait on every other project's
-/// descriptors: they land within two walk passes however many streams
-/// the cell holds.
+/// A4 (L4): one project's purges do not wait on every other project's
+/// descriptors: they are asked for within two walk passes however many
+/// streams the cell holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-#[ignore = "red until shared-cells phase B step 17: owner-scheduled billing closes"]
-async fn expired_streams_close_within_two_walk_passes() {
-    closes_within(|_| 2).await;
+#[ignore = "red until shared-cells phase B step 17: owner-scheduled purges"]
+async fn expired_streams_are_purged_within_two_walk_passes() {
+    purged_within(|_| 2).await;
 }
 
 /// The feeds a woken cell's refresher fetches: the cell's own, at the

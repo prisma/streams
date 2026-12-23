@@ -251,19 +251,8 @@ async fn a_deleted_streams_archived_segments_are_closed_and_its_pages_removed() 
         let opened = state.shards.open(&state.shards.prefix_for(&route));
         opened.expect("the rig owns every shard")
     };
-    let open_bytes = || async {
-        let mut open = 0u64;
-        for seg_id in &archived {
-            let identity = whole.dynamic_segment_identity(*seg_id);
-            let meta = engine_of(*seg_id).billing_meta(identity).await;
-            open += meta.map_or(0, |m| m.owned_frame_bytes_current);
-        }
-        open
-    };
-    assert!(open_bytes().await > 0, "no archived gauge to leak");
-
-    // Terminal without a close, as a crash between the tombstone and its
-    // closes leaves it: the walk is the only closer.
+    // Terminal without a purge asked for, as a crash between the tombstone
+    // and its request leaves it: the walk is all that asks.
     let closed_at = crate::billing::billing_now_ms();
     let tombstoned = state.registry.cas_update(&sref, |d| {
         d.deleted = true;
@@ -271,19 +260,15 @@ async fn a_deleted_streams_archived_segments_are_closed_and_its_pages_removed() 
         true
     });
     assert!(tombstoned.await.unwrap());
-    let mut open = u64::MAX;
-    for _ in 0..100 {
-        crate::billing::tombstone_walk(&state).await;
-        open = open_bytes().await;
-        if open == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
+    crate::billing::tombstone_walk(&state).await;
+    for seg_id in &archived {
+        let id = whole.dynamic_segment_identity(*seg_id);
+        let asked = super::billing_closure_debts::purge_asked(&engine_of(*seg_id), id).await;
+        assert_eq!(asked, Some(closed_at), "archived segment {seg_id} is kept");
     }
-    assert_eq!(open, 0, "an archived segment kept its storage gauge");
 
     // Recreated: the debt names the dead incarnation and its archive; the
-    // settlement closes what is left and removes the pages with the debt.
+    // settlement removes the pages with the debt.
     state.registry.invalidate(&sref);
     rig_create(addr, "gone", &bearer).await;
     let page = dead.archive_pages()[0].clone();

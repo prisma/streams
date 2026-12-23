@@ -18,19 +18,10 @@
     "src/sse/session.rs",
     "src/sse/wire.rs",
     "src/product/scan.rs",
-    "src/product/consumer_pull.rs",
     "src/billing/system_append.rs",
     "src/billing/telemetry_loop.rs"
   ],
-  "budget_exceptions": {
-    "function:src/billing.rs::drain_once": {
-      "limit": 352,
-      "owner": "Billing outbox drain",
-      "finding": "R14",
-      "rationale": "Required durable metadata decoding and stable-finality failures now stop the same ordered drain transaction instead of treating missing/unreadable state as zero.",
-      "source_obligation": "Required-read failure preserves outbox checkpoints and attribution"
-    }
-  },
+  "budget_exceptions": {},
   "transport_rationales": {
     "src/http.rs": "Raw HTTP parse/render and composition factories; owner workflows live in application modules.",
     "src/http/read.rs": "Raw read/head/connect parse/render adapter; explicit ReadService owns page work.",
@@ -40,7 +31,6 @@
     "src/sse/session.rs": "SSE wire/session HTTP adapter; FeedSourceRead and ReadService own reads.",
     "src/sse/wire.rs": "SSE event/header formatting only.",
     "src/product/scan.rs": "Product scan page adapter: parses the scan query, pages the frozen cursor and frames the page; ReadService owns the scan.",
-    "src/product/consumer_pull.rs": "Product consumer pull adapter: authorizes and activates the consumer, decodes the pull document and frames the delivered batch; ConsumerService owns delivery.",
     "src/billing/system_append.rs": "Fleet-internal system-stream client: typed append/creation results decide create-vs-relay; one relay hop through the peer client. Owners (AppendService, CreationService) decide ownership; this file only follows them.",
     "src/billing/telemetry_loop.rs": "Telemetry drain loops: spawn the outbox sweep and the ledger cadence under the runtime supervisor and own the terminal round a graceful stop performs; they read the composed AppState and decide nothing about ownership or admission — drain_once and the services own those."
   },

@@ -3,11 +3,9 @@
 use super::{READ_BATCH_ROW_BYTES, READ_ROUND_BYTES, ReadEmission, split_rows};
 use crate::billing::{BillingIdentity, MeterSource, ReadBatch, ReadRow, UsagePayload};
 
-fn identity(container: &str, name: &str) -> BillingIdentity {
+fn identity(container: &str) -> BillingIdentity {
     BillingIdentity {
         container_id: container.into(),
-        stream_id: "0".repeat(32),
-        stream_name: name.into(),
     }
 }
 
@@ -24,7 +22,7 @@ fn max_row(identity: BillingIdentity) -> ReadRow {
 
 /// An identity whose read row is bounded at exactly 512 bytes.
 fn wide(stream: u32) -> BillingIdentity {
-    identity("p", &format!("{stream:0>231}"))
+    identity(&format!("{stream:0>296}"))
 }
 
 fn batch(rows: u32) -> ReadBatch {
@@ -46,27 +44,25 @@ fn record_bytes(envelope: &crate::billing::UsageEnvelope) -> usize {
 }
 
 #[test]
-fn a_read_row_bound_is_the_fixed_row_plus_each_escaped_identity_string() {
+fn a_read_row_bound_is_the_fixed_row_plus_its_escaped_container() {
     let empty = BillingIdentity {
         container_id: String::new(),
-        stream_id: String::new(),
-        stream_name: String::new(),
     };
     let encoded = serde_json::to_vec(&max_row(empty.clone())).unwrap().len();
     assert_eq!(empty.read_row_bound(), encoded + 1);
     // A space and a non-ASCII character are not escaped; a quote, a
     // backslash, a newline and a unit separator are, in at most six bytes.
-    let plain = identity("a b", "ü");
-    assert_eq!(plain.read_row_bound(), encoded + 1 + 3 + 32 + 2);
-    let escaped = identity("a\"b\\", "x\n\u{1f}");
-    assert_eq!(escaped.read_row_bound(), encoded + 1 + 4 + 32 + 3 + 4 * 5);
+    let plain = identity("a ü");
+    assert_eq!(plain.read_row_bound(), encoded + 1 + 4);
+    let escaped = identity("a\"b\\x\n\u{1f}");
+    assert_eq!(escaped.read_row_bound(), encoded + 1 + 7 + 4 * 5);
 }
 
 #[test]
 fn a_read_row_bound_covers_its_encoding_for_every_byte_json_escapes() {
     for byte in 0u8..0x80 {
         let text = char::from(byte).to_string().repeat(512);
-        let id = identity(&text, &text);
+        let id = identity(&text);
         let encoded = serde_json::to_vec(&max_row(id.clone())).unwrap().len();
         assert!(id.read_row_bound() > encoded, "byte {byte:#x}");
     }
@@ -75,7 +71,7 @@ fn a_read_row_bound_covers_its_encoding_for_every_byte_json_escapes() {
 #[test]
 fn rows_split_into_ordered_runs_that_fill_the_bound_exactly() {
     let rows = batch(300).rows;
-    let names = rows.iter().map(|r| r.identity.stream_name.clone());
+    let names = rows.iter().map(|r| r.identity.container_id.clone());
     let names = names.collect::<Vec<_>>();
     let runs = split_rows(rows);
     assert_eq!(
@@ -85,7 +81,7 @@ fn rows_split_into_ordered_runs_that_fill_the_bound_exactly() {
     let split = runs
         .iter()
         .flatten()
-        .map(|r| r.identity.stream_name.clone());
+        .map(|r| r.identity.container_id.clone());
     assert!(split.eq(names));
     assert_eq!(128 * wide(0).read_row_bound(), READ_BATCH_ROW_BYTES);
     assert!(split_rows(Vec::new()).is_empty());

@@ -3,12 +3,12 @@
 //! are point reads; the ledger is never scanned to answer a customer.
 //!
 //! Processing contract (§9.3): each ledger page becomes ONE WriteBatch
-//! covering source-dedupe state, segment state, month/name/project
-//! rows, and the consumed cursor — durable before the cursor advances,
+//! covering source-dedupe state, each shard log's state, month and
+//! container rows, and the consumed cursor — durable before the cursor advances,
 //! so a crash replays the page and every apply is idempotent:
 //!   - read batches dedupe by (source boot, seq);
-//!   - segment snapshots dedupe by usage_version, and month/aggregate
-//!     rows absorb them as DELTAS against the previously applied
+//!   - a project's figures in a shard log dedupe by usage_version, and
+//!     month/aggregate rows absorb them as DELTAS against the previously applied
 //!     absolute values (never added twice);
 //!   - corrections append to an explicit list; finalized months are
 //!     never silently rewritten (§9.5).
@@ -27,11 +27,11 @@ use serde::{Deserialize, Serialize};
 use slatedb::{Db, WriteBatch};
 use std::sync::Arc;
 
-// v3 (layout 8, edge #253): every key names its container and no account;
-// a container id is unique across cells, minted by the control plane, and
-// Console maps it to its project and workspace. A fresh namespace in
-// layout 8's single reset.
-pub(crate) const ROLLUP_PATH: &str = "telemetry/usage-rollup/v3/p0";
+// v4 (layout 10, edge #315): every figure is of a container, and none of a
+// stream. A container id is unique across cells, minted by the control plane,
+// and Console maps it to its project and workspace (edge #253). A fresh
+// namespace in layout 10's single reset.
+pub(crate) const ROLLUP_PATH: &str = "telemetry/usage-rollup/v4/p0";
 
 // ---------------------------------------------------------------------
 // Keyspace (§9.2)
@@ -40,25 +40,14 @@ pub(crate) const ROLLUP_PATH: &str = "telemetry/usage-rollup/v3/p0";
 fn k_source(boot: &str) -> Vec<u8> {
     format!("source/{boot}").into_bytes()
 }
-fn k_segment(container: &str, stream_id: &str, seg: u32) -> Vec<u8> {
-    format!("segment/{container}/{stream_id}/{seg}").into_bytes()
+fn k_shard(container: &str, home: u32) -> Vec<u8> {
+    format!("shard-proj/{container}/{home}").into_bytes()
 }
-fn k_month(month: &str, container: &str, stream_id: &str) -> Vec<u8> {
-    format!("month/{month}/{container}/{stream_id}").into_bytes()
+fn k_month(month: &str, container: &str) -> Vec<u8> {
+    format!("month/{month}/{container}").into_bytes()
 }
 fn k_month_prefix(month: &str) -> Vec<u8> {
     format!("month/{month}/").into_bytes()
-}
-// mt-lint: allow(name-param-shared-core): rollup row-key builder; the container is an explicit sibling parameter
-fn k_name(month: &str, container: &str, name: &str) -> Vec<u8> {
-    // Bare (non-tenant-qualified) hash is safe here: the key path already
-    // embeds the container, so equal names in different containers land in
-    // disjoint rows. The hash only canonicalizes the name segment.
-    format!(
-        "name/{month}/{container}/{}",
-        crate::crypto::hex(&crate::crypto::stream_hash(name))
-    )
-    .into_bytes()
 }
 fn k_container(month: &str, container: &str) -> Vec<u8> {
     format!("container/{month}/{container}").into_bytes()
@@ -70,25 +59,23 @@ const K_OLDEST_UNCLOSED: &[u8] = b"meta/oldest-unclosed-month";
 // Row types
 // ---------------------------------------------------------------------
 
-/// Latest absolute state per segment: the dedupe floor for snapshots
-/// and the source of storage extrapolation for provisional months.
+/// A container's latest figures in one shard log: the dedupe floor for
+/// snapshots and what a month's close carries storage from.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct SegmentState {
+pub(crate) struct ShardState {
     #[serde(default)]
     pub usage_version: u64,
     #[serde(default)]
     pub owned_frame_bytes_current: u64,
     #[serde(default)]
     pub storage_accounted_through_ms: i64,
-    #[serde(default)]
-    pub stream_name: String,
 }
 
-/// Per-segment contribution recorded inside a month row: the ABSOLUTE
-/// per-(segment, month) values last applied, so an updated snapshot
+/// One shard log's contribution inside a month row: the ABSOLUTE
+/// per-(log, month) values last applied, so an updated snapshot
 /// applies as a delta and a replayed one applies as zero.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct SegMonth {
+pub(crate) struct ShardMonth {
     #[serde(default)]
     pub usage_version: u64,
     #[serde(default)]
@@ -102,19 +89,18 @@ pub(crate) struct SegMonth {
     pub gauge_bytes: u64,
     #[serde(default)]
     pub accounted_through_ms: i64,
-    /// True once a month-final snapshot landed — extrapolation stops.
+    /// True once the figure is the whole month's: a closed month's, or a
+    /// carried one's. Extrapolation stops.
     #[serde(default)]
     pub final_seen: bool,
 }
 
-/// One (month, project, stream incarnation): the invoice row.
+/// One (month, container): the invoice row.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct MonthRow {
+    /// Absolute ingest/storage figures by shard home, for delta application.
     #[serde(default)]
-    pub stream_name: String,
-    /// Absolute per-segment ingest/storage state for delta application.
-    #[serde(default)]
-    pub segments: std::collections::HashMap<u32, SegMonth>,
+    pub shards: std::collections::BTreeMap<u32, ShardMonth>,
     // Read-side accumulators (deltas, added once per deduped batch).
     #[serde(default)]
     pub read_payload_bytes: u64,
@@ -144,7 +130,7 @@ pub(crate) struct MonthRow {
 
 /// Materialized correction sums (round-22 item 8): effective totals
 /// = base + these, served by the usage API without walking the
-/// corrections list. Kept on month rows AND on name/project
+/// corrections list. Kept on month rows AND on container
 /// aggregates so aggregate answers stay invoice-consistent.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct CorrTotals {
@@ -225,47 +211,21 @@ pub(crate) struct FrozenTotals {
 
 impl MonthRow {
     pub(crate) fn ingest_bytes(&self) -> u64 {
-        self.segments.values().map(|s| s.ingest_bytes).sum()
+        self.shards.values().map(|s| s.ingest_bytes).sum()
     }
     pub(crate) fn ingest_records(&self) -> u64 {
-        self.segments.values().map(|s| s.ingest_records).sum()
+        self.shards.values().map(|s| s.ingest_records).sum()
     }
     pub(crate) fn storage_byte_ms(&self) -> u128 {
-        self.segments
+        self.shards
             .values()
             .map(|s| s.storage_byte_ms.parse::<u128>().unwrap_or(0))
             .sum()
     }
-    /// Provisional storage byte-time: the recorded integral plus each
-    /// non-final segment gauge extrapolated to `now`, clamped to the
-    /// month's end (§9.4).
-    pub(crate) fn storage_byte_ms_provisional(&self, month: &str, now_ms: i64) -> u128 {
-        let end = parse_month(month)
-            .map(|(y, m)| {
-                let (ny, nm) = next_month(y, m);
-                month_start_ms(ny, nm)
-            })
-            .unwrap_or(i64::MAX);
-        let upto = now_ms.min(end);
-        self.segments
-            .values()
-            .map(|s| {
-                let base = s.storage_byte_ms.parse::<u128>().unwrap_or(0);
-                if s.final_seen || s.accounted_through_ms >= upto {
-                    base
-                } else {
-                    base + storage::byte_ms(s.gauge_bytes, s.accounted_through_ms, upto)
-                }
-            })
-            .sum()
-    }
-    pub(crate) fn owned_bytes_now(&self) -> u64 {
-        self.segments.values().map(|s| s.gauge_bytes).sum()
-    }
 }
 
-/// Aggregate across a project's streams for one month (also the shape
-/// of the per-name aggregate, which additionally lists incarnations).
+/// A container's served totals for one month, the reads the month row holds
+/// included.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct AggRow {
     #[serde(default)]
@@ -286,9 +246,6 @@ pub(crate) struct AggRow {
     pub queue_operations: u64,
     #[serde(default)]
     pub append_requests: u64,
-    /// Name rows: the incarnations that contributed this month.
-    #[serde(default)]
-    pub incarnations: Vec<String>,
     /// Correction sums carried at the aggregate level too (round-22
     /// item 8): project/name answers include late-data effects.
     #[serde(default)]
@@ -339,7 +296,7 @@ fn month_spans(from_ms: i64, to_ms: i64) -> anyhow::Result<Vec<(String, i64)>> {
 #[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct ReconcileReport {
     pub month: String,
-    pub stream_rows: usize,
+    pub month_rows: usize,
     pub projects: usize,
     pub mismatches: Vec<String>,
     pub ok: bool,
@@ -515,27 +472,22 @@ fn decode_json<T: for<'a> Deserialize<'a>>(raw: &[u8]) -> anyhow::Result<T> {
 }
 
 /// One `artifact-pending/` row as the publisher reads it: (month,
-/// container, stream-id, row). A row whose key or body does not
+/// container, row). A row whose key or body does not
 /// decode is logged and gives `None`: it is never published and stays in
 /// the outbox for an operator, and the readiness report counts it blocked.
-fn pending_artifact_row(key: &[u8], value: &[u8]) -> Option<(String, String, String, MonthRow)> {
+fn pending_artifact_row(key: &[u8], value: &[u8]) -> Option<(String, String, MonthRow)> {
     let k = std::str::from_utf8(key).unwrap_or("");
-    let parts: Vec<&str> = k.splitn(4, '/').collect();
-    let [_, month, container, stream_id] = parts.as_slice() else {
+    let parts: Vec<&str> = k.splitn(3, '/').collect();
+    let [_, month, container] = parts.as_slice() else {
         tracing::error!(
             key = %String::from_utf8_lossy(key),
-            error = "the key does not name a month, container and stream",
+            error = "the key does not name a month and a container",
             "pending monthly artifact stays unpublished"
         );
         return None;
     };
     match serde_json::from_slice::<MonthRow>(value) {
-        Ok(row) => Some((
-            (*month).to_owned(),
-            (*container).to_owned(),
-            (*stream_id).to_owned(),
-            row,
-        )),
+        Ok(row) => Some(((*month).to_owned(), (*container).to_owned(), row)),
         Err(error) => {
             tracing::error!(key = %k, %error, "pending monthly artifact stays unpublished");
             None
@@ -668,23 +620,13 @@ impl UsageRollup {
 
     // ---- point reads (the customer API) ------------------------------
 
+    #[cfg(test)]
     pub(crate) async fn month_row(
         &self,
         month: &str,
         container: &str,
-        stream_id: &str,
     ) -> anyhow::Result<Option<MonthRow>> {
-        read_json(&self.db, &k_month(month, container, stream_id)).await
-    }
-
-    // mt-lint: allow(name-param-shared-core): rollup lookup; the container is an explicit sibling parameter
-    pub(crate) async fn name_row(
-        &self,
-        month: &str,
-        container: &str,
-        name: &str,
-    ) -> anyhow::Result<Option<AggRow>> {
-        read_json(&self.db, &k_name(month, container, name)).await
+        read_json(&self.db, &k_month(month, container)).await
     }
 
     pub(crate) async fn container_row(
@@ -695,28 +637,8 @@ impl UsageRollup {
         read_json(&self.db, &k_container(month, container)).await
     }
 
-    /// All persistent segment states for one stream (bounded by its
-    /// segment count) — the current-month fallback when no month row
-    /// exists yet (round-21 blocker 2).
-    pub(crate) async fn stream_segment_states(
-        &self,
-        container: &str,
-        stream_id: &str,
-    ) -> anyhow::Result<Vec<SegmentState>> {
-        let pfx = format!("segment/{container}/{stream_id}/").into_bytes();
-        let mut out = Vec::new();
-        let mut iter = self
-            .db
-            .scan_prefix_with_options(&pfx[..], .., &crate::rollup::telemetry_scan())
-            .await?;
-        while let Some(kv) = iter.next().await? {
-            out.push(decode_json(&kv.value)?);
-        }
-        Ok(out)
-    }
-
     /// Pending monthly artifacts (blocker 7): (pending key, month,
-    /// project, stream-id, row). A row whose key or body does not decode is
+    /// container, row). A row whose key or body does not decode is
     /// never published and never counted as pending, so every scan logs it;
     /// it stays in the outbox for an operator. The scan stops after the
     /// first row at which `max` rows are publishable, the rule the
@@ -724,7 +646,7 @@ impl UsageRollup {
     pub(crate) async fn pending_artifacts(
         &self,
         max: usize,
-    ) -> anyhow::Result<Vec<(Vec<u8>, String, String, String, MonthRow)>> {
+    ) -> anyhow::Result<Vec<(Vec<u8>, String, String, MonthRow)>> {
         let _site = self.call_site("outbox");
         let mut out = Vec::new();
         let mut iter = self
@@ -736,9 +658,8 @@ impl UsageRollup {
             )
             .await?;
         while let Some(kv) = iter.next().await? {
-            if let Some((month, project, stream_id, row)) = pending_artifact_row(&kv.key, &kv.value)
-            {
-                out.push((kv.key.to_vec(), month, project, stream_id, row));
+            if let Some((month, container, row)) = pending_artifact_row(&kv.key, &kv.value) {
+                out.push((kv.key.to_vec(), month, container, row));
             }
             if out.len() >= max {
                 break;
@@ -773,11 +694,11 @@ impl UsageRollup {
     }
 
     /// Pending correction artifacts (round-22 item 8): (pending key,
-    /// month, container, stream-id, correction id, body).
+    /// month, container, correction id, body).
     pub(crate) async fn pending_correction_artifacts(
         &self,
         max: usize,
-    ) -> anyhow::Result<Vec<(Vec<u8>, String, String, String, String, Vec<u8>)>> {
+    ) -> anyhow::Result<Vec<(Vec<u8>, String, String, String, Vec<u8>)>> {
         let _site = self.call_site("outbox");
         let mut out = Vec::new();
         let mut iter = self
@@ -786,16 +707,15 @@ impl UsageRollup {
             .await?;
         while let Some(kv) = iter.next().await? {
             let k = std::str::from_utf8(&kv.key).unwrap_or("").to_string();
-            let parts: Vec<&str> = k.splitn(5, '/').collect();
-            if parts.len() == 5 {
+            let parts: Vec<&str> = k.splitn(4, '/').collect();
+            if parts.len() == 4 {
                 let cid = serde_json::from_slice::<UsageCorrection>(&kv.value)
                     .map(|c| c.correction_id)
-                    .unwrap_or_else(|_| parts[4].to_string());
+                    .unwrap_or_else(|_| parts[3].to_string());
                 out.push((
                     kv.key.to_vec(),
                     parts[1].to_string(),
                     parts[2].to_string(),
-                    parts[3].to_string(),
                     cid,
                     kv.value.to_vec(),
                 ));

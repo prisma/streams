@@ -1386,7 +1386,7 @@
         "ASM-KANI-SCOPE",
         "ASM-KANI-COMPILER"
       ],
-      "input_scope": "Range::contains (an EntityHash) against Range::holds_route (the route's bytes) over every prefix of up to ROUTE_PREFIX_BITS (24) bits built from any bits (Range::from_bits, not the string parse), with entity_hash over any 16-byte route and identity; and stream_row, queue_row and finals_row over any hash other than the sentinel's, with an empty suffix. The minting of routes and identities (RouteHash, SegmentHash), where each producer calls entity_hash (registry::PersistedDescriptor::storage_hash, registry::identity::Identity::dynamic_segment), Range::parse's string handling and the suffixes after the family byte are outside the proof; keyspace::tests::an_entity_hash_shares_its_routes_first_24_bits, keyspace::range::tests and dst_tests::shard_ownership pin them",
+      "input_scope": "Range::contains (an EntityHash) against Range::holds_route (the route's bytes) over every prefix of up to ROUTE_PREFIX_BITS (24) bits built from any bits (Range::from_bits, not the string parse), with entity_hash over any 16-byte route and identity; and stream_row and queue_row over any hash other than the sentinel's, with an empty suffix. The minting of routes and identities (RouteHash, SegmentHash), where each producer calls entity_hash (registry::PersistedDescriptor::storage_hash, registry::identity::Identity::dynamic_segment), Range::parse's string handling and the suffixes after the family byte are outside the proof; keyspace::tests::an_entity_hash_shares_its_routes_first_24_bits, keyspace::range::tests and dst_tests::shard_ownership pin them",
       "regressions": [
         "keyspace::tests::an_entity_hash_shares_its_routes_first_24_bits",
         "keyspace::range::tests::the_registrys_match_is_its_string_match_for_every_prefix",
@@ -1454,9 +1454,9 @@
     {
       "id": "KANI-107",
       "kind": "kani",
-      "title": "Layout 8 open indexes: the 'W' and 'M' triggers keep their invariants",
+      "title": "Layout 8 open index: the 'W' trigger keeps its invariant",
       "status": "pass-with-recorded-scope",
-      "owner": "Layout 8 open indexes (shard::open_index::unsealed_op, shard::open_index::dirty_cleared)",
+      "owner": "Layout 8 open index (shard::open_index::unsealed_op)",
       "source_paths": [
         "src/shard/open_index.rs"
       ],
@@ -1474,26 +1474,16 @@
         "ASM-KANI-SCOPE",
         "ASM-KANI-COMPILER"
       ],
-      "input_scope": "unsealed_op over every base and staged tail (absorbed, next) of any u64s, from invariant W on the base tail; dirty_cleared over any acknowledgement through and any durable usage version (or none). Where the committer stages the rows (shard::transaction::finalize::stage_index_rows, CommitTransaction::usage_ack, stage_purge), that every writer of a tail is in the committer's one batch, and the open's reads of the indexes are outside the proof; shard::open_index::tests, shard::seal::lifecycle_tests::the_unsealed_index_follows_appends_and_seals, shard::billing_read_tests::the_usage_dirty_row_follows_billed_groups_and_acknowledgements and dst_tests::billing_restart pin them",
+      "input_scope": "unsealed_op over every base and staged tail (absorbed, next) of any u64s, from invariant W on the base tail. Where the committer stages the row (shard::transaction::finalize::stage_index_rows, stage_purge), that every writer of a tail is in the committer's one batch, and the open's read of the index are outside the proof; shard::open_index::tests and shard::seal::lifecycle_tests::the_unsealed_index_follows_appends_and_seals pin them",
       "regressions": [
-        "shard::open_index::tests::the_index_triggers_follow_base_and_staged_tails",
-        "shard::seal::lifecycle_tests::the_unsealed_index_follows_appends_and_seals",
-        "shard::billing_read_tests::the_usage_dirty_row_follows_billed_groups_and_acknowledgements",
-        "dst::dst_tests::billing_restart::a_restart_re_emits_only_the_unacknowledged_and_the_rollup_bills_it_once"
+        "shard::open_index::tests::the_unsealed_trigger_follows_base_and_staged_tails",
+        "shard::seal::lifecycle_tests::the_unsealed_index_follows_appends_and_seals"
       ],
       "checks": [
         {
           "id": "KANI-107/unsealed",
           "role": "baseline",
           "harness": "shard::open_index::proofs::kani_107_the_unsealed_row_follows_the_staged_tail",
-          "expect": {
-            "result": "pass"
-          }
-        },
-        {
-          "id": "KANI-107/dirty",
-          "role": "baseline",
-          "harness": "shard::open_index::proofs::kani_107_the_dirty_row_clears_only_through_the_durable_version",
           "expect": {
             "result": "pass"
           }
@@ -1506,16 +1496,6 @@
           "expect": {
             "result": "fail",
             "property": "the unsealed row follows the staged tail"
-          }
-        },
-        {
-          "id": "KANI-107/nc-clear-one-version-early",
-          "role": "negative-control",
-          "harness": "shard::open_index::proofs::kani_107_the_dirty_row_clears_only_through_the_durable_version",
-          "patch": "verification/kani/controls/KANI-107-clear-one-version-early.patch",
-          "expect": {
-            "result": "fail",
-            "property": "a cleared dirty row was acknowledged through the durable version"
           }
         }
       ]
@@ -3761,7 +3741,7 @@
         "shard::seal::gc_tests::a_read_that_planned_with_a_chunk_keeps_its_object_until_it_ends",
         "shard::seal::gc_tests::a_consolidation_offered_before_a_purge_supersedes_nothing_after_it",
         "shard::seal::gc_tests::objects_put_without_their_commit_are_swept_and_objects_in_flight_are_not",
-        "shard::seal::gc_tests::a_purge_waits_for_the_ledger_and_for_its_own_group",
+        "shard::seal::gc_tests::a_purge_waits_for_its_own_group",
         "shard::seal::gc::clean::tests::a_crash_after_the_copys_put_leaves_an_orphan_the_sweep_deletes",
         "shard::seal::gc::clean::tests::a_read_started_before_the_copy_keeps_the_old_objects",
         "shard::seal::gc::clean::tests::a_purge_request_mid_pass_abandons_the_copy",

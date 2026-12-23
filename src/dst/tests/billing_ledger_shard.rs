@@ -51,9 +51,7 @@ async fn an_adopted_ledger_shard_stays_resident_across_the_sweep() {
         .open("")
         .expect("the append opened the ledger leaf");
     let absorbed = tokio::time::timeout(BOUND, async {
-        while engine.maintenance_snapshot().unabsorbed_frame_bytes > 0
-            || engine.has_billing_debt().await.unwrap_or(true)
-        {
+        while engine.maintenance_snapshot().unabsorbed_frame_bytes > 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });

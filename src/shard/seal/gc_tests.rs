@@ -16,8 +16,8 @@
 //!   it runs, and reads it exactly;
 //! - a consolidation offered before a purge and run after it supersedes
 //!   nothing (no second decrement);
-//! - a purge waits for the stream's usage to reach the ledger, refuses a
-//!   group that also writes the stream, and an append after it fails;
+//! - a purge refuses a group that also writes the stream, and an append
+//!   after it fails;
 //! - the physical size (G10) is exact through consolidation and purge.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -702,7 +702,7 @@ async fn a_consolidation_offered_before_a_purge_supersedes_nothing_after_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_purge_waits_for_the_ledger_and_for_its_own_group() {
+async fn a_purge_waits_for_its_own_group() {
     let rig = gc_rig("gc-refuse").await;
     let mut rng = StdRng::seed_from_u64(0x6C07);
     let streams = hashes(&mut rng, 2);
@@ -710,12 +710,6 @@ async fn a_purge_waits_for_the_ledger_and_for_its_own_group() {
     rounds(&rig, &mut rng, &streams, &oracle, 2).await;
     let hash = streams[0];
     rig.engine.request_purge(hash, 0).await.unwrap();
-    rig.engine.layout.mark_usage(hash, 7);
-    assert_eq!(
-        rig.engine.purge_stream(hash).await.unwrap(),
-        PurgeOutcome::Refused
-    );
-    rig.engine.layout.clear_usage(hash, None);
     // A group that appends to the stream and purges it: the purge refuses.
     let (resp, refusal) = tokio::sync::oneshot::channel();
     let prior = rig.engine.head_row(&hash).await.unwrap().unwrap();

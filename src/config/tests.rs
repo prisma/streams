@@ -397,21 +397,6 @@ fn default_values_are_pinned() {
     assert_eq!(c.runtime.certification_mode, None);
 }
 
-/// The window a hard process loss can drop metered reads from is the 10 s
-/// read flush interval plus one drain round (edge change #118): the loop
-/// floors its cadence at 1 s, and the sum saturates rather than wraps.
-#[test]
-fn the_read_loss_window_is_the_flush_interval_plus_one_drain_cadence() {
-    let window = |cadence: u64| {
-        let mut c = load_with(&[]);
-        c.billing.telemetry_drain_secs = cadence;
-        c.billing.read_loss_window_secs()
-    };
-    let windows: Vec<u64> = [0, 1, 2, 8, u64::MAX].map(window).to_vec();
-    assert_eq!(windows, [11, 11, 12, 18, u64::MAX]);
-    assert_eq!(load_with(&[]).billing.read_loss_window_secs(), 18);
-}
-
 /// The fixed memory budgets the boot summary adds up (`bootstrap::run`,
 /// "memory budget"), in bytes, from the shipped defaults: the shared and
 /// telemetry caches (layout 6 has no history cache, postings cache or
@@ -486,8 +471,8 @@ fn the_registry_retain_budget_is_an_eighth_of_the_shed_line_unless_set() {
 
 /// Every line under the shed line on a 1 GiB cell, with 100 MiB burst headroom:
 /// index/read 110, retained 62, clean handles 94 (16,384), tail ring 8,
-/// usage tracker 14, auth page cache 12 (6+6 MiB): 400. Plus fixed caches (80)
-/// and key cache (15): 495 <= 500 MiB shed line.
+/// usage tracker 14, auth page cache 12 (6+6 MiB): 400. Plus fixed caches (48)
+/// and key cache (15): 463 <= 500 MiB shed line.
 #[test]
 fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
     const MIB: u64 = 1 << 20;
@@ -511,7 +496,7 @@ fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
     assert_eq!(lines, [110, 62, 94, 8, 14, 12, 100]);
     let sum: u64 = lines.iter().sum();
     let on_profile = shipped_fixed_memory_budget_bytes(&profile) / MIB;
-    assert_eq!(on_profile + sum + 15, 495);
+    assert_eq!(on_profile + sum + 15, 463);
     assert!(on_profile + sum + 15 <= profile.cli.admit_rss_shed_mb);
 }
 
@@ -991,7 +976,7 @@ fn the_1_gib_profiles_keep_a_shard_to_16_384_clean_handles() {
         };
         assert_eq!(get("HANDLE_MAX_RESIDENT="), Some(16_384));
         assert_eq!(get("SHARED_CACHE_BYTES="), Some(33_554_432));
-        assert_eq!(get("TELEMETRY_CACHE_BYTES="), Some(50_331_648));
+        assert_eq!(get("TELEMETRY_CACHE_BYTES="), Some(16_777_216));
     }
     let c = shared_cell_profile(&[("SLATE_S3_ENDPOINT", "http://127.0.0.1:9500")]);
     assert_eq!(c.cli.handle_max_resident, 16_384);

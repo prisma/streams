@@ -1054,7 +1054,7 @@ expiry
 
 ```text
 raw-read  raw-append  raw-lifecycle  segment-read  segment-close
-seal-fence  segment-scan  queue-cursor  consumer-sweep  telemetry-append
+seal-fence  segment-scan  telemetry-append  segment-lanes  segment-heat
 ```
 
 Rules (implemented, `fleet_operation_authorized`): an EMPTY or

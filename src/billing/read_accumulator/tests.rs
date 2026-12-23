@@ -17,9 +17,7 @@ fn accumulator() -> ReadUsageAccumulator {
 
 fn identity(stream: u8) -> BillingIdentity {
     BillingIdentity {
-        container_id: "project".into(),
-        stream_id: stream.to_string(),
-        stream_name: format!("stream-{stream}"),
+        container_id: format!("project-{stream}"),
     }
 }
 
@@ -217,18 +215,8 @@ fn quality_loom_sealing_transfers_rows_and_sequence_as_one_operation() {
 }
 
 #[test]
-fn reserved_observations_and_zero_drains_leave_custody_unchanged() {
+fn a_zero_drain_leaves_custody_unchanged() {
     let acc = accumulator();
-    let mut reserved = identity(0);
-    reserved.stream_name = "_internal".into();
-    acc.meter(
-        &reserved,
-        RowDelta {
-            read_operations: 1,
-            ..Default::default()
-        },
-    );
-    assert_eq!(acc.unflushed(), (0, 0, 0));
     acc.meter(
         &identity(0),
         RowDelta {
@@ -274,9 +262,7 @@ fn positive_age_waits_for_the_window_and_zero_age_forces_sealing() {
 /// 128 rows fill a batch to `READ_BATCH_ROW_BYTES` exactly.
 fn wide_identity(stream: u32) -> BillingIdentity {
     let id = BillingIdentity {
-        container_id: "project".into(),
-        stream_id: format!("{stream:032x}"),
-        stream_name: format!("{stream:0>225}"),
+        container_id: format!("{stream:0>296}"),
     };
     assert_eq!(id.read_row_bound(), 512);
     id

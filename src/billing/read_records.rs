@@ -19,18 +19,17 @@ pub(crate) const READ_BATCH_ROW_BYTES: usize = 64 << 10;
 /// multi-megabyte appends onto `_usage` or starve dirty segment snapshots.
 pub(super) const READ_ROUND_BYTES: usize = 512 << 10;
 
-/// The encoded size of a read row whose identity strings are empty and whose
+/// The encoded size of a read row whose container is empty and whose
 /// five counters are all `u64::MAX`, plus the comma that separates it from
 /// the next row.
-const ROW_FIXED_MAX: usize = 248;
+const ROW_FIXED_MAX: usize = 216;
 
 impl BillingIdentity {
     /// An upper bound on the encoded size of this identity's read row,
     /// whatever its counters: JSON escapes a quote, a backslash or a control
     /// byte in at most six bytes.
     pub(crate) fn read_row_bound(&self) -> usize {
-        let strings = [&self.container_id, &self.stream_id, &self.stream_name];
-        ROW_FIXED_MAX + strings.iter().map(|s| escaped_bound(s)).sum::<usize>()
+        ROW_FIXED_MAX + escaped_bound(&self.container_id)
     }
 }
 

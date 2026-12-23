@@ -301,7 +301,6 @@ OWNERS = (
           'dst_tests::durability_gather::the_gather_window_waits_for_ack_dispatch '
           'dst_tests::durability_gather::commits_during_a_flush_do_not_extend_its_barrier '
           'dst_tests::durability_gather::a_busy_next_generation_skips_the_gather_window'),
-    owner('billing_stored_meta', 'src/billing/stored_meta.rs', 'billing::stored_meta:: golden_tests::billing:: shard::billing_read_tests::'),
     owner('shard_rows', 'src/shard/rows.rs', 'shard:: golden_tests:: native_queue'),
     owner('shard_handle_load', 'src/shard/handle_load.rs', 'shard:: native_queue dst_tests::history_recovery::'),
     owner('shard_seal', 'src/shard/seal.rs',
@@ -310,7 +309,7 @@ OWNERS = (
     owner('shard_seal_steps', 'src/shard/seal/steps.rs', 'shard::seal::'),
     owner('shard_seal_queue_cut', 'src/shard/seal/queue_cut.rs', 'shard::seal::queue_cut:: shard::native_queue_tests::'),
     owner('shard_seal_queue_skip', 'src/shard/seal/queue_skip.rs', 'shard::seal::queue_skip:: shard::seal::budget_tests:: shard::native_queue_tests::trim::'),
-    owner('shard_seal_open', 'src/shard/seal/open.rs', 'shard::seal:: shard::billing_read_tests::'),
+    owner('shard_seal_open', 'src/shard/seal/open.rs', 'shard::seal::'),
     owner('shard_seal_read', 'src/shard/seal/read.rs', 'dst_tests::read_reserve:: shard::seal::read_tests:: shard::seal::read::plan_tests:: shard::seal::runs::runs_tests:: shard::seal::fold_tests:: shard::seal::consolidate_tests:: dst_tests::reads_raw:: dst_tests::reads_applied:: shard::seal::gc_tests::'),
     owner('spill_directory_row', 'src/spill/directory/row.rs', 'spill::directory_tests:: shard::seal::'),
     owner('spill_crc32c', 'src/spill/crc32c.rs', 'spill::crc32c_tests:: spill::object_tests::'),
@@ -367,8 +366,7 @@ OWNERS = (
           'dst_tests::l0_watermark:: dst_tests::admission_maintenance::'),
     owner('shard_queue_gauges', 'src/shard/layout/queue_gauges.rs', 'shard::layout::queue_gauges:: native_queue_tests::slices:: dst_tests::queue_overload::one_project'),
     owner('shard_queue_debt', 'src/shard/layout/queue_debt.rs', 'shard::layout::queue_debt:: native_queue_collector_tests:: shard::resident_tests::'),
-    owner('shard_layout', 'src/shard/layout.rs', 'shard::billing_read_tests:: shard::bounded_outbox_tests:: dst_tests::billing_restart:: dst_tests::billing_usage:: shard::seal::gc_tests:: shard::seal::gc::root_tests:: shard::seal::stranded_tests::'),
-    owner('shard_billing_ops', 'src/shard/billing_ops.rs', 'shard:: dst_tests::billing_walk_custody:: dst_tests::fleet_handoff_cases::a_month_final_the_giver_left_is_written_by_the_next_owner'),
+    owner('shard_layout', 'src/shard/layout.rs', 'shard::project_usage:: dst_tests::billing_restart:: dst_tests::billing_usage:: shard::seal::gc_tests:: shard::seal::gc::root_tests:: shard::seal::stranded_tests::'),
     owner('bootstrap', 'src/bootstrap.rs', 'bootstrap::'),
     owner('bootstrap_allocator', 'src/bootstrap/allocator.rs', 'bootstrap::allocator:: bootstrap::service_runtime:: bootstrap::process_executor::'),
     owner('bootstrap_idle', 'src/bootstrap/idle.rs', 'bootstrap::idle:: dst_tests::idle_release::'),
@@ -397,7 +395,7 @@ OWNERS = (
     owner('maintenance_row', 'src/shard/maintenance_row.rs', 'shard::'),
     owner('shard_open_index', 'src/shard/open_index.rs',
           'shard::open_index:: shard::seal::lifecycle_tests:: dst_tests::layout8_ranges:: '
-          'shard::billing_read_tests::the_usage_dirty_row shard::maintenance_tests:: '
+          'shard::project_usage:: shard::maintenance_tests:: '
           'dst_tests::billing_restart::'),
     owner('tasks_shutdown', 'src/tasks/shutdown.rs', 'tasks::'),
     owner('tasks_exits', 'src/tasks/exits.rs', 'tasks::'),
@@ -452,7 +450,6 @@ OWNERS = (
     owner('transaction_pace', 'src/shard/transaction/pace.rs',
           'shard::transaction::pace:: dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
     owner('transaction_barrier', 'src/shard/transaction/barrier.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'dst_tests::split_barrier::'),
-    owner('transaction_billing', 'src/shard/transaction/billing.rs', 'shard::'),
     owner('transaction_overlay', 'src/shard/transaction/overlay.rs', 'shard::'),
     owner('transaction_prepare', 'src/shard/transaction/prepare.rs', 'shard::'),
     owner('transaction_hot', 'src/shard/transaction/hot.rs', 'shard::resident_tests::'),
@@ -776,9 +773,18 @@ OWNERS = (
           'product::answers:: dst_tests::product_lifecycle:: dst_tests::consumer_product:: '
           'dst_tests::live_wait::'),
     owner('billing', 'src/billing.rs', 'billing'),
-    # The storage clock left src/billing.rs (no line headroom) for its own
-    # module; the row keeps it under mutation selection with billing's filter.
-    owner('billing_storage_clock', 'src/billing/storage_clock.rs', 'billing'),
+    # A container's counters in one shard log, what a billed tail carries of
+    # them, the shard's rows as the committer and the drain see them, and
+    # their hand-over at a split or a merge (edge change #315).
+    owner('billing_project_usage', 'src/billing/project_usage.rs',
+          'billing::project_usage:: shard::project_usage:: dst_tests::billing_topology:: '
+          'dst_tests::billing_usage::'),
+    owner('billing_tail_usage', 'src/billing/tail_usage.rs',
+          'billing::tail_usage:: golden_tests:: shard::project_usage::'),
+    owner('shard_project_usage', 'src/shard/project_usage.rs',
+          'shard::project_usage:: dst_tests::billing_topology:: dst_tests::billing_usage:: '
+          'dst_tests::billing_restart:: dst_tests::billing_drain_bounds::one_drain_round'),
+    owner('topology_usage', 'src/topology/usage.rs', 'dst_tests::billing_topology::'),
     # A read batch's bound and its emission as `_usage` records left
     # src/billing.rs (no line headroom); billing's filter selects its own
     # unit tests and the drain DSTs that drain oversized windows.
@@ -795,12 +801,11 @@ OWNERS = (
     # the spool's next holder (src/billing.rs has no line headroom).
     owner('billing_read_handoff', 'src/billing/read_handoff.rs', 'dst_tests::fence_yield::'),
     owner('rollup', 'src/rollup.rs',
-          'rollup:: dst_tests::billing_usage:: dst_tests::billing_late_close:: dst_tests::security_usage::'),
+          'rollup:: dst_tests::billing_usage:: dst_tests::security_usage::'),
     owner('rollup_page', 'src/rollup/page.rs',
-          'rollup:: dst_tests::billing_late_close:: dst_tests::billing_usage::'),
+          'rollup:: dst_tests::billing_usage::'),
     owner('rollup_close', 'src/rollup/close.rs',
-          'rollup:: dst_tests::billing_controller:: dst_tests::billing_closure_debts:: '
-          'dst_tests::billing_late_close::'),
+          'rollup:: dst_tests::billing_controller:: dst_tests::billing_final_dedupe::'),
     owner('rollup_reconciliation', 'src/rollup/reconciliation.rs',
           'rollup:: dst_tests::billing_attribution:: dst_tests::security_audit::'),
     owner('rollup_totals', 'src/rollup/totals.rs',
@@ -812,7 +817,7 @@ OWNERS = (
           'rollup::stored_index dst_tests::quota_stored_cap::'),
     owner('registry_replaced', 'src/registry/replaced.rs',
           'dst_tests::billing_closure_debts:: dst_tests::billing_closure_owners:: '
-          'dst_tests::billing_late_close:: dst_tests::fork_debt::'),
+          'dst_tests::fork_debt::'),
     owner('append', 'src/application/append.rs',
           'application::append:: dst_tests::append_application:: dst_tests::producer_protocol:: '
           'dst_tests::producer_handoff::'),

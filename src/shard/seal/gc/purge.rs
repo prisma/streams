@@ -5,8 +5,8 @@
 //!    pending rows deleted and its `'H'` row Purged with `head` = its next
 //!    offset, in one group; its handle leaves the engine, and a later load
 //!    of the stream fails (`ShardEngine::purged_stream`), so no append
-//!    revives it. Refused while the stream has another op in the group or
-//!    its usage awaits the ledger (f3 keeps the counters on the tail).
+//!    revives it, and the bytes it owned leave its project's usage in the
+//!    same group. Refused while the stream has another op in the group.
 //! 2. **Reclaim** (under `refs`): every unreclaimed chunk of the stream
 //!    ending below `head` decremented on its object, and `reclaimed` moved
 //!    to `head`, in one batch. A crash between the steps leaves the `'H'`
@@ -57,7 +57,12 @@ impl ShardEngine {
     /// decremented stays decremented (S3b-DESIGN §5.9). `Busy` at once while a split holds the
     /// gate (`topology::gate`): before `refs`, whose holder may be waiting
     /// at the gate, and again for the batch.
-    pub(crate) async fn request_purge(&self, hash: [u8; 16], close_ms: u64) -> Result<(), GcError> {
+    /// Whether this call is the one that asked.
+    pub(crate) async fn request_purge(
+        &self,
+        hash: [u8; 16],
+        close_ms: u64,
+    ) -> Result<bool, GcError> {
         let gc = self.gc_state();
         if gc.gate.try_shared().is_none() {
             return Err(GcError::Busy);
@@ -70,7 +75,7 @@ impl ShardEngine {
                 not_before_ms,
                 ..h
             },
-            Some(_) => return Ok(()),
+            Some(_) => return Ok(false),
             None => Head::requested(not_before_ms),
         };
         // A final source (its `'T'` written) takes no batch: `Busy`, as while a split holds it.
@@ -84,7 +89,7 @@ impl ShardEngine {
             .map_err(|e| GcError::Store(e.to_string()))?;
         gc.signal_heads();
         gc.counters.purge_requests.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        Ok(true)
     }
 
     /// The stream's `'H'` row, if any.
@@ -144,6 +149,18 @@ impl ShardEngine {
         Ok(out)
     }
 
+    /// Whether a purge is due at `now_ms` or a reclaim is owed: an open log
+    /// with one is kept until its collector ran it, since the dead stream's
+    /// stored bytes are its project's until then.
+    pub(crate) async fn owes_purge(&self, now_ms: u64) -> Result<bool, GcError> {
+        let heads = self.head_rows().await?;
+        Ok(heads.iter().any(|(_, head)| match head.state {
+            HeadState::Requested => head.not_before_ms <= now_ms,
+            HeadState::Purged => head.owes(),
+            HeadState::Trimming => false,
+        }))
+    }
+
     /// Every purge whose time came, and every reclaim owed.
     /// Returns how many dead incarnations still wait (not yet due, refused,
     /// or owing).
@@ -195,7 +212,7 @@ impl ShardEngine {
             if head.not_before_ms > now_ms {
                 return Ok(PurgeOutcome::NotDue);
             }
-            if self.billing_open(hash).await? || !self.purge_step(hash, head).await? {
+            if !self.purge_step(hash, head).await? {
                 gc.counters.purges_refused.fetch_add(1, Ordering::Relaxed);
                 return Ok(PurgeOutcome::Refused);
             }
@@ -210,16 +227,6 @@ impl ShardEngine {
         }
         let chunks = self.reclaim_locked(hash, head).await?;
         Ok(PurgeOutcome::Reclaimed { chunks })
-    }
-
-    /// Whether `hash`'s billing gauge is still open: the purge waits for its
-    /// close (after it, the close could not load the stream).
-    async fn billing_open(&self, hash: [u8; 16]) -> Result<bool, GcError> {
-        let meta = self
-            .load_billing_meta(hash)
-            .await
-            .map_err(|e| GcError::Store(e.to_string()))?;
-        Ok(meta.is_some_and(|m| m.owned_frame_bytes_current > 0))
     }
 
     /// Step 1 through the committer: true once the group is applied.
@@ -340,8 +347,7 @@ impl ShardEngine {
         self.write_decrements(batch, &zeroed).await
     }
 
-    /// Delete every row of a purged stream but its billing row (the ledger
-    /// owns it), at most `reclaim_batch` keys per batch: producers, seq
+    /// Delete every row of a purged stream, at most `reclaim_batch` keys per batch: producers, seq
     /// lanes, the seal fence (the gc's `rows_deleted`, `row_batches`).
     /// Nothing writes them once the stream is purged (its load fails), so
     /// this races no committer group.
@@ -371,13 +377,12 @@ impl ShardEngine {
         }
     }
 
-    /// At most `max` keys of `hash`'s rows, its billing row excepted.
+    /// At most `max` keys of `hash`'s rows.
     async fn stream_row_keys(
         &self,
         hash: [u8; 16],
         max: usize,
     ) -> Result<Vec<Vec<u8>>, slatedb::Error> {
-        let keep = crate::billing::billing_meta_key(&hash);
         let prefix = crate::keyspace::stream_row(&hash, 0);
         let mut keys = Vec::new();
         let mut rows = self.db.scan_prefix(&prefix[..], ..).await?;
@@ -385,9 +390,7 @@ impl ShardEngine {
             let Some(kv) = rows.next().await? else {
                 break;
             };
-            if kv.key.as_ref() != keep.as_slice() {
-                keys.push(kv.key.to_vec());
-            }
+            keys.push(kv.key.to_vec());
         }
         Ok(keys)
     }

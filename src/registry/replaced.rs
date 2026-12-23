@@ -241,15 +241,4 @@ impl Registry {
             Err(error) => Err(error),
         }
     }
-
-    /// The instant the closure debt of incarnation `epoch` of `sref` closes
-    /// its storage at, or `None` when no debt names that incarnation.
-    pub(crate) async fn replaced_close_ms(
-        &self,
-        sref: &TenantStreamRef,
-        epoch: &str,
-    ) -> Result<Option<i64>, object_store::Error> {
-        let debt = self.read_debt(&debt_path(sref, epoch)).await?;
-        Ok(debt.map(|(_, debt)| debt.close_ms))
-    }
 }

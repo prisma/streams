@@ -128,12 +128,7 @@ pub(super) async fn seed(
             touch: None,
             usage: state.runtime.usage.counters(&desc.route_hash().0),
             seal_gen: None,
-            billing: (!crate::billing::is_reserved_stream(&desc.name)).then(|| {
-                std::sync::Arc::new(crate::billing::BillingRef {
-                    identity: crate::billing::identity_with_capabilities(&state.auth, desc, true),
-                    segment_id: 0,
-                })
-            }),
+            billing: desc.billed_project(&state.auth),
             resp: tx,
         };
         let ack = engine.initial_ack(req, rx).await?;

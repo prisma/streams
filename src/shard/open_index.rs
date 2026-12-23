@@ -7,14 +7,10 @@
 //! but has rows, so it is refused before anything reads or merges its rows. The Db open has fenced
 //! the prior owner and the committer does not exist yet, so nothing races the first put.
 //!
-//! The open reads two indexes instead of every tail (S3a §4.1), each written by the committer in
-//! the batch of the change it records:
-//! - `'W' ‖ h` exists exactly when `h`'s durable tail holds unsealed pages (`absorbed < next`):
-//!   the maintenance ledger is the sum of its members' unabsorbed bytes, and the sealer's open
-//!   holds its members;
-//! - `'M' ‖ h` (the staged usage version) is put on every billed group and deleted when the ledger
-//!   acknowledges through the durable version: the sealer's open marks its members dirty, so the
-//!   drain re-emits only them.
+//! The open reads one index instead of every tail (S3a §4.1), written by the committer in the
+//! batch of the change it records: `'W' ‖ h` exists exactly when `h`'s durable tail holds unsealed
+//! pages (`absorbed < next`). The maintenance ledger is the sum of its members' unabsorbed bytes,
+//! and the sealer's open holds its members.
 //!
 //! The only full scan is the repair (`repair_indexes`), run by the next open, before the committer
 //! exists, when the log carries the repair marker `'X'` (an operator's request, edge #245, or a
@@ -37,11 +33,6 @@ fn identity_key() -> Vec<u8> {
 /// The unsealed index's row of `hash`.
 pub(crate) fn unsealed_key(hash: &[u8; 16]) -> Vec<u8> {
     index_key(crate::keyspace::tag::UNSEALED, hash)
-}
-
-/// The usage-dirty index's row of `hash`.
-pub(crate) fn dirty_key(hash: &[u8; 16]) -> Vec<u8> {
-    index_key(crate::keyspace::tag::USAGE_DIRTY, hash)
 }
 
 fn index_key(tag: u8, hash: &[u8]) -> Vec<u8> {
@@ -67,12 +58,6 @@ pub(crate) fn unsealed_op(base: (u64, u64), staged: (u64, u64)) -> Option<IndexO
         (true, false) => Some(IndexOp::Delete),
         _ => None,
     }
-}
-
-/// Whether the ledger's acknowledgement through `through` clears the usage-dirty row of a stream
-/// whose durable usage version is `durable`: only when it covers that version.
-pub(crate) fn dirty_cleared(through: u64, durable: Option<u64>) -> bool {
-    durable.is_none_or(|version| version <= through)
 }
 
 /// The options of every scan of the log's sentinel rows (GATE-DECISION-open-cost-2026-11-17): the
@@ -115,15 +100,6 @@ pub(crate) async fn unsealed_members(db: &Db) -> Result<Vec<[u8; 16]>, slatedb::
     Ok(rows.into_iter().map(|(hash, _)| hash).collect())
 }
 
-/// The streams the usage-dirty index names, with the version each was marked at.
-pub(crate) async fn dirty_members(db: &Db) -> Result<Vec<([u8; 16], u64)>, slatedb::Error> {
-    let rows = index_rows(db, crate::keyspace::tag::USAGE_DIRTY).await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(hash, v)| Some((hash, u64::from_be_bytes(v.try_into().ok()?))))
-        .collect())
-}
-
 /// The repair marker's key.
 pub(crate) fn repair_key() -> Vec<u8> {
     index_key(crate::keyspace::tag::REPAIR, &[])
@@ -139,8 +115,6 @@ pub(crate) async fn mark_for_repair(db: &Db) -> Result<(), slatedb::Error> {
 pub(crate) struct Repair {
     pub(crate) unsealed_added: u64,
     pub(crate) unsealed_removed: u64,
-    pub(crate) dirty_set: u64,
-    pub(crate) dirty_removed: u64,
 }
 
 /// One index write of a repair: the key, and its value (`None`: a delete).
@@ -149,11 +123,10 @@ type IndexWrite = (Vec<u8>, Option<Vec<u8>>);
 /// The index writes a repair stages in one batch.
 const REPAIR_BATCH: usize = 1024;
 
-/// Recomputes both indexes from every stream and queue tail (S3a §4.1) and writes the difference,
-/// in batches of `REPAIR_BATCH`, deleting the repair marker in the last: `'W'` names exactly the
-/// tails with unsealed pages, `'M'` every billed tail at its usage version (an acknowledged one is re-emitted
-/// once, which the rollup deduplicates), and no row names a stream without a tail. A tail that does
-/// not decode is left out (its stream fails alone when loaded).
+/// Recomputes the unsealed index from every stream and queue tail (S3a §4.1) and writes the
+/// difference, in batches of `REPAIR_BATCH`, deleting the repair marker in the last: `'W'` names
+/// exactly the tails with unsealed pages. A tail that does not decode is left out (its stream fails
+/// alone when loaded).
 pub(crate) async fn repair_indexes(db: &Db) -> Result<Repair, slatedb::Error> {
     let mut tails = std::collections::BTreeMap::new();
     let mut rows = db.scan(..).await?;
@@ -163,33 +136,23 @@ pub(crate) async fn repair_indexes(db: &Db) -> Result<Repair, slatedb::Error> {
             continue;
         };
         if let Ok(tail) = stored_tail(&row.value) {
-            let version = tail.usage.as_ref().map(|u| u.usage_version);
-            tails.insert(hash, (tail.absorbed < tail.next, version));
+            tails.insert(hash, tail.absorbed < tail.next);
         }
     }
     let unsealed: std::collections::BTreeSet<_> = unsealed_members(db).await?.into_iter().collect();
-    let dirty: std::collections::BTreeMap<_, _> = dirty_members(db).await?.into_iter().collect();
     let mut repair = Repair::default();
     let mut ops: Vec<IndexWrite> = Vec::new();
-    for (hash, (held, version)) in &tails {
+    for (hash, held) in &tails {
         if *held && !unsealed.contains(hash) {
             ops.push((unsealed_key(hash), Some(Vec::new())));
             repair.unsealed_added += 1;
         }
-        if let Some(v) = version.filter(|v| dirty.get(hash) != Some(v)) {
-            ops.push((dirty_key(hash), Some(v.to_be_bytes().to_vec())));
-            repair.dirty_set += 1;
-        }
     }
     for hash in &unsealed {
-        if !tails.get(hash).is_some_and(|(held, _)| *held) {
+        if tails.get(hash) != Some(&true) {
             ops.push((unsealed_key(hash), None));
             repair.unsealed_removed += 1;
         }
-    }
-    for hash in dirty.keys().filter(|h| !tails.contains_key(*h)) {
-        ops.push((dirty_key(hash), None));
-        repair.dirty_removed += 1;
     }
     ops.push((repair_key(), None));
     for chunk in ops.chunks(REPAIR_BATCH) {

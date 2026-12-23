@@ -4,18 +4,9 @@
       "check": "KANI-107/unsealed",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "51610cfcbbb825afb18c34059656f598c0dba150e75e4469c74baaefbf0ae97f",
+      "log_sha256": "c57035007b9be22134fafcb787c556d72f35acfbe92d8689e304eefc34980938",
       "role": "baseline",
-      "seconds": 81.1,
-      "verdict": "pass"
-    },
-    {
-      "check": "KANI-107/dirty",
-      "expected": "pass",
-      "failed_checks": [],
-      "log_sha256": "90a8586b3df2b98eb50ea1bffd8146872d275d4619b4f2c97c5c5e10264c23ce",
-      "role": "baseline",
-      "seconds": 118.0,
+      "seconds": 81.3,
       "verdict": "pass"
     },
     {
@@ -24,32 +15,15 @@
       "failed_checks": [
         "\"the unsealed row follows the staged tail\""
       ],
-      "log_sha256": "bd9eec93c8e0179c8823f4ea1a48a5c39a7523a15666507e6ae0f58f127cfd6c",
+      "log_sha256": "0370c9c793daa643b3f10bcc3c394b2f3791a6eb40d8e63c748fefc746dda721",
       "mutated": {
         "src/shard/open_index.rs": {
-          "baseline": "7c44924fb1afb8039e82a4cdefa11868c1a600206ef27845c77bd4ac90ea8a6a",
-          "control": "6ade2cc9b413521b3fadaddf0e8c1aec52b2b786b4d95791f020e5a3c95ec19b"
+          "baseline": "1202f4efba069a78acc13adaae6434e2f4f7bbdaad6fe1335ff1768237be6f52",
+          "control": "5adca971ec6a476a69f30c8af264df4a0e478b9894f379f355261e0a0e14f78a"
         }
       },
       "role": "negative-control",
-      "seconds": 184.8,
-      "verdict": "fail"
-    },
-    {
-      "check": "KANI-107/nc-clear-one-version-early",
-      "expected": "fail:a cleared dirty row was acknowledged through the durable version",
-      "failed_checks": [
-        "\"a cleared dirty row was acknowledged through the durable version\""
-      ],
-      "log_sha256": "c92ed1e700d34d5ea851314e9fbf653e431df35bd69e82eecc22821d673a84ed",
-      "mutated": {
-        "src/shard/open_index.rs": {
-          "baseline": "7c44924fb1afb8039e82a4cdefa11868c1a600206ef27845c77bd4ac90ea8a6a",
-          "control": "d0bdb909a329015877d04e3ae84176d807ea1330790c5cb046cd9410c4e9e093"
-        }
-      },
-      "role": "negative-control",
-      "seconds": 251.2,
+      "seconds": 87.5,
       "verdict": "fail"
     }
   ],
@@ -66,12 +40,11 @@
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
-      "src/shard/open_index.rs": "7c44924fb1afb8039e82a4cdefa11868c1a600206ef27845c77bd4ac90ea8a6a",
-      "src/shard/open_index/proofs.rs": "06b48f265c78a3d2768738b9b8aa178bf58e6de823d0c3ac38382675834d1f62",
-      "verification/kani/controls/KANI-107-clear-one-version-early.patch": "34da974c618f85642bf074481802dfaa8a49b013dfdc584d55383acef9fe8fa9",
+      "src/shard/open_index.rs": "1202f4efba069a78acc13adaae6434e2f4f7bbdaad6fe1335ff1768237be6f52",
+      "src/shard/open_index/proofs.rs": "5fe517568081d47d76e6beeb1e81ae59aeb1680a15bd3a7926d17e1678650b22",
       "verification/kani/controls/KANI-107-trigger-reads-only-the-base.patch": "43ca0acc24d0a6408d37a6ca6b32f4b799d758e3ca5dabed3bbeaab8971b4047"
     },
-    "manifest_entry": "b6ed5a46c7b392dfc782c357a70a98d308874baabc70adc42b9eb4b6d0efef3a",
+    "manifest_entry": "7eb09293755a887d614bd531b7cab06ab4a85a7a13219e410e58e96c5d58dcdb",
     "pins": {
       "formal": {
         "cbmc": "6.11.0",
@@ -183,16 +156,16 @@
       }
     }
   },
-  "inputs_sha256": "2481875032d2c5bca069ec23c4fa59542b5e6df1fa6a3ad4b1912e82eb84901d",
+  "inputs_sha256": "4df3ce74eafdc173b6f8327517911648dff440f64325913f8b785e834ef63a10",
   "run_on": {
-    "dirty_tree": false,
-    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
+    "dirty_tree": true,
+    "revision": "4198d84b1d842795348e519d20797fa9a93fd49d"
   },
   "schema": 2,
   "tools": {
-    "java": "21.0.13.1",
+    "java": "17.0.1",
     "kani": "0.68.0",
-    "platform": "x86_64-unknown-linux-gnu",
+    "platform": "aarch64-apple-darwin",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }

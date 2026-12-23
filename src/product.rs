@@ -353,21 +353,9 @@ fn parse_create_doc(body: &Bytes) -> Result<ParsedCreate, Response> {
 /// subresource — skip the account token entirely.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ProductRoute {
-    Collection {
-        name: String,
-    },
-    Records {
-        name: String,
-    },
-    Consumer {
-        name: String,
-        consumer: String,
-    },
-    /// Customer usage lookup (§10): control-plane metadata — bearer
-    /// auth, no record key, a rollup point read.
-    Usage {
-        name: String,
-    },
+    Collection { name: String },
+    Records { name: String },
+    Consumer { name: String, consumer: String },
 }
 
 /// Split a trailing `:verb` off the final segment. Only the known verbs
@@ -408,9 +396,6 @@ pub(crate) fn classify_route(path: &str) -> Result<ProductRoute, Response> {
         };
         return Ok(ProductRoute::Consumer { name, consumer });
     }
-    if rest == "usage" || rest == "usage/current" {
-        return Ok(ProductRoute::Usage { name });
-    }
     Err(perr(
         StatusCode::NOT_FOUND,
         "unknown_route",
@@ -442,8 +427,7 @@ fn route_stream_name(route: &ProductRoute) -> &str {
     match route {
         ProductRoute::Collection { name }
         | ProductRoute::Records { name }
-        | ProductRoute::Consumer { name, .. }
-        | ProductRoute::Usage { name } => name,
+        | ProductRoute::Consumer { name, .. } => name,
     }
 }
 
@@ -953,18 +937,6 @@ pub(crate) async fn product_entry(
                     (&authorization, &headers, &body),
                 )
                 .await;
-        }
-        ProductRoute::Usage { name } => {
-            return match method {
-                Method::GET => product_usage(state, tenant.stream_ref(&name), &query).await,
-                _ => perr(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "method_not_allowed",
-                    "usage accepts GET",
-                    None,
-                    false,
-                ),
-            };
         }
         ProductRoute::Collection { .. } => {}
     }
@@ -2474,7 +2446,6 @@ use scan::product_scan;
 mod seal_request;
 use seal_request::{SEALED, seal_request};
 mod usage;
-use usage::product_usage;
 pub(crate) use usage::project_usage;
 
 #[cfg(test)]

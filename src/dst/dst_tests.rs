@@ -25,8 +25,6 @@ mod billing_closure_debts;
 #[path = "tests/billing_closure_owners.rs"]
 mod billing_closure_owners;
 
-#[path = "tests/billing_late_close.rs"]
-mod billing_late_close;
 #[path = "tests/latch_calibration.rs"]
 mod latch_calibration;
 
@@ -177,6 +175,8 @@ mod billing_operation_counts;
 #[path = "tests/billing_restart.rs"]
 mod billing_restart;
 
+#[path = "tests/billing_topology.rs"]
+mod billing_topology;
 #[path = "tests/billing_usage.rs"]
 mod billing_usage;
 

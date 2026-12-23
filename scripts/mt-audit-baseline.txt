@@ -38,7 +38,6 @@ stream-hash	src/product/read_cursor.rs	let key_hash = crate::crypto::stream_hash
 stream-hash	src/registry.rs	/// is an ordinary key at stream_hash("")'s position.
 stream-hash	src/registry.rs	let h = crate::crypto::stream_hash(routing_key);
 stream-hash	src/registry/resolution_tests.rs	assert_ne!(r.shard_route, stream_hash("t"));
-stream-hash	src/rollup.rs	crate::crypto::hex(&crate::crypto::stream_hash(name))
 stream-hash	src/shard.rs	/// Shard-routing identity (`stream_hash(name)`), persisted into the
 stream-hash	src/shard.rs	/// stream_hash(routing_key), computed once at admission: the
 stream-hash	src/shard/rows.rs	/// Shard-routing hash (stream_hash(name)); zeros for streams last

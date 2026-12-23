@@ -3724,14 +3724,6 @@
       "category": "unresolved-glob",
       "count": 1,
       "owner": "crate",
-      "path": "src/shard/billing_read_tests.rs",
-      "reason": "Shard engine test module imports its enclosing production owner; the compiler resolves the parent exports and the fixtures pin the review scenarios they are named after.",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
       "path": "src/shard/resident_tests.rs",
       "reason": "Shard engine test module imports its enclosing production owner; the compiler resolves the parent exports and the fixtures pin the resident-row scenarios they are named after.",
       "syntax": "compiler-resolved import; syntax cannot infer exports"
@@ -3741,14 +3733,6 @@
       "count": 1,
       "owner": "crate",
       "path": "src/shard/commit_command_tests.rs",
-      "reason": "Shard engine test module imports its enclosing production owner; the compiler resolves the parent exports and the fixtures pin the review scenarios they are named after.",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
-      "path": "src/shard/bounded_outbox_tests.rs",
       "reason": "Shard engine test module imports its enclosing production owner; the compiler resolves the parent exports and the fixtures pin the review scenarios they are named after.",
       "syntax": "compiler-resolved import; syntax cannot infer exports"
     },
@@ -3995,14 +3979,6 @@
     {
       "category": "global",
       "count": 1,
-      "owner": "crate::BILLING_OPS_REFUSED",
-      "path": "src/shard/billing_ops.rs",
-      "reason": "Process instrumentation counter: billing ops (closes and retention flags) a shard dropped unapplied and answered as a retryable refusal (the lost close's exact fix, NEXT-WORK section 2); one AtomicU64 for the process because the drop happens on the retiring engine itself, which takes any per-engine count with it. Tests read it; no debug surface reports it yet.",
-      "syntax": "AtomicU64"
-    },
-    {
-      "category": "global",
-      "count": 1,
       "owner": "crate::held_reads::M",
       "path": "src/shard/test_support.rs",
       "reason": "Test-only hold on a shard's billing-row reads, keyed by shard prefix so concurrent tests cannot hold each other's reads: a test proves a group's cold rows are read together by counting the most held at once; only a cfg(test) line in load_billing_meta consults it and nothing outside cfg(test) reads it.",
@@ -4063,6 +4039,14 @@
       "path": "src/shard/test_support.rs",
       "reason": "Test-only: per shard prefix, how many of the sealer open's stream loads meet an injected fence before one is served (a fence fails the open, not a stream); keyed by prefix so concurrent tests cannot see each other's faults; production never compiles it.",
       "syntax": "std :: sync :: OnceLock < Mutex < HashMap < String , u32 > > >"
+    },
+    {
+      "category": "global",
+      "count": 1,
+      "owner": "crate::usage_read_faults::M",
+      "path": "src/shard/test_support.rs",
+      "reason": "Test-only: the shard prefixes whose next read of their usage rows fails once, armed by the test that names its own prefix; the read has no other seam.",
+      "syntax": "std :: sync :: OnceLock < Mutex < std :: collections :: HashSet < String > > >"
     },
     {
       "category": "global",
@@ -5538,6 +5522,14 @@
     },
     {
       "category": "macro-dsl",
+      "count": 5,
+      "owner": "crate::one_answer_meters_one_read_operation_and_the_bytes_it_served",
+      "path": "src/dst/tests/live_wait.rs",
+      "reason": "The records, the subscriptions and the empty answer of the scenario are JSON documents; json! writes them as the wire has them.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
       "count": 2,
       "owner": "crate::kani_099_a_bloom_admits_every_key_it_holds",
       "path": "src/spill/directory/proofs.rs",
@@ -6111,6 +6103,14 @@
       "path": "src/dst/dst_tests.rs",
       "reason": "The shard log's L0 watermark end to end (edge #234): with compaction held back the shed engages at the high mark below SlateDB's L0 stall, refuses appends and queue sends with a retryable 503 while reads, settles and the control plane are served, admits everything below the mark and releases once compaction catches up; its negative control meets the stall; compiler and the full DST suite exercise the module.",
       "syntax": "path = \"tests/l0_watermark.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
+      "owner": "crate::billing_topology",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "The DST files are declared by path from dst_tests.rs so each contract keeps its own file under src/dst/tests; this one holds a container's usage across a split and a merge.",
+      "syntax": "path = \"tests/billing_topology.rs\""
     },
     {
       "category": "global",

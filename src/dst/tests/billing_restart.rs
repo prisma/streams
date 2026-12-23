@@ -1,113 +1,74 @@
-//! Layout 6 (DESIGN-6A f3): a billed segment's usage reaches the ledger
-//! from its tail's counters and the engine's in-memory dirty set. Layout 8
-//! (S3a §4.1): a fresh process rebuilds the set from the usage-dirty index,
-//! so it re-emits only the segments whose usage the ledger had not
-//! acknowledged; the rollup's version rule makes any re-emission a no-op,
-//! so the totals stay exact across a restart and the writes after it.
+//! Layout 10: what the ledger took of a log's usage is kept in the instance's memory, never
+//! written back to the log, so a fresh process sends each project's row once more. The rollup
+//! keeps the greatest version it was sent, so the totals stay exact across a restart and the
+//! writes after it.
 #![cfg(test)]
+use super::fixture_billing::{container_usage, project_row, roll_up, settle_usage};
 use super::fixture_http::{engine_shutdown, http_rig_at, install_rollup};
-use super::fixture_requests::{PRISMA_KEY, preq};
+use super::fixture_requests::{create_json_stream, post_record};
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::mem;
 use std::sync::Arc;
 
-const KEY: [(&str, &str); 1] = [("prisma-encryption-key", PRISMA_KEY)];
 const RECORD: &[u8] = br#"{"n":1,"pad":"aaaaaaaaaa"}"#; // 26 B
 
-/// Drain until a round emits nothing, then roll the ledger up to its end.
-/// The records the drain emitted.
-async fn settle(state: &Arc<crate::http::AppState>) -> usize {
-    let mut drained = 0;
-    for _ in 0..100 {
-        let n = crate::billing::drain_once(state).await.expect("drain");
-        drained += n;
-        if n == 0 {
-            break;
-        }
-    }
-    for _ in 0..50 {
-        if crate::billing::rollup_step(state).await.expect("rollup") == 0 {
-            break;
-        }
-    }
-    drained
+/// (payload bytes, records) of the project's answer.
+async fn ingested(addr: std::net::SocketAddr) -> (u64, u64) {
+    let answer = container_usage(addr, "proj-test").await;
+    let of = |field: &str| answer[field].as_u64().unwrap();
+    (of("ingestPayloadBytes"), of("ingestRecords"))
 }
 
-/// `name`'s current usage answer.
-async fn usage(addr: std::net::SocketAddr, name: &str) -> serde_json::Value {
-    let path = format!("/v1/streams/{name}/usage/current");
-    let (st, _, body) = preq(addr, "GET", &path, &KEY, b"").await;
-    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
-    serde_json::from_slice(&body).unwrap()
+async fn with_rollup(state: &Arc<crate::http::AppState>) {
+    let rollup = crate::rollup::UsageRollup::open(state.data_store.clone(), "", &state.config);
+    install_rollup(state, rollup.await.unwrap()).await;
 }
 
-async fn append(addr: std::net::SocketAddr, name: &str) {
-    let path = format!("/v1/streams/{name}/records");
-    let (st, _, _) = preq(addr, "POST", &path, &KEY, RECORD).await;
-    assert_eq!(st, 200);
-}
-
-/// Two billed streams, drained and rolled up, then one more write to `rs-b`
-/// the ledger never sees before the process stops; a restart over the same
-/// store re-emits `rs-b` alone, `rs-a`'s totals are unchanged and `rs-b`'s
-/// gain exactly that write; one more write after the restart adds exactly
-/// its bytes.
+/// Two streams, drained and rolled up, then one more write the ledger never
+/// sees before the process stops. A drain writes nothing to the log: its row
+/// is as the append left it. A restart over the same store sends the logs'
+/// rows again, which bills exactly the one write more, and a write after the
+/// restart adds exactly its bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_restart_re_emits_only_the_unacknowledged_and_the_rollup_bills_it_once() {
+async fn a_restart_sends_each_row_again_and_the_rollup_bills_it_once() {
     let _xr = crate::billing::billing_clock_lock().read().await;
     let store = mem();
     let (state, addr) = http_rig_at(store.clone(), RigRuntime::first()).await;
-    let rollup = crate::rollup::UsageRollup::open(state.data_store.clone(), "", &state.config)
-        .await
-        .unwrap();
-    install_rollup(&state, rollup).await;
+    with_rollup(&state).await;
     for (name, appends) in [("rs-a", 2), ("rs-b", 1)] {
-        let path = format!("/v1/streams/{name}");
-        let (st, _, _) = preq(addr, "PUT", &path, &KEY, br#"{"format":{"kind":"json"}}"#).await;
-        assert_eq!(st, 201);
+        create_json_stream(addr, name).await;
         for _ in 0..appends {
-            append(addr, name).await;
+            post_record(addr, name, None, RECORD).await;
         }
     }
-    assert!(settle(&state).await >= 2, "both segments' snapshots");
-    assert_eq!(settle(&state).await, 0, "the dirty set is clear");
-    let before = [usage(addr, "rs-a").await, usage(addr, "rs-b").await];
-    assert_eq!(before[0]["ingestPayloadBytes"], 2 * RECORD.len() as u64);
-    assert_eq!(before[1]["ingestRecords"], 1);
-    append(addr, "rs-b").await;
+    let mut rows = Vec::new();
+    for engine in state.shards.engines() {
+        rows.push((engine.clone(), project_row(&engine, "proj-test").await));
+    }
+    settle_usage(&state).await;
+    assert_eq!(ingested(addr).await, (3 * 26, 3));
+    for (engine, row) in rows.drain(..) {
+        assert_eq!(project_row(&engine, "proj-test").await, row, "written back");
+    }
+    assert_eq!(crate::billing::drain_once(&state).await.unwrap(), 0);
+    post_record(addr, "rs-b", None, RECORD).await;
     engine_shutdown(&state).await;
+    state.rollup.get().unwrap().db.close().await.unwrap();
 
-    let (state, addr) = http_rig_at(store.clone(), RigRuntime::incarnation(1)).await;
-    let rollup = crate::rollup::UsageRollup::open(state.data_store.clone(), "", &state.config)
-        .await
-        .unwrap();
-    install_rollup(&state, rollup).await;
-    // A read opens the shard; the open marks only the usage-dirty index's
-    // member, rs-b.
+    let (state, addr) = http_rig_at(store, RigRuntime::incarnation(1)).await;
+    with_rollup(&state).await;
+    assert_eq!(ingested(addr).await, (3 * 26, 3), "as the ledger had it");
+    // Opens both logs.
     for name in ["rs-a", "rs-b"] {
-        let path = format!("/v1/streams/{name}/records");
-        let (st, _, _) = preq(addr, "GET", &path, &KEY, b"").await;
-        assert_eq!(st, 200);
+        let sref = state.deployment.raw_adapter_sref(name);
+        let desc = super::billing_closure_debts::stored(&state, &sref).await;
+        super::billing_closure_debts::engine_of(&state, &desc, 0).await;
     }
-    let sref = state.deployment.raw_adapter_sref("rs-b");
-    let desc = super::billing_closure_debts::stored(&state, &sref).await;
-    let engine = super::billing_closure_debts::engine_of(&state, &desc, 0).await;
-    assert_eq!(
-        engine.usage_dirty_scan().await.unwrap(),
-        [(desc.storage_hash(), 2)],
-        "the fresh process marks only the unacknowledged segment, at its durable version"
-    );
-    settle(&state).await;
-    let rolled = [usage(addr, "rs-a").await, usage(addr, "rs-b").await];
-    for f in ["ingestPayloadBytes", "ingestRecords", "ownedStoredBytesNow"] {
-        assert_eq!(rolled[0][f], before[0][f], "rs-a's {f} after the restart");
-    }
-    assert_eq!(rolled[1]["ingestRecords"], 2);
-    assert_eq!(rolled[1]["ingestPayloadBytes"], 2 * RECORD.len() as u64);
-    append(addr, "rs-a").await;
-    settle(&state).await;
-    let last = usage(addr, "rs-a").await;
-    assert_eq!(last["ingestPayloadBytes"], 3 * RECORD.len() as u64);
-    assert_eq!(last["ingestRecords"], 3);
+    settle_usage(&state).await;
+    assert_eq!(ingested(addr).await, (4 * 26, 4));
+    post_record(addr, "rs-a", None, RECORD).await;
+    settle_usage(&state).await;
+    assert_eq!(ingested(addr).await, (5 * 26, 5));
+    assert_eq!(roll_up(&state).await, 0);
     engine_shutdown(&state).await;
 }

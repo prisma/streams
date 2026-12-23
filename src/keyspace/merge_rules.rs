@@ -19,7 +19,9 @@ pub(crate) enum MergeRule {
     /// the merged leaf does not hold; `'L'`, `'C'`: cursors; `'E'`: a source's pending release is
     /// not in the merged leaf's holdings).
     Drop,
-    /// Written fresh for the merged leaf (`'Y'`: its layout and its own home).
+    /// Written fresh for the merged leaf (`'Y'`: its layout and its own home; `'B'`: the sources'
+    /// usage rows closed at the merge, and the mark that its streams are not counted yet,
+    /// `billing::project_usage::handed_over`).
     WrittenFresh,
     /// Recomputed from the merged leaf's queues' state rows (`'N'`, S3b's gauges).
     Recomputed,
@@ -35,18 +37,16 @@ pub(crate) fn merge_rule(t: u8) -> Option<MergeRule> {
         tag::DIRECTORY
         | tag::POINTER
         | tag::HEAD
-        | tag::USAGE_DEBT
         | tag::UNSEALED
-        | tag::USAGE_DIRTY
         | tag::ROSTER
         | b'D'
         | b'Z'
-        // A source that owes an index repair passes it on: M's 'W' and 'M' rows are that
-        // source's unioned, so M's open recomputes them from every tail.
+        // A source that owes an index repair passes it on: M's 'W' rows are that source's
+        // unioned, so M's open recomputes them from every tail.
         | tag::REPAIR => Union,
         tag::REFCOUNT | tag::ORPHAN => Sum,
         tag::GARBAGE | tag::CURSOR | tag::RELEASE | b'C' => Drop,
-        tag::IDENTITY => WrittenFresh,
+        tag::IDENTITY | tag::USAGE => WrittenFresh,
         b'N' => Recomputed,
         b'T' => Absent,
         _ => return None,

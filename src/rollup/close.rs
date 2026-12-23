@@ -1,14 +1,12 @@
 //! Month close has two resumable phases. Each bounded input page is staged
 //! completely before its rows and exclusive resume cursor commit together.
-//! Carry pages share month and aggregate caches so multiple segments of one
-//! stream cannot overwrite each other's accrual.
+//! Carry pages share month and aggregate caches so a container's shard logs
+//! cannot overwrite each other's accrual.
 
 use super::{
-    AggRow, FrozenTotals, MonthRow, SegmentState, UsageRollup, close_scan_range, decode_json,
-    get_json, k_container, k_month, k_month_prefix, k_name, month_start_ms, next_month,
-    parse_month,
+    AggRow, FrozenTotals, MonthRow, ShardState, UsageRollup, close_scan_range, decode_json,
+    get_json, k_container, k_month, k_month_prefix, month_start_ms, next_month, parse_month,
 };
-use crate::billing::BillingIdentity;
 use serde::de::DeserializeOwned;
 use slatedb::WriteBatch;
 use std::collections::{HashMap, hash_map::Entry};
@@ -26,7 +24,7 @@ impl UsageRollup {
     /// persisted oldest-unclosed marker. A rollup that was down across
     /// one or more boundaries catches up oldest-first; the marker
     /// advances only after that month's close completed, so a crash
-    /// resumes at the same month. Returns (month, streams closed).
+    /// resumes at the same month. Returns (month, containers closed).
     pub(crate) async fn close_months_due(
         &self,
         grace_ms: i64,
@@ -105,12 +103,12 @@ impl UsageRollup {
         if close.now < close.boundary + grace_ms {
             return Ok(0);
         }
-        let segment_cursor = format!("meta/close-seg-cursor/{}", close.month).into_bytes();
+        let carry_cursor = format!("meta/close-carry-cursor/{}", close.month).into_bytes();
         let finalize_cursor = format!("meta/close-fin-cursor/{}", close.month).into_bytes();
-        close.carry(&segment_cursor).await?;
+        close.carry(&carry_cursor).await?;
         let closed = close.finalize(&finalize_cursor).await?;
         let mut batch = WriteBatch::new();
-        batch.delete(segment_cursor);
+        batch.delete(carry_cursor);
         batch.delete(finalize_cursor);
         self.db.write(batch).await?;
         Ok(closed)
@@ -155,7 +153,7 @@ impl MonthClose<'_> {
         let mut after = self.rollup.db.get(cursor).await?.map(|v| v.to_vec());
         loop {
             let rows = self
-                .read_page::<SegmentState>(b"segment/", after.as_deref())
+                .read_page::<ShardState>(b"shard-proj/", after.as_deref())
                 .await?;
             let Some((last_key, _)) = rows.last() else {
                 break;
@@ -168,7 +166,7 @@ impl MonthClose<'_> {
                 aggregates: HashMap::new(),
             };
             for (key, state) in rows {
-                page.segment(key, state).await?;
+                page.shard(key, state).await?;
             }
             let mut batch = page.into_batch()?;
             batch.put(cursor, last_key.clone());
@@ -216,7 +214,7 @@ impl MonthClose<'_> {
     ) -> anyhow::Result<usize> {
         let parts: Vec<&str> = std::str::from_utf8(key)?.split('/').collect();
         anyhow::ensure!(
-            parts.len() == 4
+            parts.len() == 3
                 && parts[0] == "month"
                 && parts[1] == self.month
                 && parts.iter().all(|p| !p.is_empty()),
@@ -225,16 +223,16 @@ impl MonthClose<'_> {
         if row.finalized_at_ms.is_some() {
             return Ok(0);
         }
-        for segment in row.segments.values_mut() {
-            if segment.final_seen || segment.accounted_through_ms >= self.boundary {
+        for shard in row.shards.values_mut() {
+            if shard.final_seen || shard.accounted_through_ms >= self.boundary {
                 continue;
             }
-            let current: u128 = segment.storage_byte_ms.parse().unwrap_or(0);
-            let from = segment.accounted_through_ms.max(self.start);
-            let add = super::storage::byte_ms(segment.gauge_bytes, from, self.boundary);
-            segment.storage_byte_ms = (current + add).to_string();
-            segment.accounted_through_ms = self.boundary;
-            segment.final_seen = true;
+            let current: u128 = shard.storage_byte_ms.parse().unwrap_or(0);
+            let from = shard.accounted_through_ms.max(self.start);
+            let add = super::storage::byte_ms(shard.gauge_bytes, from, self.boundary);
+            shard.storage_byte_ms = (current + add).to_string();
+            shard.accounted_through_ms = self.boundary;
+            shard.final_seen = true;
         }
         row.finalized_at_ms = Some(self.now);
         row.frozen = Some(FrozenTotals {
@@ -249,7 +247,7 @@ impl MonthClose<'_> {
         });
         // The immutable invoice and its publication outbox use identical bytes
         // in this page's durable batch. Failed publication retries the outbox.
-        let pending = format!("artifact-pending/{}/{}/{}", self.month, parts[2], parts[3]);
+        let pending = format!("artifact-pending/{}/{}", self.month, parts[2]);
         let value = serde_json::to_vec(&row)?;
         batch.put(pending.into_bytes(), value.clone());
         batch.put(key, value);
@@ -265,32 +263,23 @@ struct CarryPage<'a, 'b> {
 }
 
 impl CarryPage<'_, '_> {
-    async fn segment(&mut self, key: Vec<u8>, mut state: SegmentState) -> anyhow::Result<()> {
+    async fn shard(&mut self, key: Vec<u8>, mut state: ShardState) -> anyhow::Result<()> {
         let parts: Vec<&str> = std::str::from_utf8(&key)?.split('/').collect();
         anyhow::ensure!(
-            parts.len() == 4 && parts[0] == "segment" && parts.iter().all(|p| !p.is_empty()),
-            "invalid segment accounting key"
+            parts.len() == 3 && parts[0] == "shard-proj" && parts.iter().all(|p| !p.is_empty()),
+            "invalid shard accounting key"
         );
-        let segment: u32 = parts[3].parse()?;
+        let (container, home) = (parts[1], parts[2].parse::<u32>()?);
         if state.storage_accounted_through_ms >= self.close.boundary {
             return Ok(());
         }
-        let identity = BillingIdentity {
-            container_id: parts[1].to_owned(),
-            stream_id: parts[2].to_owned(),
-            stream_name: state.stream_name.clone(),
-        };
-        let month_key = k_month(
-            &self.close.month,
-            &identity.container_id,
-            &identity.stream_id,
-        );
+        let month_key = k_month(&self.close.month, container);
         let mut row = match self.months.get(&month_key) {
             Some(row) => row.clone(),
             None => get_json::<MonthRow>(&self.close.rollup.db, &month_key).await?,
         };
-        let month_segment = row.segments.entry(segment).or_default();
-        if !month_segment.final_seen {
+        let held = row.shards.entry(home).or_default();
+        if !held.final_seen {
             if state.owned_frame_bytes_current > 0 {
                 // Both bounds of `from` are short of the boundary: the state's
                 // by the return above, the month's start by construction.
@@ -300,16 +289,14 @@ impl CarryPage<'_, '_> {
                     from,
                     self.close.boundary,
                 );
-                let current: u128 = month_segment.storage_byte_ms.parse().unwrap_or(0);
-                month_segment.storage_byte_ms = (current + add).to_string();
-                self.add_storage(&identity, add).await?;
+                let current: u128 = held.storage_byte_ms.parse().unwrap_or(0);
+                held.storage_byte_ms = (current + add).to_string();
+                let aggregate = k_container(&self.close.month, container);
+                self.aggregate(aggregate).await?.add_storage(add);
             }
-            month_segment.gauge_bytes = state.owned_frame_bytes_current;
-            month_segment.accounted_through_ms = self.close.boundary;
-            month_segment.final_seen = true;
-            if row.stream_name.is_empty() {
-                row.stream_name = state.stream_name.clone();
-            }
+            held.gauge_bytes = state.owned_frame_bytes_current;
+            held.accounted_through_ms = self.close.boundary;
+            held.final_seen = true;
             row.updated_ms = self.close.now;
             self.months.insert(month_key, row);
         }
@@ -326,26 +313,6 @@ impl CarryPage<'_, '_> {
                 entry.insert(row)
             }
         })
-    }
-
-    async fn add_storage(
-        &mut self,
-        identity: &BillingIdentity,
-        amount: u128,
-    ) -> anyhow::Result<()> {
-        let name_key = k_name(
-            &self.close.month,
-            &identity.container_id,
-            &identity.stream_name,
-        );
-        let name = self.aggregate(name_key).await?;
-        name.add_storage(amount);
-        if !name.incarnations.contains(&identity.stream_id) {
-            name.incarnations.push(identity.stream_id.clone());
-        }
-        let container_key = k_container(&self.close.month, &identity.container_id);
-        self.aggregate(container_key).await?.add_storage(amount);
-        Ok(())
     }
 
     fn into_batch(mut self) -> anyhow::Result<WriteBatch> {

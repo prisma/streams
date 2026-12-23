@@ -594,6 +594,7 @@ async fn prepare(
     )
     .await;
     stages.mark("fold");
+    super::usage::count(parent).await?;
     let gate = &parent.gc_state().gate;
     gate.set_collection_off(true);
     // A planned move that claimed the parent after the refusals ran (F6, step 1): it set
@@ -722,7 +723,7 @@ async fn copy(op: &Op<'_>, actor: &Actor<'_>, prepared: Prepared) -> Result<(), 
     let rows = &log.rows;
     let planned = plan(store, parent, children, &log, boundaries).await?;
     let Planned {
-        plan,
+        mut plan,
         read,
         held,
         objects,
@@ -757,6 +758,7 @@ async fn copy(op: &Op<'_>, actor: &Actor<'_>, prepared: Prepared) -> Result<(), 
     // A clone CASes its final checkpoint onto the parent's manifest, which no writer epoch fences
     // (S4-REVIEW-rev2 N1): ownership is checked right before and right after them.
     actor.still_owned("the clones").await?;
+    super::usage::seed(&mut plan, rows, parent.home())?;
     let clones = children.iter().zip(&plan).map(|(child, (routed, counts))| {
         let seed = seed_rows(routed, counts, child.home);
         clone_child(parent, &checkpoint, child, seed)

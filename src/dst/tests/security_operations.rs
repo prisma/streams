@@ -24,7 +24,7 @@ const CREDENTIAL: &str = "c-ops";
 /// here: the agreement test below proves the gate resolves SOME operation
 /// wherever the entry dispatches, and only this table proves it is the
 /// operation with the right scope.
-const OPERATIONS: [(&str, &str, &[Scope]); 14] = [
+const OPERATIONS: [(&str, &str, &[Scope]); 13] = [
     ("PUT", "/v1/streams/opgrid", &[Scope::Create]),
     ("GET", "/v1/streams/opgrid", &[Scope::MetadataRead]),
     ("DELETE", "/v1/streams/opgrid", &[Scope::LifecycleManage]),
@@ -66,12 +66,11 @@ const OPERATIONS: [(&str, &str, &[Scope]); 14] = [
         "/v1/streams/opgrid/consumers/c",
         &[Scope::ConsumersConfigure],
     ),
-    ("GET", "/v1/streams/opgrid/usage", &[Scope::UsageRead]),
 ];
 
 /// Requests the entry refuses by route, with the refusal a fully scoped
 /// credential gets.
-const UNDISPATCHABLE: [(&str, &str, u16, &str); 6] = [
+const UNDISPATCHABLE: [(&str, &str, u16, &str); 5] = [
     ("POST", "/v1/streams/opgrid", 404, "unknown_route"),
     ("PUT", "/v1/streams/opgrid:seal", 404, "unknown_route"),
     (
@@ -92,27 +91,16 @@ const UNDISPATCHABLE: [(&str, &str, u16, &str); 6] = [
         405,
         "method_not_allowed",
     ),
-    (
-        "POST",
-        "/v1/streams/opgrid/usage",
-        405,
-        "method_not_allowed",
-    ),
 ];
 
 /// Every resource shape the product grammar classifies, on a stream that
 /// never exists.
-const SHAPES: [&str; 4] = [
-    "opgrid",
-    "opgrid/records",
-    "opgrid/consumers/c",
-    "opgrid/usage",
-];
+const SHAPES: [&str; 3] = ["opgrid", "opgrid/records", "opgrid/consumers/c"];
 
 /// Requests that name no product operation, each with the scope a
 /// credential lacks and the route refusal it gets without it. A HEAD answer
 /// carries no body, so its code is empty.
-const NO_OPERATION_WITHHELD: [(&str, &str, Scope, u16, &str); 6] = [
+const NO_OPERATION_WITHHELD: [(&str, &str, Scope, u16, &str); 5] = [
     (
         "POST",
         "/v1/streams/opgrid",
@@ -145,13 +133,6 @@ const NO_OPERATION_WITHHELD: [(&str, &str, Scope, u16, &str); 6] = [
         "GET",
         "/v1/streams/opgrid/consumers/c:pull",
         Scope::ConsumersPull,
-        405,
-        "method_not_allowed",
-    ),
-    (
-        "POST",
-        "/v1/streams/opgrid/usage",
-        Scope::UsageRead,
         405,
         "method_not_allowed",
     ),

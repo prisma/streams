@@ -8,38 +8,12 @@ use std::sync::Arc;
 
 /// Drain billing debt until the sweep's own probes read clean, so the
 /// retention decision under test is the MAINTENANCE one.
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "drain_billing_clean; the fixture drains billing debt until its own probes read clean; each pass's result is irrelevant to the cleanliness it polls for"
-)]
 async fn drain_billing_clean(state: &Arc<crate::http::AppState>, prefixes: &[&str]) {
-    for _ in 0..200 {
-        let _ = crate::billing::drain_once(state).await;
-        let mut clean = true;
-        for p in prefixes {
-            let Some(e) = state.shards.open(p) else {
-                continue;
-            };
-            let dirty = e
-                .usage_dirty_scan()
-                .await
-                .map(|d| !d.is_empty())
-                .unwrap_or(true);
-            let finals = e
-                .usage_month_finals()
-                .await
-                .map(|f| !f.is_empty())
-                .unwrap_or(true);
-            if dirty || finals {
-                clean = false;
-            }
+    for prefix in prefixes {
+        if let Some(engine) = state.shards.open(prefix) {
+            super::fixture_billing::drain_log(state, &engine).await;
         }
-        if clean {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    panic!("billing debt never drained clean");
 }
 
 /// R27-2a: a restart leaves durable maintenance backlog on a shard no
@@ -585,10 +559,9 @@ async fn internal_touch_does_not_leak_an_engine_from_the_rotation() {
     }
 }
 
-/// The sweep lock, and the billing clock's read lock: the walk judges a
-/// stream expired on the billing clock, while `stream-ttl` stamps the expiry
-/// from the wall clock, so a scenario that injects an earlier billing clock
-/// (it holds the write lock) would hide every expired stream from the walk.
+/// The sweep lock, and the billing clock's read lock: a purge the sweep runs
+/// bills on the billing clock, so no scenario beside this one may inject it
+/// (that takes the write lock).
 async fn serial_on_the_real_clock() -> (
     tokio::sync::MutexGuard<'static, ()>,
     tokio::sync::RwLockReadGuard<'static, ()>,
@@ -596,6 +569,17 @@ async fn serial_on_the_real_clock() -> (
     let serial = sweep_lock().lock().await;
     let clock = crate::billing::billing_clock_lock().read().await;
     (serial, clock)
+}
+
+/// Every stream of `names` expired longer ago than the walk waits before it
+/// makes a tombstone of one.
+async fn long_expired(state: &Arc<crate::http::AppState>, names: &[String]) {
+    let delay = crate::application::creation::EXPIRY_TOMBSTONE_DELAY_MS;
+    let at = crate::shard::now_ms() - delay - 60_000;
+    for name in names {
+        let sref = state.deployment.raw_adapter_sref(name);
+        super::billing_closure_debts::expire(&[state], &sref, at).await;
+    }
 }
 
 /// While a walk scenario runs, no scenario can inject a billing clock.
@@ -606,7 +590,7 @@ async fn a_walk_scenario_excludes_an_injected_billing_clock() {
 }
 
 /// R29: the tombstone walk must consume the SAME scheduler budget
-/// BEFORE opening. Terminal (TTL-expired) descriptors spanning every
+/// BEFORE opening. Terminal (long-expired) descriptors spanning every
 /// physical shard used to open one engine per route for the whole
 /// page and only bound afterwards; now over-budget routes defer to
 /// the next sweep and the peak gauge covers walk opens too.
@@ -621,7 +605,7 @@ async fn tombstone_walk_peak_residency_stays_under_the_budget() {
         "11".to_string(),
     ];
     let (state, addr) = http_rig_cold_seal(store, prefixes.clone()).await;
-    let ct = [("content-type", "application/json"), ("stream-ttl", "1")];
+    let ct = [("content-type", "application/json"), ("stream-ttl", "3600")];
     // TTL streams with data covering all four shards.
     let mut covered: std::collections::HashSet<String> = Default::default();
     let mut names = Vec::new();
@@ -656,8 +640,9 @@ async fn tombstone_walk_peak_residency_stays_under_the_budget() {
     assert_eq!(covered.len(), 4);
     let pref_refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
     drain_billing_clean(&state, &pref_refs).await;
-    // Cold-close everything, let the TTL lapse so every descriptor is
-    // terminal, and force fresh registry reads.
+    // Expire every stream longer ago than the walk waits, so every
+    // descriptor is terminal, and cold-close everything.
+    long_expired(&state, &names).await;
     let engines: Vec<_> = prefixes
         .iter()
         .filter_map(|p| {
@@ -679,12 +664,6 @@ async fn tombstone_walk_peak_residency_stays_under_the_budget() {
         state.shards.clear_holdoff(p);
     }
     drop(engines); // retirement already closed them
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-    for n in &names {
-        state
-            .registry
-            .invalidate(&state.deployment.raw_adapter_sref(n));
-    }
     crate::billing::sweep_open_peak_reset(&state);
     // Several sweeps: the walk pages terminal descriptors on all four
     // shards; deferred routes get their turn on later sweeps.
@@ -700,14 +679,10 @@ async fn tombstone_walk_peak_residency_stays_under_the_budget() {
 
 /// R30: walk FAIRNESS, not just bounded peak. Two shards carry pinned
 /// maintenance debt (sealer cold) and occupy the residency budget;
-/// TTL-expired streams on the OTHER two shards still get their billing
-/// closures within bounded sweeps — the walk's continuation cursor
+/// long-expired streams on the OTHER two shards are still asked to purge
+/// within bounded sweeps — the walk's continuation cursor
 /// resumes at the deferred page instead of restarting at the first
 /// descriptor, and the residence quantum rotates the occupants out.
-#[expect(
-    clippy::too_many_lines,
-    reason = "walk fairness scenario; two shards' pinned debt, the occupied budget and the alternating walk form one causal sequence; helper phases would hide which shard the walk starved"
-)]
 #[expect(
     clippy::excessive_nesting,
     reason = "tombstone_walk_fairness_under_occupied_budget; the fixture nests the pin request inside the first-seen check of the shard walk; flattening it would separate the pin from the shard it occupies"
@@ -724,7 +699,7 @@ async fn tombstone_walk_fairness_under_occupied_budget() {
     ];
     let (state, addr) = http_rig_cold_seal(store, prefixes.clone()).await;
     let ct = [("content-type", "application/json")];
-    let ttl = [("content-type", "application/json"), ("stream-ttl", "1")];
+    let ttl = [("content-type", "application/json"), ("stream-ttl", "3600")];
     // Pin maintenance debt on two shards; TTL victims on the others.
     let mut pinned: std::collections::HashSet<String> = Default::default();
     let mut expired_shards: std::collections::HashSet<String> = Default::default();
@@ -779,6 +754,7 @@ async fn tombstone_walk_fairness_under_occupied_budget() {
     assert_eq!(expired_shards.len(), 2);
     let pref_refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
     drain_billing_clean(&state, &pref_refs).await;
+    long_expired(&state, &expired_names).await;
     // The maintenance debt stays pinned: the cold sealer never retires it.
     let engines: Vec<_> = prefixes
         .iter()
@@ -801,12 +777,6 @@ async fn tombstone_walk_fairness_under_occupied_budget() {
         state.shards.clear_holdoff(p);
     }
     drop(engines); // retirement already closed them
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-    for n in &expired_names {
-        state
-            .registry
-            .invalidate(&state.deployment.raw_adapter_sref(n));
-    }
     let submits0 = WALK_CLOSE_SUBMITS_SNAPSHOT();
     // Bounded sweeps: quantum rotation + walk cursor must reach BOTH
     // expired shards even while pinned debt keeps re-occupying slots.
@@ -821,7 +791,7 @@ async fn tombstone_walk_fairness_under_occupied_budget() {
     }
     assert!(
         ok,
-        "expired shards starved: walk close submits {} -> {}",
+        "expired shards starved: walk purge requests {} -> {}",
         submits0,
         WALK_CLOSE_SUBMITS_SNAPSHOT()
     );

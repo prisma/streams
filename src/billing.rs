@@ -1,9 +1,9 @@
 //! Billing, usage, and telemetry core (docs/OBSERVABILITY-BILLING.md).
 //!
 //! Four planes, each with a single job:
-//!   1. data-plane billing state  — exact per-segment ingest/storage
-//!      accumulators updated in the SAME shard WriteBatch as the
-//!      records they describe (shard.rs committer);
+//!   1. data-plane billing state  — exact ingest/storage counters, one
+//!      row a project in each shard log, updated in the SAME WriteBatch
+//!      as the records they describe (`shard::project_usage`);
 //!   2. the `_usage` ledger       — an internal total-order stream of idempotent usage observations;
 //!   3. the usage rollup          — one SlateDB materialization (dashboard point reads);
 //!   4. operational telemetry     — `_ops_events` (typed, durable,
@@ -15,9 +15,7 @@
 //! shard.rs, the read meter at the public response coordinator, the
 //! rollup in rollup.rs).
 //!
-//! Design rule this module enforces everywhere: **a stream name is
-//! display metadata, not the billing identity** — billing keys are
-//! (account, project, stream incarnation).
+//! Usage is billed to a project; no figure names a stream.
 
 use crate::http::AppState;
 use serde::{Deserialize, Serialize};
@@ -38,9 +36,9 @@ mod sweep_custody;
 pub(crate) use sweep_custody::SweepCustody;
 pub(crate) mod telemetry_loop;
 pub(crate) use telemetry_loop::spawn_telemetry;
+pub(crate) mod project_usage;
 pub(crate) mod replaced;
-mod storage_clock;
-pub(crate) mod stored_meta;
+pub(crate) mod tail_usage;
 mod walk;
 
 // ---------------------------------------------------------------------
@@ -67,17 +65,10 @@ pub(crate) fn is_reserved_stream(name: &str) -> bool {
 // Identity
 // ---------------------------------------------------------------------
 
-/// Who gets the invoice line. `stream_id` is the immutable incarnation
-/// (the descriptor's `stream_epoch` hex) — deleting and recreating a
-/// name yields a NEW identity, and a stale observation for the old one
-/// can never mutate the new stream's rollup.
+/// Who gets the invoice line.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct BillingIdentity {
     pub container_id: String,
-    /// Immutable resource incarnation: hex stream_epoch.
-    pub stream_id: String,
-    /// Display and lookup metadata only.
-    pub stream_name: String,
 }
 
 /// Which process observed it. `boot` changes on every process start, so
@@ -172,114 +163,11 @@ pub(crate) fn parse_month(s: &str) -> Option<(i32, u32)> {
 }
 
 // ---------------------------------------------------------------------
-// Data-plane billing state (the row the committer maintains)
-// ---------------------------------------------------------------------
-
-/// Exact, durable, per-segment cumulative billing state. Lives in the
-/// shard DB under `<seg-hash>'B'`, written in the SAME WriteBatch as
-/// the records it describes — a committed append and its usage are one
-/// atomic fact. Restart- and ownership-move-safe by construction: the
-/// row moves with the shard.
-///
-/// JSON-encoded with defaults: the row is written once per commit
-/// GROUP (not per record), so codec cost is noise next to the WAL
-/// write, and `#[serde(default)]` gives forward evolution without a
-/// hand-rolled binary version ladder.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct SegmentBillingMetaV1 {
-    #[serde(default)]
-    pub v: u16,
-    // Identity, captured at first append and immutable for the life of
-    // the incarnation (a recreation is a different segment identity).
-    #[serde(default, rename = "container_id")]
-    pub project_id: String,
-    #[serde(default)]
-    pub stream_id: String,
-    #[serde(default)]
-    pub stream_name: String,
-    #[serde(default)]
-    pub segment_id: u32,
-
-    /// Monotone version: bumps on every mutation; the rollup keeps the
-    /// largest and never double-adds a snapshot it has already seen.
-    #[serde(default)]
-    pub usage_version: u64,
-
-    // Lifetime totals (never reset).
-    #[serde(default)]
-    pub ingest_payload_bytes_total: u64,
-    #[serde(default)]
-    pub ingest_records_total: u64,
-
-    /// The billable storage gauge: canonical encrypted frame bytes this
-    /// segment owns. Unchanged by absorption/trim/compaction; zeroed by
-    /// hard deletion.
-    #[serde(default)]
-    pub owned_frame_bytes_current: u64,
-    /// Storage byte-time is integrated up to here.
-    #[serde(default)]
-    pub storage_accounted_through_ms: i64,
-
-    // Current-month exact accumulators. Rollover splits elapsed storage
-    // time at the UTC boundary; the closed month's final numbers are
-    // staged into the outbox in the same WriteBatch.
-    #[serde(default)]
-    pub month_year: i32,
-    #[serde(default)]
-    pub month_month: u32,
-    #[serde(default)]
-    pub month_ingest_payload_bytes: u64,
-    #[serde(default)]
-    pub month_ingest_records: u64,
-    /// u128 as string (JSON numbers cap at 2^53 usefully; byte-ms for a
-    /// large stream-month exceeds it).
-    #[serde(default)]
-    pub month_storage_byte_ms: String,
-
-    #[serde(default)]
-    pub retained_by_forks: bool,
-}
-
-/// What an append request carries so the committer can attribute its
-/// durable billing state: the identity plus which logical segment the
-/// submit hash addresses. One Arc per request, built where the
-/// descriptor is already in hand.
-#[derive(Clone, Debug)]
-pub(crate) struct BillingRef {
-    pub identity: BillingIdentity,
-    pub segment_id: u32,
-}
-
-impl SegmentBillingMetaV1 {
-    /// The `_usage` view of this row (live or closed-month final).
-    pub(crate) fn to_snapshot(&self, month_final: bool) -> SegmentSnapshot {
-        SegmentSnapshot {
-            identity: BillingIdentity {
-                container_id: self.project_id.clone(),
-                stream_id: self.stream_id.clone(),
-                stream_name: self.stream_name.clone(),
-            },
-            segment_id: self.segment_id,
-            usage_version: self.usage_version,
-            month: month_str(self.month_year, self.month_month),
-            month_final,
-            ingest_payload_bytes_month: self.month_ingest_payload_bytes,
-            ingest_records_month: self.month_ingest_records,
-            owned_frame_bytes_current: self.owned_frame_bytes_current,
-            storage_byte_ms_month: self.month_storage_byte_ms.clone(),
-            storage_accounted_through_ms: self.storage_accounted_through_ms,
-            retained_by_forks: self.retained_by_forks,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
 // `_usage` ledger schema (JSON records)
 // ---------------------------------------------------------------------
 
 /// Envelope common to every `_usage` record. `event_id` is
-/// deterministic for snapshots and lifecycle observations (replays
-/// deduplicate downstream); read batches identify by (source, seq).
+/// deterministic for snapshots (replays deduplicate downstream); read batches identify by (source, seq).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct UsageEnvelope {
     pub v: u16,
@@ -294,19 +182,20 @@ pub(crate) struct UsageEnvelope {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum UsagePayload {
-    SegmentSnapshot(SegmentSnapshot),
+    ShardProject(ShardProjectSnapshot),
     ReadBatch(ReadBatch),
-    StreamLifecycle(StreamLifecycle),
     UsageCorrection(UsageCorrection),
 }
 
-/// Exact durable ingest/storage state for one segment, either the live
-/// row (`month_final: false`) or a closed month's final numbers.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct SegmentSnapshot {
+/// A project's durable ingest and storage in one shard log: the month it is
+/// in (`month_final: false`) or a closed month's final figures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ShardProjectSnapshot {
     #[serde(flatten)]
     pub identity: BillingIdentity,
-    pub segment_id: u32,
+    /// The log's home in the cell's topology: no two logs of a cell share one.
+    pub shard_home: u32,
+    /// The log's change the figures are of; the rollup keeps the greatest.
     pub usage_version: u64,
     pub month: String,
     pub month_final: bool,
@@ -316,17 +205,16 @@ pub(crate) struct SegmentSnapshot {
     /// u128 as string.
     pub storage_byte_ms_month: String,
     pub storage_accounted_through_ms: i64,
-    pub retained_by_forks: bool,
 }
 
-impl SegmentSnapshot {
-    /// Deterministic id: same (segment incarnation, month, version) →
-    /// same id, so a re-emitted snapshot deduplicates.
+impl ShardProjectSnapshot {
+    /// Deterministic id: same (project, log, month, version) → same id, so a
+    /// re-emitted snapshot deduplicates.
     pub(crate) fn deterministic_event_id(&self) -> String {
         format!(
             "snap/{}/{}/{}/{}{}",
-            self.identity.stream_id,
-            self.segment_id,
+            self.identity.container_id,
+            self.shard_home,
             self.month,
             self.usage_version,
             if self.month_final { "/final" } else { "" }
@@ -358,21 +246,6 @@ pub(crate) struct ReadRow {
     pub queue_operations: u64,
     #[serde(default)]
     pub append_requests: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct StreamLifecycle {
-    #[serde(flatten)]
-    pub identity: BillingIdentity,
-    /// created | soft_deleted | hard_deleted | expired | fork_retained
-    pub transition: String,
-    pub at_ms: i64,
-}
-
-impl StreamLifecycle {
-    pub(crate) fn deterministic_event_id(&self) -> String {
-        format!("life/{}/{}", self.identity.stream_id, self.transition)
-    }
 }
 
 /// Explicit post-close correction — finalized months are never silently
@@ -413,37 +286,6 @@ pub(crate) struct UsageCorrection {
     pub storage_byte_ms_delta: String,
 }
 
-// ---------------------------------------------------------------------
-// Shard-DB key layout for billing rows
-// ---------------------------------------------------------------------
-
-/// `<seg-hash>'B'` → SegmentBillingMetaV1 (JSON). Tag byte `B` is
-/// unused by any other row family in the shard keyspace.
-pub(crate) fn billing_meta_key(hash: &[u8; 16]) -> Vec<u8> {
-    let mut k = crate::keyspace::stream_row(hash, 1);
-    k.push(b'B');
-    k
-}
-
-/// The usage debt index's row of `hash` (S3a-DESIGN §2.5): present whenever
-/// the stream holds a month final, so one first-row read finds a shard's
-/// debt. The month finals are in their stream's range, deleted through the
-/// committer so acknowledgment serializes with concurrent appends.
-pub(crate) fn usage_debt_key(hash: &[u8; 16]) -> Vec<u8> {
-    let mut k = crate::spill::runindex::sentinel_prefix(crate::keyspace::tag::USAGE_DEBT);
-    k.extend_from_slice(hash);
-    k
-}
-
-/// Closed-month final snapshots awaiting emission: `hash ‖ 'V' ‖ "YYYY-MM"`
-/// → SegmentSnapshot (JSON, self-contained). Rare — one per segment-month —
-/// and deleted after the ledger acknowledges.
-pub(crate) fn usage_month_final_key(hash: &[u8; 16], year: i32, month: u32) -> Vec<u8> {
-    let mut k = crate::keyspace::finals_row(hash, 7);
-    k.extend_from_slice(month_str(year, month).as_bytes());
-    k
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -452,54 +294,56 @@ mod tests;
 // coordinator
 // ---------------------------------------------------------------------
 
-/// The BillingIdentity for a descriptor, with deployment defaults for
-/// descriptors created before the cutover. Counts feed misses — use
-/// on METERING paths only.
-pub(crate) fn identity_of(state: &AppState, desc: &crate::registry::StreamDesc) -> BillingIdentity {
-    identity_inner(state, desc, true)
-}
-
-/// Same resolution WITHOUT the miss counter — for read-only query
-/// paths (usage GETs), so dashboard polling of a feed-lagged project
-/// cannot inflate a counter named "meter events".
-pub(crate) fn identity_of_query(
-    state: &AppState,
-    desc: &crate::registry::StreamDesc,
-) -> BillingIdentity {
-    identity_inner(state, desc, false)
-}
-
-fn identity_inner(
-    state: &AppState,
-    desc: &crate::registry::StreamDesc,
-    count_miss: bool,
-) -> BillingIdentity {
-    identity_with_capabilities(&state.auth, desc, count_miss)
-}
-
-pub(crate) fn identity_with_capabilities(
+/// Who a stream's usage is billed to; `None` for a reserved system stream,
+/// which no customer is billed for. Counts feed misses, so it is for METERING
+/// paths only.
+///
+/// Edge #253: usage names its container and nothing above it; Console maps a
+/// container to its project and workspace. A container absent from the policy
+/// snapshot under enforce (feed lag, removal mid-sweep) still meters, and is
+/// COUNTED so reconciliation sees the lag (shadow's deployment container is
+/// absent from the platform feed by construction, so counting there would
+/// drown the signal in noise).
+pub(crate) fn billed_to(
     auth: &crate::auth::AuthService,
     desc: &crate::registry::StreamDesc,
-    count_miss: bool,
-) -> BillingIdentity {
-    // Edge #253: usage names its container and nothing above it; Console
-    // maps a container to its project and workspace. A container absent
-    // from the policy snapshot under enforce (feed lag, removal mid-sweep)
-    // still meters, and is COUNTED so reconciliation sees the lag
-    // (shadow's deployment container is absent from the platform feed by
-    // construction, so counting there would drown the signal in noise).
-    if count_miss
-        && auth.mode == crate::auth::AuthMode::Enforce
-        && !auth.knows_project(&desc.project_id)
-    {
+) -> Option<BillingIdentity> {
+    if is_reserved_stream(&desc.name) {
+        return None;
+    }
+    if auth.mode == crate::auth::AuthMode::Enforce && !auth.knows_project(&desc.project_id) {
         UNOWNED_METER_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    BillingIdentity {
-        // Layout 4: the descriptor's project is MANDATORY — the
-        // deployment-global fallback is gone (MULTITENANCY §20).
+    Some(BillingIdentity {
         container_id: desc.project_id.as_str().to_string(),
-        stream_id: desc.stream_epoch.clone(),
-        stream_name: desc.name.clone(),
+    })
+}
+
+impl crate::registry::StreamDesc {
+    /// The project a committed append of this stream is billed to
+    /// (`billed_to`).
+    pub(crate) fn billed_project(
+        &self,
+        auth: &crate::auth::AuthService,
+    ) -> Option<crate::tenant::ProjectId> {
+        billed_to(auth, self).map(|_| self.project_id.clone())
+    }
+
+    /// Meter an SSE/subscription payload chunk (no extra operation count).
+    pub(crate) fn meter_read_chunk(&self, state: &AppState, bytes: u64, records: u64) {
+        let delta = RowDelta {
+            read_payload_bytes: bytes,
+            read_records: records,
+            ..Default::default()
+        };
+        meter(state, self, delta);
+    }
+}
+
+/// Meter `delta` to the project `desc` is billed to.
+pub(crate) fn meter(state: &AppState, desc: &crate::registry::StreamDesc, delta: RowDelta) {
+    if let Some(id) = billed_to(&state.auth, desc) {
+        state.billing.meter_read(&id, delta);
     }
 }
 
@@ -517,32 +361,13 @@ pub(crate) fn meter_read(
     bytes: u64,
     records: u64,
 ) {
-    state.billing.meter_read(
-        &identity_of(state, desc),
-        RowDelta {
-            read_payload_bytes: bytes,
-            read_records: records,
-            read_operations: 1,
-            ..Default::default()
-        },
-    );
-}
-
-/// Meter SSE/subscription payload chunks (no extra operation count).
-pub(crate) fn meter_read_chunk(
-    acc: &ReadUsageAccumulator,
-    id: &BillingIdentity,
-    bytes: u64,
-    records: u64,
-) {
-    acc.meter(
-        id,
-        RowDelta {
-            read_payload_bytes: bytes,
-            read_records: records,
-            ..Default::default()
-        },
-    );
+    let delta = RowDelta {
+        read_payload_bytes: bytes,
+        read_records: records,
+        read_operations: 1,
+        ..Default::default()
+    };
+    meter(state, desc, delta);
 }
 
 /// Count an accepted append request (informational dimension §4.5; the
@@ -551,21 +376,19 @@ pub(crate) fn meter_append_request(
     state: &crate::http::AppState,
     desc: &crate::registry::StreamDesc,
 ) {
-    state.billing.meter_read(
-        &identity_of(state, desc),
-        RowDelta {
-            append_requests: 1,
-            ..Default::default()
-        },
-    );
+    let delta = RowDelta {
+        append_requests: 1,
+        ..Default::default()
+    };
+    meter(state, desc, delta);
 }
 
 // ---------------------------------------------------------------------
 // The telemetry drainer (§6.3/§7) and the `_usage` transport (§8)
 // ---------------------------------------------------------------------
 
-/// Envelope for one emission batch: read batches + segment snapshots +
-/// closed-month finals, appended to `_usage` as one JSON-array record
+/// Envelope for one emission batch: read batches + the projects' snapshots,
+/// appended to `_usage` as one JSON-array record
 /// batch (one envelope per record).
 fn envelope(
     cell: &str,
@@ -629,28 +452,17 @@ async fn usage_ledger_append(
     system_append(state, USAGE_STREAM, key, body).await
 }
 
-/// One engine's acknowledgement of a drained row: the engine, the stream,
-/// the scope acknowledged and the spooled keys it covers.
-type UsageAck = (
-    std::sync::Arc<crate::shard::ShardEngine>,
-    [u8; 16],
-    crate::shard::UsageAckScope,
-    Vec<Vec<u8>>,
-);
+/// The most envelopes one ledger append carries before a project row is left
+/// to the next round. A snapshot's is under 1 KiB, so the rows add at most
+/// 512 KiB beside the reads' `READ_ROUND_BYTES`.
+const DRAIN_MAX_ENVELOPES: usize = 512;
 
 /// One drain round (§6.3 steps 1-5): emit sealed read batches and every
-/// dirty segment snapshot (+ closed-month finals) to `_usage`, then
-/// acknowledge exactly what was emitted. Idempotent under every crash
-/// interleaving: a lost emission leaves dirty state; a lost ack
-/// re-emits an identical snapshot the rollup deduplicates.
-#[expect(
-    clippy::too_many_lines,
-    reason = "drain_once; one drain round is one ledger append whose admission, emission and acknowledgement must stay in a single visible sequence; splitting it would hide which side effect each crash interleaving reaches"
-)]
-#[expect(
-    clippy::excessive_nesting,
-    reason = "drain_once; the drain nests the retention verdicts inside each dirty segment's descriptor branch; flattening them would separate the verdicts from the descriptor they judge"
-)]
+/// project row the ledger lacks (+ the months it closed) to `_usage`, then
+/// note what it holds. Idempotent under every crash interleaving: a lost
+/// emission leaves the rows unsent, and rows sent twice are identical
+/// snapshots the rollup deduplicates. Nothing is written back to a shard log
+/// but the deletion of rows a split or a merge handed it.
 pub(crate) async fn drain_once(
     state: &std::sync::Arc<crate::http::AppState>,
 ) -> Result<usize, String> {
@@ -701,276 +513,94 @@ pub(crate) async fn drain_once(
         }
     }
 
-    // 2. Dirty segment snapshots + month finals from every open engine.
-    let engines = state.billing.drain_engines(state.shards.engines(), 4);
-    let mut acks: Vec<UsageAck> = Vec::new();
-    // HARD-bounded round (round-21 blocker 9, tightened by round-22
-    // item 9): at most DRAIN_MAX_ENVELOPES and DRAIN_MAX_BYTES of
-    // encoded payload per ledger append — month finals and lifecycle
-    // events count against the budget like everything else. A row's
-    // contribution (finals + live snapshot + lifecycle) is admitted
-    // atomically: over budget, the whole row waits for the next round
-    // (one cadence later) still in the usage dirty set.
-    const DRAIN_MAX_ENVELOPES: usize = 1000;
-    const DRAIN_MAX_BYTES: usize = 1_000_000;
-    const LIFECYCLE_EST: usize = 512;
-    'engines: for engine in engines {
-        state.billing.begin_drain_engine(&engine.prefix);
-        // Round-22 item 6: financial scans fail CLOSED. A scan error
-        // skips this engine's contribution entirely — no emit and no
-        // ack, so every dirty row stays dirty and the next round
-        // retries — instead of treating "scan failed" as "nothing
-        // exists" and acking finals away against an empty list.
-        let (dirty, more_dirty) = match engine
-            .usage_dirty_page(state.billing.drain_row_cursor(&engine.prefix), 256)
-            .await
-        {
-            Ok(page) => page,
-            Err(e) => {
-                tracing::warn!("usage dirty scan failed (engine drain deferred): {e}");
-                continue;
-            }
-        };
-        if dirty.is_empty() {
-            state.billing.set_drain_row_cursor(&engine.prefix, None);
-            continue;
-        };
-        for (hash, version) in dirty {
-            state
-                .billing
-                .set_drain_row_cursor(&engine.prefix, Some(hash));
-            let Some((row_finals, more_finals)) = engine.usage_month_finals_or_note(hash, 32).await
-            else {
-                continue;
-            };
-            let mut meta = match engine.load_billing_meta(hash).await {
-                Ok(Some(meta)) => meta,
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::error!("billing drain metadata read failed: {error}");
-                    continue;
-                }
-            };
-            // Defense in depth for §8.4: a reserved stream's row (none
-            // should exist) is acked away, never emitted.
-            if is_reserved_stream(&meta.stream_name) {
-                engine.submit_usage_ack(hash, meta.usage_version, Vec::new());
-                continue;
-            }
-            // Admit the row's WHOLE contribution against the budget
-            // before any side effect: its month finals, its live
-            // snapshot, and headroom for a possible lifecycle event.
-            // (A first row larger than the whole budget still ships
-            // alone — the bound is per-append, not a wedge.)
-            let snap_probe = meta.to_snapshot(false);
-            let mut row_bytes = LIFECYCLE_EST
-                + encoded_size(&envelope(
-                    &cell,
-                    UsagePayload::SegmentSnapshot(snap_probe),
-                    meta.storage_accounted_through_ms,
-                    String::new(),
-                ));
-            for (_, fs) in &row_finals {
-                row_bytes += encoded_size(&envelope(
-                    &cell,
-                    UsagePayload::SegmentSnapshot(fs.clone()),
-                    fs.storage_accounted_through_ms,
-                    String::new(),
-                ));
-            }
-            let row_envs = row_finals.len() + 2;
-            if !envelopes.is_empty()
-                && (envelopes.len() + row_envs > DRAIN_MAX_ENVELOPES
-                    || body_bytes + row_bytes > DRAIN_MAX_BYTES)
-            {
-                break 'engines;
-            }
-            // TERMINAL-CLOSURE RECONCILER (round-21 blocker 6): a
-            // nonzero gauge whose descriptor is gone, expired, or
-            // recreated under a new epoch means the closure was lost
-            // (full committer queue, crash, foreign owner at delete
-            // time) — resubmit it, traffic-independent, until the
-            // gauge zeroes. Deletion, cascade and EXPIRY all land here
-            // because they all leave the descriptor not-alive. A fork-
-            // retained source (soft delete with live children) is NOT
-            // closure: it flags retained_by_forks and keeps accruing —
-            // the fork billing contract.
-            // Stage 7 review fix (P0): resolve under the row's OWN
-            // project — the row carries it. Resolving under the
-            // deployment sref made every live enforce-mode project
-            // stream look "gone" and spuriously billing-closed it,
-            // zeroing its storage gauge each drain. Rows without a
-            // project predate layout 4 and were deployment-owned by
-            // definition.
-            let row_ref = if meta.project_id.is_empty() {
-                // mt-lint: allow(raw-adapter-sref): pre-Stage-7 rows carry no
-                // project and are deployment-owned by definition (reviewed
-                // Stage 7 P0); a layout-4 GA cell boots with no such rows.
-                state.deployment.raw_adapter_sref(&meta.stream_name)
-            } else {
-                match crate::tenant::ProjectId::new(&meta.project_id) {
-                    // mt-lint: allow(stream-ref-construction): the ref is rebuilt from the row's OWN persisted project — durable attribution, not a request name (Stage 7 P0)
-                    Ok(p) => p.stream_ref(&meta.stream_name),
-                    Err(_) => {
-                        // Fail closed: defer, never close on a row we
-                        // cannot even attribute.
-                        tracing::warn!(
-                            "unparseable project {:?} on usage row for {} (deferred)",
-                            meta.project_id,
-                            meta.stream_name
-                        );
-                        continue;
-                    }
-                }
-            };
-            match state.registry.get(&row_ref).await {
-                Ok(Some(d)) if d.stream_epoch == meta.stream_id => {
-                    if d.soft_deleted && !d.deleted {
-                        let was_retained = meta.retained_by_forks;
-                        meta.retained_by_forks = true;
-                        // Round-22 item 7: the fork billing contract is
-                        // persisted ON the row, not only in emitted
-                        // snapshots — it must survive restarts and
-                        // ownership moves.
-                        if !was_retained
-                            && let Err(e) = engine.submit_billing_retained(hash, true).await
-                        {
-                            tracing::warn!(
-                                "retained-by-forks persist failed for {}: {e}",
-                                meta.stream_name
-                            );
-                        }
-                    } else if !crate::http::desc_alive(&d) && meta.owned_frame_bytes_current > 0 {
-                        // Round-22 item 7: the close accounts to the
-                        // PERSISTED logical time — the tombstone's
-                        // stamp for deletes, the configured expiry
-                        // instant for expirations — never to "whenever
-                        // the closure finally ran". The persisted time
-                        // also makes the lifecycle event id identical
-                        // across retries, so the ledger dedupes them.
-                        let close_ms = if d.deleted {
-                            d.logical_close_ms.unwrap_or_else(billing_now_ms)
-                        } else {
-                            d.expires_at_ms.unwrap_or_else(billing_now_ms)
-                        };
-                        if let Err(e) = engine.submit_billing_close(hash, close_ms).await {
-                            tracing::warn!(
-                                "billing close submit failed for {} (row stays dirty): {e}",
-                                meta.stream_name
-                            );
-                            continue;
-                        }
-                        let lc = StreamLifecycle {
-                            identity: BillingIdentity {
-                                container_id: meta.project_id.clone(),
-                                stream_id: meta.stream_id.clone(),
-                                stream_name: meta.stream_name.clone(),
-                            },
-                            transition: if d.deleted {
-                                "hard_deleted".to_string()
-                            } else {
-                                "expired".to_string()
-                            },
-                            at_ms: close_ms,
-                        };
-                        let id = lc.deterministic_event_id();
-                        let env = envelope(&cell, UsagePayload::StreamLifecycle(lc), close_ms, id);
-                        body_bytes += encoded_size(&env);
-                        envelopes.push(env);
-                    }
-                }
-                Ok(_) if meta.owned_frame_bytes_current > 0 => {
-                    // Name gone entirely, or recreated under a new
-                    // epoch: this incarnation is terminal either way, and
-                    // closes at the instant its closure debt persisted.
-                    if !replaced::close_replaced_row(state, &engine, hash, &row_ref, &meta).await {
-                        continue;
-                    }
-                }
-                Err(e) => {
-                    // Round-22 item 7 (fail closed): a registry read
-                    // fault must not default to "emit and ack as if
-                    // alive" — the row stays dirty and retries.
-                    tracing::warn!(
-                        "registry read failed for {} (usage row deferred): {e}",
-                        meta.stream_name
-                    );
-                    continue;
-                }
-                Ok(_) => {}
-            }
-            // Emit the CURRENT row at ITS version (>= the marker's) —
-            // acking the emitted version keeps anything newer dirty.
-            let ver = meta.usage_version;
-            let snap = meta.to_snapshot(false);
-            let mut final_keys = Vec::new();
-            for (k, fs) in row_finals {
-                let env = envelope(
-                    &cell,
-                    UsagePayload::SegmentSnapshot(fs.clone()),
-                    fs.storage_accounted_through_ms,
-                    fs.deterministic_event_id(),
-                );
-                body_bytes += encoded_size(&env);
-                envelopes.push(env);
-                final_keys.push(k.clone());
-            }
-            let env = envelope(
-                &cell,
-                UsagePayload::SegmentSnapshot(snap.clone()),
-                meta.storage_accounted_through_ms,
-                snap.deterministic_event_id(),
-            );
-            body_bytes += encoded_size(&env);
-            envelopes.push(env);
-            let _ = version;
-            // Partial final pages retain discovery independently of the
-            // metadata version, including a legacy version-zero row.
-            acks.push((
-                engine.clone(),
-                hash,
-                if more_finals {
-                    crate::shard::UsageAckScope::FinalRowsOnly
-                } else {
-                    crate::shard::UsageAckScope::ThroughVersion(ver)
-                },
-                final_keys,
-            ));
-        }
-        if !more_dirty {
-            state.billing.set_drain_row_cursor(&engine.prefix, None);
-        }
-    }
-
+    // 2. What the ledger lacks of every open engine's rows.
+    let sent = emit_shard_usage(state, &cell, &mut envelopes).await;
     if envelopes.is_empty() {
         return Ok(0);
     }
     let body = serde_json::to_vec(&envelopes).map_err(|e| e.to_string())?;
-    match usage_ledger_append(state, &key, body).await {
-        Ok(()) => {
-            memless.accepted();
-            // Spooled batches leave the spool ONLY now, after the
-            // ledger acknowledged durably.
-            state.billing.remove_spooled(&spooled_keys).await?;
-            for (engine, hash, scope, finals) in acks {
-                match scope {
-                    crate::shard::UsageAckScope::ThroughVersion(version) => {
-                        engine.submit_usage_ack(hash, version, finals)
-                    }
-                    crate::shard::UsageAckScope::FinalRowsOnly => {
-                        engine.submit_usage_final_ack(hash, finals)
-                    }
+    // A failed append leaves the spooled batches in the spool and the rows
+    // unsent, and `ReadDrain`'s drop returns the volatile batches.
+    usage_ledger_append(state, &key, body).await?;
+    memless.accepted();
+    // Spooled batches leave the spool ONLY now, after the
+    // ledger acknowledged durably.
+    state.billing.remove_spooled(&spooled_keys).await?;
+    for (engine, page) in sent {
+        state.billing.usage_acks().note(engine.home(), page.through);
+        if let Err(error) = engine.forget_handed_over(&page.handed_over).await {
+            tracing::warn!("a sent usage row was not deleted (it is sent again): {error}");
+        }
+    }
+    Ok(envelopes.len())
+}
+
+/// Add to `envelopes` what the ledger lacks of the next engines' rows, up to
+/// `DRAIN_MAX_ENVELOPES`, and return each engine's page for its
+/// acknowledgement. A log a split or a merge made has its streams counted
+/// first. A read that fails skips its engine whole: nothing of it is sent or
+/// noted, and the next round reads it again.
+async fn emit_shard_usage(
+    state: &std::sync::Arc<crate::http::AppState>,
+    cell: &str,
+    envelopes: &mut Vec<UsageEnvelope>,
+) -> Vec<(
+    std::sync::Arc<crate::shard::ShardEngine>,
+    crate::shard::project_usage::UsagePage,
+)> {
+    let mut sent = Vec::new();
+    for engine in state.billing.drain_engines(state.shards.engines(), 4) {
+        let room = DRAIN_MAX_ENVELOPES.saturating_sub(envelopes.len());
+        if room == 0 {
+            break;
+        }
+        state.billing.begin_drain_engine(&engine.prefix);
+        let acked = state.billing.usage_acks().through(engine.home());
+        let page = match engine.count_project_usage().await {
+            Ok(()) => engine.unsent_usage(acked, room).await,
+            Err(error) => Err(error),
+        };
+        match page {
+            Ok(Some(page)) => {
+                envelopes.extend(page.snapshots.iter().map(|snapshot| {
+                    envelope(
+                        cell,
+                        UsagePayload::ShardProject(snapshot.clone()),
+                        snapshot.storage_accounted_through_ms,
+                        snapshot.deterministic_event_id(),
+                    )
+                }));
+                sent.push((engine, page));
+            }
+            Ok(None) => {}
+            // A planned move, a split or a stop closed it: its next owner sends the rows.
+            Err(error) if engine.is_closed() => {
+                tracing::debug!(shard = %engine.prefix, "usage rows left to the next owner: {error}");
+            }
+            Err(error) => {
+                tracing::error!(shard = %engine.prefix, "usage rows not read (sent next round): {error}");
+            }
+        }
+    }
+    sent
+}
+
+impl AppState {
+    /// How many usage rows of the open logs the ledger lacks, and whether a
+    /// log's could not be read.
+    pub(crate) async fn unsent_usage(&self) -> (u64, bool) {
+        let (mut unsent, mut unknown) = (0u64, false);
+        for engine in self.shards.engines() {
+            let acked = self.billing.usage_acks().through(engine.home());
+            match engine.unsent_rows(acked).await {
+                Ok(rows) => unsent = unsent.saturating_add(rows),
+                Err(error) => {
+                    tracing::warn!(%error, "usage debt unreadable; alert remains open");
+                    unknown = true;
                 }
             }
-            Ok(envelopes.len())
         }
-        Err(e) => {
-            // Spooled batches stay durable in the spool; memless ones
-            // requeue at the accumulator's front.
-            // ReadDrain's Drop requeues optional-mode volatile batches,
-            // including cancellation before this match is reached.
-            Err(e)
-        }
+        (unsent, unknown)
     }
 }
 
@@ -1084,7 +714,8 @@ pub(crate) async fn ops_rollup_step(
     Ok(snaps.len())
 }
 
-/// Process-wide lifetime count of tombstone closure submissions.
+/// Process-wide lifetime count of the purges the tombstone walk and the
+/// closure-debt pass asked for.
 pub(crate) static WALK_CLOSE_SUBMITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -1158,12 +789,12 @@ pub(crate) async fn publish_artifacts(
         .await
         .map_err(|e| e.to_string())?;
     let mut published = 0usize;
-    for (pkey, month, container, stream_id, row) in pending {
+    for (pkey, month, container, row) in pending {
         // Edge #253: the artifact path names the container and no account.
         let path = if prefix.is_empty() {
-            format!("telemetry/usage-monthly/{container}/{stream_id}/{month}.json")
+            format!("telemetry/usage-monthly/{container}/{month}.json")
         } else {
-            format!("{prefix}/telemetry/usage-monthly/{container}/{stream_id}/{month}.json")
+            format!("{prefix}/telemetry/usage-monthly/{container}/{month}.json")
         };
         let body = serde_json::to_vec(&row).map_err(|e| e.to_string())?;
         if create_verified(store, &path, &body).await {
@@ -1181,16 +812,12 @@ pub(crate) async fn publish_artifacts(
         .pending_correction_artifacts(64)
         .await
         .map_err(|e| e.to_string())?;
-    for (pkey, month, container, stream_id, cid, body) in corr {
+    for (pkey, month, container, cid, body) in corr {
         let safe = cid.replace('/', "~");
         let path = if prefix.is_empty() {
-            format!(
-                "telemetry/usage-monthly/{container}/{stream_id}/{month}.corrections/{safe}.json"
-            )
+            format!("telemetry/usage-monthly/{container}/{month}.corrections/{safe}.json")
         } else {
-            format!(
-                "{prefix}/telemetry/usage-monthly/{container}/{stream_id}/{month}.corrections/{safe}.json"
-            )
+            format!("{prefix}/telemetry/usage-monthly/{container}/{month}.corrections/{safe}.json")
         };
         if create_verified(store, &path, &body).await {
             rollup
@@ -1204,7 +831,7 @@ pub(crate) async fn publish_artifacts(
 }
 
 /// The rollup task: consume continuously; close the PREVIOUS month
-/// after the grace period, writing one immutable artifact per stream
+/// after the grace period, writing one immutable artifact per container
 /// (§9.6) under telemetry/usage-monthly/.
 /// Open the rollup DB and register it on the state. Required mode
 /// calls this synchronously BEFORE serving (round-22 item 10): a
@@ -1474,7 +1101,7 @@ pub(crate) async fn sweep_owned_outboxes(state: &std::sync::Arc<crate::http::App
             unmark(state, &prefix);
             continue;
         }
-        let debt = probe_debt(&engine).await;
+        let debt = probe_debt(state.billing.usage_acks(), &engine).await;
         let cycles = state.billing.note_sweep_cycle(&prefix);
         if debt.any() && retained < budget && cycles <= residence_quantum(&state.config.billing) {
             retained += 1;
@@ -1545,7 +1172,7 @@ pub(crate) async fn sweep_owned_outboxes(state: &std::sync::Arc<crate::http::App
         }
         // Custody is installed before the first awaited probe. Cancellation
         // leaves a tracked resident for the next sweep or runtime shutdown.
-        let debt = probe_debt(&engine).await;
+        let debt = probe_debt(state.billing.usage_acks(), &engine).await;
         if debt.any() {
             tracing::info!(
                 unabsorbed_frame_bytes = debt.maintenance,
@@ -1578,23 +1205,31 @@ struct Debt {
     billing: bool,
     maintenance: u64,
     queues: bool,
+    purges: bool,
 }
 
 impl Debt {
     fn any(&self) -> bool {
-        self.billing || self.maintenance > 0 || self.queues
+        self.billing || self.maintenance > 0 || self.queues || self.purges
     }
 }
 
 /// Probe failures count as debt: discovery must not lose to a
 /// transient scan fault.
-async fn probe_debt(engine: &std::sync::Arc<crate::shard::ShardEngine>) -> Debt {
-    let billing = engine.has_billing_debt().await.unwrap_or(true);
+async fn probe_debt(
+    acks: &crate::shard::project_usage::UsageAcks,
+    engine: &std::sync::Arc<crate::shard::ShardEngine>,
+) -> Debt {
+    let acked = acks.through(engine.home());
+    let billing = engine.owes_usage(acked).await.unwrap_or(true);
     let queues = has_queue_roster_work(&engine.db).await.unwrap_or(true);
+    let now_ms = crate::shard::now_ms().max(0).unsigned_abs();
+    let purges = engine.owes_purge(now_ms).await.unwrap_or(true);
     Debt {
         billing,
         maintenance: engine.maintenance_snapshot().unabsorbed_frame_bytes,
         queues,
+        purges,
     }
 }
 
@@ -1731,7 +1366,7 @@ async fn walk_settle(state: &std::sync::Arc<crate::http::AppState>, prefix: &str
         unmark(state, prefix);
         return;
     }
-    if !probe_debt(&engine).await.any() {
+    if !probe_debt(state.billing.usage_acks(), &engine).await.any() {
         close_scheduler_engine(state, prefix);
     }
     // Indebted: stays marked; phase 1 rotates it like any resident.
@@ -1742,21 +1377,17 @@ async fn walk_settle(state: &std::sync::Arc<crate::http::AppState>, prefix: &str
 pub(crate) static WALK_DEFERRED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Round-22 item 7: the tombstone walk. Dirty-index reconciliation
-/// only sees rows that are DIRTY; a closure lost while the row sat
-/// clean (crash between the registry tombstone and the committer op,
-/// ownership move mid-delete) leaves a nonzero gauge nothing ever
-/// revisits. Page the registry RAW and CELL-WIDE — every project's
-/// tombstones, expirations and fork-retention, not one tenant's — and
-/// for every terminal descriptor whose segments this instance owns,
-/// resubmit the close against the PERSISTED logical time. Idempotent:
-/// every retry carries the persisted stamp, and the committer skips a
-/// close that would change nothing. Fork-retained sources are flagged too.
+/// The tombstone walk: what ends the stored bytes of an incarnation whose
+/// delete lost its purge request (a crash between the registry tombstone and
+/// the request, an ownership move mid-delete) or that expired. Page the
+/// registry RAW and CELL-WIDE — every project's tombstones and expirations,
+/// not one tenant's — and for every terminal descriptor ask each segment this
+/// instance owns to purge it, against the PERSISTED logical time. Idempotent:
+/// a segment already asked keeps its first instant.
 ///
 /// A recreation replaces the terminal descriptor this walk needs; it
 /// records a closure debt first, which `replaced::settle_replaced`
-/// settles after this walk (an idle expiry or a crash-lost delete close
-/// no longer leaves that incarnation's gauge open).
+/// settles after this walk.
 pub(crate) async fn tombstone_walk(state: &std::sync::Arc<crate::http::AppState>) {
     if state.billing.usage_key().is_none() {
         return;
@@ -1774,16 +1405,16 @@ pub(crate) async fn tombstone_walk(state: &std::sync::Arc<crate::http::AppState>
         }
     };
     for d in &page.streams {
-        let expired = d.expires_at_ms.is_some_and(|e| billing_now_ms() >= e);
-        let retained = d.soft_deleted && !d.deleted;
-        let terminal = d.deleted || expired;
-        if !terminal && !retained {
+        // Dead for good: a tombstone, or an expiry old enough for the walk to
+        // make it one (`walk::purge_if_dead`). Nothing else opens a shard.
+        let now = crate::shard::now_ms();
+        if !d.deleted && !crate::application::creation::expired_for_tombstone(d, now) {
             continue;
         }
         // Foreign routes are skipped — every instance walks the same
-        // registry and closes what IT owns. A deferred segment STOPS
+        // registry and purges what IT owns. A deferred segment STOPS
         // the walk, which resumes AT THIS PAGE next sweep (R30).
-        if walk::walk_lineage(state, d, terminal).await == walk::Pass::Stop {
+        if walk::walk_lineage(state, d).await == walk::Pass::Stop {
             state.billing.set_sweep_walk_cursor(after.clone());
             return;
         }

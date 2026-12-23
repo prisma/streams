@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use super::{ReconcileReport, Reconciliation};
-use crate::rollup::{AggRow, CorrTotals, FrozenTotals, MonthRow, SegMonth};
+use crate::rollup::{AggRow, CorrTotals, FrozenTotals, MonthRow, ShardMonth};
 
 fn comparison() -> Reconciliation {
     Reconciliation {
@@ -16,9 +16,9 @@ fn comparison() -> Reconciliation {
 #[test]
 fn frozen_base_and_corrections_match_served_meters() {
     let row = MonthRow {
-        segments: [(
+        shards: [(
             0,
-            SegMonth {
+            ShardMonth {
                 ingest_bytes: 300,
                 ingest_records: 30,
                 ..Default::default()
@@ -59,19 +59,12 @@ fn frozen_base_and_corrections_match_served_meters() {
         ..Default::default()
     };
     let mut check = comparison();
-    check.stream(b"month/2026-07/a/s", &serde_json::to_vec(&row).unwrap());
+    check.month(b"month/2026-07/a", &serde_json::to_vec(&row).unwrap());
     check.project(
         b"container/2026-07/a",
         &serde_json::to_vec(&aggregate).unwrap(),
     );
     assert!(check.finish().ok);
-    assert_eq!(
-        row.effective(),
-        serde_json::json!({"ingestPayloadBytes":300,
-        "ingestRecords":30,"readPayloadBytes":10,"readRecords":4,
-        "readOperations":4,"queueOperations":3,"appendRequests":8,
-        "storageByteSeconds":"0","correctionCount":0})
-    );
 }
 
 #[test]
@@ -82,8 +75,8 @@ fn container_qualified_comparison_reports_missing_and_disagreeing_rows() {
     };
     let mut check = comparison();
     for container in ["a", "b"] {
-        check.stream(
-            format!("month/2026-07/{container}/s").as_bytes(),
+        check.month(
+            format!("month/2026-07/{container}").as_bytes(),
             &serde_json::to_vec(&row).unwrap(),
         );
     }
@@ -101,18 +94,18 @@ fn container_qualified_comparison_reports_missing_and_disagreeing_rows() {
     );
     let report = check.finish();
     assert!(!report.ok);
-    assert_eq!(report.stream_rows, 2);
+    assert_eq!(report.month_rows, 2);
     assert_eq!(report.projects, 2);
     assert_eq!(
         report.mismatches,
         [
-            "aggregate without stream rows: c",
-            "stream rows without an aggregate: b"
+            "aggregate without a month row: c",
+            "a month row without an aggregate: b"
         ]
     );
 
     let mut check = comparison();
-    check.stream(b"month/2026-07/a/s", &serde_json::to_vec(&row).unwrap());
+    check.month(b"month/2026-07/a", &serde_json::to_vec(&row).unwrap());
     check.project(
         b"container/2026-07/a",
         &serde_json::to_vec(&AggRow::default()).unwrap(),
@@ -125,19 +118,19 @@ fn container_qualified_comparison_reports_missing_and_disagreeing_rows() {
 #[test]
 fn malformed_keys_and_rows_remain_reported() {
     let mut check = comparison();
-    check.stream(b"month/2026-07", b"{}");
-    check.stream(b"month/2026-07/a/s", b"[");
+    check.month(b"month", b"{}");
+    check.month(b"month/2026-07/a", b"[");
     check.project(b"container/2026-07", b"{}");
     check.project(b"container/2026-07/a", b"[");
     let report = check.finish();
     assert!(!report.ok);
-    assert_eq!(report.stream_rows, 0);
+    assert_eq!(report.month_rows, 0);
     assert_eq!(report.projects, 0);
     assert_eq!(
         report.mismatches,
         [
-            "unparseable month key: month/2026-07",
-            "undecodable month row: month/2026-07/a/s",
+            "unparseable month key: month",
+            "undecodable month row: month/2026-07/a",
             "unparseable container key: container/2026-07",
             "undecodable container aggregate: container/2026-07/a"
         ]

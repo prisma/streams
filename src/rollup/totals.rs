@@ -1,9 +1,8 @@
 //! The invoice meter view shared by customer responses and reconciliation.
 //! Frozen invoice bases remain authoritative when late snapshots advance
-//! the live segment floors. Storage is handled separately: only stream rows
-//! extrapolate it provisionally.
+//! the live segment floors. Storage is handled separately.
 
-use super::{AggRow, MonthRow, eff_u64, eff_u128};
+use super::{AggRow, MonthRow, eff_u64};
 
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct InvoiceMeters {
@@ -59,27 +58,6 @@ impl MonthRow {
             queue_operations: eff_u64(qop, self.corr.queue_operations_delta),
             append_requests: eff_u64(areq, self.corr.append_requests_delta),
         }
-    }
-
-    /// Effective invoice totals: frozen base when finalized, live counters
-    /// otherwise, plus each materialized correction exactly once.
-    pub(crate) fn effective(&self) -> serde_json::Value {
-        let meters = self.invoice_meters();
-        let storage = match &self.frozen {
-            Some(f) => f.storage_byte_ms.parse::<u128>().unwrap_or(0),
-            None => self.storage_byte_ms(),
-        };
-        serde_json::json!({
-            "ingestPayloadBytes": meters.ingest_bytes,
-            "ingestRecords": meters.ingest_records,
-            "readPayloadBytes": meters.read_payload_bytes,
-            "readRecords": meters.read_records,
-            "readOperations": meters.read_operations,
-            "queueOperations": meters.queue_operations,
-            "appendRequests": meters.append_requests,
-            "storageByteSeconds": (eff_u128(storage, &self.corr.storage_byte_ms_delta) / 1000).to_string(),
-            "correctionCount": self.corr.count,
-        })
     }
 }
 

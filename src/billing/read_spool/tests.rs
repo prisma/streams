@@ -18,8 +18,6 @@ fn batch(seq: u64) -> ReadBatch {
         rows: vec![ReadRow {
             identity: BillingIdentity {
                 container_id: "project".into(),
-                stream_id: seq.to_string(),
-                stream_name: "orders".into(),
             },
             read_payload_bytes: 17,
             read_records: 1,

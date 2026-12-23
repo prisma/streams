@@ -97,9 +97,9 @@
         "R13"
       ],
       "owner": "shard accounting transaction",
-      "mechanism": "Each required durable accounting read fails before transaction commit",
-      "entered_proof": "Injected read failures and concurrently newer dirty version",
-      "oracle": "No partial batch acknowledgment/accounting advance; failed group preserves dirty version and exact retry state",
+      "mechanism": "The durable read of the shard's usage rows fails before transaction commit",
+      "entered_proof": "An injected read failure of a shard that holds rows, before its first billed group",
+      "oracle": "No partial batch acknowledgment/accounting advance; the failed group writes no row, record or tail and leaves the stored rows, and its retry commits once",
       "configuration": {
         "failure_model": "required accounting reads"
       },
@@ -107,9 +107,9 @@
       "execution": "requires_final_head_receipt",
       "tests": [
         {
-          "file": "src/shard/billing_read_tests.rs",
-          "name": "r13_failed_accounting_reads_preserve_group_and_newer_dirty_version",
-          "sha256": "34319fa96a540bff35e3378b2bff6fd23af365da6782d20ad84e3ff536e7254b"
+          "file": "src/shard/project_usage/tests.rs",
+          "name": "r13_a_failed_usage_read_refuses_its_group_and_leaves_the_rows",
+          "sha256": "c3d897a781057f4363e1635224668de998368d36e00573c90a756234eacf70a3"
         }
       ]
     },
@@ -131,12 +131,12 @@
         {
           "file": "src/rollup/accounting_failure_tests.rs",
           "name": "r14_required_read_failures_leave_every_row_and_checkpoint_unchanged",
-          "sha256": "9f54956e18f45d665355962a627b105bf3af5b0759b8e688d3adfff607866787"
+          "sha256": "dfdcab242d530202d30a6a1eaaa55d422d52f6c6766324295f8792bf64f771ca"
         },
         {
           "file": "src/rollup/accounting_failure_tests.rs",
           "name": "r14_corrupt_watermarks_rows_and_close_keys_block_progress",
-          "sha256": "ee0cde57f1065ab3d8c26a5817d3fea8f06a11e94baef3161eb0f6d71821a2c3"
+          "sha256": "152f44c8240ac99b5cd95c084ed2e84da08c3779aae3cd5da583406aa16cedb3"
         }
       ]
     },
@@ -642,12 +642,12 @@
         {
           "file": "src/dst/tests/billing_controller.rs",
           "name": "r09_active_rollup_cancels_entered_read_and_replays_ledger_once",
-          "sha256": "3a2700d8d524bf0bffbb72aa582cd7168c8f06919e0d14a07c6035a3a576d527"
+          "sha256": "d72bc5e6f5d7f7cc852e24ec7f9f77aee10d5bde98906a04be86dcef9a7f05ee"
         },
         {
           "file": "src/dst/tests/billing_controller.rs",
           "name": "r09_active_rollup_cancels_entered_publication_and_retains_artifact_debt",
-          "sha256": "448888d3c95b40df932812d8e807130bee69a048958155568e892b8d913f5bc7"
+          "sha256": "b5a101b32a0ea82f7812902d99d125ff82316ec5797bd0db8caf5e6717f1ac97"
         }
       ]
     },
@@ -847,7 +847,7 @@
         {
           "file": "src/shard/retirement_tests.rs",
           "name": "r17b_late_successful_write_settles_without_publishing_retired_effects",
-          "sha256": "6d1d2c46db516ecacc646d7c6ded3c5a6da05ee20a46828448dafb2b90b73922"
+          "sha256": "43f3ccfa1406f91ffef86022032be55cbb6c039ef3eaa4f0b38af270823e3ec2"
         }
       ],
       "support_functions": [
@@ -1125,9 +1125,9 @@
       "name": "r03a_mixed_transaction_preserves_every_row_reply_and_publication",
       "before_commit": "89884ab114b22929aa93707361e9e8d52c762bc2",
       "before_sha256": "940599f041678935429f3f7443f1f452085df84c9fa48c02ccf9578cf79f4c7f",
-      "after_sha256": "69afa480833808f5c35ffdf7b3396630806b5eff8dac2a4cd84ae2615192dc83",
+      "after_sha256": "efff5ac0f65b270bb432de31300a3d198284f5122187db484c5e61957dc51342",
       "finding": "R17-B/TLA-002-F2",
-      "reason": "Inspect the same groups through CommitHandoff.pending() instead of a bare vector. Every exact row/reply/accounting/publication assertion is unchanged. TLA-002-F2 then changed one assertion on purpose: a failed group no longer keeps its staged seal fence cached, so the cached fence is None after every failure. A staged fence that survives its failed group is not conservative once the SealSuperseded refusal it causes is definitive. The mutation-lane tests then commit the group through a helper that fails if the held dispatch gate holds it; no assertion changed. Layout 6 (f3, 2026-10-27): the billing meta is stored as a static binary row plus usage counters on the tail, and the usage dirty set is in memory, so the test seeds and reads them through `seed_billing`, `stored_billing` and `usage_dirty_version` where it seeded or read the JSON row and its dirty marker; the scenario, its inputs and its assertions are unchanged. Edge #303 (watch retirement before MVP): removes the TouchJournal/TouchFeed publication assertion from the mixed-group fixture while keeping every row, reply, accounting and ring/tail publication assertion unchanged. Repinned for layout 10 (2026-12-23): its consumer-group operations became the durable cursor row's operations (`CommitOp::Cursor`); the group, its other operations and its assertions are unchanged."
+      "reason": "Inspect the same groups through CommitHandoff.pending() instead of a bare vector. Every exact row/reply/accounting/publication assertion is unchanged. TLA-002-F2 then changed one assertion on purpose: a failed group no longer keeps its staged seal fence cached, so the cached fence is None after every failure. A staged fence that survives its failed group is not conservative once the SealSuperseded refusal it causes is definitive. The mutation-lane tests then commit the group through a helper that fails if the held dispatch gate holds it; no assertion changed. Layout 6 (f3, 2026-10-27): the billing meta is stored as a static binary row plus usage counters on the tail, and the usage dirty set is in memory, so the test seeds and reads them through `seed_billing`, `stored_billing` and `usage_dirty_version` where it seeded or read the JSON row and its dirty marker; the scenario, its inputs and its assertions are unchanged. Edge #303 (watch retirement before MVP): removes the TouchJournal/TouchFeed publication assertion from the mixed-group fixture while keeping every row, reply, accounting and ring/tail publication assertion unchanged. Repinned for layout 10 (2026-12-23): its consumer-group operations became the durable cursor row's operations (`CommitOp::Cursor`); the group, its other operations and its assertions are unchanged. Repinned for edge change #315 (2026-12-23): the transaction carries no usage acknowledgement any more (the drain writes none); its appends are billed, and the one usage row the group writes is asserted beside every other row."
     },
     {
       "file": "src/dst/tests/security_revocation.rs",

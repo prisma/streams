@@ -3,12 +3,11 @@
 //! a shard's rows (a bit prefix of the hash) are one contiguous key range.
 //!
 //! - `hash16 ‖ 'S'`: stream state — tails, producers and sequences, seal
-//!   fences, pending rows (unsealed pages), consumer-group rows and billing
-//!   rows;
+//!   fences, pending rows (unsealed pages) and consumer cursors;
 //! - `hash16 ‖ 'Q'`: every native-queue row (state, metadata, the indexes,
 //!   dedup, message pages, the queue stream's tail);
 //! - `FF×16 ‖ tag`: the sentinel, the shard's own rows (the seal directory,
-//!   refcounts, garbage, purge heads, the usage outbox). The hash `FF×16`
+//!   refcounts, garbage, purge heads, the projects' usage). The hash `FF×16`
 //!   names no entity, so the sentinel sorts after every entity's rows and
 //!   each of its tags is one prefix scan.
 //!
@@ -32,11 +31,8 @@ pub(crate) const STREAM: u8 = b'S';
 pub(crate) const LOCATOR: u8 = b'J';
 /// The queue family byte, after the queue's hash.
 pub(crate) const QUEUE_TAG: u8 = b'Q';
-/// The usage month finals' family byte, after the stream's hash: its own
-/// family, so a purge's `hash ‖ 'S'` scan never reaches them.
-pub(crate) const FINALS: u8 = b'V';
 /// The sentinel: sixteen 0xFF bytes, the hash no entity has. Its rows (the
-/// seal directory and refcount rows, the usage outbox) sort after every
+/// seal directory and refcount rows, the projects' usage) sort after every
 /// entity's rows, so each of its tags is one range scan.
 pub(crate) const SENTINEL: [u8; 16] = [0xFF; 16];
 /// The tail row's tag after `hash ‖ 'S'`.
@@ -104,15 +100,14 @@ pub(crate) mod tag {
     pub(crate) const CURSOR: u8 = b'L';
     /// The queue roster: one row per queue with pending work, by deadline.
     pub(crate) const ROSTER: u8 = b'Q';
-    /// The usage debt index: a stream that holds at least one month final.
-    pub(crate) const USAGE_DEBT: u8 = b'U';
+    /// A project's usage counters in this log, and the mark of a log whose
+    /// streams are not counted yet (`billing::project_usage`).
+    pub(crate) const USAGE: u8 = b'B';
     /// The shard log's identity: its layout and its home (`shard::check_identity`).
     pub(crate) const IDENTITY: u8 = b'Y';
     /// The unsealed index: a stream whose durable tail holds unsealed pages (S3a §4.1).
     pub(crate) const UNSEALED: u8 = b'W';
-    /// The usage-dirty index: a stream whose usage the ledger has not acknowledged (S3a §4.1).
-    pub(crate) const USAGE_DIRTY: u8 = b'M';
-    /// The repair marker: the next open recomputes `'W'` and `'M'` from every tail.
+    /// The repair marker: the next open recomputes `'W'` from every tail.
     pub(crate) const REPAIR: u8 = b'X';
     /// An ancestor object whose last reference here is gone, until its release is logged (S6).
     pub(crate) const RELEASE: u8 = b'E';
@@ -140,15 +135,6 @@ pub(crate) fn stream_row(hash: &[u8; 16], extra: usize) -> Vec<u8> {
     let mut k = Vec::with_capacity(17 + extra);
     k.extend_from_slice(hash);
     k.push(STREAM);
-    k
-}
-
-/// A usage month final's key: the stream's hash and the `'V'` family byte,
-/// with room for `extra` more bytes.
-pub(crate) fn finals_row(hash: &[u8; 16], extra: usize) -> Vec<u8> {
-    let mut k = Vec::with_capacity(17 + extra);
-    k.extend_from_slice(hash);
-    k.push(FINALS);
     k
 }
 
@@ -202,9 +188,8 @@ mod tests {
     use super::{QUEUE_TAG, SENTINEL, STREAM, queue_row, stream_row, tail_hash};
 
     /// Every sentinel tag of layout 8 (S3a-DESIGN rev 3 §2.4), the reserved ones included: the seal's
-    /// and the gc's (`tag`), and those whose writers land later in 4a, in S3b, S4 and S6. The usage
-    /// month finals' `'V'` is not one: they live in their stream's own range (`finals_row`).
-    pub(crate) const SENTINEL_TAGS: [u8; 19] = [
+    /// and the gc's (`tag`), and those whose writers land later in 4a, in S3b, S4 and S6.
+    pub(crate) const SENTINEL_TAGS: [u8; 18] = [
         super::tag::DIRECTORY,
         super::tag::REFCOUNT,
         super::tag::POINTER,
@@ -213,10 +198,9 @@ mod tests {
         super::tag::HEAD,
         super::tag::CURSOR,
         super::tag::ROSTER,
-        super::tag::USAGE_DEBT,
+        super::tag::USAGE,
         super::tag::IDENTITY,
         super::tag::UNSEALED,
-        super::tag::USAGE_DIRTY,
         super::tag::REPAIR,
         b'D', // queue debt index (reserved for #150)
         super::tag::TRIM_HINT,
@@ -278,9 +262,9 @@ mod tests {
             assert!(split_rule(t).is_some(), "tag {}", t as char);
         }
         assert_eq!(
-            split_rule(super::FINALS),
+            split_rule(super::STREAM),
             None,
-            "'V' lives in its stream's range"
+            "a stream's rows are no sentinel's"
         );
         use super::split_rules::SplitRule::CopyToBoth;
         assert_eq!(
@@ -299,9 +283,9 @@ mod tests {
             assert!(merge_rule(t).is_some(), "tag {}", t as char);
         }
         assert_eq!(
-            merge_rule(super::FINALS),
+            merge_rule(super::STREAM),
             None,
-            "'V' lives in its stream's range"
+            "a stream's rows are no sentinel's"
         );
         assert_eq!(
             [super::tag::REFCOUNT, super::tag::ORPHAN].map(merge_rule),
@@ -325,12 +309,7 @@ mod tests {
         use super::split_rules::routed_hash;
         let hash = [0x5a; 16];
         let lead = |t: u8| [&super::SENTINEL[..], &[t], &hash].concat();
-        for t in [
-            super::tag::HEAD,
-            super::tag::USAGE_DEBT,
-            super::tag::UNSEALED,
-            super::tag::USAGE_DIRTY,
-        ] {
+        for t in [super::tag::HEAD, super::tag::UNSEALED] {
             assert_eq!(
                 routed_hash(&lead(t)).map(|h| h.bytes()),
                 Some(hash),

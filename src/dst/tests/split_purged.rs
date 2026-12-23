@@ -7,11 +7,10 @@
 //! would fail, and every later split of the shard would roll back.
 
 use super::billing_closure_debts::stored;
-use super::fixture_billing::ack_clean;
 use super::fixture_http::engine_shutdown;
 use super::fixture_requests::hreq;
 use super::fixture_split::{Cell, cell, records};
-use super::purge_lifecycle::{drive, loop_closed, sweep_until_purged};
+use super::purge_lifecycle::{drive, sweep_until_purged};
 use super::split_k::tagged;
 use crate::keyspace::tag::{DIRECTORY, POINTER};
 use crate::spill::object::ObjectId;
@@ -56,10 +55,8 @@ async fn a_split_after_a_purge_of_folded_chunks_counts_only_live_entries() {
     let desc = stored(&state, &state.deployment.raw_adapter_sref(&low)).await;
     let id = desc.dynamic_segment_identity(0);
     let before = counted(&parent).await;
-    ack_clean(&state, &parent, &[id]).await;
     let (status, _, _) = hreq(addr, "DELETE", &format!("/v1/stream/{low}"), &[], b"").await;
     assert_eq!(status, 204, "delete {low}");
-    loop_closed(&state, &parent, id).await;
     sweep_until_purged(&state, &parent, id).await;
     let purged = counted(&parent).await;
     assert_ne!(

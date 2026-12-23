@@ -515,6 +515,7 @@ async fn prepare(
         let settled = super::settle::settled(source)
             .await
             .map_err(|why| format!("{}: {why}", source.prefix))?;
+        super::usage::count(source).await?;
         let l0 = u64::try_from(settled.l0).unwrap_or(u64::MAX);
         phases.note(&format!("l0 {}", source.prefix), l0);
     }
@@ -535,7 +536,8 @@ async fn prepare(
     Ok(lists)
 }
 
-/// `M`'s sentinel rows: the merge rules over both sources' sentinel rows, read now.
+/// `M`'s sentinel rows: the merge rules over both sources' sentinel rows, read now, and their
+/// usage rows closed (`topology::usage`).
 async fn merged_rows(pair: &Pair) -> Result<Vec<Row>, String> {
     let (left, right) = futures_util::future::join(
         sentinel_rows(&pair.sources[0].0),
@@ -544,7 +546,9 @@ async fn merged_rows(pair: &Pair) -> Result<Vec<Row>, String> {
     .await;
     let (left, right) = (left?, right?);
     let merged = merged_sentinel(&left, &right).map_err(|e| format!("merge rules: {e:?}"))?;
-    Ok(merged.into_iter().collect())
+    let homes = [0, 1].map(|i: usize| pair.sources[i].0.home());
+    let usage = super::usage::rows(left.iter().chain(&right), &homes)?;
+    Ok(merged.into_iter().chain(usage).collect())
 }
 
 /// A source's sentinel rows, read now, with the sentinel's scan options

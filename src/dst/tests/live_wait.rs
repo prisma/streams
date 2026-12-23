@@ -100,19 +100,13 @@ async fn pinned(state: &State, addr: SocketAddr, streams: &[&str]) -> Vec<String
         .collect()
 }
 
-/// The active billing window's counters for `name`'s incarnation.
-async fn counts(state: &State, name: &str) -> crate::billing::RowDelta {
-    let sref = state.deployment.raw_adapter_sref(name);
-    let desc = state.registry.get(&sref).await.unwrap().unwrap();
-    let id = desc.stream_epoch.clone();
-    state
-        .billing
-        .reads()
-        .snapshot_active()
+/// The active billing window's counters for the rig's container.
+fn counts(state: &State) -> crate::billing::RowDelta {
+    let rows = state.billing.reads().snapshot_active();
+    let ours = rows
         .into_iter()
-        .find(|(row, _)| row.stream_id == id)
-        .map(|(_, delta)| delta)
-        .unwrap_or_default()
+        .find(|(row, _)| row.container_id == project(state));
+    ours.map(|(_, delta)| delta).unwrap_or_default()
 }
 
 /// Red at 63139112 (no route): `404 != 200`. Every subscription from
@@ -231,21 +225,21 @@ async fn ready_tails_are_answered_in_request_order_within_one_shared_budget() {
     engine_shutdown(&state).await;
 }
 
-/// One answer covering three tails meters ONE read operation, on the first
-/// answered tail's stream, and each stream's own records and bytes; an
-/// empty answer meters one operation on the first tail's stream.
+/// One answer covering three tails meters ONE read operation, and the records
+/// and bytes it served; an empty answer meters one operation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn one_answer_meters_one_read_operation_and_each_streams_bytes() {
+async fn one_answer_meters_one_read_operation_and_the_bytes_it_served() {
     let (state, addr) = http_rig(mem()).await;
     let streams = ["m1", "m2", "m3"];
     for s in streams {
         create(addr, s, br#"{"format":{"kind":"json"}}"#).await;
     }
     let cursors = pinned(&state, addr, &streams).await;
-    let before: Vec<_> = futures_util::future::join_all(streams.map(|s| counts(&state, s))).await;
-    append(addr, "m2", "", &json!({"a": 1})).await;
-    append(addr, "m3", "", &json!({"b": 22})).await;
-    append(addr, "m3", "", &json!({"c": 333})).await;
+    let before = counts(&state);
+    let records = [json!({"a": 1}), json!({"b": 22}), json!({"c": 333})];
+    for (stream, record) in ["m2", "m3", "m3"].into_iter().zip(&records) {
+        append(addr, stream, "", record).await;
+    }
     let subs: Vec<Value> = streams
         .iter()
         .zip(&cursors)
@@ -256,36 +250,25 @@ async fn one_answer_meters_one_read_operation_and_each_streams_bytes() {
         (st, ids(&answer)),
         (200, vec!["m2".to_string(), "m3".to_string()])
     );
-    let after: Vec<_> = futures_util::future::join_all(streams.map(|s| counts(&state, s))).await;
-    let moved: Vec<(u64, u64, u64)> = before
-        .iter()
-        .zip(&after)
-        .map(|(b, a)| {
-            (
-                a.read_operations - b.read_operations,
-                a.read_records - b.read_records,
-                a.read_payload_bytes - b.read_payload_bytes,
-            )
-        })
-        .collect();
-    let a = json!({"a": 1}).to_string().len() as u64;
-    let bc = (json!({"b": 22}).to_string().len() + json!({"c": 333}).to_string().len()) as u64;
-    assert_eq!(moved, [(0, 0, 0), (1, 1, a), (0, 2, bc)]);
-    let idle: Vec<Value> = [
+    let after = counts(&state);
+    let bytes: usize = records.iter().map(|r| r.to_string().len()).sum();
+    assert_eq!(
+        (
+            after.read_operations - before.read_operations,
+            after.read_records - before.read_records,
+            after.read_payload_bytes - before.read_payload_bytes,
+        ),
+        (1, 3, bytes as u64)
+    );
+    let idle = [
         tail("m1", "m1", &cursors[0]),
         tail("m2", "m2", entry(&answer, "m2")["cursor"].as_str().unwrap()),
-    ]
-    .into();
-    let (_, empty, _) = live_wait(
-        addr,
-        project(&state),
-        &[],
-        &json!({"waitMs": 200, "subs": idle}),
-    )
-    .await;
+    ];
+    let idle = json!({"waitMs": 200, "subs": idle});
+    let (_, empty, _) = live_wait(addr, project(&state), &[], &idle).await;
     assert_eq!(empty, json!({"results": []}));
-    let last = counts(&state, "m1").await;
-    assert_eq!(last.read_operations - after[0].read_operations, 1);
+    let last = counts(&state).read_operations;
+    assert_eq!(last - after.read_operations, 1);
     engine_shutdown(&state).await;
 }
 
@@ -686,8 +669,8 @@ async fn a_tail_on_the_live_childs_owner_drains_a_sealed_ancestor_on_another_pee
     assert_eq!(got, vec![val(r#"{"gen":0}"#), val(r#"{"gen":2}"#)]);
     let tup =
         |c: crate::billing::RowDelta| (c.read_operations, c.read_records, c.read_payload_bytes);
-    assert_eq!(tup(counts(&a, "split-tail").await), (0, 0, 0));
-    assert_eq!(tup(counts(&b, "split-tail").await), (calls, 2, 18));
+    assert_eq!(tup(counts(&a)), (0, 0, 0));
+    assert_eq!(tup(counts(&b)), (calls, 2, 18));
     let (st_a, ans_a, took_a) = live_wait(addr_a, project(&a), &[], &sub("beginning")).await;
     let ea = entry(&ans_a, "t");
     assert_eq!((st_a, ea["status"].as_u64()), (200, Some(421)), "{ans_a}");

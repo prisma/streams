@@ -11,12 +11,6 @@ pub(super) struct QueueOverlay {
     /// The native queue's rows staged by this group (§5).
     pub native: Option<super::native_queue::stage::NativeStage>,
 }
-#[derive(Default)]
-pub(super) struct BillingOverlay {
-    pub meta: Option<crate::billing::SegmentBillingMetaV1>,
-    pub dirty: bool,
-    pub month_finals: Vec<crate::billing::SegmentSnapshot>,
-}
 /// A group's page staged for its stream (GATE-DECISION-s22-join-2026-11-20
 /// Addendum 89). The handle's pending pages count it from the group's hold,
 /// before its write, until the transaction ends, after its publication: a
@@ -49,10 +43,9 @@ pub(super) struct OpenLane {
     pub routing_key: String,
     pub subkey: [u8; crate::crypto::KEY_LEN],
     pub usage: Arc<crate::usage::Counters>,
-    pub billing: Option<Arc<crate::billing::BillingRef>>,
+    pub billing: Option<crate::tenant::ProjectId>,
     pub records: Vec<(i64, Bytes)>,
     pub pt_sum: u64,
-    pub req_count: u64,
 }
 
 impl OpenLane {
@@ -61,18 +54,7 @@ impl OpenLane {
             && self.routing_key == req.routing_key
             && same_key(&self.subkey, &req.subkey)
             && Arc::ptr_eq(&self.usage, &req.usage)
-            && same_billing(&self.billing, &req.billing)
-    }
-}
-
-fn same_billing(
-    a: &Option<Arc<crate::billing::BillingRef>>,
-    b: &Option<Arc<crate::billing::BillingRef>>,
-) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => x.segment_id == y.segment_id && x.identity == y.identity,
-        _ => false,
+            && self.billing == req.billing
     }
 }
 
@@ -110,7 +92,6 @@ pub(super) struct StreamOverlay {
     pub base: TailFields,
     pub producer: ProducerOverlay,
     pub queue: QueueOverlay,
-    pub billing: BillingOverlay,
     pub frames: FrameEffects,
 }
 impl StreamOverlay {
@@ -118,10 +99,7 @@ impl StreamOverlay {
         clippy::unwrap_used,
         reason = "StreamOverlay::new; a poisoned stream state may hold half-applied fields, producers or queue rows; recovering it could publish or overlay state the write never covered"
     )]
-    pub(super) fn new(
-        handle: Arc<StreamHandle>,
-        billing: Option<crate::billing::SegmentBillingMetaV1>,
-    ) -> Self {
+    pub(super) fn new(handle: Arc<StreamHandle>) -> Self {
         let fields = handle.state.lock().unwrap().applied.clone();
         Self {
             handle,
@@ -129,19 +107,14 @@ impl StreamOverlay {
             fields,
             producer: ProducerOverlay::default(),
             queue: QueueOverlay::default(),
-            billing: BillingOverlay {
-                meta: billing,
-                ..Default::default()
-            },
             frames: FrameEffects::default(),
         }
     }
 }
 impl StreamOverlay {
     /// Publish this group's applied effects into its stream's state: the
-    /// tail (with a billed group's usage counters and static meta, layout 6
-    /// f3), its unsealed pages (b1, less those a seal took), the pressure attribution, producers
-    /// and sequences.
+    /// tail, its unsealed pages (b1, less those a seal took), the pressure
+    /// attribution, producers and sequences.
     pub(super) fn publish_into(&self, st: &mut StreamState) {
         st.applied = self.fields.clone();
         for page in &self.frames.pending {
@@ -179,32 +152,6 @@ impl StreamOverlay {
         }
     }
 }
-impl BillingOverlay {
-    /// Close the row's storage at `at`: the storage integral advances to
-    /// that instant (a month closed on the way is staged as its final), the
-    /// gauge goes to zero, and the row takes one version and is written.
-    ///
-    /// A close that would change nothing is skipped whole: the gauge is
-    /// already zero and `at` is not after the storage clock. A skip leaves
-    /// `dirty` as it found it, because an earlier op of the group may have
-    /// set it. No row: nothing to close.
-    pub(super) fn close_storage(&mut self, at: i64) {
-        let Some(bm) = self.meta.as_mut() else {
-            return;
-        };
-        if bm.owned_frame_bytes_current == 0 && at <= bm.storage_accounted_through_ms {
-            return;
-        }
-        let finals = &mut self.month_finals;
-        bm.advance_storage_clock(at, |closed| {
-            finals.push(closed.to_snapshot(true));
-        });
-        bm.owned_frame_bytes_current = 0;
-        bm.usage_version += 1;
-        self.dirty = true;
-    }
-}
-
 const TLS_WRITE_CIPHER_CAP: usize = 4_096;
 type WriteCipherKey = ([u8; crate::crypto::KEY_LEN], [u8; 16]);
 type WriteCipherMap =
@@ -267,7 +214,7 @@ fn same_key(a: &[u8; crate::crypto::KEY_LEN], b: &[u8; crate::crypto::KEY_LEN]) 
 
 #[cfg(test)]
 mod tests {
-    use super::{BillingOverlay, FrameEffects};
+    use super::FrameEffects;
     use crate::crypto_page::{CheckedPage, PageCipher, PageLane};
     use bytes::Bytes;
     use std::sync::Arc;
@@ -294,16 +241,6 @@ mod tests {
             .records()
             .next()
             .map(|record| record.payload.to_vec())
-    }
-
-    /// A close with no billing row changes nothing: no row appears, nothing
-    /// is marked for writing and no month is staged.
-    #[test]
-    fn a_close_without_a_row_changes_nothing() {
-        let mut billing = BillingOverlay::default();
-        billing.close_storage(1_790_003_600_000);
-        assert!(billing.meta.is_none());
-        assert_eq!((billing.dirty, billing.month_finals.len()), (false, 0));
     }
 
     /// A group's requests under one subkey share one cipher, and a request

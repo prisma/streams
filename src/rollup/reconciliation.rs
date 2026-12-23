@@ -13,11 +13,11 @@ struct Reconciliation {
 }
 
 impl Reconciliation {
-    fn stream(&mut self, key: &[u8], value: &[u8]) {
+    fn month(&mut self, key: &[u8], value: &[u8]) {
         let key = std::str::from_utf8(key).unwrap_or("");
-        // month/{month}/{container}/{stream_id}
-        let parts: Vec<&str> = key.splitn(4, '/').collect();
-        let [_, _, container, _] = parts.as_slice() else {
+        // month/{month}/{container}
+        let parts: Vec<&str> = key.splitn(3, '/').collect();
+        let [_, _, container] = parts.as_slice() else {
             self.report
                 .mismatches
                 .push(format!("unparseable month key: {key}"));
@@ -29,7 +29,7 @@ impl Reconciliation {
                 .push(format!("undecodable month row: {key}"));
             return;
         };
-        self.report.stream_rows += 1;
+        self.report.month_rows += 1;
         self.computed
             .entry((*container).to_owned())
             .or_default()
@@ -58,9 +58,9 @@ impl Reconciliation {
             None => self
                 .report
                 .mismatches
-                .push(format!("aggregate without stream rows: {container}")),
+                .push(format!("aggregate without a month row: {container}")),
             Some(computed) if computed != served => self.report.mismatches.push(format!(
-                "totals disagree for {container}: streams={computed:?} aggregate={served:?}"
+                "totals disagree for {container}: month={computed:?} aggregate={served:?}"
             )),
             Some(_) => {}
         }
@@ -70,7 +70,7 @@ impl Reconciliation {
         for container in self.computed.keys() {
             self.report
                 .mismatches
-                .push(format!("stream rows without an aggregate: {container}"));
+                .push(format!("a month row without an aggregate: {container}"));
         }
         self.report.ok = self.report.mismatches.is_empty();
         self.report
@@ -78,8 +78,8 @@ impl Reconciliation {
 }
 
 impl UsageRollup {
-    /// Reconcile every container separately. Stream and container totals
-    /// include corrections; stream
+    /// Reconcile every container separately. Month and container totals
+    /// include corrections; month
     /// totals use the same frozen invoice base as the customer response.
     /// Storage is excluded because provisional extrapolation differs.
     pub(crate) async fn reconcile_month(&self, month: &str) -> anyhow::Result<ReconcileReport> {
@@ -91,12 +91,12 @@ impl UsageRollup {
             computed: BTreeMap::new(),
         };
         let prefix = k_month_prefix(month);
-        let mut streams = self
+        let mut months = self
             .db
             .scan_prefix_with_options(&prefix[..], .., &crate::rollup::telemetry_scan())
             .await?;
-        while let Some(row) = streams.next().await? {
-            reconciliation.stream(&row.key, &row.value);
+        while let Some(row) = months.next().await? {
+            reconciliation.month(&row.key, &row.value);
         }
         let prefix = format!("container/{month}/").into_bytes();
         let mut projects = self

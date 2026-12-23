@@ -272,34 +272,12 @@
       "path": "src/ops.rs",
       "owner": "crate::evaluate_alerts",
       "scope": "function",
-      "lint": "clippy::excessive_nesting",
-      "metrics": {
-        "scope_lines": 133
-      },
-      "rationale": "One more alert rule, fork_debt_stale, reads the same snapshot and publishes into the same alert map (8a03e0d5).",
-      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
-    },
-    {
-      "path": "src/ops.rs",
-      "owner": "crate::evaluate_alerts",
-      "scope": "function",
-      "lint": "clippy::too_many_lines",
-      "metrics": {
-        "scope_lines": 133
-      },
-      "rationale": "One more alert rule, fork_debt_stale, reads the same snapshot and publishes into the same alert map (8a03e0d5).",
-      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
-    },
-    {
-      "path": "src/ops.rs",
-      "owner": "crate::evaluate_alerts",
-      "scope": "function",
       "lint": "clippy::unwrap_used",
       "metrics": {
-        "scope_lines": 133
+        "scope_lines": 96
       },
       "rationale": "One more alert rule, fork_debt_stale, reads the same snapshot and publishes into the same alert map (8a03e0d5).",
-      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
+      "approver": "Søren Bramer Schmidt (repository owner), pre-approved 2026-12-23 with the Wave 3 sign-offs: delete the removed rows, re-pin the shrunk-only ones; Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
     },
     {
       "path": "src/product.rs",
@@ -496,12 +474,12 @@
       "scope": "enum",
       "lint": "clippy::large_enum_variant",
       "metrics": {
-        "nested_items": 27,
-        "scope_lines": 27,
-        "syntax_facts": 40
+        "nested_items": 15,
+        "scope_lines": 12,
+        "syntax_facts": 20
       },
       "rationale": "The committer gains the native-queue operation (docs/QUEUES-DESIGN.md §5-§8): one variant carrying the queue op and its reply, serialized with appends so queue writes share the group's WriteBatch and WAL upload. The enum moved to src/shard/commit_op.rs to give src/shard.rs the headroom.",
-      "approver": "Søren Bramer Schmidt (repository owner), pre-approved 2026-12-23 with the Wave 3 sign-offs: delete the removed rows, re-pin the shrunk-only ones; the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement ... Bring 6A to completion.\"), layout 6A package 4 step-3 batch 1, S1: the scope shrank with the absorber, history2 and trim retirement, so the row takes the gate's after values; the row was approved by Lead (Claude Opus 5.5), under the owner's delegation of 2026-10-23 (\"implement this full feature ... in the next 24 hours. Don't wait for my input\"), recorded for the owner's review in docs/reviews/2026-09-hardening/README.md Owner decisions"
+      "approver": "Søren Bramer Schmidt (repository owner), pre-approved 2026-12-23 with the Wave 3 sign-offs: delete the removed rows, re-pin the shrunk-only ones; Søren Bramer Schmidt (repository owner), pre-approved 2026-12-23 with the Wave 3 sign-offs: delete the removed rows, re-pin the shrunk-only ones; the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement ... Bring 6A to completion.\"), layout 6A package 4 step-3 batch 1, S1: the scope shrank with the absorber, history2 and trim retirement, so the row takes the gate's after values; the row was approved by Lead (Claude Opus 5.5), under the owner's delegation of 2026-10-23 (\"implement this full feature ... in the next 24 hours. Don't wait for my input\"), recorded for the owner's review in docs/reviews/2026-09-hardening/README.md Owner decisions"
     },
     {
       "path": "src/shard/commit_plan.rs",
@@ -538,19 +516,6 @@
       },
       "rationale": "A refused group refuses its native-queue replies with the same error as its other replies.",
       "approver": "Lead (Claude Opus 5.5), under the owner's delegation of 2026-10-23 (\"implement this full feature ... in the next 24 hours. Don't wait for my input\"), recorded for the owner's review in docs/reviews/2026-09-hardening/README.md Owner decisions"
-    },
-    {
-      "path": "src/shard/transaction/mod.rs",
-      "owner": "crate::CommitTransaction < 'a >::stage",
-      "scope": "function",
-      "lint": "clippy::match_same_arms",
-      "metrics": {
-        "scope_lines": 49,
-        "nested_items": 1,
-        "syntax_facts": 120
-      },
-      "rationale": "The stage dispatch routes the native-queue operation to its handler, beside the consumer-queue arm.",
-      "approver": "Søren Bramer Schmidt (repository owner), pre-approved 2026-12-23 with the Wave 3 sign-offs: delete the removed rows, re-pin the shrunk-only ones; the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement ... Bring 6A to completion.\"), layout 6A package 4 step-3 batch 1, S1: the scope shrank with the absorber, history2 and trim retirement, so the row takes the gate's after values; the row was approved by Lead (Claude Opus 5.5), under the owner's delegation of 2026-10-23 (\"implement this full feature ... in the next 24 hours. Don't wait for my input\"), recorded for the owner's review in docs/reviews/2026-09-hardening/README.md Owner decisions"
     },
     {
       "path": "src/dst/tests/admission_memory.rs",
@@ -774,61 +739,6 @@
       "approver": "the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement, and ask Fable 5.1 if you are uncertain. Bring 6A to completion.\"), layout 6A package 4 batch 5, S16, approved 2026-10-28"
     },
     {
-      "path": "src/shard/billing_ops.rs",
-      "owner": "crate::billing_view",
-      "scope": "function",
-      "lint": "clippy::unwrap_used",
-      "metrics": {
-        "scope_lines": 16,
-        "nested_items": 1,
-        "syntax_facts": 31,
-        "unwrap_sites": 1,
-        "unwrap_site::d29e189f563c7533": 1,
-        "unwrap_site:ordinary-call::be8e430b5e75abab": 1,
-        "unwrap_site:path::01459b59d9c22a9e": 1,
-        "unwrap_site:path::af71c9c4bd3f511d": 1,
-        "unwrap_site:path::b1ceb4a676aed8ec": 1,
-        "unwrap_site:path::c1a240ffcdea4dd7": 1,
-        "unwrap_site:path::dcc5432c1e3a14ed": 1,
-        "unwrap_site:path::7fcc066361458553": 1,
-        "unwrap_site:path::2c67c2806704bd82": 2,
-        "unwrap_site:path::bcceb9251931d3c1": 1,
-        "unwrap_site:path::219864b646c70db8": 2,
-        "unwrap_site:path::51fd215bb7622583": 2,
-        "unwrap_site:path::95d720b0773e8bee": 2,
-        "unwrap_site:path::7af864c67026ad8a": 3,
-        "unwrap_site:path::6162591f71d8fe40": 1,
-        "unwrap_site:path::90c0579e5faa8535": 1
-      },
-      "rationale": "S16: New layout 6A package 4 code (f3 billing, the sealer and sealed reads); the gate pairs it with the unwrap_used contracts that vanished from src/shard.rs (note_trim_debt, resident_absorbed, trim_stats, decode_dirty_value) by its rename heuristic, so a new reviewed exception counts as growth. The poisoned-lock reason is in source.",
-      "approver": "the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement, and ask Fable 5.1 if you are uncertain. Bring 6A to completion.\"), layout 6A package 4 batch 5, S16, approved 2026-10-28"
-    },
-    {
-      "path": "src/shard/billing_ops.rs",
-      "owner": "crate::cache_static_billing",
-      "scope": "function",
-      "lint": "clippy::unwrap_used",
-      "metrics": {
-        "scope_lines": 12,
-        "nested_items": 1,
-        "syntax_facts": 21,
-        "unwrap_sites": 1,
-        "unwrap_site::d29e189f563c7533": 1,
-        "unwrap_site:ordinary-call::1d232108f8cb7064": 1,
-        "unwrap_site:path::01459b59d9c22a9e": 1,
-        "unwrap_site:path::68433d7d3146799c": 1,
-        "unwrap_site:path::a97aab389d343fa9": 1,
-        "unwrap_site:path::c1a240ffcdea4dd7": 1,
-        "unwrap_site:path::2c67c2806704bd82": 3,
-        "unwrap_site:path::2f4e109d9e7fb4a9": 1,
-        "unwrap_site:path::219864b646c70db8": 1,
-        "unwrap_site:path::95d720b0773e8bee": 1,
-        "unwrap_site:path::4dee3e6420bdc35d": 1
-      },
-      "rationale": "S16: New layout 6A package 4 code (f3 billing, the sealer and sealed reads); the gate pairs it with the unwrap_used contracts that vanished from src/shard.rs (note_trim_debt, resident_absorbed, trim_stats, decode_dirty_value) by its rename heuristic, so a new reviewed exception counts as growth. The poisoned-lock reason is in source.",
-      "approver": "the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement, and ask Fable 5.1 if you are uncertain. Bring 6A to completion.\"), layout 6A package 4 batch 5, S16, approved 2026-10-28"
-    },
-    {
       "path": "src/shard/commit_command_tests.rs",
       "owner": "crate::r03_close_and_fence_wait_for_write_remote_durability_and_dispatch",
       "scope": "function",
@@ -878,32 +788,6 @@
     },
     {
       "path": "src/shard/layout.rs",
-      "owner": "crate::LayoutState::clear_usage",
-      "scope": "function",
-      "lint": "clippy::unwrap_used",
-      "metrics": {
-        "scope_lines": 6,
-        "nested_items": 1,
-        "syntax_facts": 26,
-        "unwrap_sites": 1,
-        "unwrap_site::5a39478b1bfb371e": 1,
-        "unwrap_site:path::a5b4babc90a306e1": 1,
-        "unwrap_site:path::d3ad282b64718d61": 1,
-        "unwrap_site:path::efa5a785196cd0b3": 1,
-        "unwrap_site:path::68433d7d3146799c": 1,
-        "unwrap_site:path::33d0532e5be52818": 1,
-        "unwrap_site:path::95270985d1d4b887": 1,
-        "unwrap_site:path::bfe777ee18fb062a": 1,
-        "unwrap_site:path::3418242599a32943": 2,
-        "unwrap_site:path::6ca6ecb8786092f2": 2,
-        "unwrap_site:path::e86521b81ebeab0e": 1,
-        "unwrap_site:path::3a7d613e4be9748f": 1
-      },
-      "rationale": "S16: New layout 6A package 4 code (f3 billing, the sealer and sealed reads); the gate pairs it with the unwrap_used contracts that vanished from src/shard.rs (note_trim_debt, resident_absorbed, trim_stats, decode_dirty_value) by its rename heuristic, so a new reviewed exception counts as growth. The poisoned-lock reason is in source.",
-      "approver": "the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement, and ask Fable 5.1 if you are uncertain. Bring 6A to completion.\"), layout 6A package 4 batch 5, S16, approved 2026-10-28"
-    },
-    {
-      "path": "src/shard/layout.rs",
       "owner": "crate::LayoutState::hold_unsealed",
       "scope": "function",
       "lint": "clippy::unwrap_used",
@@ -919,30 +803,6 @@
         "unwrap_site:path::01459b59d9c22a9e": 1,
         "unwrap_site:path::95270985d1d4b887": 1,
         "unwrap_site:path::c1a240ffcdea4dd7": 2
-      },
-      "rationale": "S16: New layout 6A package 4 code (f3 billing, the sealer and sealed reads); the gate pairs it with the unwrap_used contracts that vanished from src/shard.rs (note_trim_debt, resident_absorbed, trim_stats, decode_dirty_value) by its rename heuristic, so a new reviewed exception counts as growth. The poisoned-lock reason is in source.",
-      "approver": "the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement, and ask Fable 5.1 if you are uncertain. Bring 6A to completion.\"), layout 6A package 4 batch 5, S16, approved 2026-10-28"
-    },
-    {
-      "path": "src/shard/layout.rs",
-      "owner": "crate::LayoutState::mark_usage",
-      "scope": "function",
-      "lint": "clippy::unwrap_used",
-      "metrics": {
-        "scope_lines": 5,
-        "nested_items": 1,
-        "syntax_facts": 22,
-        "unwrap_sites": 1,
-        "unwrap_site::5a39478b1bfb371e": 1,
-        "unwrap_site:path::a5b4babc90a306e1": 1,
-        "unwrap_site:path::d3ad282b64718d61": 1,
-        "unwrap_site:path::efa5a785196cd0b3": 1,
-        "unwrap_site:path::33d0532e5be52818": 1,
-        "unwrap_site:path::95270985d1d4b887": 1,
-        "unwrap_site:path::3418242599a32943": 1,
-        "unwrap_site:path::6ca6ecb8786092f2": 1,
-        "unwrap_site:path::07b01a8b827b2b6d": 2,
-        "unwrap_site:path::d9c2d66b522c2522": 2
       },
       "rationale": "S16: New layout 6A package 4 code (f3 billing, the sealer and sealed reads); the gate pairs it with the unwrap_used contracts that vanished from src/shard.rs (note_trim_debt, resident_absorbed, trim_stats, decode_dirty_value) by its rename heuristic, so a new reviewed exception counts as growth. The poisoned-lock reason is in source.",
       "approver": "the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement, and ask Fable 5.1 if you are uncertain. Bring 6A to completion.\"), layout 6A package 4 batch 5, S16, approved 2026-10-28"
@@ -987,39 +847,6 @@
         "unwrap_site:path::646188dd237821f8": 1,
         "unwrap_site:path::01459b59d9c22a9e": 1,
         "unwrap_site:path::95270985d1d4b887": 1
-      },
-      "rationale": "S16: New layout 6A package 4 code (f3 billing, the sealer and sealed reads); the gate pairs it with the unwrap_used contracts that vanished from src/shard.rs (note_trim_debt, resident_absorbed, trim_stats, decode_dirty_value) by its rename heuristic, so a new reviewed exception counts as growth. The poisoned-lock reason is in source.",
-      "approver": "the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement, and ask Fable 5.1 if you are uncertain. Bring 6A to completion.\"), layout 6A package 4 batch 5, S16, approved 2026-10-28"
-    },
-    {
-      "path": "src/shard/layout.rs",
-      "owner": "crate::LayoutState::usage_page",
-      "scope": "function",
-      "lint": "clippy::unwrap_used",
-      "metrics": {
-        "scope_lines": 7,
-        "nested_items": 1,
-        "syntax_facts": 41,
-        "unwrap_sites": 1,
-        "unwrap_site::5a39478b1bfb371e": 1,
-        "unwrap_site:path::a5b4babc90a306e1": 1,
-        "unwrap_site:path::d3ad282b64718d61": 1,
-        "unwrap_site:path::68433d7d3146799c": 1,
-        "unwrap_site:path::efa5a785196cd0b3": 1,
-        "unwrap_site:path::b489967f3d1a7221": 1,
-        "unwrap_site:path::33180309a3833e48": 1,
-        "unwrap_site:path::95270985d1d4b887": 1,
-        "unwrap_site:path::288d5fe50b01d49b": 1,
-        "unwrap_site:path::7b6df33cdd0ab8f2": 2,
-        "unwrap_site:path::16378d16457dfa61": 1,
-        "unwrap_site:path::3418242599a32943": 1,
-        "unwrap_site:path::97678fd2a9dae6dd": 1,
-        "unwrap_site:path::e593490a360ac810": 1,
-        "unwrap_site:path::3a7d613e4be9748f": 1,
-        "unwrap_site:path::6212daedf41c4ccc": 1,
-        "unwrap_site:path::0ff56614ded7cd8a": 2,
-        "unwrap_site:path::a70de832dd5c88c2": 1,
-        "unwrap_site:path::4a8d858c750c7f90": 1
       },
       "rationale": "S16: New layout 6A package 4 code (f3 billing, the sealer and sealed reads); the gate pairs it with the unwrap_used contracts that vanished from src/shard.rs (note_trim_debt, resident_absorbed, trim_stats, decode_dirty_value) by its rename heuristic, so a new reviewed exception counts as growth. The poisoned-lock reason is in source.",
       "approver": "the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement, and ask Fable 5.1 if you are uncertain. Bring 6A to completion.\"), layout 6A package 4 batch 5, S16, approved 2026-10-28"
@@ -1707,18 +1534,6 @@
       },
       "rationale": "S3a layout 8 §3.4 (commit 6) + 2026-12-07 seal_directory max_ts_ms bound: a sealed chunk's 'K' value and run-index entry carry max_ts_ms (varint; 0 is unknown, never \"old\"), and decode_row refuses any max_ts_ms past i64::MAX (one filter expression, no line added, no stored row affected) so decoding is canonical with encode_row and the nightly seal_directory fuzz harness. Metrics are the gate's after values.",
       "approver": "Søren Bramer Schmidt (repository owner), approved 2026-12-07"
-    },
-    {
-      "path": "src/application/creation/initialization.rs",
-      "owner": "crate::seed",
-      "scope": "function",
-      "lint": "clippy::unwrap_used",
-      "metrics": {
-        "unwrap_site:ordinary-call::7cb38c47d6e5586c": 1,
-        "unwrap_site:ordinary-call::a51aa225b33eefa9": 1
-      },
-      "rationale": "Edge #253 stage 0, commit A2 (CONTAINER-VALIDATION §2/§4, ACCOUNT-REMOVAL-PLAN): usage stops recording the workspace, so billing::identity_with_capabilities no longer takes the deployment identity. seed's call loses its &state.deployment argument, which respells two ordinary-call fingerprints the unwrap_used contract pins: the call itself (a51aa225b33eefa9) and its enclosing std::sync::Arc::new(BillingRef { .. }) (7cb38c47d6e5586c); the old spellings vanish. No unwrap is added or moved (unwrap_sites stays 1: the fail-stop h.state.lock().unwrap() the reason documents), and scope_lines, nested_items and syntax_facts all shrink. Metrics are the gate's after values, reproduced independently (ROW-DECISION-account-removal-2026-11-08).",
-      "approver": "Fable 5.1 under the owner's delegation, 2026-11-08"
     },
     {
       "path": "src/fleet.rs",

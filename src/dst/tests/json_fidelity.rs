@@ -127,12 +127,12 @@ async fn json_records_are_admitted_measured_and_billed_on_their_stored_text() {
         .unwrap();
     let segment = desc.resolve_segment("");
     let engine = state.engine_for(&segment.shard_route).await.unwrap();
-    let meta = engine
-        .billing_meta(segment.identity)
-        .await
-        .expect("meta row");
+    let usage = super::fixture_billing::project_row(&engine, "proj-test").await;
+    let sent = usage
+        .expect("a usage row")
+        .snapshots(engine.home(), "proj-test", 0);
     let billed: usize = stored.iter().map(String::len).sum();
-    assert_eq!(meta.ingest_payload_bytes_total, billed as u64);
+    assert_eq!(sent[0].ingest_payload_bytes_month, billed as u64);
     engine_shutdown(&state).await;
 }
 

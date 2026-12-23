@@ -6,17 +6,10 @@
 //! inside one cadence and at most 5 s, so a wedged store still stops
 //! cooperatively (R09) whatever the cadence (T9(b)).
 
-use super::{drain_once, is_reserved_stream, open_read_spool, sweep_owned_outboxes};
-use futures_util::StreamExt;
-use std::collections::HashSet;
+use super::{drain_once, open_read_spool, sweep_owned_outboxes};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Concurrent billing metadata and registry descriptor fetches ahead of
-/// `drain_once`, bounded by a best-effort deadline so cold 1M metadata reads
-/// cannot stall drain ticks.
-const PREWARM_CONCURRENCY: usize = 16;
-const PREWARM_DEADLINE: Duration = Duration::from_secs(5);
 /// Run bounded immediate catch-up rounds when a drain tick emits near the
 /// 1000-envelope round ceiling so burst backlogs clear without stalling.
 const CATCHUP_THRESHOLD: usize = 500;
@@ -120,54 +113,21 @@ pub(crate) fn spawn_telemetry(
     }
 }
 
-/// Outcome of a single `drain_once` round for catch-up scheduling.
-#[derive(Clone, Copy)]
-struct DrainOutcome {
-    emitted: usize,
-    more_dirty_progress: bool,
-}
-
-/// Snapshot each open engine's dirty-row drain cursor (sorted by prefix).
-pub(crate) fn drain_cursors(state: &crate::http::AppState) -> Vec<(String, Option<[u8; 16]>)> {
-    let mut cursors: Vec<(String, Option<[u8; 16]>)> = state
-        .shards
-        .engines()
-        .into_iter()
-        .map(|e| {
-            let cur = state.billing.drain_row_cursor(&e.prefix);
-            (e.prefix.clone(), cur)
-        })
-        .collect();
-    cursors.sort_by(|a, b| a.0.cmp(&b.0));
-    cursors
-}
-
-/// Whether `drain_once` made dirty-row progress and still has at least one
-/// engine with a non-empty continuation cursor (`more_dirty` or budget-split).
-fn dirty_cursor_progressed(
-    before: &[(String, Option<[u8; 16]>)],
-    after: &[(String, Option<[u8; 16]>)],
-    emitted: usize,
-) -> bool {
-    emitted > 0 && after.iter().any(|(_, c)| c.is_some()) && after != before
-}
-
 /// Whether the drain tick should run another immediate catch-up round.
-fn should_catchup(outcome: DrainOutcome, cancelled: bool) -> bool {
-    !cancelled && (outcome.emitted >= CATCHUP_THRESHOLD || outcome.more_dirty_progress)
+fn should_catchup(emitted: usize, cancelled: bool) -> bool {
+    !cancelled && emitted >= CATCHUP_THRESHOLD
 }
 
 /// Run one usage drain round and up to `MAX_CATCHUP_ROUNDS - 1` immediate
-/// catch-up rounds when the ledger append saturates the round budget or a
-/// dirty engine still has continuation pages after making progress.
+/// catch-up rounds while a round's ledger append nears its budget.
 async fn run_usage_catchup<F, Fut>(is_cancelled: impl Fn() -> bool, mut run_one: F) -> usize
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<DrainOutcome, String>>,
+    Fut: Future<Output = Result<usize, String>>,
 {
     for rounds in 1..=MAX_CATCHUP_ROUNDS {
         match run_one().await {
-            Ok(outcome) if should_catchup(outcome, is_cancelled()) => {}
+            Ok(emitted) if should_catchup(emitted, is_cancelled()) => {}
             Ok(_) | Err(_) => return rounds,
         }
     }
@@ -179,97 +139,17 @@ pub(crate) async fn drain_usage_rounds(
     is_cancelled: impl Fn() -> bool,
 ) -> usize {
     run_usage_catchup(is_cancelled, || async {
-        if tokio::time::timeout(PREWARM_DEADLINE, prewarm_dirty_registry(state))
-            .await
-            .is_err()
-        {
-            tracing::debug!("usage drain prewarm hit deadline; continuing");
-        }
-        let before = drain_cursors(state);
-        match drain_once(state).await {
-            Ok(emitted) => {
-                state
-                    .runtime
-                    .telemetry
-                    .drain_succeeded(state.runtime.clock.now());
-                let after = drain_cursors(state);
-                Ok(DrainOutcome {
-                    emitted,
-                    more_dirty_progress: dirty_cursor_progressed(&before, &after, emitted),
-                })
+        let drained = drain_once(state).await;
+        match &drained {
+            Ok(_) => {
+                let now = state.runtime.clock.now();
+                state.runtime.telemetry.drain_succeeded(now);
             }
-            Err(e) => {
-                tracing::warn!("usage drain: {e}");
-                Err(e)
-            }
+            Err(e) => tracing::warn!("usage drain: {e}"),
         }
+        drained
     })
     .await
-}
-
-/// Concurrently pre-warm the descriptor cache for the next dirty billing
-/// page before `drain_once` walks those rows in order. Preserves fail-closed
-/// semantics: `drain_once` still reads each descriptor in order and defers
-/// any row whose lookup fails.
-pub(crate) async fn prewarm_dirty_registry(state: &Arc<crate::http::AppState>) -> usize {
-    let engines = state.billing.drain_engines(state.shards.engines(), 4);
-    let mut seen = HashSet::new();
-    let mut refs = Vec::new();
-    for engine in engines {
-        let Ok((dirty, _)) = engine
-            .usage_dirty_page(state.billing.drain_row_cursor(&engine.prefix), 256)
-            .await
-        else {
-            continue;
-        };
-        let metas: Vec<_> = futures_util::stream::iter(dirty)
-            .map(|(hash, _)| {
-                let engine = engine.clone();
-                async move { engine.load_billing_meta(hash).await.ok().flatten() }
-            })
-            .buffer_unordered(PREWARM_CONCURRENCY)
-            .collect()
-            .await;
-        for meta in metas.into_iter().flatten() {
-            if is_reserved_stream(&meta.stream_name) {
-                continue;
-            }
-            let Some(row_ref) = dirty_row_ref(&state.deployment, &meta) else {
-                continue;
-            };
-            if seen.insert(row_ref.clone()) {
-                refs.push(row_ref);
-            }
-        }
-    }
-    prewarm_refs(&state.registry, refs).await
-}
-
-fn dirty_row_ref(
-    deployment: &crate::deployment::DeploymentIdentity,
-    meta: &super::SegmentBillingMetaV1,
-) -> Option<crate::tenant::TenantStreamRef> {
-    if meta.project_id.is_empty() {
-        // mt-lint: allow(raw-adapter-sref): pre-Stage-7 rows carry no project and are deployment-owned
-        Some(deployment.raw_adapter_sref(&meta.stream_name))
-    } else {
-        let project = crate::tenant::ProjectId::new(&meta.project_id).ok()?;
-        // mt-lint: allow(stream-ref-construction): rebuilt from the row's own persisted project for cache pre-warm
-        Some(project.stream_ref(&meta.stream_name))
-    }
-}
-
-async fn prewarm_refs(
-    registry: &crate::registry::Registry,
-    refs: Vec<crate::tenant::TenantStreamRef>,
-) -> usize {
-    futures_util::stream::iter(refs)
-        .map(
-            |sref| async move { usize::from(matches!(registry.get_arc(&sref).await, Ok(Some(_)))) },
-        )
-        .buffer_unordered(PREWARM_CONCURRENCY)
-        .fold(0usize, |acc, hit| async move { acc + hit })
-        .await
 }
 
 /// The drain loop's `_ops_metrics` emission: a point every
@@ -531,278 +411,22 @@ mod emission_tests {
         );
     }
 
+    /// `run_usage_catchup` over `rounds` in order: the rounds it ran.
+    async fn caught_up(cancelled: bool, rounds: Vec<Result<usize, String>>) -> usize {
+        let mut rounds = rounds.into_iter();
+        super::run_usage_catchup(|| cancelled, || std::future::ready(rounds.next().unwrap())).await
+    }
+
     #[tokio::test(crate = "crate::test_rt")]
     async fn catchup_rounds_run_up_to_cap_and_stop_on_low_yield_error_or_cancel() {
-        use super::DrainOutcome;
-        let out = |emitted, more_dirty_progress| DrainOutcome {
-            emitted,
-            more_dirty_progress,
-        };
-        assert!(!super::should_catchup(out(499, false), false));
-        assert!(super::should_catchup(out(256, true), false));
-        assert!(super::should_catchup(out(500, false), false));
-        assert!(super::should_catchup(out(1000, false), false));
-        assert!(!super::should_catchup(out(1000, true), true));
-
-        let mut seq = vec![
-            Ok(out(256, true)),
-            Ok(out(256, true)),
-            Ok(out(256, true)),
-            Ok(out(256, true)),
-            Ok(out(256, true)),
-        ]
-        .into_iter();
-        assert_eq!(
-            super::run_usage_catchup(
-                || false,
-                || {
-                    let next = seq.next().unwrap();
-                    async move { next }
-                }
-            )
-            .await,
-            4
-        );
-
-        let mut short = vec![
-            Ok(out(600, false)),
-            Ok(out(100, false)),
-            Ok(out(600, false)),
-        ]
-        .into_iter();
-        assert_eq!(
-            super::run_usage_catchup(
-                || false,
-                || {
-                    let next = short.next().unwrap();
-                    async move { next }
-                }
-            )
-            .await,
-            2
-        );
-
-        let mut fail = vec![Ok(out(600, false)), Err("transient".to_string())].into_iter();
-        assert_eq!(
-            super::run_usage_catchup(
-                || false,
-                || {
-                    let next = fail.next().unwrap();
-                    async move { next }
-                }
-            )
-            .await,
-            2
-        );
-
-        let mut cancelled = vec![Ok(out(900, true)), Ok(out(900, true))].into_iter();
-        assert_eq!(
-            super::run_usage_catchup(
-                || true,
-                || {
-                    let next = cancelled.next().unwrap();
-                    async move { next }
-                }
-            )
-            .await,
-            1
-        );
-    }
-
-    #[test]
-    fn dirty_cursor_progress_requires_emitted_continuation_and_advance() {
-        let p = "shard-0".to_string();
-        let h1 = Some([1u8; 16]);
-        let h2 = Some([2u8; 16]);
-        assert!(super::dirty_cursor_progressed(
-            &[(p.clone(), None)],
-            &[(p.clone(), h1)],
-            256
-        ));
-        assert!(super::dirty_cursor_progressed(
-            &[(p.clone(), h1)],
-            &[(p.clone(), h2)],
-            256
-        ));
-        assert!(!super::dirty_cursor_progressed(
-            &[(p.clone(), h1)],
-            &[(p.clone(), None)],
-            256
-        ));
-        assert!(!super::dirty_cursor_progressed(
-            &[(p.clone(), h1)],
-            &[(p.clone(), h1)],
-            10
-        ));
-        assert!(!super::dirty_cursor_progressed(
-            &[(p.clone(), None)],
-            &[(p, h1)],
-            0
-        ));
-    }
-
-    #[derive(Debug, Default)]
-    struct ConcurrentSlowStore {
-        inner: object_store::memory::InMemory,
-        in_flight: std::sync::atomic::AtomicUsize,
-        peak: std::sync::atomic::AtomicUsize,
-        gets: std::sync::atomic::AtomicUsize,
-    }
-
-    impl std::fmt::Display for ConcurrentSlowStore {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "concurrent-slow-store")
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl object_store::ObjectStore for ConcurrentSlowStore {
-        async fn put_opts(
-            &self,
-            path: &object_store::path::Path,
-            body: object_store::PutPayload,
-            opts: object_store::PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
-            self.inner.put_opts(path, body, opts).await
-        }
-        async fn put_multipart_opts(
-            &self,
-            path: &object_store::path::Path,
-            opts: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-            self.inner.put_multipart_opts(path, opts).await
-        }
-        async fn get_opts(
-            &self,
-            path: &object_store::path::Path,
-            opts: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
-            use std::sync::atomic::Ordering;
-            self.gets.fetch_add(1, Ordering::SeqCst);
-            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            self.peak.fetch_max(now, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            let res = self.inner.get_opts(path, opts).await;
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            res
-        }
-        fn delete_stream(
-            &self,
-            paths: futures_util::stream::BoxStream<
-                'static,
-                object_store::Result<object_store::path::Path>,
-            >,
-        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
-        {
-            self.inner.delete_stream(paths)
-        }
-        fn list(
-            &self,
-            prefix: Option<&object_store::path::Path>,
-        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
-            self.inner.list(prefix)
-        }
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&object_store::path::Path>,
-        ) -> object_store::Result<object_store::ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-        async fn copy_opts(
-            &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-            opts: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
-            self.inner.copy_opts(from, to, opts).await
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-    async fn prewarm_refs_warms_descriptors_concurrently_into_cache() {
-        use std::sync::atomic::Ordering;
-        let slow = std::sync::Arc::new(ConcurrentSlowStore::default());
-        let store: std::sync::Arc<dyn object_store::ObjectStore> = slow.clone();
-        let cell = crate::tenant::CellId::new("c1").unwrap();
-        let registry = crate::registry::Registry::new(store, &cell);
-        let project = crate::tenant::ProjectId::new("p1").unwrap();
-        let mut refs = Vec::new();
-        for n in 0..8 {
-            // mt-lint: allow(stream-ref-construction): test-only fixture identity
-            let sref = project.stream_ref(&format!("warm-{n}"));
-            let desc = crate::registry::PersistedDescriptor {
-                seal_gen_counter: 0,
-                project_id: project.clone(),
-                name: sref.name().to_string(),
-                stream_epoch: format!("{n:032x}"),
-                key_fingerprint: "fp".into(),
-                created_ms: 1,
-                expires_at_ms: None,
-                deleted: false,
-                content_type: "application/json".into(),
-                ttl_secs: None,
-                segments: None,
-                sealed: false,
-                watch_definitions: Vec::new(),
-                watch_sig_key: None,
-                parent_ref_pending: false,
-                soft_deleted: false,
-                logical_close_ms: None,
-                forked_from: None,
-                fork_children: Vec::new(),
-                init: None,
-                sealing: None,
-                seal_op: None,
-                layout_version: crate::registry::LAYOUT_VERSION,
-            };
-            registry.create(desc).await.unwrap();
-            registry.invalidate(&sref);
-            refs.push(sref);
-        }
-        slow.gets.store(0, Ordering::SeqCst);
-        slow.peak.store(0, Ordering::SeqCst);
-
-        let warmed = super::prewarm_refs(&registry, refs.clone()).await;
-        assert_eq!(warmed, 8);
-        assert!(
-            slow.peak.load(Ordering::SeqCst) >= 2,
-            "prewarm must fetch concurrently, saw peak {}",
-            slow.peak.load(Ordering::SeqCst)
-        );
-        assert_eq!(slow.gets.load(Ordering::SeqCst), 8);
-
-        // Subsequent sequential reads hit warm cache with zero store GETs.
-        slow.gets.store(0, Ordering::SeqCst);
-        for sref in &refs {
-            assert!(registry.get(sref).await.unwrap().is_some());
-        }
-        assert_eq!(slow.gets.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn dirty_row_ref_maps_project_and_deployment_rows() {
-        let deployment = crate::deployment::DeploymentIdentity::new(
-            crate::tenant::ProjectId::new("dep-p").unwrap(),
-            crate::tenant::CellId::new("c1").unwrap(),
-            "eu-central-1".into(),
-        );
-        let dep_meta = super::super::SegmentBillingMetaV1 {
-            stream_name: "dep-stream".into(),
-            project_id: String::new(),
-            ..Default::default()
-        };
-        let dep_ref = super::dirty_row_ref(&deployment, &dep_meta).unwrap();
-        assert_eq!(dep_ref.project_id().as_str(), "dep-p");
-        assert_eq!(dep_ref.name().as_str(), "dep-stream");
-
-        let proj_meta = super::super::SegmentBillingMetaV1 {
-            stream_name: "proj-stream".into(),
-            project_id: "p1".into(),
-            ..Default::default()
-        };
-        let proj_ref = super::dirty_row_ref(&deployment, &proj_meta).unwrap();
-        assert_eq!(proj_ref.project_id().as_str(), "p1");
-        assert_eq!(proj_ref.name().as_str(), "proj-stream");
+        assert!(!super::should_catchup(499, false));
+        assert!(super::should_catchup(500, false));
+        assert!(super::should_catchup(1000, false));
+        assert!(!super::should_catchup(1000, true));
+        assert_eq!(caught_up(false, vec![Ok(600); 5]).await, 4);
+        assert_eq!(caught_up(false, vec![Ok(600), Ok(100), Ok(600)]).await, 2);
+        let failing = vec![Ok(600), Err("transient".to_string()), Ok(600)];
+        assert_eq!(caught_up(false, failing).await, 2);
+        assert_eq!(caught_up(true, vec![Ok(900), Ok(900)]).await, 1);
     }
 }

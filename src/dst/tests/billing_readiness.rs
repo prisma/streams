@@ -1,5 +1,6 @@
 //! Billing readiness follows the clap-resolved billing selectors (item 32).
 
+use super::fixture_billing::stream_owned;
 use super::fixture_cell::{
     CREATE, Cell, CellSpec, for_each, map_each, open_cell, padded, project, roll_up,
 };
@@ -148,10 +149,10 @@ async fn the_rollup_report_splits_pending_artifacts_by_publishability() {
         .await
         .unwrap();
     for (key, body) in [
-        ("artifact-pending/2026-07/p/s1", "{}"),
-        ("artifact-pending/2026-07/p/s2", "{}"),
-        ("artifact-pending/2026-07/p/not-json", "not json"),
-        ("artifact-pending/2026-07/short", "{}"),
+        ("artifact-pending/2026-07/p1", "{}"),
+        ("artifact-pending/2026-07/p2", "{}"),
+        ("artifact-pending/2026-07/not-json", "not json"),
+        ("artifact-pending/2026-07", "{}"),
     ] {
         rollup.db.put(key, body).await.unwrap();
     }
@@ -245,12 +246,11 @@ async fn store(cell: &Cell, i: usize, records: usize) {
     }
 }
 
-/// What project `i`'s usage says its `orders` stores now.
+/// What project `i`'s `orders` stores now, as its tail has it.
 async fn owned_now(cell: &Cell, i: usize) -> (usize, u64) {
-    let usage = cell
-        .json(i, "GET", "/v1/streams/orders/usage/current")
-        .await;
-    (i, usage["ownedStoredBytesNow"].as_u64().unwrap())
+    let tenant = crate::tenant::ProjectId::new(&project(i)).unwrap();
+    let orders = tenant.stream_ref("orders");
+    (i, stream_owned(&cell.state, &orders).await)
 }
 
 /// Stored-cap B3 (edge record #157): the rollup step
@@ -259,7 +259,7 @@ async fn owned_now(cell: &Cell, i: usize) -> (usize, u64) {
 /// table: its projects, both totals, when, and the ten that wrote the
 /// most, largest first. Twelve projects of one cell store different
 /// volumes and delete nothing: each wrote what it stores, which is what
-/// its stream's usage says it stores.
+/// its stream's tail says it owns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn the_rollup_report_states_the_stored_figures_admission_holds() {
     let _clock = crate::billing::billing_clock_lock().read().await;
@@ -349,120 +349,30 @@ async fn readiness_waits_for_every_auth_feed_under_shadow() {
     engine_shutdown(&rig.state).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn prewarm_dirty_registry_warms_dirty_descriptors_into_cache() {
-    let rig = http_rig_build(mem(), RigRuntime::first(), HttpRigOptions::default()).await;
-    let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-    for name in ["pw-a", "pw-b"] {
-        let (s, _, _) = hreq(
-            rig.addr,
-            "PUT",
-            &format!("/v1/stream/{name}"),
-            &[
-                ("content-type", "text/plain"),
-                ("stream-encryption-key", key),
-            ],
-            b"",
-        )
-        .await;
-        assert_eq!(s, 201);
-        let (s, _, _) = hreq(
-            rig.addr,
-            "POST",
-            &format!("/v1/stream/{name}"),
-            &[
-                ("content-type", "text/plain"),
-                ("stream-encryption-key", key),
-            ],
-            b"hello",
-        )
-        .await;
-        assert_eq!(s, 204);
-        // mt-lint: allow(raw-adapter-sref): test-only invalidation of rig's own created stream
-        let sref = rig.state.deployment.raw_adapter_sref(name);
-        rig.state.registry.invalidate(&sref);
-    }
-    assert_eq!(
-        crate::billing::telemetry_loop::prewarm_dirty_registry(&rig.state).await,
-        2
-    );
-    engine_shutdown(&rig.state).await;
-}
-
-async fn await_engine_clean(engine: &crate::shard::ShardEngine) {
-    let wait = async {
-        while !engine
-            .usage_dirty_page(None, 300)
-            .await
-            .unwrap()
-            .0
-            .is_empty()
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(10), wait)
-        .await
-        .expect("all dirty rows acknowledged");
-}
-
+/// A drain round that fills `_usage`'s append is followed at once by another,
+/// so a shard whose rows pass one round's bound is drained within one tick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn drain_usage_rounds_catches_up_past_one_256_row_page_and_sorts_cursors() {
+async fn drain_usage_rounds_catch_up_past_one_full_round() {
+    use crate::billing::project_usage::{self, ProjectUsage};
     let _clock = crate::billing::billing_clock_lock().read().await;
-    let opts = HttpRigOptions {
-        seal: Some(super::fixture_http::cold_sealer),
-        cli: |cli| cli.initial_shards = Some(1),
-        ..HttpRigOptions::default()
-    };
-    let rig = http_rig_build(mem(), RigRuntime::first(), opts).await;
+    let rig = http_rig_build(mem(), RigRuntime::first(), HttpRigOptions::default()).await;
     let json = [("content-type", "application/json")];
-    for n in 0..270 {
-        let path = format!("/v1/stream/cu-{n}");
-        assert_eq!(hreq(rig.addr, "PUT", &path, &json, b"").await.0, 201);
-        assert_eq!(
-            hreq(rig.addr, "POST", &path, &json, br#"[{"n":1}]"#)
-                .await
-                .0,
-            204
-        );
+    let created = hreq(rig.addr, "PUT", "/v1/stream/catchup", &json, b"").await;
+    assert_eq!(created.0, 201);
+    let sref = rig.state.deployment.raw_adapter_sref("catchup");
+    let desc = super::billing_closure_debts::stored(&rig.state, &sref).await;
+    let engine = super::billing_closure_debts::engine_of(&rig.state, &desc, 0).await;
+    let now = crate::billing::billing_now_ms();
+    for n in 1..=520 {
+        let mut usage = ProjectUsage::opened(now);
+        usage.stamp(n);
+        let key = project_usage::key(engine.home(), &format!("many-{n}"));
+        engine.db.put(&key, usage.encode()).await.unwrap();
     }
-    let before = crate::billing::telemetry_loop::drain_cursors(&rig.state);
-    assert_eq!(before.len(), 1);
-    assert_eq!(before[0].1, None);
-
+    // The drain sends durable rows alone.
+    engine.db.flush().await.unwrap();
     let rounds = crate::billing::telemetry_loop::drain_usage_rounds(&rig.state, || false).await;
-    assert_eq!(
-        rounds, 2,
-        "270 dirty rows on 1 shard must trigger a second catch-up round"
-    );
-    await_engine_clean(&rig.state.shards.engines()[0]).await;
-    let after = crate::billing::telemetry_loop::drain_cursors(&rig.state);
-    assert_eq!(after.len(), 1);
-    assert_eq!(after[0].1, None);
-    rig.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn drain_cursors_returns_prefixes_sorted() {
-    let opts = HttpRigOptions {
-        prefixes: vec!["0".into(), "1".into()],
-        seal: Some(super::fixture_http::cold_sealer),
-        ..HttpRigOptions::default()
-    };
-    let rig = http_rig_build(mem(), RigRuntime::first(), opts).await;
-    let json = [("content-type", "application/json")];
-    for n in 0..16 {
-        let path = format!("/v1/stream/sc-{n}");
-        assert_eq!(hreq(rig.addr, "PUT", &path, &json, b"").await.0, 201);
-        assert_eq!(
-            hreq(rig.addr, "POST", &path, &json, br#"[{"n":1}]"#)
-                .await
-                .0,
-            204
-        );
-    }
-    let cursors = crate::billing::telemetry_loop::drain_cursors(&rig.state);
-    assert_eq!(cursors.len(), 2);
-    assert!(cursors[0].0 < cursors[1].0, "cursors must be prefix-sorted");
+    assert_eq!(rounds, 2, "a full round is followed by another");
+    assert_eq!(rig.state.billing.usage_acks().through(engine.home()), 520);
     rig.shutdown().await;
 }

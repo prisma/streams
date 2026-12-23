@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use super::{SegmentState, UsageRollup, close_scan_range, k_segment, month_start_ms, read_faults};
+use super::{ShardState, UsageRollup, close_scan_range, k_shard, month_start_ms, read_faults};
 use slatedb::{Db, WriteBatch};
 use std::sync::Arc;
 
@@ -54,11 +54,10 @@ async fn r23_close_visits_scale_linearly_across_chunk_restart() {
             .unwrap(),
         );
         let mut wb = WriteBatch::new();
-        for segment in 0..n {
+        for home in 0..n {
             wb.put(
-                k_segment("p", "s", u32::try_from(segment).unwrap()),
-                serde_json::to_vec(&SegmentState {
-                    stream_name: "orders".into(),
+                k_shard("p", u32::try_from(home).unwrap()),
+                serde_json::to_vec(&ShardState {
                     owned_frame_bytes_current: 1,
                     storage_accounted_through_ms: month_start_ms(2026, 7),
                     ..Default::default()
@@ -81,16 +80,12 @@ async fn r23_close_visits_scale_linearly_across_chunk_restart() {
         assert_eq!(
             visited + reopened.close_rows_visited(),
             u64::try_from(n).unwrap() + 1,
-            "one visit per segment plus one shared monthly row"
+            "one visit per log plus one shared monthly row"
         );
-        let month = reopened
-            .month_row("2026-07", "p", "s")
-            .await
-            .unwrap()
-            .unwrap();
+        let month = reopened.month_row("2026-07", "p").await.unwrap().unwrap();
         let span = u128::try_from(month_start_ms(2026, 8) - month_start_ms(2026, 7)).unwrap();
         assert_eq!(month.storage_byte_ms(), span * n as u128);
-        assert_eq!(month.segments.len(), n);
+        assert_eq!(month.shards.len(), n);
         db.close().await.unwrap();
     }
 }

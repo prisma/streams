@@ -8,72 +8,70 @@ use futures_util::StreamExt;
 /// groups are wide.
 const COLD_LOADS: usize = 64;
 
+/// The rows a group stages on: those of the consumers it checkpoints or
+/// deletes, and those of the projects' usage it changes.
+pub(super) struct GroupRows {
+    pub(super) cursors: CursorRows,
+    pub(super) usage: crate::shard::project_usage::GroupUsage,
+}
+
 /// What a group needs of one stream before it stages.
 #[derive(Default)]
 struct Cold {
-    billed: bool,
     /// What the group's native-queue operations on the stream read.
     native: Option<super::native_queue::warm::NativeReads>,
 }
 
-/// The rows a group reads before it stages.
-pub(super) struct GroupRows {
-    pub billing: HashMap<[u8; 16], Option<crate::billing::SegmentBillingMetaV1>>,
-    pub cursors: CursorRows,
-}
-
 impl CommitTransaction<'_> {
-    /// The group's billing rows (`billing_rows`) and the rows of the
-    /// consumers it checkpoints or deletes, read together.
+    /// Everything a group reads before it stages, read together: its streams'
+    /// handles, its native queues' rows and the shard's usage rows, each left
+    /// where it lives, and the rows of the consumers it checkpoints or deletes.
+    /// Usage rows that cannot be read refuse the group.
     pub(super) async fn group_rows(
         engine: &ShardEngine,
         ops: &[CommitOp],
     ) -> Result<GroupRows, String> {
         let cursors = CursorRows::read(engine, ops, COLD_LOADS);
-        let (billing, cursors) =
-            futures_util::future::join(Self::billing_rows(engine, ops), cursors).await;
-        let billing = billing?;
-        Ok(GroupRows { billing, cursors })
+        let usage = async {
+            if ops.iter().any(changes_usage) {
+                engine.read_usage().await.map_err(|error| error.to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let warm = Self::warm_streams(engine, ops);
+        let (cursors, usage, ()) = futures_util::future::join3(cursors, usage, warm).await;
+        usage.map(|()| GroupRows {
+            cursors,
+            usage: Default::default(),
+        })
     }
 
-    /// The group's billing rows, with every stream the group stages made
-    /// resident first. A cold stream's handle (its tail) and billing row
-    /// are store reads on the shard's one
-    /// serial commit path, and after a restart, a placement or an eviction
-    /// the first groups' streams are all cold, so the group issues those
-    /// reads together, at most `COLD_LOADS` streams at once, instead of one
-    /// after another as its ops stage. A handle that
-    /// fails to load here loads again, and refuses its own op, when the op
-    /// stages; a billing row that fails refuses the group.
-    async fn billing_rows(
-        engine: &ShardEngine,
-        ops: &[CommitOp],
-    ) -> Result<HashMap<[u8; 16], Option<crate::billing::SegmentBillingMetaV1>>, String> {
+    /// Make every stream the group stages resident first. A cold stream's
+    /// handle (its tail) is a store read on the shard's one serial commit
+    /// path, and after a restart, a placement or an eviction the first
+    /// groups' streams are all cold, so the group issues those reads
+    /// together, at most `COLD_LOADS` streams at once, instead of one after
+    /// another as its ops stage. A handle that fails to load here loads
+    /// again, and refuses its own op, when the op stages.
+    async fn warm_streams(engine: &ShardEngine, ops: &[CommitOp]) {
         let mut streams: HashMap<[u8; 16], Cold> = HashMap::new();
         for op in ops {
             Self::needs(op, &mut streams);
         }
-        let mut loads = futures_util::stream::iter(streams)
+        futures_util::stream::iter(streams)
             .map(|(hash, cold)| Self::warm(engine, hash, cold))
-            .buffer_unordered(COLD_LOADS);
-        let mut billing_rows = HashMap::new();
-        while let Some(load) = loads.next().await {
-            if let Some((hash, row)) = load {
-                billing_rows.insert(hash, row.map_err(|error| error.to_string())?);
-            }
-        }
-        Ok(billing_rows)
+            .buffer_unordered(COLD_LOADS)
+            .collect::<()>()
+            .await;
     }
 
     /// What `op` needs of the stream it stages, added to `streams`.
     fn needs(op: &CommitOp, streams: &mut HashMap<[u8; 16], Cold>) {
-        let (hash, billed) = match op {
-            CommitOp::Append(r) => (r.hash, r.billing.is_some()),
-            CommitOp::UsageAck { hash, .. }
-            | CommitOp::BillingClose { hash, .. }
-            | CommitOp::BillingRetained { hash, .. } => (*hash, true),
-            CommitOp::Close(r) => (r.hash, false),
-            CommitOp::SealFence(r) => (r.hash, false),
+        let hash = match op {
+            CommitOp::Append(r) => r.hash,
+            CommitOp::Close(r) => r.hash,
+            CommitOp::SealFence(r) => r.hash,
             CommitOp::NativeQueue { hash, op, .. } => {
                 let cold = streams.entry(*hash).or_default();
                 cold.native.get_or_insert_default().add(op);
@@ -84,71 +82,40 @@ impl CommitTransaction<'_> {
             // operation stages no stream.
             CommitOp::Seal(_) | CommitOp::Cursor(_) => return,
         };
-        let cold = streams.entry(hash).or_default();
-        cold.billed |= billed;
+        streams.entry(hash).or_default();
     }
 
     /// Make `hash`'s handle resident, and read what its native-queue ops
-    /// will read, and its billing row when the group bills it, beside the
-    /// handle.
-    async fn warm(
-        engine: &ShardEngine,
-        hash: [u8; 16],
-        cold: Cold,
-    ) -> Option<(
-        [u8; 16],
-        anyhow::Result<Option<crate::billing::SegmentBillingMetaV1>>,
-    )> {
+    /// will read beside it.
+    async fn warm(engine: &ShardEngine, hash: [u8; 16], cold: Cold) {
         let resident = engine.resident_handle(&hash);
-        let billing_read = if let Some(handle) = resident {
-            if let Some(reads) = &cold.native
-                && let HotRow::Hit(seeded) =
-                    Self::warm_native(engine, &hash, Some(&handle), reads).await
-            {
-                handle.hot(|hot| hot.seed_native_if_absent(seeded));
+        let native = async {
+            match &cold.native {
+                Some(reads) => Self::warm_native(engine, &hash, resident.as_ref(), reads).await,
+                None => HotRow::Miss,
             }
-            Ok(())
-        } else {
-            let native = async {
-                match &cold.native {
-                    Some(reads) => Self::warm_native(engine, &hash, None, reads).await,
-                    None => HotRow::Miss,
-                }
-            };
-            let load = load_cold(engine, hash, &cold);
-            let ((handle, billing_read), seeded) = futures_util::future::join(load, native).await;
-            if let (Ok(handle), HotRow::Hit(seeded)) = (&handle, seeded) {
-                handle.hot(|hot| hot.seed_native_if_absent(seeded));
-            }
-            billing_read
         };
-        if cold.billed {
-            let billing = match billing_read {
-                Ok(()) => engine.billing_for_commit(hash).await,
-                Err(error) => Err(error),
-            };
-            Some((hash, billing))
-        } else {
-            None
+        let load = async {
+            match &resident {
+                Some(handle) => Ok(handle.clone()),
+                None => load_handle(engine, hash, cold.native.is_some()).await,
+            }
+        };
+        let (handle, seeded) = futures_util::future::join(load, native).await;
+        if let (Ok(handle), HotRow::Hit(seeded)) = (handle, seeded) {
+            handle.hot(|hot| hot.seed_native_if_absent(seeded));
         }
     }
 }
 
-/// A cold stream's handle and, when its group bills it, whether the row it
-/// bills on was read beside it (`ShardEngine::load_billed`).
-async fn load_cold(
-    engine: &ShardEngine,
-    hash: [u8; 16],
-    cold: &Cold,
-) -> (
-    Result<Arc<StreamHandle>, slatedb::Error>,
-    anyhow::Result<()>,
-) {
-    let load = load_handle(engine, hash, cold.native.is_some());
-    if cold.billed {
-        engine.load_billed(hash, load).await
-    } else {
-        (load.await, Ok(()))
+/// Whether staging `op` changes a project's usage: a billed append, a purge
+/// or a count of the shard's streams.
+fn changes_usage(op: &CommitOp) -> bool {
+    use crate::shard::seal::SealCommit;
+    match op {
+        CommitOp::Append(r) => r.billing.is_some(),
+        CommitOp::Seal(seal) => matches!(**seal, SealCommit::Purge(_) | SealCommit::Count(_)),
+        _ => false,
     }
 }
 

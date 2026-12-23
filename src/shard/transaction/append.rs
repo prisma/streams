@@ -1,4 +1,5 @@
 use super::*;
+use crate::billing::tail_usage::TailUsage;
 impl CommitTransaction<'_> {
     #[expect(
         clippy::too_many_lines,
@@ -216,13 +217,11 @@ impl CommitTransaction<'_> {
                 billing: req.billing,
                 records: Vec::with_capacity(req.entries.len()),
                 pt_sum: 0,
-                req_count: 0,
             });
         for payload in req.entries {
             open.records.push((ts, payload));
         }
         open.pt_sum += pt_sum;
-        open.req_count += 1;
         local.fields.logical += pt_sum;
         local.frames.payload_bytes += pt_sum;
         self.stats.records += rec_count;
@@ -285,16 +284,17 @@ impl CommitTransaction<'_> {
         self.effects
             .usage
             .push((open.usage, open.pt_sum, frame_sum));
-        self.bill_append(
-            local,
-            &LaneBilling {
-                bref: open.billing.as_deref(),
-                records: open.records.len() as u64,
-                pt_sum: open.pt_sum,
-                frame_sum,
-                req_count: open.req_count,
-            },
-        );
+        if let Some(project) = &open.billing {
+            let records = open.records.len() as u64;
+            let usage = local.fields.usage.get_or_insert_with(|| TailUsage {
+                project: project.clone(),
+                owned_bytes: 0,
+            });
+            usage.owned_bytes = usage.owned_bytes.saturating_add(frame_sum);
+            self.rows
+                .usage
+                .append(self.engine, project, (records, open.pt_sum, frame_sum));
+        }
     }
     /// Flush every stream's open coalesced lane before a cross-stream op
     /// (`Seal`) or transaction finalization.
@@ -337,41 +337,6 @@ impl CommitTransaction<'_> {
         }
         stored
     }
-    fn bill_append(&mut self, local: &mut StreamOverlay, lane: &LaneBilling<'_>) {
-        if let Some(bref) = lane.bref {
-            let bm = local
-                .billing
-                .meta
-                .get_or_insert_with(crate::billing::SegmentBillingMetaV1::default);
-            if bm.stream_id.is_empty() {
-                bm.v = 1;
-                bm.project_id = bref.identity.container_id.clone();
-                bm.stream_id = bref.identity.stream_id.clone();
-                bm.stream_name = bref.identity.stream_name.clone();
-                bm.segment_id = bref.segment_id;
-            }
-            let finals = &mut local.billing.month_finals;
-            let bts = crate::billing::billing_now_ms();
-            bm.advance_storage_clock(bts, |closed| {
-                finals.push(closed.to_snapshot(true));
-            });
-            bm.ingest_payload_bytes_total += lane.pt_sum;
-            bm.ingest_records_total += lane.records;
-            bm.month_ingest_payload_bytes += lane.pt_sum;
-            bm.month_ingest_records += lane.records;
-            bm.owned_frame_bytes_current += lane.frame_sum;
-            bm.usage_version += lane.req_count;
-            local.billing.dirty = true;
-        }
-    }
-}
-
-struct LaneBilling<'a> {
-    bref: Option<&'a crate::billing::BillingRef>,
-    records: u64,
-    pt_sum: u64,
-    frame_sum: u64,
-    req_count: u64,
 }
 
 /// Pre-validate every request-level seal invariant before staging any state
@@ -464,7 +429,7 @@ mod tests {
         ts_ms: i64,
         payload: Bytes,
         usage: Arc<crate::usage::Counters>,
-        billing: Option<Arc<crate::billing::BillingRef>>,
+        billing: Option<crate::tenant::ProjectId>,
     ) -> (CommitOp, oneshot::Receiver<Result<AppendAck, AppendErr>>) {
         let (tx, rx) = oneshot::channel();
         let bytes = payload.len();
@@ -494,24 +459,13 @@ mod tests {
         (CommitOp::Append(req), rx)
     }
 
-    fn billing_ref(stream: &str) -> Arc<crate::billing::BillingRef> {
-        Arc::new(crate::billing::BillingRef {
-            identity: crate::billing::BillingIdentity {
-                container_id: "proj_a".into(),
-                stream_id: format!("id_{stream}"),
-                stream_name: stream.into(),
-            },
-            segment_id: 0,
-        })
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
     async fn same_lane_appends_in_one_group_coalesce_into_one_page_with_exact_ledgers() {
         let (engine, db) = test_engine("coalesce1").await;
         let hash = [0x21; 16];
         let subkey = [0x33; 32];
         let usage = Arc::new(crate::usage::Counters::default());
-        let billing = Some(billing_ref("s1"));
+        let billing = Some(crate::shard::project("proj_a"));
         let payloads: Vec<Bytes> = (0..4)
             .map(|i| Bytes::from(format!("{{\"seq\":{i},\"pad\":\"{}\"}}", "x".repeat(380))))
             .collect();
@@ -576,17 +530,13 @@ mod tests {
                 >= pt_total
         );
 
-        let meta = engine
-            .load_billing_meta(hash)
-            .await
-            .unwrap()
-            .expect("billing meta stored");
-        assert_eq!(meta.owned_frame_bytes_current, page_bytes);
-        assert_eq!(meta.ingest_payload_bytes_total, pt_total);
-        assert_eq!(meta.ingest_records_total, 4);
-        assert_eq!(meta.month_ingest_payload_bytes, pt_total);
-        assert_eq!(meta.month_ingest_records, 4);
-        assert_eq!(meta.usage_version, 4);
+        let sent = engine.unsent_usage(0, 10).await.unwrap().unwrap().snapshots;
+        let [billed] = &sent[..] else {
+            panic!("one project, not {sent:?}");
+        };
+        assert_eq!(billed.owned_frame_bytes_current, page_bytes);
+        assert_eq!(billed.ingest_payload_bytes_month, pt_total);
+        assert_eq!((billed.ingest_records_month, billed.usage_version), (4, 1));
 
         // Uncoalesced 4 separate pages would be strictly larger than 1 coalesced page.
         let cipher = PageCipher::new(&subkey, &hash);
@@ -623,7 +573,7 @@ mod tests {
         let subkey_a = [0x41; 32];
         let subkey_b = [0x42; 32];
         let usage = Arc::new(crate::usage::Counters::default());
-        let billing = Some(billing_ref("s2"));
+        let billing = Some(crate::shard::project("proj_a"));
 
         let lane = |routing_key, key_version, subkey| TestLane {
             hash,
@@ -674,11 +624,12 @@ mod tests {
             usage.clone(),
             billing.clone(),
         );
-        let op_close = CommitOp::BillingClose {
+        let (resp, _answer) = oneshot::channel();
+        let op_other = CommitOp::SealFence(crate::shard::SealFenceReq {
             hash,
-            close_ms: 200,
-            resp: crate::shard::BillingReply::detached(hash),
-        };
+            generation: 1,
+            resp,
+        });
         let (op6, rx6) = make_req(
             lane("k2", 1, subkey_b),
             205,
@@ -688,7 +639,7 @@ mod tests {
         );
 
         engine
-            .commit_group(vec![op1, op_bad, op2, op3, op4, op5, op_close, op6])
+            .commit_group(vec![op1, op_bad, op2, op3, op4, op5, op_other, op6])
             .await;
 
         assert!(matches!(rx_bad.await.unwrap(), Err(AppendErr::BadBody(_))));
@@ -696,23 +647,25 @@ mod tests {
             assert_eq!(rx.await.unwrap().unwrap().last_offset, i as u64);
         }
 
-        // Expect 5 pages: last offsets 1 (op1+op2 coalesced), 2 (k2), 3 (kv=1),
-        // 4 (subkey_b before BillingClose), 5 (subkey_b after BillingClose).
+        // Expect 4 pages: last offsets 1 (op1+op2 coalesced), 2 (k2), 3 (kv=1),
+        // 5 (op5+op6 of subkey_b: a fence between two appends splits no page).
         let raw_pending = db.get(pending_key(&hash)).await.unwrap().unwrap();
         let pages = parse_pages(&raw_pending).unwrap();
         let lasts: Vec<u64> = pages.iter().map(|p| p.0).collect();
-        assert_eq!(lasts, vec![1, 2, 3, 4, 5]);
+        assert_eq!(lasts, vec![1, 2, 3, 5]);
 
-        // BillingClose zeroed pre-close frame bytes, so current owned bytes == page 5 only.
+        // The tail owns the frame bytes of all four.
         let handle = engine.stream_handle(hash).await.unwrap();
-        let bm = handle
+        let usage = handle
             .state
             .lock()
             .unwrap()
             .applied
             .usage
-            .expect("billed tail carries usage counters");
-        assert_eq!(bm.owned_frame_bytes_current, pages[4].1.len() as u64);
+            .clone()
+            .expect("a billed tail carries its usage");
+        let stored: usize = pages.iter().map(|p| p.1.len()).sum();
+        assert_eq!(usage.owned_bytes, stored as u64);
         engine.begin_close();
         drop(db.close().await);
     }
@@ -777,7 +730,7 @@ mod tests {
             subkey: [0x41; 32],
         };
         let usage = Arc::new(crate::usage::Counters::default());
-        let billing = Some(billing_ref("s3"));
+        let billing = Some(crate::shard::project("proj_a"));
         let open_sample = overlay::OpenLane {
             first: 0,
             key_version: 0,
@@ -787,7 +740,6 @@ mod tests {
             billing: billing.clone(),
             records: Vec::new(),
             pt_sum: 0,
-            req_count: 0,
         };
         let req = |l, u, b| unwrap_append(make_req(l, 302, Bytes::from_static(b"x"), u, b).0);
         assert!(open_sample.matches(&req(base, usage.clone(), billing.clone())));
@@ -797,89 +749,16 @@ mod tests {
             Arc::new(crate::usage::Counters::default()),
             billing.clone()
         )));
-        let mut other_bref = (*billing_ref("s3")).clone();
-        other_bref.segment_id = 1;
-        assert!(!open_sample.matches(&req(base, usage.clone(), Some(Arc::new(other_bref)))));
-        assert!(!open_sample.matches(&req(base, usage.clone(), Some(billing_ref("s_other")))));
+        assert!(!open_sample.matches(&req(
+            base,
+            usage.clone(),
+            Some(crate::shard::project("proj_b"))
+        )));
         let open_none = overlay::OpenLane {
             billing: None,
             ..open_sample
         };
         assert!(open_none.matches(&req(base, usage.clone(), None)));
         assert!(!open_none.matches(&req(base, usage, billing)));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-    async fn usage_ack_and_billing_retained_flush_open_lane_first() {
-        let (engine, db) = test_engine("coalesce3").await;
-        let hash = [0x24; 16];
-        let subkey = [0x55; 32];
-        let usage = Arc::new(crate::usage::Counters::default());
-        let billing = Some(billing_ref("s4"));
-        let lane = TestLane {
-            hash,
-            routing_key: "k1",
-            key_version: 0,
-            subkey,
-        };
-        let (op1, rx1) = make_req(
-            lane,
-            10,
-            Bytes::from_static(b"a"),
-            usage.clone(),
-            billing.clone(),
-        );
-        let op_ret = CommitOp::BillingRetained {
-            hash,
-            retained: true,
-            resp: crate::shard::BillingReply::detached(hash),
-        };
-        let (op2, rx2) = make_req(
-            lane,
-            11,
-            Bytes::from_static(b"b"),
-            usage.clone(),
-            billing.clone(),
-        );
-        let op_ack = CommitOp::UsageAck {
-            hash,
-            scope: crate::shard::UsageAckScope::ThroughVersion(1),
-            month_final_keys: Vec::new(),
-        };
-        let (op3, rx3) = make_req(lane, 12, Bytes::from_static(b"c"), usage, billing);
-
-        engine
-            .commit_group(vec![op1, op_ret, op2, op_ack, op3])
-            .await;
-
-        for (i, rx) in [rx1, rx2, rx3].into_iter().enumerate() {
-            assert_eq!(rx.await.unwrap().unwrap().last_offset, i as u64);
-        }
-        let raw_pending = db.get(pending_key(&hash)).await.unwrap().unwrap();
-        let lasts: Vec<u64> = parse_pages(&raw_pending)
-            .unwrap()
-            .into_iter()
-            .map(|p| p.0)
-            .collect();
-        // Each intervening billing/usage op flushed the open lane, producing 3 separate pages.
-        assert_eq!(lasts, vec![0, 1, 2]);
-        let meta = engine
-            .load_billing_meta(hash)
-            .await
-            .unwrap()
-            .expect("billing meta stored");
-        assert!(meta.retained_by_forks);
-        assert_eq!(meta.usage_version, 4);
-        // UsageAck ThroughVersion(1) saw version 2 (> 1) because op2 flushed before it,
-        // so the stream's usage-dirty marker stayed set.
-        assert!(
-            db.get(crate::shard::open_index::dirty_key(&hash))
-                .await
-                .unwrap()
-                .is_some()
-        );
-
-        engine.begin_close();
-        drop(db.close().await);
     }
 }

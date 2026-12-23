@@ -95,11 +95,11 @@ until its acceptance criteria are met. None of them is a model result.
 - **Physical reclamation of hard-deleted incarnations (TLA-019-F3).**
   Built by layout 6A package 6 (edge change #230; acceptance met except
   where noted). (1) The policy is SPEC C6: a hard-deleted or replaced
-  incarnation is purged once its close is 10 minutes old and its usage
-  reached the ledger; fork references block it (a soft-deleted or
+  incarnation is purged once its end is 10 minutes old (edge #315: no
+  usage is awaited); fork references block it (a soft-deleted or
   fork-retained source is never purged), and an expired one becomes a
-  tombstone 10 minutes after its expiry and is purged then (edge #231). (2) Every row keyed by the incarnation's hash but
-  its billing row is deleted (tail, pending, producers, seq lanes, seal
+  tombstone 10 minutes after its expiry and is purged then (edge #231). (2) Every row keyed by the incarnation's hash is
+  deleted (tail, pending, producers, seq lanes, seal
   fence), its sealed chunks are decremented, and each segment object with
   no live chunk is deleted after a 10 minute grace; SlateDB GC then
   reclaims the SSTs. (3) DSTs: a same-name recreate

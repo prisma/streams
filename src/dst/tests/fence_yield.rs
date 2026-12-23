@@ -277,7 +277,7 @@ async fn a_superseded_boots_last_read_window_is_billed_once() {
     let month = crate::billing::month_str(year, month);
     let rollup = b.state.rollup.get().unwrap();
     let project = &identity.container_id;
-    let row = rollup.month_row(&month, project, &identity.stream_id);
+    let row = rollup.month_row(&month, project);
     let row = row.await.unwrap().expect("A's reads reached the rollup");
     let billed = (
         row.read_operations,
@@ -290,9 +290,7 @@ async fn a_superseded_boots_last_read_window_is_billed_once() {
         owed.read_records,
     );
     assert_eq!(billed, owed, "A's metered reads, billed once");
-    let named = rollup.name_row(&month, project, &identity.stream_name);
-    let named = named.await.unwrap().expect("the stream's ingest");
-    assert_eq!(named.ingest_records, 2, "A's and B's appends, once each");
+    assert_eq!(row.ingest_records(), 2, "A's and B's appends, once each");
 }
 
 /// The handed-off read windows in the store, with their bodies.

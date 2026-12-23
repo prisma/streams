@@ -16,7 +16,7 @@ use super::fixture_storage::mem;
 /// so neither a newer policy nor a generation bump moves what a stream's
 /// usage is billed to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn identity_of_names_the_container_whatever_its_workspace() {
+async fn usage_is_billed_to_the_container_whatever_its_workspace() {
     let (svc, state, addr) = auth_rig("proj-idw", &["c1"], None).await;
     let tok = mint_token("c1", "proj-idw", 1, 1, "idw", 600);
     rig_create(addr, "idw", &tok).await;
@@ -26,15 +26,16 @@ async fn identity_of_names_the_container_whatever_its_workspace() {
         crate::tenant::CanonicalStreamName::new("idw").unwrap(),
     );
     let desc = state.registry.get(&sref).await.unwrap().expect("desc");
-    let billed = crate::billing::identity_of(&state, &desc);
-    assert_eq!(billed.container_id, "proj-idw");
+    let billed = crate::billing::billed_to(&state.auth, &desc);
+    let container = billed.as_ref().map(|id| id.container_id.as_str());
+    assert_eq!(container, Some("proj-idw"));
     // A newer policy leaves attribution untouched.
     rig_publish_policy(&svc, rig_policy("proj-idw", 1, 2), 2).unwrap();
-    assert_eq!(crate::billing::identity_of(&state, &desc), billed);
+    assert_eq!(crate::billing::billed_to(&state.auth, &desc), billed);
     // A generation bump (every token of the container invalidated) does not
     // move it either.
     rig_publish_policy(&svc, rig_policy("proj-idw", 2, 3), 3).unwrap();
-    assert_eq!(crate::billing::identity_of(&state, &desc), billed);
+    assert_eq!(crate::billing::billed_to(&state.auth, &desc), billed);
 }
 
 /// Review round 3 F3 replacement (2): a VALID transfer end to end —

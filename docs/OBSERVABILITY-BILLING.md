@@ -2,7 +2,7 @@
 
 **Status:** APPROVED (2026-08-06). This document is the NORMATIVE DESIGN — target semantics and invariants. Implementation state, per-item gates, and campaign results live in [OBSERVABILITY-BILLING-STATUS.md](./OBSERVABILITY-BILLING-STATUS.md); where this document and the status matrix disagree about what exists today, the status matrix wins.  
 **Target:** pre-launch hard cutover; no compatibility work for `_billing`, `__metrics__`, or their schemas  
-**Scope:** per-stream monthly billing, customer usage dashboards, fleet and storage observability, durable operational event history, alerting, and telemetry-pipeline self-monitoring
+**Scope:** monthly billing per container, customer usage dashboards, fleet and storage observability, durable operational event history, alerting, and telemetry-pipeline self-monitoring
 
 ---
 
@@ -10,9 +10,9 @@
 
 Prisma Streams will have **four distinct telemetry planes**, each with a single job:
 
-1. **Billing state in the data plane** — exact, durable, per-segment cumulative ingest and retained-storage state, updated in the same shard `WriteBatch` as the records it describes.
-2. **The immutable usage ledger** — `_usage`, an internal total-order Durable Stream containing idempotent usage snapshots, read-delivery deltas, and lifecycle observations.
-3. **The usage rollup store** — one partitioned SlateDB materialization that maintains current and monthly usage by project and stream; dashboard lookups are point reads, not ledger scans.
+1. **Billing state in the data plane** — exact, durable ingest and stored-bytes counters, one row a container in each shard log (edge change #315; one a segment before), updated in the same shard `WriteBatch` as the records they count.
+2. **The immutable usage ledger** — `_usage`, an internal total-order Durable Stream containing idempotent usage snapshots and read-delivery deltas.
+3. **The usage rollup store** — one partitioned SlateDB materialization that maintains current and monthly usage by container; dashboard lookups are point reads, not ledger scans.
 4. **Operational telemetry** — `_ops_events` for durable typed events and `_ops_metrics` for low-cardinality numeric series, with a separate operational rollup database and alert evaluator.
 
 The current `_billing` emitter and `__metrics__` flusher are removed. Rate limiting, live debug counters, customer billing, and operational metrics are not treated as the same data structure.
@@ -20,8 +20,8 @@ The current `_billing` emitter and `__metrics__` flusher are removed. Rate limit
 ### Guarantees
 
 - **Committed ingest and retained-storage usage are exact and restart-safe.**
-- **Read usage is never deliberately dropped or aggregated without stream attribution.** It is durably emitted in idempotent batches. An abrupt process loss may undercount at most one configured active flush interval; the default target is 10 seconds. It never re-bills after restart.
-- **A stream name is display metadata, not the billing identity.** Billing is keyed by project and immutable stream incarnation.
+- **Read usage is never deliberately dropped or aggregated without container attribution.** It is durably emitted in idempotent batches. An abrupt process loss may undercount at most one configured active flush interval; the default target is 10 seconds. It never re-bills after restart.
+- **The container is the billing identity.** No figure is kept for a stream, its name or its incarnation (edge change #315).
 - **Internal fan-out, retries, compaction, WAL copies, and telemetry traffic are never customer-billed.**
 - **No per-stream object is rewritten every telemetry tick.** Rollup updates are batched through SlateDB.
 - **Operational transitions are journaled by deterministic event ID.** CAS-backed transitions use a durable outbox or a reconciled state version, rather than ephemeral process logs alone.
@@ -32,7 +32,7 @@ The current `_billing` emitter and `__metrics__` flusher are removed. Rate limit
 
 ### 1.1 Billing
 
-For each customer stream and UTC calendar month, derive:
+For each container and UTC calendar month, derive:
 
 - committed ingest payload bytes;
 - committed ingest record count;
@@ -45,7 +45,7 @@ Invoices and customer dashboards must be derived from durable stored telemetry, 
 
 ### 1.2 Customer lookup
 
-A customer query for one stream and one month must require:
+A customer query for one container and one month must require:
 
 - one authenticated API call;
 - one rollup point read in the common case;
@@ -114,20 +114,13 @@ Every billing and customer-usage row carries explicit identity. No identity is i
 ```rust
 struct BillingIdentity {
     container_id: ContainerId,
-    stream_id: StreamEpoch,   // immutable resource incarnation
-    stream_name: String,      // display and lookup metadata
 }
 ```
 
-Additional source identity:
+Ingest and storage also name the shard log that counted them, by its home in
+the cell's topology (no two logs share one), and reads their source:
 
 ```rust
-struct SegmentIdentity {
-    stream_id: StreamEpoch,
-    segment_id: u32,
-    segment_route: RouteHash,
-}
-
 struct MeterSource {
     cell_id: String,
     region: String,
@@ -138,12 +131,9 @@ struct MeterSource {
 
 ### 3.1 Recreation semantics
 
-Deleting and recreating `orders` creates a new `stream_id`.
+A stream has no usage of its own, so deleting and recreating `orders` changes only what its container owns: the deleted incarnation's stored bytes are the container's until its purge, the new one's from its first append.
 
-- Invoice rows are resource-incarnation rows.
-- The dashboard may additionally show a name-level monthly aggregate across incarnations.
-- A stale telemetry observation for an old `stream_id` can never mutate the new stream's rollup.
-- Replacing a dead incarnation (deleted, or expired while idle) never erases what its storage still owes. Before the conditional write that replaces its descriptor, the recreation records a closure debt for it (`registry/v5/replaced/…`, `src/registry/replaced.rs`): the replaced descriptor and the persisted instant its storage closes at (its deletion stamp, else its expiry; a later writer's later instant wins). Each instance's billing sweep settles the debts after the tombstone walk (`src/billing/replaced.rs`): once the name holds another incarnation, every segment it owns is closed at that instant while its gauge is open and marked settled when nothing is left open; a segment on a shard the ring gives to another instance is skipped, never waited on, and that instance's sweep settles it; the last settlement removes the debt. The usage drain, which usually meets a still-dirty row of the replaced incarnation first, closes it at the same instant: it reads the incarnation's debt, and closes at its own clock only a row that no debt names. A debt whose incarnation is still stored is judged by the stored descriptor: live or retained for its forks, the recreation lost to a renewal and the debt is dropped; dead, the walk closes it on the instance that owns its shard (every instance walks the whole registry and skips, never stops at, a shard another instance owns). Fork-retained incarnations are never replaced, so their storage is never closed this way. Before this (second external review), an incarnation replaced before the walk reached it kept its gauge, and every month close carried its storage.
+- Replacing a dead incarnation (deleted, or expired while idle) never leaves its storage billing for ever. Before the conditional write that replaces its descriptor, the recreation records a closure debt for it (`registry/v5/replaced/…`, `src/registry/replaced.rs`): the replaced descriptor and the persisted instant it closed at (its deletion stamp, else its expiry; a later writer's later instant wins). Each instance's billing sweep settles the debts after the tombstone walk (`src/billing/replaced.rs`): once the name holds another incarnation, every segment it owns is asked to purge from that instant and marked settled; a segment on a shard the ring gives to another instance is skipped, never waited on, and that instance's sweep settles it; the last settlement removes the debt. A debt whose incarnation is still stored is judged by the stored descriptor: live or retained for its forks, the recreation lost to a renewal and the debt is dropped; dead, the walk purges it on the instance that owns its shard (every instance walks the whole registry and skips, never stops at, a shard another instance owns). Fork-retained incarnations are never replaced, so their storage is never given back this way.
 
 ### 3.2 Tenant boundary
 
@@ -212,7 +202,7 @@ Definition:
 - counted once per record;
 - independent of whether the record currently lives in the shard log's unsealed pages or a sealed segment object;
 - unchanged by sealing, compaction, WAL deletion, or cache state;
-- decremented only when the record logically ceases to be retained, such as future record retention or final hard deletion.
+- given back when the stream's incarnation is purged (`shard::seal::gc::purge`), in the same `WriteBatch` that deletes its tail: 10 minutes after it was deleted, replaced, or made a tombstone for its expiry. Until then the bytes are still stored; they bill, and count against `STORED_BYTES_LIMIT` (edge change #315; the gauge closed at the deletion or the expiry before).
 
 Do not use total bucket bytes or temporary physical amplification as the customer billing dimension.
 
@@ -222,9 +212,7 @@ Fork behavior is explicit:
 
 - inherited prefix bytes remain owned and billed to the source incarnation;
 - a fork is billed for bytes appended to its own suffix;
-- deleting a source while forks retain it keeps the source's storage line active with `retained_by_forks=true` until the shared prefix is no longer retained;
-- a source that EXPIRES while forks still read it is retained for recreation (neither surface replaces it) but its storage stops billing at its expiry instant, like any expired stream, and is not flagged `retained_by_forks` (owner decision, 2026-09-29; pinned by `billing_closure_debts::an_expired_source_its_fork_reads_is_never_replaced_and_stops_billing_at_expiry`);
-- the fork dashboard additionally exposes `logical_view_bytes` and `shared_base_bytes` for clarity, but these are not both billed.
+- a source its forks still read, deleted or expired, is not purged, so its bytes stay the container's until the last of them is gone (edge change #315: an expired source stopped billing at its expiry before);
 
 This avoids double-billing copy-on-write data while preserving cost attribution.
 
@@ -279,96 +267,73 @@ Every public operation gets a single metering choke point and a focused test. No
 
 ## 6. Durable data-plane billing state
 
-### 6.1 Per-segment billing metadata
+### 6.1 A container's counters in a shard log
 
-Every segment tail metadata row contains:
+Each shard log holds one row for each container whose records it stores
+(layout 10, `src/billing/project_usage.rs`):
+
+```text
+FF×16 'B' <home u32 BE> <container>   the container's counters in the log of `home`
+FF×16 'B'                             when a split or a merge made this log, until its
+                                      streams are counted (§6.4)
+```
 
 ```rust
-struct SegmentBillingMetaV1 {
-    usage_version: u64,
-
-    ingest_payload_bytes_total: u64,
-    ingest_records_total: u64,
-
-    owned_frame_bytes_current: u64,
-    storage_accounted_through_ms: i64,
-
-    // Current-month exact accumulators. Rollover code splits elapsed
-    // storage time at UTC month boundaries.
-    month: MonthId,
-    month_ingest_payload_bytes: u64,
-    month_ingest_records: u64,
-    month_storage_byte_ms: u128,
+struct ProjectUsage {
+    seq: u64,                 // the log's change that wrote the row last
+    month: Month,
+    payload_bytes: u64,       // of the month
+    records: u64,             // of the month
+    storage_byte_ms: i128,    // of the month, accrued through `through_ms`
+    owned_bytes: i64,         // the stored bytes its streams own now
+    through_ms: i64,
+    closed: Vec<ClosedMonth>, // the months the last rollover closed, exact
 }
 ```
 
-On every committed append, in the same shard `WriteBatch`:
+A billed stream's tail row carries its container and the stored bytes it owns
+(`'F' <owned varint> <container>`, `src/billing/tail_usage.rs`).
 
-1. advance storage byte-time from `storage_accounted_through_ms` to commit time;
-2. split at UTC month boundaries when necessary;
-3. add committed payload and record counts;
-4. add canonical frame bytes to the current storage gauge;
-5. increment `usage_version`;
-6. carry the counters on the stream's tail row and mark the segment in the usage dirty set (§6.3).
+On every commit group that appends billed records or purges a stream, in the
+group's own `WriteBatch`:
 
-A duplicate does none of these.
+1. advance each changed container's storage byte-time to commit time, splitting at UTC month boundaries;
+2. add the committed payload and record counts, and the canonical frame bytes to the bytes owned (a purge subtracts its stream's);
+3. write each changed row once, under the log's next `seq`, whatever the number of streams and appends in the group.
+
+A duplicate does none of these. The committer holds the rows in memory after
+its first read of them; a group that needs them and cannot read them is
+refused.
 
 ### 6.2 Storage clock behavior
 
-- Sealing, tier movement, and compaction do not change the gauge.
-- Future logical retention decrements the gauge at the logical expiration time.
-- Hard deletion advances the storage clock, sets the gauge to zero, and emits a terminal lifecycle observation.
-- A storage close of a row that is already closed through its instant (gauge zero, instant not after the storage clock) changes nothing: no version, no outbox row, no dirty marker. A later instant still moves the clock, and an open gauge always closes. `usage_version` orders and deduplicates snapshots; it counts mutations, not submitted closes (edge change #72).
-- Month close can extrapolate an idle gauge to the boundary without requiring a stream write.
+- Sealing, tier movement, and compaction do not change what a container owns.
+- A purge advances the clock and gives the stream's bytes back.
+- The rollup extends the last row it was sent to a month's end, so a container nobody writes costs no row and no record.
 
-### 6.3 Durable usage outbox
+### 6.3 What the ledger is sent
 
-Since layout 6 (DESIGN-6A f3) a segment's billing meta is stored in two
-halves, so a commit group writes no billing row of its own
-(`src/billing/stored_meta.rs`):
-
-```text
-'S' <hash16> 'B'   static row (binary): identity, the month holding the
-                   storage clock, the retention flag; written only when one
-                   of them changes (the first billed append of an
-                   incarnation, a month rollover, a retention change)
-'S' <hash16> 't'   the tail row, whose trailing 'F' extension carries the
-                   cumulative usage counters: version, ingest totals, gauge,
-                   storage clock, month totals and byte-time
-'S' FF×16 'V' <hash16> <YYYY-MM>   a closed month's final snapshot (JSON)
-```
-
-Every counter is absolute, so the newest tail always holds the whole state;
-the counters ride the tail in the same `WriteBatch` as the records they
-count, and add bytes to the existing shard WAL but no object-store request.
-The meta is resident in the stream's handle: a group reads no billing row.
-
-The usage dirty set is in memory, beside the engine (`shard::layout`): a
-billed group marks its segment with its version when it is applied, and an
-acknowledgement through that version clears it. The committer is the only
-writer, so the set is exact while the engine lives. At the first look after
-a shard opens, it is rebuilt by one scan of the tails and marks every billed
-segment: the drain emits each once more, and the rollup ignores a snapshot at
-or below the version it holds, so nothing is billed twice. Until that
-re-emission completes, usage answers may trail by one drain cadence per 256
-billed segments of the shard (the round's per-shard page, edge change #121).
-
-A drainer:
-
-1. pages the dirty set (256 segments per shard per round);
-2. batches observations across local shards;
-3. appends them to `_usage` as envelopes with deterministic event ids (no producer sequence: a re-emitted snapshot or final is a second, identical record, which the rollup deduplicates);
-4. after durable acknowledgement, marks the exact emitted version complete;
-5. leaves a newer version dirty if another append raced the drain.
+The counters are absolute, so the newest row holds the whole state. The drain
+reads every open log's durable rows and sends the ones whose `seq` is past the
+change `_usage` acknowledged of that log, with the months they closed since. It
+keeps that watermark in the instance's memory and writes nothing back to the
+log.
 
 Crash cases:
 
-- emit fails: the segment stays in the dirty set;
-- emit succeeds, clear fails: the same version is re-emitted and deduplicated downstream;
-- owner moves: the new owner rebuilds the dirty set from the tails it opens and re-emits every billed segment once;
-- process restarts: the same rebuild; no checkpoint is required.
+- the append fails: the rows are sent again the next round;
+- the append succeeds and its answer is lost: the same rows are sent again, and the rollup, which keeps the greatest `seq` of a log, adds nothing;
+- the owner moves or the process restarts: the next owner knows no watermark and sends each log's rows once more.
 
-This makes ingest and storage usage exact and replayable.
+### 6.4 Splits and merges
+
+A split or a merge retires its source logs at one instant. Each source's rows
+are closed there, owning nothing after it, and handed to one child, which sends
+them to `_usage` and then deletes them. Every child is marked with the instant
+and counts its own streams from it: one scan of its tails, off the pause, adds
+what each container's streams own as if since the split. Until the count is
+committed the child's own rows are not sent. So the stored bytes of a container
+over a cell's logs are the same before and after.
 
 ---
 
@@ -395,9 +360,9 @@ It is keyed by `BillingIdentity`, rotates rather than falling back to an unattri
 shutdown/drain
 ```
 
-A sealed batch is one record of the drain's `_usage` append, and an append with one record over the per-record ceiling (`MAX_RECORD_PAYLOAD_BYTES`, 131,072 bytes by default and in the release profile) is refused whole. Each row is charged an upper bound of its encoded size (its identity strings as JSON-escaped, its five counters at `u64::MAX` width), and a new identity whose row would take the map past 64 KiB seals the map first, so a batch is at most 64 KiB of rows plus its envelope (under 1 KiB). A map that grew past the bound while sealing paused (a full sealed queue) seals as several batches. No per-stream attribution is discarded.
+A sealed batch is one record of the drain's `_usage` append, and an append with one record over the per-record ceiling (`MAX_RECORD_PAYLOAD_BYTES`, 131,072 bytes by default and in the release profile) is refused whole. Each row is charged an upper bound of its encoded size (its identity strings as JSON-escaped, its five counters at `u64::MAX` width), and a new identity whose row would take the map past 64 KiB seals the map first, so a batch is at most 64 KiB of rows plus its envelope (under 1 KiB). A map that grew past the bound while sealing paused (a full sealed queue) seals as several batches. No container's attribution is discarded.
 
-Until 2026-10-19 the map sealed at an estimated 1 MiB, which a project reading more than about 560 streams in one window passed: the ledger refused the batch, and the drain retried it forever, so no usage of any project on the cell reached `_usage` again.
+Until 2026-10-19 the map sealed at an estimated 1 MiB, which a window with more than about 560 identities passed: the ledger refused the batch, and the drain retried it forever, so no usage of any project on the cell reached `_usage` again.
 
 The interval is checked by the drain round (§6.3), every `TELEMETRY_DRAIN_SECS` (8 s by default; 2 s before edge change #117): a window seals at the first round after it is 10 s old, so a window that opens just after a round seals two rounds later (16 s), and no window lasts longer than the interval plus one cadence (18 s). The round that seals a window spools it in the same pass.
 
@@ -423,8 +388,6 @@ A read batch carries absolute source-batch identity and deltas:
   "rows": [
     {
       "container_id": "...",
-      "stream_id": "...",
-      "stream_name": "orders",
       "read_payload_bytes": 123456,
       "read_records": 120,
       "read_operations": 13,
@@ -444,7 +407,7 @@ A restart creates a new boot ID; counters restart from zero without re-billing p
 
 - Graceful stops seal the active read window and drain it in one terminal round bounded by one drain cadence and at most 5 s (`TELEMETRY_DRAIN_SECS`; edge change #122, one cadence before), so it ends inside the 10 s supervisor grace whatever the cadence; what the spool accepted is durable, and a store that does not answer inside that bound leaves the batch under the same custody as an interrupted round.
 - A deploy's or restart's two processes share their instance's read spool, and the newer boot opening it fences the older one's handle (`detected newer DB client`), so the older process can spool nothing more. When its terminal round is refused, whatever it could not spool it writes, within 2 s more, as one object `telemetry/read-handoff/<instance>/<boot>.json` beside the spool; the spool's holder moves it into the spool at its next outbox sweep (`OUTBOX_SWEEP_SECS`, 300 s, and at boot) and deletes it. The batches keep their source boot and sequence, so an import repeated after a lost delete is deduplicated by the rollup (§7.3). Before 2026-10-19 that window was lost on every deploy and restart. A round its bound cuts still keeps its batches in memory, as an interrupted round does.
-- Hard process loss may undercount at most one active flush interval plus one drain cadence (18 s at the defaults), the oldest a window gets before the round that seals and spools it. The per-stream answer's `metering.possibleReadLossWindowSeconds` (§10.2) states this window, the flush interval plus one drain cadence (it stated the flush interval alone, 10, before edge change #118).
+- Hard process loss may undercount at most one active flush interval plus one drain cadence (18 s at the defaults), the oldest a window gets before the round that seals and spools it.
 - No restart path can overcount an already emitted batch.
 - `/operator` exposes current unflushed read bytes and the maximum possible loss window.
 - The invoice report states the read-meter interval used during the month.
@@ -468,9 +431,8 @@ It replaces `_billing`. `__metrics__` is removed.
 ### 8.2 Record types
 
 ```text
-segment_snapshot   exact durable ingest/storage state
+shard_project      a container's exact durable ingest/storage state in one shard log
 read_batch         externally delivered read deltas
-stream_lifecycle   create, soft-delete, hard-delete, expiry, fork retention
 usage_correction   explicit post-close correction, never silent mutation
 ```
 
@@ -487,24 +449,21 @@ struct UsageEnvelope<T> {
 }
 ```
 
-`event_id` is deterministic for segment snapshots and lifecycle observations. Read batches use source boot plus sequence.
+`event_id` is deterministic for snapshots. Read batches use source boot plus sequence.
 
-### 8.3 Required fields in a segment snapshot
+### 8.3 Required fields in a snapshot
 
 ```text
 container_id
-stream_id
-stream_name
-segment_id
-segment_route
+shard_home
 usage_version
 month
+month_final
 ingest_payload_bytes_month
 ingest_records_month
 owned_frame_bytes_current
 storage_byte_ms_month
 storage_accounted_through_ms
-retained_by_forks
 ```
 
 ### 8.4 Self-metering
@@ -524,7 +483,7 @@ Do not write one JSON object per active stream every 5–15 minutes.
 Use one partitioned SlateDB rollup database:
 
 ```text
-telemetry/usage-rollup/v3/<partition>
+telemetry/usage-rollup/v4/<partition>
 ```
 
 The active writer is fenced by SlateDB. Read replicas use `DbReader` and a shared cache.
@@ -533,11 +492,10 @@ The active writer is fenced by SlateDB. Read replicas use `DbReader` and a share
 
 ```text
 source/<boot-id>                                     → last processed read-batch seq
-segment/<container>/<stream-id>/<segment-id>         → latest absolute segment state
-month/<YYYY-MM>/<container>/<stream-id>              → per-incarnation monthly rollup
-name/<YYYY-MM>/<container>/<name-hash>               → aggregate across incarnations
+shard-proj/<container>/<home>                        → latest absolute state of the container in a log
+month/<YYYY-MM>/<container>                          → monthly rollup, by log
 container/<YYYY-MM>/<container>                      → container aggregate
-stored-seg/<container>/<stream-id>/<segment-id>      → the segment snapshot the stored index counts
+stored-seg/<container>/<home>                        → the snapshot the stored index counts
 stored/<container>                                   → the container's stored bytes now and written
 corr-pending/... , corr-done/...                     → correction-artifact outbox
 meta/usage-cursor                                    → consumed `_usage` cursor
@@ -545,31 +503,28 @@ meta/oldest-unclosed-month                           → ordered month-close mar
 ```
 
 The two `stored` families are the stored index (stored-cap, edge change
-#157; `src/rollup/stored_index.rs`). They count each segment once, by its
-latest snapshot (the greater usage version, or the same version accounted
-through a later instant). Each page's batch walks each
-advanced segment's snapshots in that order from the one the index held:
-`stored/<container>.bytes` moves by each step and `written` adds each
-increase, so a page holding several drain rounds of a segment (a rollup
-behind its ledger) writes what one page a round would. A drain round emits
-a segment as it then stands, so bytes stored and freed between two rounds
-of its shard never reach `written`: it bounds the bucket bytes a project
-left behind only as far as a drain round saw them. The rollup step then
-publishes the moved figures into admission's table, and the rollup's
-install publishes every `stored/` row. A database with
-`segment/` rows and no `stored-seg/` row predates the index: its install
-logs an error and is never backfilled. (A `stored-seg/` row with no
-`stored/` row is an index that has seen only gauge-0 snapshots, such as a
-stream created and deleted before any append; it is not reported.)
+#157; `src/rollup/stored_index.rs`). They count each (container, log) once, by
+its latest snapshot (the greater usage version, or the same version accounted
+through a later instant). Each page's batch walks each advanced log's snapshots
+in that order from the one the index held: `stored/<container>.bytes` moves by
+each step and `written` adds each increase, so a page holding several drain
+rounds of a log (a rollup behind its ledger) writes what one page a round
+would. A drain round sends a row as it then stands, so bytes stored and freed
+between two rounds of its shard never reach `written`: it bounds the bucket
+bytes a container left behind only as far as a drain round saw them. The rollup
+step then publishes the moved figures into admission's table, and the rollup's
+install publishes every `stored/` row. A database with `shard-proj/` rows and
+no `stored-seg/` row predates the index: its install logs an error and is never
+backfilled.
 
 ### 9.3 Transactional processing
 
 For each `_usage` page, one rollup `WriteBatch` updates:
 
 - source deduplication state;
-- segment state;
-- monthly stream rows;
-- name/project aggregate rows;
+- log state;
+- monthly container rows;
+- container aggregate rows;
 - the stored index's rows;
 - the `_usage` cursor.
 
@@ -577,7 +532,7 @@ The batch is durable before the consumer advances. A crash replays the page safe
 
 ### 9.4 Storage integration
 
-For each stream rollup, maintain:
+For each container in each log, maintain:
 
 ```text
 last_stored_bytes
@@ -585,7 +540,7 @@ last_storage_observed_ms
 storage_byte_ms
 ```
 
-Segment snapshots carry exact current-month storage accumulators from the data plane. The rollup uses the larger, newer `usage_version` only; it never adds two snapshots of the same version.
+Snapshots carry exact current-month storage accumulators from the data plane. The rollup uses the larger, newer `usage_version` only; it never adds two snapshots of the same version.
 
 For the current month, the API returns a provisional byte-time value extrapolated from the last gauge to `now`.
 
@@ -598,22 +553,21 @@ At month close, the closer advances every active gauge to the exact UTC boundary
 - Default close grace: 24 hours.
 - Late records before close update the provisional month.
 - Late records after finalization create a versioned `usage_correction`; finalized rows are never silently rewritten.
-- A late segment snapshot after finalization corrects storage upward only, unless its figure is settled: a month-final, or a closed segment (gauge 0). A settled figure is exact: the segment's floor becomes it and the correction carries the signed difference, negative for a close the carry had extrapolated past (B3, owner decision of 2026-09-29; edge change #66). So for every finalized row, frozen storage plus its storage corrections is the sum of its segment floors.
-- A late close (gauge 0) also advances the segment state the month close carries, so no month not yet closed bills the segment, and it reverses in the same page every later month already carried from the superseded gauge: one correction (`corr/snap/<close event id>/<month>`) on a finalized month, or in place (floor and aggregates, no correction) on a month whose carry committed before its freeze. A close inside its own month's carry-to-freeze window lowers the name and project aggregates together with the stream row. After the month was finalized, the segment state's accounted-through instant never moves back from what the carries accounted; in the month's own carry-to-freeze window the open path still records the close instant, which every carry clamps with max(through, month start).
-- "Gauge 0 means closed" rests on shard facts: a gauge only grows on append, only the storage close zeroes it, and a closed incarnation takes no appends or renewals. A change to gauge semantics must revisit the rule (`settles`, `src/rollup/page.rs`).
-- A late snapshot that still owns bytes does not advance the segment state; a carried month holding anything but the carry's exact figure, an unreadable carried month, or a carried span beyond the month close's 600-month cap fails the rollup page whole.
+- A late snapshot after finalization states what its log owes for the month: a month-final its own figure, any other its figure extended to the month's end from its own gauge. The floor of its log becomes that figure and the correction carries the signed difference, negative for storage the carry had extrapolated past. So for every finalized row, frozen storage plus its storage corrections is the sum of its logs' floors.
+- It also restates, in the same page, every later month already carried from the gauge it supersedes: one correction (`corr/snap/<event id>/<month>`) on a finalized month, or in place (floor and aggregates, no correction) on a month whose carry committed before its freeze. After the month was finalized, the log state's accounted-through instant never moves back from what the carries accounted.
+- An unreadable carried month, or a carried span beyond the month close's 600-month cap, fails the rollup page whole.
 - A read batch is split across at most the same 600 UTC months: one spanning more fails the rollup page whole (edge change #139, ratified by the owner on 2026-10-11).
 - Invoice generation stores the rollup version and correction set used; a negative `storage_byte_ms_delta` is a credit.
 
 ### 9.6 Immutable month artifacts
 
-At finalization, write one immutable object per billable stream incarnation:
+At finalization, write one immutable object per billable container:
 
 ```text
-telemetry/usage-monthly/<container>/<stream-id>/<YYYY-MM>.json
+telemetry/usage-monthly/<container>/<YYYY-MM>.json
 ```
 
-This is one PUT per active stream per month, not per telemetry tick.
+This is one PUT per active container per month, not per telemetry tick.
 Corrections applied after finalization publish as their own immutable
 objects under `<YYYY-MM>.corrections/<correction-id>.json`, next to the
 monthly artifact; the monthly object itself is never rewritten.
@@ -638,50 +592,32 @@ It is the invoice/audit artifact. The live dashboard reads the rollup DB; histor
 ### 10.1 Endpoints
 
 ```http
-GET /v1/streams/{name}/usage?month=YYYY-MM
-GET /v1/streams/{name}/usage/current
 GET /v1/containers/{project}/usage?month=YYYY-MM
 ```
 
-Authorization uses the container's bearer context. The customer encryption key is not required because usage is control-plane metadata, not record content.
+Per-stream usage (`GET /v1/streams/{name}/usage`) is retired: `404 unknown_route` (edge change #315).
+
+Authorization uses the container's bearer context, `streams.usage.read` and an unrestricted stream grant. The customer encryption key is not required because usage is control-plane metadata, not record content.
 
 ### 10.2 Response
 
 ```json
 {
   "containerId": "p_123",
-  "streamId": "01J...",
-  "streamName": "orders",
   "month": "2026-08",
-  "status": "provisional",
   "ingestPayloadBytes": 123456789,
   "ingestRecords": 456789,
   "readPayloadBytes": 987654321,
   "readRecords": 765432,
   "readOperations": 12345,
+  "queueOperations": 67,
+  "appendRequests": 45678,
   "storageByteSeconds": "123456789012345",
-  "averageStoredBytes": 4601234,
-  "gbMonth": 0.0041,
   "ownedStoredBytesNow": 5200000,
-  "logicalViewBytesNow": 8100000,
-  "sharedBaseBytesNow": 2900000,
-  "updatedAt": "2026-08-06T12:34:56Z",
-  "finalizedAt": null,
-  "metering": {
-    "readFlushIntervalSeconds": 10,
-    "possibleReadLossWindowSeconds": 18
-  }
+  "correctionTotals": { "...": "the deltas of corrections to a finalized month" },
+  "effective": { "...": "the figures above with the corrections applied" }
 }
 ```
-
-### 10.3 Name recreation
-
-If the same name had multiple incarnations during the month:
-
-- the name endpoint returns an aggregate plus an `incarnations` breakdown;
-- invoice line items remain keyed by immutable stream ID;
-- a direct resource lookup uses the current stream ID;
-- `?streamId=<id>` on the name endpoint addresses one incarnation of that name: the current one, or a prior one the rollup recorded under that name (the month's `incarnations` lists it, or its month row or segment states carry the name; a month it did not contribute to is its zero row). Any other id is `404 not_found` and its row is never answered; authorization covers the name in the URL, never an id's own stream. A correction that writes an incarnation's month row first also lists it in the name's `incarnations`.
 
 ### 10.4 Performance target
 
@@ -696,9 +632,9 @@ LIST requests: 0
 
 The answers are the rollup's view of `_usage`, so they trail the meters:
 
-- Ingest, records, append requests and storage: a write's usage is in its segment's durable outbox (§6.3) when the write is acknowledged. The next drain round, every `TELEMETRY_DRAIN_SECS` (8 s by default; 2 s before edge change #117), appends it to `_usage`, and the rollup applies it within about 2 s (its poll when idle). An answer trails an acknowledged write by up to about 10 s.
+- Ingest, records and storage: a write's usage is in its log's row (§6.1) when the write is acknowledged. The next drain round, every `TELEMETRY_DRAIN_SECS` (8 s by default; 2 s before edge change #117), appends it to `_usage`, and the rollup applies it within about 2 s (its poll when idle). An answer trails an acknowledged write by up to about 10 s.
 - Reads: a delivery reaches `_usage` when its read window seals and is drained (§7.2), up to 18 s after the window opened, then the rollup's 2 s: up to about 20 s.
-- One round takes at most 256 dirty segments from each of at most 4 shards (64 before edge change #121), and at most 1,000 envelopes or 1 MB; the rest wait for later rounds, so a cell that dirties more segments per cadence than that trails further.
+- One round sends at most 512 envelopes, from at most 4 shards; the rest wait for the next, which runs at once after a round that sent 500 or more.
 
 ---
 
@@ -1030,16 +966,15 @@ In production billing mode, readiness fails when any of these is unavailable bey
 - usage-rollup database;
 - container identity source.
 
-Customer data operations continue through brief telemetry outages because the durable shard outbox accumulates ingest/storage state. Read responses may backpressure when the read accumulator cannot rotate safely; they never silently discard attribution.
+Customer data operations continue through brief telemetry outages because the shard logs' rows hold ingest and storage state. Read responses may backpressure when the read accumulator cannot rotate safely; they never silently discard attribution.
 
 ### 14.2 Lag metrics
 
 ```text
-oldest dirty usage outbox age
-number of dirty segment snapshots
+rows the ledger has not acknowledged
 read batches pending
 _usage end minus rollup cursor
-month-close pending streams
+month-close pending containers
 ops event outbox age
 _ops_metrics end minus rollup cursor
 ```
@@ -1048,9 +983,9 @@ _ops_metrics end minus rollup cursor
 
 Run scheduled reconciliation:
 
-- compare latest segment billing versions with rollup segment versions;
-- verify all hard-deleted streams have closed storage accrual;
-- compare aggregate committed ingest totals with stream/segment totals;
+- compare the latest row versions with the rollup's;
+- verify all hard-deleted streams are purged;
+- compare each container's aggregate with its month row's logs;
 - verify source-batch sequences have no unexplained gaps;
 - verify finalized monthly objects match rollup DB rows and invoice exports;
 - sample customer dashboard responses against ledger replay.
@@ -1064,7 +999,7 @@ Invoices are generated only after reconciliation passes or a correction is recor
 - `_usage`, `_ops_metrics`, and `_ops_events` use a separate fleet-internal credential and mandatory system encryption keys.
 - They are not reachable through the customer catalog or standard stream APIs.
 - Customer usage APIs require the container's authorization but not the customer record-encryption key.
-- Per-stream usage and names are not exposed on the unsecured operator page.
+- Containers' usage and stream names are not exposed on the unsecured operator page.
 - Ops metrics are low-cardinality and exclude customer identifiers.
 - Ops events may contain stream names only on authenticated operator surfaces; a deployment may store only stream IDs/hashes if policy requires.
 - Financial rollups survive customer data deletion according to accounting retention policy.
@@ -1076,17 +1011,17 @@ Invoices are generated only after reconciliation passes or a correction is recor
 
 | failure | expected behavior |
 |---|---|
-| shard process crashes after append commit before usage emit | durable outbox is drained by restart/new owner; no ingest/storage loss |
+| shard process crashes after append commit before usage emit | the log's rows are sent by its next owner; no ingest/storage loss |
 | `_usage` append response lost | the next round emits the same event IDs again; `_usage` may hold the copy twice, and the rollup bills it once |
-| usage append succeeds, outbox clear fails | snapshot is re-emitted; rollup deduplicates by version |
+| usage append succeeds, the instance stops before it notes it | the rows are sent again; the rollup deduplicates by version |
 | rollup crashes after row updates before cursor commit | one atomic rollup batch prevents split state; page replays safely |
 | rollup writer split-brain | SlateDB fencing leaves one writer; loser retries as reader/candidate |
 | read-meter process crash | at most one active interval undercount; new boot ID prevents re-bill |
 | month-close worker crashes | finalized flag is absent; retry resumes from rollup state |
 | event append fails | durable event outbox remains; product transition is not rolled back |
 | telemetry event outbox overflows | product proceeds; durable gap counter/event; operator alert |
-| customer stream deletes/recreates same name | old stream ID closes; new ID starts independent rollup |
-| ownership move | segment billing meta moves with shard state; the new owner re-marks every billed segment and the rollup deduplicates the re-emission |
+| customer stream deletes/recreates same name | the old incarnation is purged and gives its bytes back; the new one's count from its first append |
+| ownership move | the rows move with the shard log; the new owner sends each once more and the rollup deduplicates them |
 | internal fan-out retries | no customer usage increment until public coordinator delivery |
 
 ---
@@ -1100,12 +1035,12 @@ The telemetry design must not add a per-stream object-store request tax.
 ```text
 usage drain:              8 s (TELEMETRY_DRAIN_SECS): one _usage append per round with content
 read usage batches:       10 s active, sealed at the next drain round (16-18 s); early at 64 KiB of rows
-segment snapshot drain:   included in the same instance usage batch
+row snapshots:            included in the same instance usage batch
 ops metrics snapshots:    60 s (64 s on the drain round; 15 s before edge change #187)
 alert evaluation:         15 s (16 s on the drain round), no _ops_metrics append of its own
 usage rollup flush:       1–5 s, batched across rows
 ops rollup flush:         5–15 s, batched
-monthly JSON artifact:    once per active stream per month
+monthly JSON artifact:    once per active container per month
 ```
 
 ### 17.2 Request budgets
@@ -1117,7 +1052,7 @@ _usage appends             <= 360 per active instance-hour
 _ops_metrics appends       <= 60 per active instance-hour
 per-stream PUTs per tick   = 0
 LIST requests steady state = 0
-monthly stream artifacts   <= 1 PUT per active stream-month
+monthly artifacts          <= 1 PUT per active container-month
 customer usage lookup      <= 1 cold rollup block GET
 ```
 
@@ -1147,7 +1082,7 @@ At public Tigris list prices, a 10-second active usage cadence is roughly $1.30 
 
 1. Extend segment tail metadata with `SegmentBillingMetaV1`.
 2. Update it atomically on committed appends and logical deletion/retention.
-3. Add the usage outbox and the dirty set (in memory since layout 6, rebuilt from the tails at open).
+3. Add the usage outbox and the dirty set (since layout 10, one row a container that the drain reads and never writes back; §6).
 4. Add owner-open dirty discovery and idempotent drain.
 5. Verify split, merge, owner move, crash, and sealing behavior.
 
@@ -1192,12 +1127,12 @@ At public Tigris list prices, a 10-second active usage cadence is roughly $1.30 
 - duplicates and rejected appends add zero;
 - split/merge does not reset or double ingest/storage totals;
 - sealing does not alter the storage gauge;
-- hard deletion closes storage accrual at the correct timestamp;
+- a purge ends storage accrual at its own instant;
 - fork creation does not double owned storage;
-- restart and owner movement do not lose or duplicate segment snapshots;
+- restart and owner movement do not lose usage or bill it twice;
 - monthly boundary split is correct;
 - late events create explicit corrections;
-- name recreation creates independent usage identities.
+- a recreated name's dead incarnation gives back exactly its own bytes.
 
 ### 19.2 Read coverage
 
@@ -1246,11 +1181,11 @@ At public Tigris list prices, a 10-second active usage cadence is roughly $1.30 
 Add deterministic crash points at:
 
 ```text
-after record+usage-meta write, before usage emit
-after usage emit, before outbox clear
+after record+usage-row write, before usage emit
+after usage emit, before the acknowledgement is noted
 after rollup row updates, before cursor advance
 at UTC month rollover
-before/after lifecycle gauge closure
+before/after a purge
 after CAS transition with event outbox, before event emit
 cross-owner read relay before coordinator meters
 ```
@@ -1261,13 +1196,12 @@ cross-owner read relay before coordinator meters
 
 ### 20.1 Customer dashboard
 
-Per stream:
+Per container:
 
 - current-month ingest/read/storage;
 - prior finalized months;
-- compression ratio and current owned/logical bytes;
-- per-incarnation breakdown for recreated names;
-- provisional/finalized/corrected status;
+- bytes stored now;
+- corrections to finalized months;
 - last update and metering accuracy window.
 
 ### 20.2 Fleet operator dashboard
@@ -1306,7 +1240,7 @@ Timelines:
 8. **Read accuracy:** maximum hard-crash undercount equals the active read-flush interval, default 10 seconds; no overbilling from restart.
 9. **Billing retention:** raw usage 18 months; finalized monthly records follow accounting retention, default 7 years.
 10. **Ops retention:** 7 days raw, 30 days one-minute, 180 days five-minute, 24 months hourly; events 90 days hot and 13 months archived.
-11. **Dashboard storage:** live rollups in SlateDB; one immutable JSON artifact per active stream-month at finalization.
+11. **Dashboard storage:** live rollups in SlateDB; one immutable JSON artifact per active container-month at finalization.
 12. **Ops events:** deterministic, durable outbox/reconciliation; not process-log-only.
 
 ---
@@ -1319,7 +1253,7 @@ Timelines:
  append commit ──────┐
                      │ same shard WriteBatch
                      ▼
-          segment billing meta + durable usage outbox
+          one row a container in the shard log
                      │
                      │ batched, idempotent drain
                      ▼

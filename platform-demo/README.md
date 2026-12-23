@@ -64,7 +64,7 @@ fleet token) and proves the §14.5 scenario families — 64 checks:
   feed pins each kid to one audience; the emulator's workload key is
   its own kid, and the gateway verifies only customer-pinned kids),
   per-cell atomic workload rotation. The cells' own token (default
-  `--workload-ops telemetry-append,segment-read,segment-close,seal-fence,segment-lanes,segment-receive,segment-settle,segment-ready,segment-append,segment-heat`)
+  `--workload-ops telemetry-append,segment-read,segment-close,seal-fence,segment-lanes,segment-heat`)
   validates against the claims schema, and a `segment-close` or
   `seal-fence` token passes authentication only on its own route.
 - **Billing reconciliation** (§15 item 7): each cell runs its own

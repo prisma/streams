@@ -334,14 +334,9 @@ fn delete_lifecycle(
             )
             .stream(&d.sref(), &d.stream_epoch),
         );
-        // Billing closure (§6.2): the hard delete is the terminal
-        // storage observation — advance every segment's storage clock
-        // to the persisted close stamp, zero its gauge, mark dirty for
-        // the ledger. Submission is AWAITED (round-22 item 7): a full
-        // committer queue is backpressure, never a silent drop; a
-        // submission that still fails is safe because the debt lives
-        // on the tombstone and the sweep reconciler retries it.
-        submit_billing_closes(&state, &d, close_stamp).await;
+        // The purge is what ends the stream's stored bytes: its shard's
+        // committer gives them back to the project's usage as it deletes the
+        // tail, once the purge delay passed the persisted close stamp.
         request_purges(&state, &d, close_stamp).await;
         if let Some((src, fid, sep)) = parent {
             // Released CONCLUSIVELY: the tombstone owes nothing more.
@@ -458,37 +453,6 @@ async fn settle_marker(state: &Arc<CreationService>, d: &StreamDesc) {
         .await
     {
         tracing::warn!(stream = %d.sref(), "fork-debt marker left for the reconciler: {error}");
-    }
-}
-
-/// Advance every segment's storage clock to the persisted close stamp and
-/// zero its gauge. Submission is awaited: a full committer queue is
-/// backpressure, never a silent drop, and a submission that still fails is
-/// safe because the debt lives on the tombstone and the sweep retries it.
-#[expect(
-    clippy::expect_used,
-    reason = "submit_billing_closes; every segment id is read from the descriptor's own validated topology, whose routes are total over its segments; a fallible lookup would add a branch no listed segment reaches"
-)]
-async fn submit_billing_closes(state: &Arc<CreationService>, d: &StreamDesc, close_stamp: i64) {
-    let seg_ids: Vec<u32> = d
-        .segments
-        .as_ref()
-        .map(|m| m.segments.iter().map(|sg| sg.seg_id).collect())
-        .unwrap_or_else(|| vec![0]);
-    for sid in seg_ids {
-        let identity = d.dynamic_segment_identity(sid);
-        let route = d
-            .segment_route_by_id(sid)
-            .expect("segment selected from validated topology");
-        if let Ok(engine) = state.resolve(&route).await
-            && let Err(e) = engine.submit_billing_close(identity, close_stamp).await
-        {
-            tracing::warn!(
-                "delete {}: billing close submit failed \
-                     (tombstone debt persists; sweep retries): {e}",
-                d.name
-            );
-        }
     }
 }
 

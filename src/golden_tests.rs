@@ -104,7 +104,6 @@ mod tail_codec {
             ],
             unabsorbed_bytes: 0x6867_6665_6463_6261,
             usage: None,
-            billing: crate::shard::StaticBilling::Unread,
         }
     }
 
@@ -159,10 +158,9 @@ mod tail_codec {
     }
 
     #[test]
-    fn golden_layout6_tail_trailing_bytes_are_usage_counters_or_refused() {
-        // Layout 6 (f3): after the complete known suffix only a billed
-        // segment's usage counters follow; any other trailing bytes are
-        // corruption.
+    fn golden_layout10_tail_trailing_bytes_are_its_usage_or_refused() {
+        // Layout 10: after the complete known suffix only a billed stream's
+        // usage follows; any other trailing bytes are corruption.
         let mut v = encode_tail_for_tests(&full_tail());
         v.extend_from_slice(&[0xEE; 7]);
         assert!(
@@ -170,37 +168,25 @@ mod tail_codec {
             "trailing bytes refused"
         );
         let mut billed = full_tail();
-        billed.usage = Some(crate::billing::stored_meta::UsageCounters {
-            usage_version: 2,
-            ingest_payload_bytes_total: 300,
-            ingest_records_total: 1,
-            owned_frame_bytes_current: 380,
-            storage_accounted_through_ms: 1_700_000_000_000,
-            month_ingest_payload_bytes: 300,
-            month_ingest_records: 1,
-            month_storage_byte_ms: None,
+        billed.usage = Some(crate::billing::tail_usage::TailUsage {
+            project: crate::shard::project("proj-a"),
+            owned_bytes: 380,
         });
         let v = encode_tail_for_tests(&billed);
         assert_eq!(
             hex(&v[65..]),
             concat!(
-                "46",
-                "02",
-                "ac02",
-                "01",
-                "fc02",
-                "80a0abfef962",
-                "ac02",
-                "01",
-                "00"
+                "46",           // 'F'
+                "fc02",         // 380 stored bytes owned
+                "70726f6a2d61"  // "proj-a"
             )
         );
-        let d = decode_tail_for_tests(&v).expect("counters decode");
+        let d = decode_tail_for_tests(&v).expect("usage decodes");
         assert_full_fields(&d);
         assert_eq!(d.usage, billed.usage);
         assert!(
-            decode_tail_for_tests(&v[..v.len() - 1]).is_none(),
-            "partial counters refused"
+            decode_tail_for_tests(&v[..v.len() - 6]).is_none(),
+            "a usage naming no project is refused"
         );
     }
 
@@ -270,122 +256,23 @@ mod consumer_rows {
 }
 
 mod billing {
-    use super::*;
-    use crate::billing::stored_meta::{UsageCounters, decode_static, encode_static};
-    use crate::billing::{SegmentBillingMetaV1, billing_meta_key, usage_month_final_key};
+    use crate::billing::project_usage::ProjectUsage;
 
+    /// Layout 10, edge #315: a `_usage` snapshot names its container and the
+    /// shard log its figures are of, and no stream.
     #[test]
-    fn golden_layout4_billing_meta_key_bytes() {
-        // <seg-hash16> 'B'
-        assert_eq!(
-            hex(&billing_meta_key(&H)),
-            concat!("11111111111111111111111111111111", "53", "42")
-        );
+    fn golden_layout10_usage_snapshot_names_the_container_and_the_log() {
+        let mut usage = ProjectUsage::opened(1_790_000_000_000);
+        usage.own(1_790_000_000_000, 40);
+        usage.ingest(2, 31);
+        usage.own(1_790_000_000_005, 0);
+        usage.stamp(7);
+        let sent = usage.snapshots(3, "ct-1", 0);
+        assert_eq!(serde_json::to_string(&sent).unwrap(), SNAPSHOT_JSON);
+        assert_eq!(sent[0].deterministic_event_id(), "snap/ct-1/3/2026-09/7");
     }
 
-    #[test]
-    fn golden_layout4_usage_month_final_key_ascii_month() {
-        // <seg-hash16> 'V' <"YYYY-MM" ASCII> in the stream's own range (layout
-        // 8) — the month is DECIMAL TEXT ("2026-08"), not a binary i32/u32
-        // pair, so there is no endianness; pin the zero-padded format.
-        assert_eq!(
-            hex(&usage_month_final_key(&H, 2026, 8)),
-            concat!(
-                "11111111111111111111111111111111",
-                "56",
-                "323032362d3038" // "2026-08"
-            )
-        );
-        // The debt index row: <0xFF*16 sentinel> 'U' <seg-hash16>.
-        assert_eq!(
-            hex(&crate::billing::usage_debt_key(&H)),
-            concat!(
-                "ffffffffffffffffffffffffffffffff",
-                "55",
-                "11111111111111111111111111111111"
-            )
-        );
-    }
-
-    /// The billing meta is stored in two halves (layout 6, f3): its static
-    /// row under `billing_meta_key`, and its usage counters on the tail.
-    #[test]
-    fn golden_layout6_billing_meta_static_row_and_counters_bytes() {
-        let m = SegmentBillingMetaV1 {
-            v: 1,
-            project_id: "proj-test".into(),
-            stream_id: "sid".into(),
-            stream_name: "orders".into(),
-            segment_id: 2,
-            usage_version: 9,
-            ingest_payload_bytes_total: 1000,
-            ingest_records_total: 10,
-            owned_frame_bytes_current: 4096,
-            storage_accounted_through_ms: 1_786_000_000_000,
-            month_year: 2026,
-            month_month: 8,
-            month_ingest_payload_bytes: 500,
-            month_ingest_records: 5,
-            month_storage_byte_ms: "12345678901234567890".into(), // u128 as string
-            retained_by_forks: true,
-        };
-        let row = encode_static(&m);
-        assert_eq!(
-            hex(&row),
-            concat!(
-                "01",                   // static row version
-                "0100",                 // v LE
-                "02000000",             // segment_id LE
-                "ea070000",             // month_year LE
-                "08",                   // month (varint)
-                "01",                   // flags: retained by forks
-                "0970726f6a2d74657374", // "proj-test"
-                "03736964",             // "sid"
-                "066f7264657273",       // "orders"
-            )
-        );
-        let mut counters = Vec::new();
-        UsageCounters::of(&m).unwrap().encode_into(&mut counters);
-        assert_eq!(
-            hex(&counters),
-            concat!(
-                "46",                   // 'F'
-                "09",                   // usage_version
-                "e807",                 // ingest bytes 1000
-                "0a",                   // ingest records
-                "8020",                 // gauge 4096
-                "8090aadefa67",         // storage clock (zigzag)
-                "f403",                 // month bytes 500
-                "05",                   // month records
-                "01",                   // month byte-time present
-                "d295fcd8ceb1aaaaab01", // low 64 bits
-                "00",                   // high 64 bits
-            )
-        );
-        let mut back = decode_static(&row).unwrap();
-        UsageCounters::decode(&counters).unwrap().apply(&mut back);
-        assert_eq!(
-            serde_json::to_value(&back).unwrap(),
-            serde_json::to_value(&m).unwrap()
-        );
-    }
-
-    /// Layout 8, edge #253: a month final (`'V'`) and a `_usage` segment
-    /// snapshot name their tenant by `container_id` alone, with no account.
-    #[test]
-    fn golden_layout8_segment_snapshot_names_the_container() {
-        let m = SegmentBillingMetaV1 {
-            project_id: "ct-1".into(),
-            stream_id: "00112233445566778899aabbccddeeff".into(),
-            stream_name: "default".into(),
-            segment_id: 3,
-            ..SegmentBillingMetaV1::default()
-        };
-        let json = serde_json::to_string(&m.to_snapshot(true)).unwrap();
-        assert_eq!(json, SNAPSHOT_JSON);
-    }
-
-    const SNAPSHOT_JSON: &str = r#"{"container_id":"ct-1","stream_id":"00112233445566778899aabbccddeeff","stream_name":"default","segment_id":3,"usage_version":0,"month":"0000-00","month_final":true,"ingest_payload_bytes_month":0,"ingest_records_month":0,"owned_frame_bytes_current":0,"storage_byte_ms_month":"","storage_accounted_through_ms":0,"retained_by_forks":false}"#;
+    const SNAPSHOT_JSON: &str = r#"[{"container_id":"ct-1","shard_home":3,"usage_version":7,"month":"2026-09","month_final":false,"ingest_payload_bytes_month":31,"ingest_records_month":2,"owned_frame_bytes_current":40,"storage_byte_ms_month":"200","storage_accounted_through_ms":1790000000005}]"#;
 }
 
 mod routing_key_hash {

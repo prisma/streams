@@ -41,7 +41,6 @@ pub(crate) enum ProductOperation {
     ConsumerPut,
     ConsumerGet,
     ConsumerDelete,
-    Usage,
 }
 
 impl ProductOperation {
@@ -52,7 +51,6 @@ impl ProductOperation {
         verb: Option<&str>,
         method: &Method,
     ) -> Option<Self> {
-        let get = *method == Method::GET;
         match route {
             ProductRoute::Collection { .. } => match (method.clone(), verb) {
                 (Method::PUT, None) => Some(Self::Create),
@@ -77,7 +75,6 @@ impl ProductOperation {
             },
             // The entry ignores a verb on this route; so does the
             // operation.
-            ProductRoute::Usage { .. } => get.then_some(Self::Usage),
         }
     }
 
@@ -110,7 +107,6 @@ impl ProductOperation {
             Self::Scan | Self::Read | Self::Subscribe => &[Scope::RecordsRead],
             Self::Append | Self::AppendBatch => &[Scope::RecordsAppend],
             Self::ConsumerPut | Self::ConsumerDelete => &[Scope::ConsumersConfigure],
-            Self::Usage => &[Scope::UsageRead],
         }
     }
 }

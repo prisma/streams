@@ -4,8 +4,7 @@ use super::MonthClose;
 use crate::billing::month_start_ms;
 use crate::rollup::tests::ClockGuard;
 use crate::rollup::{
-    AggRow, FrozenTotals, K_OLDEST_UNCLOSED, MonthRow, SegMonth, SegmentState, UsageRollup,
-    k_segment,
+    AggRow, FrozenTotals, K_OLDEST_UNCLOSED, MonthRow, ShardMonth, ShardState, UsageRollup, k_shard,
 };
 use slatedb::{Db, WriteBatch};
 use std::sync::Arc;
@@ -13,7 +12,7 @@ use std::time::Duration;
 
 const DAY_MS: i64 = 86_400_000;
 const GRACE_MS: i64 = 2 * 3_600_000;
-const CARRY_CURSOR: &[u8] = b"meta/close-seg-cursor/2026-07";
+const CARRY_CURSOR: &[u8] = b"meta/close-carry-cursor/2026-07";
 
 #[tokio::test(crate = "crate::test_rt")]
 async fn byte_bound_pages_resume_exclusively_and_always_make_progress() {
@@ -27,12 +26,12 @@ async fn byte_bound_pages_resume_exclusively_and_always_make_progress() {
         .unwrap(),
     );
     let mut batch = WriteBatch::new();
-    let state = SegmentState {
-        stream_name: "x".repeat(600_000),
+    let state = AggRow {
+        storage_byte_ms: "0".repeat(600_000),
         ..Default::default()
     };
     let value = serde_json::to_vec(&state).unwrap();
-    for key in [b"segment/a", b"segment/b", b"segment/c"] {
+    for key in [b"row/a", b"row/b", b"row/c"] {
         batch.put(key, value.clone());
     }
     db.write(batch).await.unwrap();
@@ -44,39 +43,36 @@ async fn byte_bound_pages_resume_exclusively_and_always_make_progress() {
         boundary: 1,
         now: 2,
     };
-    let first = close
-        .read_page::<SegmentState>(b"segment/", None)
-        .await
-        .unwrap();
+    let first = close.read_page::<AggRow>(b"row/", None).await.unwrap();
     assert_eq!(
         first.len(),
         2,
         "the byte cap must stop before the third row"
     );
-    assert_eq!(first[1].0, b"segment/b");
+    assert_eq!(first[1].0, b"row/b");
     let last = close
-        .read_page::<SegmentState>(b"segment/", Some(&first[1].0))
+        .read_page::<AggRow>(b"row/", Some(&first[1].0))
         .await
         .unwrap();
     assert_eq!(last.len(), 1);
-    assert_eq!(last[0].0, b"segment/c");
+    assert_eq!(last[0].0, b"row/c");
     assert!(
         close
-            .read_page::<SegmentState>(b"segment/", Some(&last[0].0))
+            .read_page::<AggRow>(b"row/", Some(&last[0].0))
             .await
             .unwrap()
             .is_empty()
     );
     assert_eq!(rollup.close_rows_visited(), 3);
-    let oversized = SegmentState {
-        stream_name: "x".repeat(1_100_000),
+    let oversized = AggRow {
+        storage_byte_ms: "0".repeat(1_100_000),
         ..Default::default()
     };
-    db.put(b"segment/z", serde_json::to_vec(&oversized).unwrap())
+    db.put(b"row/z", serde_json::to_vec(&oversized).unwrap())
         .await
         .unwrap();
     let oversized_page = close
-        .read_page::<SegmentState>(b"segment/", Some(&last[0].0))
+        .read_page::<AggRow>(b"row/", Some(&last[0].0))
         .await
         .unwrap();
     assert_eq!(
@@ -84,7 +80,7 @@ async fn byte_bound_pages_resume_exclusively_and_always_make_progress() {
         1,
         "a single oversized row must still advance"
     );
-    assert_eq!(oversized_page[0].0, b"segment/z");
+    assert_eq!(oversized_page[0].0, b"row/z");
     db.close().await.unwrap();
 }
 
@@ -124,7 +120,7 @@ fn json(value: &impl serde::Serialize) -> serde_json::Value {
 /// row is compared.
 fn storage_view(row: &MonthRow) -> Vec<(u32, String, i64, bool)> {
     let mut view: Vec<_> = row
-        .segments
+        .shards
         .iter()
         .map(|(id, s)| {
             (
@@ -140,8 +136,8 @@ fn storage_view(row: &MonthRow) -> Vec<(u32, String, i64, bool)> {
 }
 
 /// The month row `month_row` reads back, which the test requires to exist.
-async fn stored_month(rollup: &UsageRollup, stream: &str) -> MonthRow {
-    let row = rollup.month_row("2026-07", "proj", stream).await;
+async fn stored_month(rollup: &UsageRollup) -> MonthRow {
+    let row = rollup.month_row("2026-07", "proj").await;
     row.unwrap().expect("the close wrote the month row")
 }
 
@@ -160,16 +156,13 @@ async fn oldest_unclosed(rollup: &UsageRollup) -> Option<String> {
     Some(String::from_utf8(raw.to_vec()).unwrap())
 }
 
-/// An open invoice row of stream `s1` in `month`, with no segments.
+/// An open invoice row of `proj` in `month`, with no figures.
 async fn put_open_row(rollup: &UsageRollup, month: &str) {
-    let row = MonthRow {
-        stream_name: "orders".into(),
-        ..Default::default()
-    };
+    let row = MonthRow::default();
     rollup
         .db
         .put(
-            format!("month/{month}/proj/s1"),
+            format!("month/{month}/proj"),
             serde_json::to_vec(&row).unwrap(),
         )
         .await
@@ -177,14 +170,14 @@ async fn put_open_row(rollup: &UsageRollup, month: &str) {
 }
 
 async fn finalized_at(rollup: &UsageRollup, month: &str) -> Option<i64> {
-    let row = rollup.month_row(month, "proj", "s1").await.unwrap();
+    let row = rollup.month_row(month, "proj").await.unwrap();
     row.unwrap().finalized_at_ms
 }
 
 /// A month segment as page apply leaves it: storage accounted `through`, with
 /// `stored` byte-ms recorded so far; its ingest scales with the gauge.
-fn month_segment(gauge: u64, through: i64, stored: &str, final_seen: bool) -> SegMonth {
-    SegMonth {
+fn month_shard(gauge: u64, through: i64, stored: &str, final_seen: bool) -> ShardMonth {
+    ShardMonth {
         usage_version: 1,
         ingest_bytes: gauge * 10,
         ingest_records: gauge,
@@ -196,8 +189,8 @@ fn month_segment(gauge: u64, through: i64, stored: &str, final_seen: bool) -> Se
 }
 
 /// The month segment carry synthesizes: closed at the boundary.
-fn carried(gauge: u64, stored: &str) -> SegMonth {
-    SegMonth {
+fn carried(gauge: u64, stored: &str) -> ShardMonth {
+    ShardMonth {
         storage_byte_ms: stored.into(),
         gauge_bytes: gauge,
         accounted_through_ms: month_start_ms(2026, 8),
@@ -208,24 +201,18 @@ fn carried(gauge: u64, stored: &str) -> SegMonth {
 
 /// The durable state of a segment retaining `gauge` bytes,
 /// its storage accounted `through`.
-fn retained(name: &str, gauge: u64, through: i64) -> SegmentState {
-    SegmentState {
+fn retained(gauge: u64, through: i64) -> ShardState {
+    ShardState {
         usage_version: 1,
         owned_frame_bytes_current: gauge,
         storage_accounted_through_ms: through,
-        stream_name: name.into(),
     }
 }
 
-async fn put_segment(rollup: &UsageRollup, stream: &str, segment: u32, state: &SegmentState) {
-    rollup
-        .db
-        .put(
-            k_segment("proj", stream, segment),
-            serde_json::to_vec(state).unwrap(),
-        )
-        .await
-        .unwrap();
+async fn put_shard(rollup: &UsageRollup, container: &str, home: u32, state: &ShardState) {
+    let row = serde_json::to_vec(state).unwrap();
+    let key = k_shard(container, home);
+    rollup.db.put(key, row).await.unwrap();
 }
 
 /// A first walk over an empty rollup has neither a marker nor a month index
@@ -268,7 +255,7 @@ async fn the_walk_closes_a_month_only_after_the_grace_past_its_boundary() {
         rollup.close_months_due(GRACE_MS).await.unwrap(),
         Vec::<(String, usize)>::new()
     );
-    assert_eq!(keys(&rollup).await, ["month/2026-06/proj/s1"]);
+    assert_eq!(keys(&rollup).await, ["month/2026-06/proj"]);
     assert_eq!(finalized_at(&rollup, "2026-06").await, None);
     clock.set(boundary + GRACE_MS);
     assert_eq!(
@@ -278,9 +265,9 @@ async fn the_walk_closes_a_month_only_after_the_grace_past_its_boundary() {
     assert_eq!(
         keys(&rollup).await,
         [
-            "artifact-pending/2026-06/proj/s1",
+            "artifact-pending/2026-06/proj",
             "meta/oldest-unclosed-month",
-            "month/2026-06/proj/s1",
+            "month/2026-06/proj",
         ]
     );
     assert_eq!(oldest_unclosed(&rollup).await.as_deref(), Some("2026-07"));
@@ -300,13 +287,13 @@ async fn close_month_refuses_a_month_still_inside_its_grace() {
     let rollup = quick_rollup("close-grace").await;
     put_open_row(&rollup, "2026-06").await;
     assert_eq!(rollup.close_month(2026, 6, GRACE_MS).await.unwrap(), 0);
-    assert_eq!(keys(&rollup).await, ["month/2026-06/proj/s1"]);
+    assert_eq!(keys(&rollup).await, ["month/2026-06/proj"]);
     assert_eq!(finalized_at(&rollup, "2026-06").await, None);
     clock.set(boundary + GRACE_MS);
     assert_eq!(rollup.close_month(2026, 6, GRACE_MS).await.unwrap(), 1);
     assert_eq!(
         keys(&rollup).await,
-        ["artifact-pending/2026-06/proj/s1", "month/2026-06/proj/s1",]
+        ["artifact-pending/2026-06/proj", "month/2026-06/proj",]
     );
     assert_eq!(
         finalized_at(&rollup, "2026-06").await,
@@ -320,17 +307,16 @@ async fn close_month_refuses_a_month_still_inside_its_grace() {
 /// accounted (or the month's start, if earlier) to the boundary onto what it
 /// had. The frozen totals sum every segment; the outbox holds the same bytes.
 #[tokio::test(crate = "crate::test_rt")]
-async fn finalize_extends_only_open_segments_to_the_boundary_and_freezes_the_sums() {
+async fn finalize_extends_only_open_shards_to_the_boundary_and_freezes_the_sums() {
     let rollup = quick_rollup("finalize-row").await;
     let (start, boundary) = (month_start_ms(2026, 7), month_start_ms(2026, 8));
     let now = boundary + 5;
     let row = MonthRow {
-        stream_name: "orders".into(),
-        segments: [
-            (0, month_segment(7, boundary - 1_000, "11", true)),
-            (1, month_segment(9, boundary, "13", false)),
-            (2, month_segment(3, start + 1_000, "1000000000000", false)),
-            (3, month_segment(2, start - 1_000, "", false)),
+        shards: [
+            (0, month_shard(7, boundary - 1_000, "11", true)),
+            (1, month_shard(9, boundary, "13", false)),
+            (2, month_shard(3, start + 1_000, "1000000000000", false)),
+            (3, month_shard(2, start - 1_000, "", false)),
         ]
         .into(),
         read_payload_bytes: 21,
@@ -341,7 +327,7 @@ async fn finalize_extends_only_open_segments_to_the_boundary_and_freezes_the_sum
         ..Default::default()
     };
     let mut expected = row.clone();
-    let key = b"month/2026-07/proj/s1";
+    let key = b"month/2026-07/proj";
     let mut batch = WriteBatch::new();
     let close = july_close(&rollup, now);
     assert_eq!(close.finalize_row(&mut batch, key, row).unwrap(), 1);
@@ -349,8 +335,8 @@ async fn finalize_extends_only_open_segments_to_the_boundary_and_freezes_the_sum
 
     // July is 2,678,400,000 ms. Segment 2: 10^12 + 3 B x (July less 1 s);
     // segment 3: 2 B x all of July, from the month's start.
-    for (segment, stored) in [(2, "1008035197000"), (3, "5356800000")] {
-        let segment = expected.segments.get_mut(&segment).unwrap();
+    for (home, stored) in [(2, "1008035197000"), (3, "5356800000")] {
+        let segment = expected.shards.get_mut(&home).unwrap();
         segment.storage_byte_ms = stored.into();
         segment.accounted_through_ms = boundary;
         segment.final_seen = true;
@@ -374,101 +360,85 @@ async fn finalize_extends_only_open_segments_to_the_boundary_and_freezes_the_sum
         serde_json::from_slice::<serde_json::Value>(&stored).unwrap(),
         json(&expected)
     );
-    let outbox = rollup.db.get(b"artifact-pending/2026-07/proj/s1");
+    let outbox = rollup.db.get(b"artifact-pending/2026-07/proj");
     assert_eq!(outbox.await.unwrap(), Some(stored));
 }
 
-/// Carry bills each retained segment's gauge from where its storage was
+/// Carry bills each retained gauge from where its storage was
 /// accounted (or the month's start, if earlier) to the boundary, closes the
-/// month segment there, and adds the same byte-ms to the stream's name and
-/// project aggregates. The name aggregate lists the incarnation once, however
-/// many of its segments the page carries.
+/// month there, and adds the same byte-ms to the container's aggregate.
 #[tokio::test(crate = "crate::test_rt")]
-async fn carry_bills_retained_segments_to_the_boundary_and_names_the_incarnation_once() {
+async fn carry_bills_retained_gauges_to_the_boundary() {
     let rollup = quick_rollup("carry-retained").await;
     let (start, boundary) = (month_start_ms(2026, 7), month_start_ms(2026, 8));
     let now = boundary + 5;
-    let states = [
-        retained("orders", 100, start + 1_000),
-        retained("orders", 50, start - 1_000),
-    ];
-    put_segment(&rollup, "s1", 0, &states[0]).await;
-    put_segment(&rollup, "s1", 1, &states[1]).await;
+    let states = [retained(100, start + 1_000), retained(50, start - 1_000)];
+    put_shard(&rollup, "proj", 0, &states[0]).await;
+    put_shard(&rollup, "proj", 1, &states[1]).await;
     july_close(&rollup, now).carry(CARRY_CURSOR).await.unwrap();
 
     // 100 B x (July less its first second) + 50 B x all of July.
     let (first, second, total) = ("267839900000", "133920000000", "401759900000");
     let month = MonthRow {
-        stream_name: "orders".into(),
-        segments: [(0, carried(100, first)), (1, carried(50, second))].into(),
+        shards: [(0, carried(100, first)), (1, carried(50, second))].into(),
         updated_ms: now,
         ..Default::default()
     };
-    let stored = stored_month(&rollup, "s1").await;
+    let stored = stored_month(&rollup).await;
     assert_eq!(storage_view(&stored), storage_view(&month));
     assert_eq!(json(&stored), json(&month));
-    let name = AggRow {
-        storage_byte_ms: total.into(),
-        incarnations: vec!["s1".into()],
-        ..Default::default()
-    };
-    let stored = rollup.name_row("2026-07", "proj", "orders").await;
-    let stored = stored.unwrap().expect("carry wrote the name aggregate");
-    assert_eq!(stored.incarnations, ["s1"], "the incarnation, named once");
-    assert_eq!(json(&stored), json(&name));
     let project = AggRow {
         storage_byte_ms: total.into(),
         ..Default::default()
     };
     let stored = rollup.container_row("2026-07", "proj").await;
     assert_eq!(json(&stored.unwrap()), json(&Some(project)));
-    let carried_states = states.map(|state| SegmentState {
+    let carried_states = states.map(|state| ShardState {
         storage_accounted_through_ms: boundary,
         ..state
     });
-    let stored = rollup.stream_segment_states("proj", "s1").await;
-    assert_eq!(json(&stored.unwrap()), json(&carried_states));
+    let stored = crate::rollup::tests::shard_states(&rollup, "proj").await;
+    assert_eq!(json(&stored), json(&carried_states));
 }
 
-/// A segment that retains no bytes still closes its month segment at the
+/// A log that retains no bytes still closes its month at the
 /// boundary (gauge zero, final), but bills nothing: no byte-ms is recorded,
-/// not even zero, and no name or project aggregate is written for it.
+/// not even zero, and no aggregate is written for it.
 #[tokio::test(crate = "crate::test_rt")]
-async fn carry_closes_an_empty_segment_without_billing_or_naming_it() {
+async fn carry_closes_an_empty_shard_without_billing_it() {
     let rollup = quick_rollup("carry-empty").await;
     let (start, boundary) = (month_start_ms(2026, 7), month_start_ms(2026, 8));
     let now = boundary + 5;
-    put_segment(&rollup, "s2", 0, &retained("idle", 0, start + 1_000)).await;
+    put_shard(&rollup, "proj", 0, &retained(0, start + 1_000)).await;
     july_close(&rollup, now).carry(CARRY_CURSOR).await.unwrap();
 
     let month = MonthRow {
-        stream_name: "idle".into(),
-        segments: [(0, carried(0, ""))].into(),
+        shards: [(0, carried(0, ""))].into(),
         updated_ms: now,
         ..Default::default()
     };
-    let stored = stored_month(&rollup, "s2").await;
+    let stored = stored_month(&rollup).await;
     assert_eq!(storage_view(&stored), storage_view(&month));
     assert_eq!(json(&stored), json(&month));
     assert_eq!(
         keys(&rollup).await,
         [
-            "meta/close-seg-cursor/2026-07",
-            "month/2026-07/proj/s2",
-            "segment/proj/s2/0",
+            "meta/close-carry-cursor/2026-07",
+            "month/2026-07/proj",
+            "shard-proj/proj/0",
         ]
     );
 }
 
-/// A segment whose storage is already accounted through the boundary is left
+/// A log whose storage is already accounted through the boundary is left
 /// alone: carry writes no month row and no aggregate for it and keeps its
 /// state's bytes; only the phase's resume cursor is written.
 #[tokio::test(crate = "crate::test_rt")]
-async fn carry_leaves_a_segment_accounted_through_the_boundary_alone() {
+async fn carry_leaves_a_shard_accounted_through_the_boundary_alone() {
     let rollup = quick_rollup("carry-accounted").await;
     let boundary = month_start_ms(2026, 8);
-    put_segment(&rollup, "s1", 0, &retained("orders", 100, boundary)).await;
-    let key = k_segment("proj", "s1", 0);
+    put_shard(&rollup, "proj", 0, &retained(100, boundary)).await;
+    let key = k_shard("proj", 0);
     let before = rollup.db.get(&key).await.unwrap();
     july_close(&rollup, boundary + 5)
         .carry(CARRY_CURSOR)
@@ -476,7 +446,7 @@ async fn carry_leaves_a_segment_accounted_through_the_boundary_alone() {
         .unwrap();
     assert_eq!(
         keys(&rollup).await,
-        ["meta/close-seg-cursor/2026-07", "segment/proj/s1/0"]
+        ["meta/close-carry-cursor/2026-07", "shard-proj/proj/0"]
     );
     assert_eq!(rollup.db.get(&key).await.unwrap(), before);
 }

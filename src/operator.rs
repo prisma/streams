@@ -188,8 +188,8 @@ pub(crate) async fn topology_merge(
 
 /// `POST /operator/shards/{prefix}/repair-indexes` (edge change #245; `root` names the root shard):
 /// marks the shard's log for an index repair and retires its engine on this instance, so the next
-/// touch reopens it and that one open recomputes the unsealed and usage-dirty indexes from every
-/// tail before it serves (S3a §4.1). 202 `{prefix, repair: "next_open"}`; 404
+/// touch reopens it and that one open recomputes the unsealed index from every tail before it
+/// serves (S3a §4.1). 202 `{prefix, repair: "next_open"}`; 404
 /// `shard_not_open_here` when this instance has no engine open for the shard; 503
 /// `repair_marker_unwritten` when the marker's write fails (nothing retired).
 pub(crate) async fn repair_indexes(

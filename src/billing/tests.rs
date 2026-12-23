@@ -65,42 +65,6 @@ async fn billing_now_ms_reads_real_time_unless_a_test_injects_one() {
     assert_eq!(seen, injected, "billing_now_ms reads the injected clock");
 }
 
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "storage_clock_splits_at_month_boundaries; the fixture advances the clock by positive epoch milliseconds, so the integral it checks is non-negative by construction; a checked conversion would only restate the arithmetic the assertion pins"
-)]
-#[test]
-fn storage_clock_splits_at_month_boundaries() {
-    let mut m = SegmentBillingMetaV1 {
-        owned_frame_bytes_current: 1000,
-        ..Default::default()
-    };
-    // Clock starts mid-July 2026.
-    let jul = month_start_ms(2026, 7) + 86_400_000;
-    m.advance_storage_clock(jul, |_| panic!("no close on start"));
-    assert_eq!((m.month_year, m.month_month), (2026, 7));
-    // Advance into August: July closes with exactly the byte-time
-    // up to the boundary.
-    let aug_start = month_start_ms(2026, 8);
-    let into_aug = aug_start + 3_600_000;
-    let mut closed = Vec::new();
-    m.advance_storage_clock(into_aug, |c| closed.push(c.clone()));
-    assert_eq!(closed.len(), 1);
-    let jul_final = &closed[0];
-    assert_eq!((jul_final.month_year, jul_final.month_month), (2026, 7));
-    let expect_jul = (aug_start - jul) as u128 * 1000;
-    assert_eq!(jul_final.month_byte_ms(), expect_jul);
-    // The live row is now August with exactly one hour integrated.
-    assert_eq!((m.month_year, m.month_month), (2026, 8));
-    assert_eq!(m.month_byte_ms(), 3_600_000u128 * 1000);
-    // Idle multi-month jump closes every intervening month.
-    let mut closes = Vec::new();
-    m.advance_storage_clock(month_start_ms(2026, 11) + 5, |c| {
-        closes.push(month_str(c.month_year, c.month_month))
-    });
-    assert_eq!(closes, vec!["2026-08", "2026-09", "2026-10"]);
-}
-
 #[test]
 fn reserved_namespace_is_the_underscore_prefix() {
     assert!(is_reserved_stream(USAGE_STREAM));
@@ -116,12 +80,10 @@ fn reserved_namespace_is_the_underscore_prefix() {
 fn snapshot_event_ids_are_deterministic() {
     let id = BillingIdentity {
         container_id: "p".into(),
-        stream_id: "11".repeat(8),
-        stream_name: "orders".into(),
     };
-    let s = SegmentSnapshot {
+    let s = ShardProjectSnapshot {
         identity: id,
-        segment_id: 3,
+        shard_home: 3,
         usage_version: 42,
         month: "2026-08".into(),
         month_final: false,
@@ -130,7 +92,6 @@ fn snapshot_event_ids_are_deterministic() {
         owned_frame_bytes_current: 0,
         storage_byte_ms_month: "0".into(),
         storage_accounted_through_ms: 0,
-        retained_by_forks: false,
     };
     assert_eq!(s.deterministic_event_id(), s.deterministic_event_id());
     let mut f = s.clone();
@@ -151,8 +112,6 @@ fn test_batch(seq: u64) -> ReadBatch {
         rows: vec![ReadRow {
             identity: BillingIdentity {
                 container_id: "p".into(),
-                stream_id: "22".repeat(8),
-                stream_name: "orders".into(),
             },
             read_payload_bytes: seq + 1,
             read_records: 1,
@@ -270,22 +229,25 @@ fn a_system_page_without_a_position_is_refused_never_checkpointed_as_empty() {
 }
 
 /// A shard owes the sweep a visit for billing rows, for any maintenance
-/// backlog, or for pending queue roster timers, each on its own.
+/// backlog, for pending queue roster timers, or for a due purge, each on its
+/// own.
 #[test]
 fn either_debt_class_alone_is_debt() {
-    let debt = |billing, maintenance, queues| {
+    let debt = |billing, maintenance, queues, purges| {
         super::Debt {
             billing,
             maintenance,
             queues,
+            purges,
         }
         .any()
     };
-    assert!(!debt(false, 0, false), "no debt");
-    assert!(debt(true, 0, false), "billing rows alone");
-    assert!(debt(false, 1, false), "one maintenance byte alone");
-    assert!(debt(false, 0, true), "pending queue roster alone");
-    assert!(debt(true, 7, true));
+    assert!(!debt(false, 0, false, false), "no debt");
+    assert!(debt(true, 0, false, false), "billing rows alone");
+    assert!(debt(false, 1, false, false), "one maintenance byte alone");
+    assert!(debt(false, 0, true, false), "pending queue roster alone");
+    assert!(debt(false, 0, false, true), "a due purge alone");
+    assert!(debt(true, 7, true, true));
 }
 
 /// A telemetry point lookup probes one older source at a time: a lookahead
@@ -442,8 +404,6 @@ async fn publish_artifacts_rejects_mismatched_existing_bytes_and_accepts_identic
             rows: vec![ReadRow {
                 identity: BillingIdentity {
                     container_id: "proj-art".into(),
-                    stream_id: "aa".repeat(8),
-                    stream_name: "orders".into(),
                 },
                 read_payload_bytes: 128,
                 read_records: 2,
@@ -457,10 +417,9 @@ async fn publish_artifacts_rejects_mismatched_existing_bytes_and_accepts_identic
     assert_eq!(rollup.close_month(year, month, 0).await.unwrap(), 1);
     let pending = rollup.pending_artifacts(16).await.unwrap();
     assert_eq!(pending.len(), 1);
-    let (_, m, proj, sid, art) = &pending[0];
+    let (_, m, proj, art) = &pending[0];
     let expected = serde_json::to_vec(art).unwrap();
-    let path =
-        object_store::path::Path::from(format!("telemetry/usage-monthly/{proj}/{sid}/{m}.json"));
+    let path = object_store::path::Path::from(format!("telemetry/usage-monthly/{proj}/{m}.json"));
 
     // Existing object with different bytes: must refuse and alert.
     store
@@ -511,19 +470,20 @@ async fn probe_debt_discovers_pending_queue_roster_work() {
         None,
         maintenance,
     );
+    let acks = crate::shard::project_usage::UsageAcks::default();
     assert!(
-        !super::probe_debt(&engine).await.any(),
+        !super::probe_debt(&acks, &engine).await.any(),
         "empty shard owes no debt"
     );
     let key = crate::native_queue::keys::roster(crate::shard::now_ms() + 60_000, &[9u8; 16]);
     db.put(&key, b"").await.unwrap();
     assert!(
-        super::probe_debt(&engine).await.any(),
+        super::probe_debt(&acks, &engine).await.any(),
         "queue roster row counts as debt so cold restart keeps shard resident for timers"
     );
     db.delete(&key).await.unwrap();
     assert!(
-        !super::probe_debt(&engine).await.any(),
+        !super::probe_debt(&acks, &engine).await.any(),
         "cleared queue roster owes no debt"
     );
     engine.begin_close();

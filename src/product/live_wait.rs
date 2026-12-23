@@ -435,15 +435,13 @@ impl Serve<'_> {
     }
 
     fn meter(&self, desc: &StreamDesc, bytes: u64, records: u64, operations: u64) {
-        self.state.billing.meter_read(
-            &crate::billing::identity_of(self.state, desc),
-            crate::billing::RowDelta {
-                read_payload_bytes: bytes,
-                read_records: records,
-                read_operations: operations,
-                ..Default::default()
-            },
-        );
+        let delta = crate::billing::RowDelta {
+            read_payload_bytes: bytes,
+            read_records: records,
+            read_operations: operations,
+            ..Default::default()
+        };
+        crate::billing::meter(self.state, desc, delta);
     }
 }
 

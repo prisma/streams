@@ -21,8 +21,6 @@ pub(crate) mod record;
 pub(crate) use record::FrameReadResult;
 #[cfg(test)]
 pub(crate) use record::read_frames;
-mod billing_ops;
-use billing_ops::BillingReply;
 mod commit_handoff;
 use commit_handoff::{Attachment, CommitHandoff};
 pub(crate) use tail_ring::RingScan;
@@ -37,19 +35,14 @@ mod tail_ring;
 mod transaction;
 pub(crate) mod waiters;
 use commit_plan::CursorReq;
-pub(crate) use commit_plan::{AppendFinish, CloseReq, EnqueueError, SealFenceReq, UsageAckScope};
-use commit_plan::{
-    BillingAckDecision, DurableEffects, ProducerDecision, decide_billing_ack, decide_producer,
-    seal_authorized,
-};
+pub(crate) use commit_plan::{AppendFinish, CloseReq, EnqueueError, SealFenceReq};
+use commit_plan::{DurableEffects, ProducerDecision, decide_producer, seal_authorized};
 use lane_rows::{decode_producer_row, decode_seq_row, encode_producer_row};
 pub(crate) use lifecycle::EngineShutdown;
 mod handle_load;
 mod layout;
-pub(crate) mod seal;
-#[cfg(test)]
-pub(crate) use layout::StaticBilling;
 mod rows;
+pub(crate) mod seal;
 #[cfg(test)]
 use rows::decode_tail;
 pub(crate) use rows::{
@@ -91,6 +84,7 @@ pub(crate) struct ShardMaintenance {
 }
 
 pub(crate) mod open_index;
+pub(crate) mod project_usage;
 pub(crate) use open_index::{check_identity, load_or_rebuild_maintenance};
 
 /// Read visibility level. `Durable` (the pinned default everywhere)
@@ -314,7 +308,7 @@ pub(crate) struct AppendReq {
     /// present, the committer updates the durable SegmentBillingMeta
     /// row in the SAME WriteBatch as the records. None on internal
     /// writes that are not customer ingest (fences, absorber copies).
-    pub billing: Option<std::sync::Arc<crate::billing::BillingRef>>,
+    pub billing: Option<crate::tenant::ProjectId>,
     /// The seal-claim generation that authorizes this append (present
     /// on every claim-authorized write: final-bearing closes, plain
     /// closes that installed an Empty claim, run_seal's segment closes,
@@ -1037,9 +1031,6 @@ impl ShardEngine {
         *self.maintenance.write().unwrap() = m;
     }
 
-    /// Durable consumer-cursor hint for the pull pre-read window. A
-    /// stale value only widens the window; the committer's
-    /// stop-at-uncovered rule keeps leasing exact.
     /// Create the tail row for a FORK's storage identity: its own
     /// record space begins at the fork boundary — nothing below exists
     /// under this identity (inherited records are served from the
@@ -1096,6 +1087,11 @@ impl ShardEngine {
         self.appends_enqueued
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         rx.await.map_err(|_| AppendErr::Moved)?
+    }
+
+    /// Ops waiting in the committer's queue; one it has taken is not.
+    pub(crate) fn queued_ops(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
     }
 
     /// `consumer`'s durable row, whatever incarnation wrote it.
@@ -1274,38 +1270,6 @@ impl ShardEngine {
         (f.len(), max)
     }
 
-    /// Acknowledge `_usage` durability for a segment's snapshot at
-    /// `version` (+ exact month-final rows). Fire-and-forget through
-    /// the committer — see CommitOp::UsageAck.
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "ShardEngine::submit_usage_ack; a command the committer queue cannot take is re-driven by the next absorb, usage or trim pass; a handled send would only restate that the queue is full or closed"
-    )]
-    pub(crate) fn submit_usage_ack(
-        &self,
-        hash: [u8; 16],
-        version: u64,
-        month_final_keys: Vec<Vec<u8>>,
-    ) {
-        let _ = self.tx.try_send(CommitOp::UsageAck {
-            hash,
-            scope: UsageAckScope::ThroughVersion(version),
-            month_final_keys,
-        });
-    }
-
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "ShardEngine::submit_usage_final_ack; a command the committer queue cannot take is re-driven by the next absorb, usage or trim pass; a handled send would only restate that the queue is full or closed"
-    )]
-    pub(crate) fn submit_usage_final_ack(&self, hash: [u8; 16], month_final_keys: Vec<Vec<u8>>) {
-        let _ = self.tx.try_send(CommitOp::UsageAck {
-            hash,
-            scope: UsageAckScope::FinalRowsOnly,
-            month_final_keys,
-        });
-    }
-
     #[cfg(test)]
     pub(crate) fn group_failures_tripped(&self) -> usize {
         self.fail_group_tripped
@@ -1442,19 +1406,7 @@ mod maintenance_tests;
 mod storage_decode_tests;
 
 #[cfg(test)]
-fn billing_read_faults() -> &'static Mutex<HashMap<String, ()>> {
-    static FAULTS: std::sync::OnceLock<Mutex<HashMap<String, ()>>> = std::sync::OnceLock::new();
-    FAULTS.get_or_init(Default::default)
-}
-
-#[cfg(test)]
-mod billing_read_tests;
-
-#[cfg(test)]
 mod commit_command_tests;
-
-#[cfg(test)]
-mod bounded_outbox_tests;
 
 #[cfg(test)]
 #[path = "shard/durability_frontier_tests.rs"]
@@ -1489,8 +1441,7 @@ use test_support::seal_open_faults;
 mod transaction_tests;
 #[cfg(test)]
 pub(crate) use test_support::{
-    decode_tail_for_tests, encode_tail_for_tests, inject_seal_open_faults, seed_billing,
-    stored_billing, usage_dirty_version,
+    decode_tail_for_tests, encode_tail_for_tests, inject_seal_open_faults, project, stored_usage,
 };
 
 #[cfg(test)]

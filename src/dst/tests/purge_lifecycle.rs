@@ -2,10 +2,10 @@
 //! Physical reclamation of dead incarnations end to end (layout 6,
 //! package 6): the production sweep (tombstone walk, then the closure-debt
 //! pass) asks each owned shard to purge an irrevocably dead incarnation's
-//! segments, and the shard's collector purges and reclaims them once the
-//! billing close reached the ledger.
+//! segments, and the shard's collector purges and reclaims them.
 //! - A hard-deleted stream: its tail goes, its sealed chunks are
-//!   decremented and its objects deleted, and its handle never loads again.
+//!   decremented and its objects deleted, its handle never loads again, and
+//!   its project no longer owns its stored bytes.
 //! - An expired stream becomes a tombstone once its expiry is
 //!   `EXPIRY_TOMBSTONE_DELAY_MS` old (edge #231), and is purged then: a
 //!   renewal that landed before the tombstone's CAS keeps it alive, one that
@@ -15,7 +15,7 @@
 //! - A source a fork reads through is not purged until the fork is gone.
 
 use super::billing_closure_debts::{JSON, ROW, engine_of, expire, raw_put, stored};
-use super::fixture_billing::{DrainWait, ack_clean, billing_clock_past};
+use super::fixture_billing::{billing_clock_past, owned_bytes, stream_owned};
 use super::fixture_http::{engine_shutdown, http_rig};
 use super::fixture_requests::hreq;
 use super::fixture_storage::mem;
@@ -50,14 +50,11 @@ async fn sealed_records(addr: Addr, engine: &Engine, name: &str) {
     engine.seal_requested().await.expect("seal");
 }
 
-/// Runs the production sweep, a drain round (the purge waits until the
-/// close reached the ledger) and the collector until `id` is purged and
+/// Runs the production sweep and the collector until `id` is purged and
 /// reclaimed on `engine`.
 pub(super) async fn sweep_until_purged(state: &State, engine: &Engine, id: [u8; 16]) {
-    let mut drain = DrainWait::default();
     for _ in 0..40 {
         crate::billing::sweep_owned_outboxes(state).await;
-        drain.round(state).await;
         engine.gc_pass().await;
         let head = engine.head_row(&id).await.unwrap();
         if head.is_some_and(|h| h.state == HeadState::Purged && !h.owes()) {
@@ -77,30 +74,6 @@ async fn refcounts(engine: &Engine) -> BTreeMap<ObjectId, u64> {
         .into_iter()
         .map(|(id, r)| (id, r.expect("a decodable row").live_chunks))
         .collect()
-}
-
-/// Runs the sweep and the drain until `id`'s billing row is closed and
-/// acknowledged; the collector is not driven, so no purge runs here.
-pub(super) async fn loop_closed(
-    state: &State,
-    engine: &Engine,
-    id: [u8; 16],
-) -> crate::billing::SegmentBillingMetaV1 {
-    let mut drain = DrainWait::default();
-    for _ in 0..40 {
-        crate::billing::sweep_owned_outboxes(state).await;
-        drain.round(state).await;
-        let dirty = engine.usage_dirty_scan().await.unwrap();
-        let clean = dirty.iter().all(|(hash, _)| *hash != id);
-        if let Some(meta) = engine.billing_meta(id).await
-            && meta.owned_frame_bytes_current == 0
-            && clean
-        {
-            return meta;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("the close never reached the ledger");
 }
 
 /// Whether any sealed chunk of `id` is still counted (unreclaimed).
@@ -140,15 +113,13 @@ async fn a_deleted_stream_is_purged_and_its_objects_reclaimed() {
         *mine.entry(e.object).or_default() += 1;
     }
     let before = refcounts(&engine).await;
-    // A purge asked for while the billing gauge is open waits for the close
-    // (after a purge the close could not load the stream).
-    ack_clean(&state, &engine, &[id]).await;
-    engine.request_purge(id, 0).await.unwrap();
-    assert_eq!(
-        engine.purge_stream(id).await.unwrap(),
-        crate::shard::seal::gc::purge::PurgeOutcome::Refused,
-        "the gauge is open"
-    );
+    raw_put(addr, "gc-stays", &[JSON], ROW).await;
+    let sref = state.deployment.raw_adapter_sref("gc-stays");
+    let stays = stored(&state, &sref).await;
+    let stays = engine_of(&state, &stays, 0).await;
+    let project = "proj-test";
+    let owned = owned_bytes(&state, project).await;
+    let deleted = stream_owned(&state, &state.deployment.raw_adapter_sref("gc-del")).await;
     let (st, _, _) = hreq(addr, "DELETE", "/v1/stream/gc-del", &[], b"").await;
     assert_eq!(st, 204, "delete");
     // The request is there (the delete asks for it itself; the walk is the
@@ -158,41 +129,18 @@ async fn a_deleted_stream_is_purged_and_its_objects_reclaimed() {
         Some(HeadState::Requested),
         "the purge is asked for"
     );
-    // The close reaches the ledger before the purge runs (the usage
-    // counters ride the tail, f3, and the purge deletes the tail).
-    let closed_row = loop_closed(&state, &engine, id).await;
     sweep_until_purged(&state, &engine, id).await;
     assert_eq!(
         counted_chunks(&engine, id).await,
         0,
         "every chunk reclaimed"
     );
-    // The static billing row stays as the close left it; the counters went
-    // with the tail after the ledger acknowledged them, and nothing marks
-    // the stream for the drain again (no re-emission at a lower version).
-    let billed = engine
-        .billing_meta(id)
-        .await
-        .expect("the billing row stays");
     assert_eq!(
-        (
-            &billed.stream_id,
-            &billed.project_id,
-            billed.owned_frame_bytes_current
-        ),
-        (&closed_row.stream_id, &closed_row.project_id, 0),
-        "the static billing row is untouched"
+        owned_bytes(&state, project).await,
+        owned - i64::try_from(deleted).unwrap(),
+        "the purge gives back what the stream owned, and nothing else"
     );
-    let mut drain = DrainWait::default();
-    for _ in 0..3 {
-        crate::billing::sweep_owned_outboxes(&state).await;
-        drain.round(&state).await;
-    }
-    let dirty = engine.usage_dirty_scan().await.unwrap();
-    assert!(
-        dirty.iter().all(|(hash, _)| *hash != id),
-        "a purged stream is never emitted again"
-    );
+    drop(stays);
     engine.collect().await.unwrap();
     let after = refcounts(&engine).await;
     for (object, n) in &mine {
@@ -284,10 +232,8 @@ async fn a_source_its_fork_reads_is_never_purged_until_the_fork_is_deleted() {
     assert!(st == 204 || st == 200, "delete: {st}");
     let soft = stored(&state, &sref).await;
     assert!(soft.soft_deleted && !soft.deleted, "retained for its fork");
-    let mut drain = DrainWait::default();
     for _ in 0..4 {
         crate::billing::sweep_owned_outboxes(&state).await;
-        drain.round(&state).await;
         engine.gc_pass().await;
     }
     assert_eq!(
@@ -382,10 +328,8 @@ async fn a_renewal_that_lands_before_the_expiry_tombstone_keeps_the_stream_alive
         !live.deleted && crate::http::desc_alive(&live),
         "renewed, alive"
     );
-    let mut drain = DrainWait::default();
     for _ in 0..3 {
         crate::billing::sweep_owned_outboxes(&state).await;
-        drain.round(&state).await;
         engine.gc_pass().await;
     }
     assert_eq!(
@@ -468,10 +412,8 @@ async fn a_fork_anchored_before_the_expiry_tombstone_retains_its_source() {
         !kept.deleted && kept.fork_children.len() == 1,
         "retained for its fork"
     );
-    let mut drain = DrainWait::default();
     for _ in 0..3 {
         crate::billing::sweep_owned_outboxes(&state).await;
-        drain.round(&state).await;
         engine.gc_pass().await;
     }
     assert_eq!(

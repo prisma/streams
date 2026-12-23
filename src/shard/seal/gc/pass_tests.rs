@@ -319,6 +319,34 @@ async fn cadences(rig: &Rig) {
     .await;
 }
 
+/// A log owes a purge from the instant one is due until its reclaim is done:
+/// not before it, not for a purged stream that owes no chunk, nor for a queue's
+/// trim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_log_owes_a_purge_from_its_instant_until_its_reclaim() {
+    let rig = gc_rig("gc-owes").await;
+    let hash = [0x3F; 16];
+    let head = |state, not_before_ms, reclaimed| Head {
+        state,
+        not_before_ms,
+        head: 9,
+        reclaimed,
+    };
+    let mut owes = Vec::new();
+    for row in [
+        head(HeadState::Requested, 101, 0),
+        head(HeadState::Requested, 100, 0),
+        head(HeadState::Purged, 0, 8),
+        head(HeadState::Purged, 0, 9),
+        head(HeadState::Trimming, 0, 0),
+    ] {
+        put_head(&rig, hash, row).await;
+        owes.push(rig.engine.owes_purge(100).await.unwrap());
+    }
+    assert_eq!(owes, [false, true, true, false, false]);
+    rig.engine.begin_close();
+}
+
 /// `purge_due` counts what still waits: a request not yet due, a refused
 /// one, and an owing purge whose reclaim fails; it purges the rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
@@ -331,7 +359,11 @@ async fn purge_due_counts_the_incarnations_that_still_wait() {
     let failing_objects = objects_of(&rig, failing, 1, 0x6C23).await;
     rig.engine.request_purge(later, now_ms()).await.unwrap();
     rig.engine.request_purge(refused, 0).await.unwrap();
-    rig.engine.layout.mark_usage(refused, 7);
+    // A tail that does not decode: the committer refuses to purge it.
+    let refused_tail = crate::shard::tail_key(&refused);
+    let stored = rig.engine.db.get(&refused_tail).await.unwrap().unwrap();
+    rig.engine.forget_stream(&refused);
+    rig.engine.db.put(&refused_tail, b"torn").await.unwrap();
     rig.engine.request_purge(due, 0).await.unwrap();
     // A purge whose reclaim fails: its object's row is gone.
     let tail = rig.engine.live_chunks(failing).await.unwrap();
@@ -353,7 +385,7 @@ async fn purge_due_counts_the_incarnations_that_still_wait() {
         state(later).await.map(|h| h.state),
         Some(HeadState::Requested)
     );
-    rig.engine.layout.clear_usage(refused, None);
+    rig.engine.db.put(&refused_tail, &stored).await.unwrap();
     assert_eq!(
         bounded(rig.engine.purge_due()).await.unwrap(),
         2,
@@ -455,8 +487,7 @@ async fn stream_rows(rig: &Rig, hash: [u8; 16]) -> Vec<Vec<u8>> {
     keys
 }
 
-/// A purge deletes the stream's other rows, `reclaim_batch` per batch, and
-/// keeps its billing row.
+/// A purge deletes the stream's other rows, `reclaim_batch` per batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_purge_deletes_the_streams_other_rows_in_bounded_batches() {
     let rig = gc_rig("gc-rows").await;
@@ -481,15 +512,13 @@ async fn a_purge_deletes_the_streams_other_rows_in_bounded_batches() {
         .seal_once(super::super::Trigger::Requested)
         .await
         .unwrap();
-    let keep = crate::billing::billing_meta_key(&hash);
-    let billed = stream_rows(&rig, hash).await.contains(&keep);
     rig.engine.gc_state().configure(|s| s.reclaim_batch = 2);
     let purged = tokio::time::timeout(Duration::from_secs(10), purge_now(&rig.engine, hash));
     purged
         .await
         .expect("the purge ends once its rows are deleted");
     let left = stream_rows(&rig, hash).await;
-    assert_eq!(left, if billed { vec![keep] } else { vec![] }, "{left:?}");
+    assert!(left.is_empty(), "{left:?}");
     let c = &rig.engine.gc_state().counters;
     let deleted = c.rows_deleted.load(Ordering::Relaxed);
     assert!(

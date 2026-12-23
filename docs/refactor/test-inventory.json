@@ -534,61 +534,6 @@
     "scenarios": []
   },
   {
-    "name": "a_close_that_reaches_the_rollup_after_february_closed_reverses_february",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "5ebb24e105de54763598fb9f594924b4d0f8c2fe66b5a867dc2bd6790cda22e3",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_late_close.rs",
-    "scenarios": []
-  },
-  {
-    "name": "a_close_the_debt_pass_submits_on_a_shard_it_opened_is_applied_before_the_shard_is_handed_back",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "6c1120db8f2959e306da05cb1a84835c353f3ce5158ac012b28312baa3fddcde",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_walk_custody.rs",
-    "scenarios": []
-  },
-  {
-    "name": "a_close_the_shard_refuses_stops_the_debt_pass_and_the_next_pass_applies_it",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "274066cb7649dea05ee1744031eb061841165c03d2c715103d1eda184489ca65",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_walk_custody.rs",
-    "scenarios": []
-  },
-  {
-    "name": "a_close_the_shard_refuses_stops_the_walk_and_the_next_walk_applies_it",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "5cb69fa34e4fe544248f9859f92cea10071a0138f13bf09c703683d3b7591a0f",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_walk_custody.rs",
-    "scenarios": []
-  },
-  {
-    "name": "a_close_the_walk_submits_on_a_shard_it_opened_is_applied_before_the_shard_is_handed_back",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "918a2b4ac64b483937270ed03d663fd2201f78ff7498a405670dd588cf008fdb",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_walk_custody.rs",
-    "scenarios": []
-  },
-  {
     "name": "a_close_wakes_the_wait_of_an_evicted_stream",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -654,6 +599,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/topology_colocation.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_cold_shard_whose_purge_is_due_is_kept_until_the_purge_ran",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "5f97fe53dd7b3d3323e764805815bc0528d922f25600e455703235e7214692f8",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_walk_custody.rs",
     "scenarios": []
   },
   {
@@ -766,6 +722,17 @@
     ]
   },
   {
+    "name": "a_containers_streams_share_one_usage_row_and_a_drain_writes_nothing_back",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "a06fbb33623de4c80bcbc42749ddcf708333a2030e50a24c7baccc9517cbcb9a",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_usage.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_continuation_carries_across_provisional_pages_and_is_verified_over_both",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -867,11 +834,11 @@
     "scenarios": []
   },
   {
-    "name": "a_crash_left_debt_is_walked_closed_behind_another_instances_dead_stream",
+    "name": "a_crash_left_debt_is_walked_behind_another_instances_dead_stream",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "1e153a4ec21576da8aa997e80e06238467b528dd2297bc80fb6ce8fca714a3e9",
+    "function_sha256": "242a094fd71a117253beaed74e86b6dc1d2535f816765b53cc66a3600f270cbe",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_closure_owners.rs",
@@ -1046,7 +1013,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d027dc5e439e52b08f32fb9c1ff6c8faa7ab690b79b1a926cb8d9c03aab98c4c",
+    "function_sha256": "e1aa44a500b8ee7e0478a5107f587958c3d044c3f70e1999d3f915638869fbf4",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_closure_debts.rs",
@@ -1112,7 +1079,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "94461d6f540d811907d576fc579f2139c15083ad0b2ee1a4bb14801a7c7edba0",
+    "function_sha256": "473020e086b2402644b806cd9a7c869f23deaac6f7aa73bb3a3d02d712a2afd2",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/purge_lifecycle.rs",
@@ -1123,7 +1090,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b8ce33f0914f1366db17063fe3dea35e7b9bb876eb7fadd274a66bb2d0824da9",
+    "function_sha256": "1e68c95f18ad4edf5d0e51b0cff3d3656784400dfa0add834e88320751284477",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/lineage_archive.rs",
@@ -1139,17 +1106,6 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/latch_calibration.rs",
-    "scenarios": []
-  },
-  {
-    "name": "a_dirty_row_of_a_replaced_incarnation_still_closes_at_its_expiry",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "2b545cf4455857eac5c7d866f6f8a63c7ac4c366cb26c76f8c83040cffa695c6",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_closure_debts.rs",
     "scenarios": []
   },
   {
@@ -1238,17 +1194,6 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_handoff_drain.rs",
-    "scenarios": []
-  },
-  {
-    "name": "a_drain_round_defers_dirty_rows_once_read_batches_fill_its_byte_budget",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "791548d8065b4432ff42280e14c9e4cfe397d460d45dd880c9934cac1a466349",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_drain_bounds.rs",
     "scenarios": []
   },
   {
@@ -1546,11 +1491,11 @@
     ]
   },
   {
-    "name": "a_final_emitted_twice_before_its_acknowledgement_bills_once",
+    "name": "a_final_emitted_twice_bills_once",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "54c3c5a073d86651731f98d9260f6d93069859bcdd32a47176e3597b07472291",
+    "function_sha256": "38aab585899951a05df2ea0d761e6dcdf7c9f497adac1415cbd1deaf610b858b",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_final_dedupe.rs",
@@ -1638,7 +1583,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "25a684eb8aaea3f73402b8bef05e8bdb25d23fc9f8bbe263bf16817c52162d95",
+    "function_sha256": "f4810b220801d985a060934830449e9d352584d75769d7759de86fd7364c84a2",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/purge_lifecycle.rs",
@@ -3082,33 +3027,11 @@
     "scenarios": []
   },
   {
-    "name": "a_month_closed_before_settlement_still_bills_only_up_to_the_expiry_instant",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "ada1228577235fe00bbfecfd84bc54f58d3bd81dfd2245a395ed0d4c5f7abee1",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_closure_debts.rs",
-    "scenarios": []
-  },
-  {
-    "name": "a_month_crossing_recreation_bills_storage_only_up_to_the_expiry_instant",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "e80cfc83a12ac97de34cf4e810c308b9d3b71f69d49162394770de35b149856f",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_closure_debts.rs",
-    "scenarios": []
-  },
-  {
     "name": "a_month_final_the_giver_left_is_written_by_the_next_owner",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "9e9a5bb78b33150cce32ff55e745fba53bf6bf3f30481ccadabea0a1cddeef57",
+    "function_sha256": "654780306a12d2ffdb02d0301b6011651bf676e5531024fa174ea68d8e5f70b0",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_handoff_cases.rs",
@@ -3707,7 +3630,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c8df8ba2a3ad5fe172ecb09d41c1c62fe42fb092ecc3d80e34bf76d13881bd2f",
+    "function_sha256": "fb36c5446c9de802ef98d73bbd36a7672a4524b4583c30bd1bea7476f37a1c87",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/product_descriptor_reads.rs",
@@ -3831,7 +3754,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "955d635cfdb92fb114e545539c5369be4b084ef2cfc206a0550464b17624bce6",
+    "function_sha256": "cb159c459f48b4346730e1a7a2495f72c8af2457ff7466b92f387d3902c3cc67",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/quota_stored_cap.rs",
@@ -3901,6 +3824,39 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_start.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_purge_the_debt_pass_asks_for_on_a_shard_it_opened_outlives_the_shard",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "24f83e786249d764be96e7e5efa5fb2bba07d692ac460613c5a078d149ad078e",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_walk_custody.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_purge_the_shard_refuses_stops_the_debt_pass_and_the_next_pass_asks_again",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "477c4096c9f162fd65f7108264cce1a4033b74e4b5921a4989fbdc2b4f872b5c",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_walk_custody.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_purge_the_shard_refuses_stops_the_walk_and_the_next_walk_asks_again",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "2c28adadef3835a0e6199b11bad97246e452e57498a3a4fde9be00463a207474",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_walk_custody.rs",
     "scenarios": []
   },
   {
@@ -4159,11 +4115,11 @@
     ]
   },
   {
-    "name": "a_raw_recreation_over_an_idle_expired_incarnation_closes_at_its_expiry",
+    "name": "a_raw_recreation_over_an_idle_expired_incarnation_is_purged_from_its_expiry",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "0315c23d84755e603343aab632e818647c79e2792e7dd54a3f8ef49b519be22a",
+    "function_sha256": "877c8fe846bfd0a5f708b2d4e0ea16befa1d614e9963936854d45cd3e27ddd4a",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_closure_debts.rs",
@@ -4269,17 +4225,6 @@
     "scenarios": []
   },
   {
-    "name": "a_recreated_stream_counts_each_incarnation_on_its_own_identity",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "56a6442fd57f7064106416f0e20f24376c7d08c6527c52cbad62d1909365bcaa",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_operation_counts.rs",
-    "scenarios": []
-  },
-  {
     "name": "a_recreation_during_a_split_keeps_its_closure_debt_until_its_purge_is_asked",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -4291,11 +4236,11 @@
     "scenarios": []
   },
   {
-    "name": "a_recreation_over_an_idle_expired_incarnation_still_closes_its_storage",
+    "name": "a_recreation_over_an_idle_expired_incarnation_still_purges_it",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b42c58ec3db89fbd8b7e6664617915d554fc7ba057cbe80a598cde51a99def1f",
+    "function_sha256": "fbf30f972f6c09c13c4f15f659b45b16dfc3ba484ff00f141d09ae79b06148c7",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_controller.rs",
@@ -4306,7 +4251,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "45cdcea8905a2b9ea7e049e2490b39dfb290275bb9e012399701712abb1352e8",
+    "function_sha256": "f5ebd37dfdc435c7542daeab4e85d80d2c5b0f99f74b44ccfcd74aebe4b225b2",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_closure_debts.rs",
@@ -4503,7 +4448,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "59c462aae2aafab564ee666f8ef7b198719fbd4a0004c10138e6b3f14d75cbe3",
+    "function_sha256": "ed64218fc951ca1585fbe8371d4eb805584d30563de710af89774a6a8350ffd8",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/purge_lifecycle.rs",
@@ -4613,11 +4558,11 @@
     "scenarios": []
   },
   {
-    "name": "a_restart_re_emits_only_the_unacknowledged_and_the_rollup_bills_it_once",
+    "name": "a_restart_sends_each_row_again_and_the_rollup_bills_it_once",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "6386bf6f0b0ac6024ea7af3042130fe3b57146aaac76beae748cd97a1e79ae03",
+    "function_sha256": "7f8c6ee8734ae5a67df00f381484eff08b5fc73784aa0b93a8fb35caaa35c762",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_restart.rs",
@@ -4683,17 +4628,6 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/quota_stream_seed.rs",
-    "scenarios": []
-  },
-  {
-    "name": "a_retention_flag_the_walk_submits_on_a_shard_it_opened_is_applied_before_the_shard_is_handed_back",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "6d40a027ab66b4bdb35dcd4452c31a6d82bf8df80d35e6e7d6719685ad2f8e28",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_walk_custody.rs",
     "scenarios": []
   },
   {
@@ -4899,17 +4833,6 @@
     "scenarios": []
   },
   {
-    "name": "a_row_the_walk_closed_at_its_expiry_is_not_closed_again_at_its_later_tombstone",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "f411c194dc4a65e5cdb1adfe836958025d571371ebc6327da4fca2f5ff0d4414",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_walk_custody.rs",
-    "scenarios": []
-  },
-  {
     "name": "a_scale_in_moves_its_shards_without_fencing",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -5078,11 +5001,11 @@
     "scenarios": []
   },
   {
-    "name": "a_shard_the_walk_opened_for_nothing_to_close_is_handed_back_before_the_next_segment",
+    "name": "a_shard_the_walk_opened_is_handed_back_before_the_next_segment",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "9c50f3d8ff200e604716c87ea7ee1610a58d61a1653b4a45e1606be30fa33b95",
+    "function_sha256": "8c0a38d042b748724f75ade314b3a6c36ce98189a8a87e707c3e9e9a87021965",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_walk_custody.rs",
@@ -5122,11 +5045,11 @@
     "scenarios": []
   },
   {
-    "name": "a_signed_month_is_refused_on_both_usage_routes",
+    "name": "a_signed_month_is_refused_on_the_usage_route",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b61188b9be993fa00d472a5781031c8a65790e0ecdb605cedbd85be51aba6c06",
+    "function_sha256": "a458ac9ad022b39c60467361dd91452d6c5a94fd054b20449c2e44bdeb833ec8",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_usage.rs",
@@ -5192,7 +5115,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "921fc09a61c7c2ea4c0de6c764e7c1432d94f9be7329439d97cf08139862266a",
+    "function_sha256": "9e937502e65a3b2a1cb2a9e65aa5a46078a9680e818f6397df1c22d893889999",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/purge_lifecycle.rs",
@@ -5214,7 +5137,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "900211cdc7814c2ca973550ee2028509ed902374b74612c60a0a99182e973563",
+    "function_sha256": "b5f2661a8830c5a0cfa326e53acc358e8da3e720ff69a6be253ec7c82bff8165",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_superseded.rs",
@@ -5236,7 +5159,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "f7998353f5b36006b2b053d725df59f91b1ff1464100f29d1881f4ac5e5bf9f7",
+    "function_sha256": "aa21b93432950b2e63cca1def84fff4b79612cf92d0eac5633e4a1a28632a51c",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_purged.rs",
@@ -5251,6 +5174,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/topology_rise.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_split_and_a_merge_leave_a_containers_stored_bytes_as_they_were",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "8a1e9f46f691616a18199616ec08c0c570dfd676d692a950032874dec2ef2dd1",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_topology.rs",
     "scenarios": []
   },
   {
@@ -5342,11 +5276,11 @@
     "scenarios": []
   },
   {
-    "name": "a_split_incarnation_settles_segment_by_segment_and_only_then_forgets_its_debt",
+    "name": "a_split_incarnation_settles_every_segment_and_then_forgets_its_debt",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "00980899d87df44f467c145f44febcd1deb602b1080ac5745bb4da73afd4e9bb",
+    "function_sha256": "37500a079cd9ee7b1189a39ba03cf6997fa7bad3ad8f41982fec02c5ab56d5b8",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_closure_debts.rs",
@@ -6024,6 +5958,17 @@
     "scenarios": []
   },
   {
+    "name": "a_streams_usage_is_an_unknown_route",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "9cc5d71ee59d6a2b9870a2a695fdda10d5abebc84dde0d519711249323928c97",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_usage.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_stuck_tick_keeps_its_heartbeat_but_not_its_progress",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -6039,7 +5984,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b9cf2a09e8d507937b1f79526e7af9b3e8896f43960fef38167469c95269945f",
+    "function_sha256": "44c2b57a82b0bc75c5a39cd7f704bfb46a650f29e7788fbb8d6b72c285937abd",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fence_yield.rs",
@@ -6123,7 +6068,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "3e5fc099ceda2cc3af94667af6b0d3679ac53af97b1af2ba2d3302648142b6e2",
+    "function_sha256": "00279de829d25442c50cba54f0878073cbb5272ab132a29fc589e57d34962bb9",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/live_wait.rs",
@@ -6277,28 +6222,6 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/topology_doubling.rs",
-    "scenarios": []
-  },
-  {
-    "name": "a_usage_stream_id_is_authorized_by_the_name_the_rollup_recorded",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "cc965f65d02952bde6ea08e66010965b47ea92dc3d3b0dc18063137e7d16407c",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/security_usage.rs",
-    "scenarios": []
-  },
-  {
-    "name": "a_usage_stream_id_is_served_only_for_an_incarnation_of_the_url_name",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "5d977d5c78cbd41d55aa3cb4be363adf5338a923be7345876a09f359bb2bd612",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/security_usage.rs",
     "scenarios": []
   },
   {
@@ -6781,7 +6704,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d3f975644b1b2e3a32c4742e2372a9fbe9bb5956bf371bb750b4028a26ffafd8",
+    "function_sha256": "61b9b4024f7112345621f6bab99325ac446dcbf147f1c64d46fe1a75a56ba5f2",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_ledger_shard.rs",
@@ -6819,7 +6742,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "a97a068b2a48b97e37dbb9005dfd2a21e2c53c497282df5987fbd6265b3c7962",
+    "function_sha256": "99e1105ea02e360326281df2dc2a8eed751c3a3e1fe08ee70f77c35a9b676215",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_controller.rs",
@@ -6830,7 +6753,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d687552bb186d5bca56fa158b14def379f5e0aeb5de8cd6dc2af6aed407de534",
+    "function_sha256": "a67362c9113485a4a0fb7600492f5d49f4537f7d1e4e628f038c581080b36b0f",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::release_append_before_enqueue(\"opcreread\");"
@@ -6843,7 +6766,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c2396dd108a5cce8bbd6c1a7f84f8d43faeaf7b46a303f57be02dfb18c4430ad",
+    "function_sha256": "9f72c911c1e8f5d6801e292dbd0fe90603f8d6f436ad1f1a03e85bc0974d3ee3",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_operation_counts.rs",
@@ -6928,19 +6851,6 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/topology_scaling.rs",
-    "scenarios": []
-  },
-  {
-    "name": "an_append_straddling_a_recreate_counts_on_the_incarnation_it_committed_to",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "60b840e86b7196076c715bc989fd331bb5b8b0a6ee143db113bb3fefb1f8b66b",
-    "mechanisms": [],
-    "configuration": [
-      "crate::failpoints::release_append_before_enqueue(\"opcrecreate\");"
-    ],
-    "file": "src/dst/tests/billing_operation_counts.rs",
     "scenarios": []
   },
   {
@@ -7034,11 +6944,11 @@
     ]
   },
   {
-    "name": "an_expired_source_its_fork_reads_is_never_replaced_and_stops_billing_at_expiry",
+    "name": "an_expired_source_its_fork_reads_is_never_replaced_and_keeps_billing",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "e2ad96122005745b99c1de67ba7947438fa38eefed3991365f0e82b3ccc109c4",
+    "function_sha256": "c37d13f8312630f70a10340d56d91be840e8c7179df648d074abffc541a93c69",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_closure_debts.rs",
@@ -7562,17 +7472,6 @@
     "scenarios": []
   },
   {
-    "name": "billing_meta_is_exact_durable_and_ackable",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "293b9e6fed7f66d931e52abfbe029ac6d9b4bc4f12e704002dcfdf73b2a5d68b",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_usage.rs",
-    "scenarios": []
-  },
-  {
     "name": "billing_terminal_shutdown_waits_for_a_late_open",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
@@ -7738,7 +7637,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "65518fdc27b1680fdcf07875680dda59f9dcf4e2b7ec1a55d14f899a0aab4ceb",
+    "function_sha256": "af2535aacb765baddd1d4addf11d9483b9cf5bd7276c9df5ff9da1215ea560c0",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_closure_owners.rs",
@@ -8270,22 +8169,11 @@
     "scenarios": []
   },
   {
-    "name": "drain_cursors_returns_prefixes_sorted",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "21dae03ca9586207ec30accb4a2efba20596145ce05a8137816e530c84c5b8c5",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_readiness.rs",
-    "scenarios": []
-  },
-  {
-    "name": "drain_usage_rounds_catches_up_past_one_256_row_page_and_sorts_cursors",
+    "name": "drain_usage_rounds_catch_up_past_one_full_round",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "3552a8ff9bda1ac0629210482e3c6b5835fc47fbfc86d977836d515562306f51",
+    "function_sha256": "deba9fcdc1f497c8f628a692e3d2384ea35157dff53a8cc279f2633f6b1a964f",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_readiness.rs",
@@ -8338,11 +8226,11 @@
     ]
   },
   {
-    "name": "each_instance_closes_only_the_replaced_segments_it_owns",
+    "name": "each_instance_purges_only_the_replaced_segments_it_owns",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "2de08428a678107894c143b8c30acfcca0ec86dc5497e25c40205739f99b1db6",
+    "function_sha256": "0cc287f9c99cb8ef3b7359909fe1dc02cf69b90e528659d3c2d4b5936ed4bd5c",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_closure_owners.rs",
@@ -8454,7 +8342,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "79d0f749460b0c660e70ed56f70c3300d8a956ba9a89c09d37f3bba6cc98d0d4",
+    "function_sha256": "e68f8a8801acb64764f6542e296dc5aa8eb65b299715b744520fa9064e2f9446",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/layout8_ranges.rs",
@@ -8562,37 +8450,26 @@
     "scenarios": []
   },
   {
-    "name": "expired_streams_close_within_one_walk_circle",
+    "name": "expired_streams_are_purged_within_one_walk_circle",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "e39d2fd61316a3e844d0c9c459934c108510883604d78cb5f1bbdc111a572d20",
+    "function_sha256": "848894a06bae540d5e0d7aa849636f8b710e48d116b279d59cbb3325b7377974",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/shared_cell_lifecycle.rs",
     "scenarios": []
   },
   {
-    "name": "expired_streams_close_within_two_walk_passes",
+    "name": "expired_streams_are_purged_within_two_walk_passes",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]",
-      "#[ignore = \"red until shared-cells phase B step 17: owner-scheduled billing closes\"]"
+      "#[ignore = \"red until shared-cells phase B step 17: owner-scheduled purges\"]"
     ],
-    "function_sha256": "18f2857a6a83ce64d7fa2c0c63099286b5436f4c8c99465b9d483c0cf6782245",
+    "function_sha256": "2028519ffaa8560a7c5357b83346c0f304de85e151bd98124087653b77baf83c",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/shared_cell_lifecycle.rs",
-    "scenarios": []
-  },
-  {
-    "name": "expiry_closes_the_storage_gauge",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "489768befd93ddf3bd29cd3908e5e75a71e517d2ebe7cd38e369ad098d9ab1dd",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_maintenance.rs",
     "scenarios": []
   },
   {
@@ -8795,7 +8672,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d05069a3645762c6d825063b3df8e60ad995d12f7722a0239a2822652b993f28",
+    "function_sha256": "11e84a125ee2b90193cc55aa04ed873f533c79ef3e4fee16876567ba6e53578d",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_controller.rs",
@@ -8896,17 +8773,6 @@
       "DUR-003",
       "DUR-005"
     ]
-  },
-  {
-    "name": "identity_of_names_the_container_whatever_its_workspace",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "7bdb7a868149c5e14e8ee3b59e74f1e51156729e37ab6aa5cc8e65172fdda965",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/security_subscription.rs",
-    "scenarios": []
   },
   {
     "name": "idle_engine_store_traffic_is_bounded_by_the_poll_cadence",
@@ -9017,7 +8883,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "bdba574d89d75fee4007c9cf9a4ff2b4c77f101d76efb9a7674f37fb387a7770",
+    "function_sha256": "f8b1e7dd43a71172b379354ba139a1c1e76cb27905064693e6c7ae5621c698b5",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_attribution.rs",
@@ -9028,7 +8894,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "9d6203dd45c91a9ad97f3353ad2cb9aeab41d818b09d9d947de6a2436af5def4",
+    "function_sha256": "9439742498ec6586874bcdee09347b7dc96aabdc8e64bbd0d6f7e7b08584b7e7",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/json_fidelity.rs",
@@ -10252,11 +10118,11 @@
     "scenarios": []
   },
   {
-    "name": "one_answer_meters_one_read_operation_and_each_streams_bytes",
+    "name": "one_answer_meters_one_read_operation_and_the_bytes_it_served",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c28c6d30fa1fafaaa5a9ca8f8c4aaca700c501f0d674e035de4e7c0f4a43a430",
+    "function_sha256": "fd4fc917eeb715fd795bdb61bb9c0f3d96c214ce20f404f0cfdfe6eadea6428e",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/live_wait.rs",
@@ -10274,11 +10140,11 @@
     "scenarios": []
   },
   {
-    "name": "one_drain_round_takes_up_to_256_dirty_rows_of_each_shard",
+    "name": "one_drain_round_takes_up_to_512_project_rows",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "857b08b79c751f2787a3f3cb882e3abfa500d2680f7a2b19de86e251151f6747",
+    "function_sha256": "3ded93210bc468f5c50a3ccb141222232b0801d4ab69e557c38bd22d66761556",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_drain_bounds.rs",
@@ -10359,7 +10225,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "7c36ee99ddebb543faa8690e41d8d00f9f6618a31250a8329fabcb0506d06346",
+    "function_sha256": "1a2f2996da88d5b2e9550ab3a23153cf808904a5f148db30aa456963caf92ed3",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_usage.rs",
@@ -10826,17 +10692,6 @@
     "scenarios": []
   },
   {
-    "name": "prewarm_dirty_registry_warms_dirty_descriptors_into_cache",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "465b43b995b1b492bcfc37b41cc477e71181992094c5f67f326d7ac238226578",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_readiness.rs",
-    "scenarios": []
-  },
-  {
     "name": "producer_lanes_scoped_per_routing_key",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
@@ -10936,7 +10791,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "4f57ff303ef9fcaa43883339f510760195ceb3761d08738902dfa0dadd202f29",
+    "function_sha256": "94d0023569f7251e2a429b14eb8be16b1e2d7dc9cccc4a4d108f3cc3c6337e6f",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_operation_counts.rs",
@@ -11269,11 +11124,22 @@
     "scenarios": []
   },
   {
+    "name": "project_usage_is_exact_and_runs_on_server_time",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "938001cfc4398d381287b20f8901671fda28278089777a4ba96e3e0b9cd41fcd",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_usage.rs",
+    "scenarios": []
+  },
+  {
     "name": "project_usage_totals_need_an_unrestricted_stream_grant",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "deb6d0343d4383e934a1dfe6ac823d9953f951914347bc6c4f0c6c7b0796fa5a",
+    "function_sha256": "7c1463e6fdbead283d4d19313c77c0380ebc274bc6d95dc641215562dcc61236",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_usage.rs",
@@ -11589,7 +11455,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "448888d3c95b40df932812d8e807130bee69a048958155568e892b8d913f5bc7",
+    "function_sha256": "b5a101b32a0ea82f7812902d99d125ff82316ec5797bd0db8caf5e6717f1ac97",
     "mechanisms": [],
     "configuration": [
       "let publication_store = FaultStore::uniform(mem(), 912, FaultPlan::CLEAN);"
@@ -11602,7 +11468,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "3a2700d8d524bf0bffbb72aa582cd7168c8f06919e0d14a07c6035a3a576d527",
+    "function_sha256": "d72bc5e6f5d7f7cc852e24ec7f9f77aee10d5bde98906a04be86dcef9a7f05ee",
     "mechanisms": [],
     "configuration": [
       "let source_store = FaultStore::uniform(mem(), 911, FaultPlan::CLEAN);"
@@ -11840,7 +11706,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "e87ffb8522a3963b931f499c536a907587d98285f4fbe80ae711d42dc1d5bed4",
+    "function_sha256": "102f1b40e8930476c5711e04b3ae599af13532bf59a381f4e064a3aa6eb69a1d",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_operation_counts.rs",
@@ -11851,7 +11717,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "0950d21820c0ddc73b0e3ca760038a1c8056c39f14be69032ccad98fb34b4226",
+    "function_sha256": "22ed5e56c32978fc04afcff9a7e2c97765264b145b8750e31227ba20eaa1a92e",
     "mechanisms": [],
     "configuration": [
       "crate::failpoints::release_append_before_enqueue(\"opcrawreread\");"
@@ -11949,7 +11815,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "4e1d04bc30874d2c14bac5eaee19881593972c1a8948293168d6a535fd915981",
+    "function_sha256": "1a472cf6b3b3615019c8193707b169a87e5c4835829eb29fa5edc846a410bada",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_usage.rs",
@@ -11960,7 +11826,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d4394d06bf5672bdb3a1bb6f5984a72c906d1c67d649902ac8fe18b514186481",
+    "function_sha256": "6d999a957e0b3072b133f94d7df41cf8a7ac6e796e9242d650b55619f6e31c51",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_usage.rs",
@@ -12011,11 +11877,11 @@
     "scenarios": []
   },
   {
-    "name": "reads_of_a_thousand_streams_in_one_window_bill_once_each",
+    "name": "reads_of_a_thousand_projects_in_one_window_bill_once_each",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "73eb9cccf3f224851d4bcc88de28c031a427d16e2d5a84a995dbc36bd2fadf02",
+    "function_sha256": "704adeeabe35c98bd3f541f6d3ed3471b7bed64e5688ca2a2ba015eb160bf1d9",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_drain_bounds.rs",
@@ -12376,7 +12242,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "05cb2b77321dca930807c5912eb0883a1f034fb13fdc4637c9af14eaded02556",
+    "function_sha256": "d441ade20a9fc9ce8a9e659efdbec11ed2923c6ee1f1cbda28a0acd94a4c43ef",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_attribution.rs",
@@ -12964,6 +12830,17 @@
     "scenarios": []
   },
   {
+    "name": "storage_accrues_once_through_a_split_whose_children_are_counted_late",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "ad81c9b669c5b6a36c36e01a2447577e4b4f2320e327b442bf4b0bec0b756664",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_topology.rs",
+    "scenarios": []
+  },
+  {
     "name": "storage_latency_creates_client_ambiguity_resolved_by_idempotence",
     "attributes": [
       "#[tokio::test(start_paused = true, crate = \"crate::test_rt\")]"
@@ -13284,7 +13161,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b9c5ed7e07623368145227b886c63c1052a71965c931b37836a2d1271794a9da",
+    "function_sha256": "f136a6d2f1576c4fd5088c824636f3083dfb595c873ddff6a41ffd20cde853e2",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_usage.rs",
@@ -13319,7 +13196,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "eabb267a3b14993f17d1fe53be1b6cb8d43004b6ba2b02bf06ff7bdf3172e859",
+    "function_sha256": "aa666304d31372c8c8f9c4acde24400946e24d1ee9aaf47c9506bf00f9593b93",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_controller.rs",
@@ -13895,7 +13772,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "f6803b74141310d524dfb07cd0533ce79bff51152e8ba87abb8fb8a4f38b937c",
+    "function_sha256": "3091c361fa2aa7bf7e45b527ca1446f77f83c26295a7215c675d8f8bbfe900d4",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_readiness.rs",
@@ -14012,17 +13889,6 @@
     "scenarios": []
   },
   {
-    "name": "the_usage_answer_states_the_read_loss_window_of_the_drain_cadence",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "919a940ecde52b4147ce4c094c4f4e84881f950061cc71b8a5549ada62a3db64",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_usage.rs",
-    "scenarios": []
-  },
-  {
     "name": "the_weight_and_cap_rules_are_the_ratified_ones",
     "attributes": [
       "#[test]"
@@ -14066,25 +13932,25 @@
     "scenarios": []
   },
   {
-    "name": "tombstone_walk_closes_clean_terminal_rows_of_every_project",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "2104856d15ae66db2dbf122f085dead58ad39318294ef65ed71ba150189aa6d9",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/billing_controller.rs",
-    "scenarios": []
-  },
-  {
     "name": "tombstone_walk_fairness_under_occupied_budget",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "8f52222878b50b9a5e025a06ad79966a5159a1b9c7ca8145a498d905008eb3f1",
+    "function_sha256": "4ab725f956bd6e7935cb84b9600d12ff98e95f52b11b6170cb0cc57e252d91f5",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/runtime_sweep.rs",
+    "scenarios": []
+  },
+  {
+    "name": "tombstone_walk_opens_no_shard_for_a_live_or_a_retained_stream",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "84fd39de612d7e791be6995e3cae8c62a0586755dbe577f20b1e28795f41542a",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_drain_bounds.rs",
     "scenarios": []
   },
   {
@@ -14092,21 +13958,21 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "0ef30a46b808b8097652423dbce922b2882bcaf332d1b01dcc7a1fc2a7f99d67",
+    "function_sha256": "0b1d504346aa5af6d0ee3b24174fdd069fe45764e15d509e87eb58760ba9336b",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/runtime_sweep.rs",
     "scenarios": []
   },
   {
-    "name": "tombstone_walk_skips_cold_live_streams_and_flags_soft_deleted_sources",
+    "name": "tombstone_walk_purges_terminal_streams_of_every_project",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "dd6e1d1d13cf16eaa24e6e37144b92ab377b88b599c96c7216381bbe60175914",
+    "function_sha256": "275b94a0e2035c6460e1ab56a8f488b103bf71d56eaaa0f479c259928e848cb7",
     "mechanisms": [],
     "configuration": [],
-    "file": "src/dst/tests/billing_drain_bounds.rs",
+    "file": "src/dst/tests/billing_controller.rs",
     "scenarios": []
   },
   {
@@ -14275,7 +14141,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "142d8a2dc304ae30b6c12ad65fa4894d4b6c273d3012762f289ec6b8ebe1b410",
+    "function_sha256": "4b94df75f7bebdb21b847b0ec41701c732d0fe81784c9849ebc0b589d6c4b8b3",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_attribution.rs",
@@ -14330,11 +14196,22 @@
     ]
   },
   {
+    "name": "usage_is_billed_to_the_container_whatever_its_workspace",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "2293916216f7bb5414033150d1025adb82657168528c7d354786812bc37495fa",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/security_subscription.rs",
+    "scenarios": []
+  },
+  {
     "name": "usage_pipeline_end_to_end_exactly_once",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "5b096445c7999e5115eb181958e6e1d239fe3ecd7467243f1d244489f6f27ab3",
+    "function_sha256": "d2d21f6945aed8bfe365ce569ad05c7c675abc79f53d952db387e1c02c19e3e3",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_usage.rs",

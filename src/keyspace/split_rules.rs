@@ -15,12 +15,13 @@ pub(crate) enum SplitRule {
     CopyToBoth,
     /// Neither child takes it (`'G'`, `'L'`, `'X'`, `'E'`, `'C'`).
     Drop,
-    /// The child whose range holds the hash right after the tag takes it (`'H'`, `'U'`, `'W'`,
-    /// `'M'`, `'D'`).
+    /// The child whose range holds the hash right after the tag takes it (`'H'`, `'W'`, `'D'`).
     ByHash,
     /// The child whose range holds the key's last sixteen bytes takes it (`'Z'`, `'Q'`).
     ByTrailingHash,
-    /// Written fresh for the child (`'Y'`: its layout and its own home).
+    /// Written fresh for the child (`'Y'`: its layout and its own home; `'B'`: the parent's usage
+    /// rows closed at the split, and the mark that the child's streams are not counted yet,
+    /// `billing::project_usage::handed_over`).
     WrittenFresh,
     /// Recomputed in S4's preparation from the child's queues' state rows, never at open (`'N'`).
     RecomputedInPreparation,
@@ -38,9 +39,9 @@ pub(crate) fn split_rule(t: u8) -> Option<SplitRule> {
         tag::DIRECTORY | tag::POINTER => CopyToBoth,
         tag::REFCOUNT | tag::ORPHAN => Recompute,
         tag::GARBAGE | tag::CURSOR | tag::REPAIR | b'E' | b'C' => Drop,
-        tag::HEAD | tag::USAGE_DEBT | tag::UNSEALED | tag::USAGE_DIRTY | b'D' => ByHash,
+        tag::HEAD | tag::UNSEALED | b'D' => ByHash,
         tag::ROSTER | tag::TRIM_HINT => ByTrailingHash,
-        tag::IDENTITY => WrittenFresh,
+        tag::IDENTITY | tag::USAGE => WrittenFresh,
         b'N' => RecomputedInPreparation,
         b'T' => Absent,
         _ => return None,

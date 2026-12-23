@@ -2,7 +2,7 @@
 
 use super::{MonthRow, UsageRollup, month_start_ms};
 use crate::billing::{BillingIdentity, MeterSource, ReadRow, UsageEnvelope, UsagePayload};
-use crate::billing::{ReadBatch, SegmentSnapshot};
+use crate::billing::{ReadBatch, ShardProjectSnapshot};
 use slatedb::WriteBatch;
 use std::sync::Arc;
 
@@ -64,11 +64,20 @@ async fn mem_rollup(name: &str) -> UsageRollup {
         .unwrap()
 }
 
+/// Each shard log's latest state of `container`, by home as text.
+pub(super) async fn shard_states(r: &UsageRollup, container: &str) -> Vec<super::ShardState> {
+    let prefix = format!("shard-proj/{container}/");
+    let mut rows = r.db.scan_prefix(prefix.as_bytes(), ..).await.unwrap();
+    let mut out = Vec::new();
+    while let Some(kv) = rows.next().await.unwrap() {
+        out.push(super::decode_json(&kv.value).unwrap());
+    }
+    out
+}
+
 fn id() -> BillingIdentity {
     BillingIdentity {
         container_id: "proj".into(),
-        stream_id: "aa".repeat(8),
-        stream_name: "orders".into(),
     }
 }
 
@@ -84,9 +93,9 @@ fn snap(
     gauge: u64,
     final_: bool,
 ) -> UsageEnvelope {
-    let s = SegmentSnapshot {
+    let s = ShardProjectSnapshot {
         identity: id(),
-        segment_id: 0,
+        shard_home: 0,
         usage_version: version,
         month: month.into(),
         month_final: final_,
@@ -95,7 +104,6 @@ fn snap(
         owned_frame_bytes_current: gauge,
         storage_byte_ms_month: byte_ms.to_string(),
         storage_accounted_through_ms: crate::billing::month_start_ms(2026, 7) + 1_000_000,
-        retained_by_forks: false,
     };
     UsageEnvelope {
         v: 1,
@@ -103,25 +111,25 @@ fn snap(
         event_time_ms: 0,
         emitted_ms: 0,
         cell: "c".into(),
-        payload: UsagePayload::SegmentSnapshot(s),
+        payload: UsagePayload::ShardProject(s),
     }
 }
 
-/// Round-22 item 3: THREE segments of one stream, idle months —
+/// Round-22 item 3: THREE shard logs of one container, idle months —
 /// every month bills the SUM of all three (nothing last-put-wins),
-/// and name/project aggregates match.
+/// and the aggregate matches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn multi_segment_idle_carry_sums_all_segments() {
+async fn an_idle_carry_sums_every_shard_log() {
     let _clock = ClockGuard::at(crate::billing::month_start_ms(2026, 12)).await;
-    let r = UsageRollup::open(mem_store(), "mseg", &test_cfg())
+    let r = UsageRollup::open(mem_store(), "mlogs", &test_cfg())
         .await
         .unwrap();
     let jul15 = crate::billing::month_start_ms(2026, 7) + 14 * 86_400_000;
-    // Three segments, gauges 100/200/300, all accounted through Jul 15.
-    for (seg, gauge) in [(0u32, 100u64), (1, 200), (2, 300)] {
-        let s = SegmentSnapshot {
+    // Three logs, gauges 100/200/300, all accounted through Jul 15.
+    for (home, gauge) in [(0u32, 100u64), (1, 200), (2, 300)] {
+        let s = ShardProjectSnapshot {
             identity: id(),
-            segment_id: seg,
+            shard_home: home,
             usage_version: 1,
             month: "2026-07".into(),
             month_final: false,
@@ -130,7 +138,6 @@ async fn multi_segment_idle_carry_sums_all_segments() {
             owned_frame_bytes_current: gauge,
             storage_byte_ms_month: "0".into(),
             storage_accounted_through_ms: jul15,
-            retained_by_forks: false,
         };
         let env = UsageEnvelope {
             v: 1,
@@ -138,38 +145,24 @@ async fn multi_segment_idle_carry_sums_all_segments() {
             event_time_ms: jul15,
             emitted_ms: jul15,
             cell: "c".into(),
-            payload: UsagePayload::SegmentSnapshot(s),
+            payload: UsagePayload::ShardProject(s),
         };
-        r.apply_page(&[env], &format!("c{seg}")).await.unwrap();
+        r.apply_page(&[env], &format!("c{home}")).await.unwrap();
     }
     let day = 86_400_000u128;
     let total_gauge = 600u128;
     // July: 17 idle days x 600 B across the three segments.
     assert_eq!(r.close_month(2026, 7, 0).await.unwrap(), 1);
-    let jul = r
-        .month_row("2026-07", "proj", &id().stream_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let jul = r.month_row("2026-07", "proj").await.unwrap().unwrap();
     assert_eq!(jul.storage_byte_ms(), 17 * day * total_gauge);
     // August, fully idle: 31 days x 600 — the multi-segment carry
     // must SUM, not last-put-win.
     assert_eq!(r.close_month(2026, 8, 0).await.unwrap(), 1);
-    let aug = r
-        .month_row("2026-08", "proj", &id().stream_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let aug = r.month_row("2026-08", "proj").await.unwrap().unwrap();
     assert_eq!(aug.storage_byte_ms(), 31 * day * total_gauge);
-    assert_eq!(aug.segments.len(), 3, "every segment carried");
+    assert_eq!(aug.shards.len(), 3, "every log carried");
     let agg = r.container_row("2026-08", "proj").await.unwrap().unwrap();
     assert_eq!(agg.storage_byte_ms, (31 * day * total_gauge).to_string());
-    let name = r
-        .name_row("2026-08", "proj", "orders")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(name.storage_byte_ms, (31 * day * total_gauge).to_string());
 }
 
 /// Round-22 item 4: a rollover's month-final and live snapshots
@@ -177,7 +170,7 @@ async fn multi_segment_idle_carry_sums_all_segments() {
 /// advance the global segment state, and the NEXT month's carry
 /// uses the NEW gauge exactly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn same_version_live_snapshot_advances_segment_state() {
+async fn same_version_live_snapshot_advances_shard_state() {
     let _clock = ClockGuard::at(crate::billing::month_start_ms(2026, 11)).await;
     let r = UsageRollup::open(mem_store(), "svtie", &test_cfg())
         .await
@@ -187,9 +180,9 @@ async fn same_version_live_snapshot_advances_segment_state() {
     // OLD gauge 100), then the LIVE August snapshot at the SAME
     // version with the NEW gauge 400 accounted through Aug 2.
     let mk = |month: &str, final_: bool, gauge: u64, through: i64, byte_ms: u128| {
-        let s = SegmentSnapshot {
+        let s = ShardProjectSnapshot {
             identity: id(),
-            segment_id: 0,
+            shard_home: 0,
             usage_version: 5,
             month: month.into(),
             month_final: final_,
@@ -198,7 +191,6 @@ async fn same_version_live_snapshot_advances_segment_state() {
             owned_frame_bytes_current: gauge,
             storage_byte_ms_month: byte_ms.to_string(),
             storage_accounted_through_ms: through,
-            retained_by_forks: false,
         };
         UsageEnvelope {
             v: 1,
@@ -206,7 +198,7 @@ async fn same_version_live_snapshot_advances_segment_state() {
             event_time_ms: through,
             emitted_ms: through,
             cell: "c".into(),
-            payload: UsagePayload::SegmentSnapshot(s),
+            payload: UsagePayload::ShardProject(s),
         }
     };
     r.apply_page(
@@ -218,10 +210,7 @@ async fn same_version_live_snapshot_advances_segment_state() {
     )
     .await
     .unwrap();
-    let st = &r
-        .stream_segment_states("proj", &id().stream_id)
-        .await
-        .unwrap()[0];
+    let st = &shard_states(&r, "proj").await[0];
     assert_eq!(
         st.owned_frame_bytes_current, 400,
         "the live snapshot must win the same-version tie"
@@ -229,11 +218,7 @@ async fn same_version_live_snapshot_advances_segment_state() {
     assert_eq!(st.storage_accounted_through_ms, aug1 + 86_400_000);
     // Close August: gauge 400 from Aug 2 to Sep 1 (30 more days).
     assert_eq!(r.close_month(2026, 8, 0).await.unwrap(), 1);
-    let aug = r
-        .month_row("2026-08", "proj", &id().stream_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let aug = r.month_row("2026-08", "proj").await.unwrap().unwrap();
     let day = 86_400_000u128;
     assert_eq!(
         aug.storage_byte_ms(),
@@ -281,12 +266,12 @@ async fn read_batch_month_split_is_exact() {
     };
     r.apply_page(&[env], "c1").await.unwrap();
     let jul = r
-        .month_row("2026-07", "proj", &id().stream_id)
+        .month_row("2026-07", "proj")
         .await
         .unwrap()
         .unwrap_or_default();
     let aug = r
-        .month_row("2026-08", "proj", &id().stream_id)
+        .month_row("2026-08", "proj")
         .await
         .unwrap()
         .unwrap_or_default();
@@ -326,11 +311,7 @@ async fn read_batch_month_split_is_exact() {
     r.apply_page(&[env2], "c2").await.unwrap();
     let mut sums = [0u64; 5];
     for m in ["2026-01", "2026-02", "2026-03", "2026-04"] {
-        let row = r
-            .month_row(m, "proj", &id().stream_id)
-            .await
-            .unwrap()
-            .unwrap_or_default();
+        let row = r.month_row(m, "proj").await.unwrap().unwrap_or_default();
         sums[0] += row.read_payload_bytes;
         sums[1] += row.read_records;
         sums[2] += row.read_operations;
@@ -379,7 +360,7 @@ fn one_read(boot: &str, from_ms: i64, to_ms: i64) -> UsageEnvelope {
 
 /// The read operations `id()` holds in `month` (0 with no row).
 async fn read_operations(r: &UsageRollup, month: &str) -> u64 {
-    r.month_row(month, "proj", &id().stream_id)
+    r.month_row(month, "proj")
         .await
         .unwrap()
         .unwrap_or_default()
@@ -406,8 +387,7 @@ async fn a_read_batch_spanning_more_months_than_the_close_cap_fails_its_page() {
         .unwrap_err();
     assert_eq!(refused.to_string(), "read batch spans more than 600 months");
     assert_eq!(r.cursor().await.unwrap().as_deref(), Some("c1"));
-    let stream = id().stream_id;
-    let past = r.month_row("2020-01", "proj", &stream).await;
+    let past = r.month_row("2020-01", "proj").await;
     assert!(past.unwrap().is_none(), "nothing of the batch committed");
     assert_eq!(read_operations(&r, "2019-12").await, 1);
 }
@@ -423,9 +403,9 @@ async fn missed_months_catch_up_in_order() {
         .await
         .unwrap();
     let jul15 = crate::billing::month_start_ms(2026, 7) + 14 * 86_400_000;
-    let s = SegmentSnapshot {
+    let s = ShardProjectSnapshot {
         identity: id(),
-        segment_id: 0,
+        shard_home: 0,
         usage_version: 1,
         month: "2026-07".into(),
         month_final: false,
@@ -434,7 +414,6 @@ async fn missed_months_catch_up_in_order() {
         owned_frame_bytes_current: 100,
         storage_byte_ms_month: "0".into(),
         storage_accounted_through_ms: jul15,
-        retained_by_forks: false,
     };
     let env = UsageEnvelope {
         v: 1,
@@ -442,7 +421,7 @@ async fn missed_months_catch_up_in_order() {
         event_time_ms: jul15,
         emitted_ms: jul15,
         cell: "c".into(),
-        payload: UsagePayload::SegmentSnapshot(s),
+        payload: UsagePayload::ShardProject(s),
     };
     r.apply_page(&[env], "c1").await.unwrap();
     // The rollup "was down" July..November: one catch-up call at
@@ -459,11 +438,7 @@ async fn missed_months_catch_up_in_order() {
         "every month closed the stream"
     );
     let day = 86_400_000u128;
-    let nov = r
-        .month_row("2026-11", "proj", &id().stream_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let nov = r.month_row("2026-11", "proj").await.unwrap().unwrap();
     assert_eq!(
         nov.storage_byte_ms(),
         30 * day * 100,
@@ -494,7 +469,7 @@ async fn idle_retained_months_accrue_storage() {
     let jul15 = crate::billing::month_start_ms(2026, 7) + 14 * 86_400_000;
     // Live snapshot: gauge 100 B, accounted through Jul 15.
     let mut s0 = match snap(1, "2026-07", 500, 0, 100, false).payload {
-        UsagePayload::SegmentSnapshot(x) => x,
+        UsagePayload::ShardProject(x) => x,
         _ => unreachable!(),
     };
     s0.storage_accounted_through_ms = jul15;
@@ -504,7 +479,7 @@ async fn idle_retained_months_accrue_storage() {
         event_time_ms: jul15,
         emitted_ms: jul15,
         cell: "c".into(),
-        payload: UsagePayload::SegmentSnapshot(s0),
+        payload: UsagePayload::ShardProject(s0),
     };
     r.apply_page(&[env], "c1").await.unwrap();
 
@@ -524,10 +499,7 @@ async fn idle_retained_months_accrue_storage() {
     assert_eq!(r.close_month(2026, 9, 0).await.unwrap(), 1);
     assert_eq!(pending_storage(&r, "2026-09").await, Some(30 * day * 100));
     // The durable segment state still knows the gauge.
-    let states = r
-        .stream_segment_states("proj", &id().stream_id)
-        .await
-        .unwrap();
+    let states = shard_states(&r, "proj").await;
     assert_eq!(states.len(), 1);
     assert_eq!(states[0].owned_frame_bytes_current, 100);
     // Replays are no-ops.
@@ -562,22 +534,12 @@ async fn rollup_applies_deltas_and_closes_months() {
     r.apply_page(&[snap(2, "2026-07", 250, 9000, 40, false)], "c3")
         .await
         .unwrap();
-    let row = r
-        .month_row("2026-07", "proj", &id().stream_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let row = r.month_row("2026-07", "proj").await.unwrap().unwrap();
     assert_eq!(row.ingest_bytes(), 250, "absolute, not summed");
     assert_eq!(row.storage_byte_ms(), 9000);
     let proj = r.container_row("2026-07", "proj").await.unwrap().unwrap();
     assert_eq!(proj.ingest_bytes, 250, "aggregate absorbed deltas once");
     assert_eq!(proj.storage_byte_ms, "9000");
-    let name = r
-        .name_row("2026-07", "proj", "orders")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(name.incarnations, vec![id().stream_id]);
 
     // A read batch, then its duplicate: applied once.
     let rb = ReadBatch {
@@ -612,11 +574,7 @@ async fn rollup_applies_deltas_and_closes_months() {
     r.apply_page(std::slice::from_ref(&env), "c5")
         .await
         .unwrap();
-    let row = r
-        .month_row("2026-07", "proj", &id().stream_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let row = r.month_row("2026-07", "proj").await.unwrap().unwrap();
     assert_eq!(row.read_payload_bytes, 77, "source-seq dedupe");
     assert_eq!(row.append_requests, 4);
 
@@ -631,15 +589,11 @@ async fn rollup_applies_deltas_and_closes_months() {
     let through = crate::billing::month_start_ms(2026, 7) + 1_000_000;
     let expect = 9000u128 + u128::try_from(boundary - through).unwrap() * 40;
     assert_eq!(
-        artifacts[0].4.storage_byte_ms(),
+        artifacts[0].3.storage_byte_ms(),
         expect,
         "idle extrapolation to the boundary"
     );
-    let closed = r
-        .month_row("2026-07", "proj", &id().stream_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let closed = r.month_row("2026-07", "proj").await.unwrap().unwrap();
     assert!(closed.finalized_at_ms.is_some());
     // Second close: nothing left to do.
     assert_eq!(r.close_month(2026, 7, 0).await.unwrap(), 0);
@@ -671,11 +625,7 @@ async fn rollup_applies_deltas_and_closes_months() {
         }),
     };
     r.apply_page(&[corr], "c6").await.unwrap();
-    let corrected = r
-        .month_row("2026-07", "proj", &id().stream_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let corrected = r.month_row("2026-07", "proj").await.unwrap().unwrap();
     assert_eq!(corrected.corrections.len(), 1);
     assert_eq!(
         corrected.read_payload_bytes, 77,
@@ -687,11 +637,7 @@ async fn rollup_applies_deltas_and_closes_months() {
     r.apply_page(&[snap(3, "2026-07", 300, 10_000, 40, false)], "c7")
         .await
         .unwrap();
-    let after_snap = r
-        .month_row("2026-07", "proj", &id().stream_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let after_snap = r.month_row("2026-07", "proj").await.unwrap().unwrap();
     let frozen = after_snap.frozen.clone().expect("frozen at finalization");
     assert_eq!(
         frozen.ingest_bytes, 250,
@@ -705,20 +651,14 @@ async fn rollup_applies_deltas_and_closes_months() {
     );
     let c = &after_snap.corrections[1];
     assert_eq!(c.ingest_payload_bytes_delta, 50);
-    // Storage corrects ZERO here: finalization already extrapolated
-    // this segment's byte-time past the late snapshot's absolute —
-    // the late value is not additive news (and negative corrections
-    // are deliberately not synthesized).
-    assert_eq!(c.storage_byte_ms_delta, "0");
+    // The late figure is 1,000 above the one the close extended, from the
+    // same instant and gauge, so the month's end is too.
+    assert_eq!(c.storage_byte_ms_delta, "1000");
     // Replaying the same late snapshot corrects ZERO more times.
     r.apply_page(&[snap(3, "2026-07", 300, 10_000, 40, false)], "c8")
         .await
         .unwrap();
-    let replay = r
-        .month_row("2026-07", "proj", &id().stream_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let replay = r.month_row("2026-07", "proj").await.unwrap().unwrap();
     assert_eq!(replay.corrections.len(), 2, "late replay corrected twice");
 
     // ...and a late READ batch corrects too.
@@ -749,11 +689,7 @@ async fn rollup_applies_deltas_and_closes_months() {
         payload: UsagePayload::ReadBatch(late_rb),
     };
     r.apply_page(&[late_env], "c9").await.unwrap();
-    let after_read = r
-        .month_row("2026-07", "proj", &id().stream_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let after_read = r.month_row("2026-07", "proj").await.unwrap().unwrap();
     assert_eq!(after_read.read_payload_bytes, 77, "base reads untouched");
     assert_eq!(after_read.corrections.len(), 3);
     assert_eq!(after_read.corrections[2].read_payload_bytes_delta, 9);
@@ -779,10 +715,7 @@ async fn rollup_applies_deltas_and_closes_months() {
         "re-publication finds nothing pending"
     );
     use object_store::ObjectStoreExt;
-    let path = object_store::path::Path::from(format!(
-        "t1/telemetry/usage-monthly/proj/{}/2026-07.json",
-        id().stream_id
-    ));
+    let path = object_store::path::Path::from("t1/telemetry/usage-monthly/proj/2026-07.json");
     let got = store.get(&path).await.expect("artifact object exists");
     let body = got.bytes().await.unwrap();
     let art: MonthRow = serde_json::from_slice(&body).unwrap();
@@ -792,11 +725,7 @@ async fn rollup_applies_deltas_and_closes_months() {
     // materialized sums cover every dimension, aggregates carry
     // the same sums, effective = frozen + corrections, and each
     // correction is its own immutable object.
-    let row = r
-        .month_row("2026-07", "proj", &id().stream_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let row = r.month_row("2026-07", "proj").await.unwrap().unwrap();
     for c in &row.corrections {
         assert!(!c.correction_id.is_empty(), "correction_id set");
         assert_eq!(c.correction_version, 1);
@@ -805,23 +734,15 @@ async fn rollup_applies_deltas_and_closes_months() {
     assert_eq!(row.corr.read_payload_bytes_delta, 12 + 9);
     assert_eq!(row.corr.ingest_payload_bytes_delta, 50);
     assert_eq!(row.corr.count, 3);
-    let eff = row.effective();
-    let frozen_b = row.frozen.as_ref().unwrap().read_payload_bytes;
-    assert_eq!(
-        eff["readPayloadBytes"].as_u64().unwrap(),
-        frozen_b + 12 + 9,
-        "effective = frozen base + corrections"
-    );
     let agg = r.container_row("2026-07", "proj").await.unwrap().unwrap();
     assert_eq!(
         agg.corr.read_payload_bytes_delta,
         12 + 9,
         "project aggregate carries correction sums"
     );
-    let cpath = object_store::path::Path::from(format!(
-        "t1/telemetry/usage-monthly/proj/{}/2026-07.corrections/corr~1.json",
-        id().stream_id
-    ));
+    let cpath = object_store::path::Path::from(
+        "t1/telemetry/usage-monthly/proj/2026-07.corrections/corr~1.json",
+    );
     let cbody = store
         .get(&cpath)
         .await
@@ -834,7 +755,7 @@ async fn rollup_applies_deltas_and_closes_months() {
 
     // Content verification (round-22 item 8a): an AlreadyExists
     // whose bytes DIFFER is a mismatch — never marked published.
-    let clash = object_store::path::Path::from("t2/telemetry/usage-monthly/proj/x/2026-01.json");
+    let clash = object_store::path::Path::from("t2/telemetry/usage-monthly/proj/2026-01.json");
     store
         .put(&clash, object_store::PutPayload::from(b"tampered".to_vec()))
         .await
@@ -843,7 +764,7 @@ async fn rollup_applies_deltas_and_closes_months() {
     {
         let mut wb = WriteBatch::new();
         wb.put(
-            b"artifact-pending/2026-01/proj/x",
+            b"artifact-pending/2026-01/proj",
             serde_json::to_vec(&MonthRow::default()).unwrap(),
         );
         r.db.write(wb).await.unwrap();
@@ -865,17 +786,12 @@ async fn rollup_applies_deltas_and_closes_months() {
     );
 }
 
-/// A correction can be the first write of an incarnation's month row (a
-/// correction envelope for a month it had no row in). The row must carry
-/// the incarnation's name and the name's aggregate must list it, as every
-/// other writer does: the usage API authorizes a prior incarnation's
-/// `?streamId=` by either. Red before: an empty `stream_name` and an
-/// empty `incarnations` list.
+/// A correction can be the first write of a container's month row (a
+/// correction envelope for a month it had no row in), and a replay of it adds
+/// nothing.
 #[tokio::test(crate = "crate::test_rt")]
-async fn a_correction_that_writes_a_month_row_first_names_its_incarnation() {
-    let r = UsageRollup::open(mem_store(), "corr-first", &test_cfg())
-        .await
-        .unwrap();
+async fn a_correction_can_write_a_month_row_first() {
+    let r = mem_rollup("corr-first").await;
     let corr = UsageEnvelope {
         v: 1,
         event_id: "corr/first".into(),
@@ -900,30 +816,16 @@ async fn a_correction_that_writes_a_month_row_first_names_its_incarnation() {
             storage_byte_ms_delta: "0".into(),
         }),
     };
-    r.apply_page(std::slice::from_ref(&corr), "c1")
-        .await
-        .unwrap();
-    let row = r
-        .month_row("2026-06", "proj", &id().stream_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.stream_name, "orders");
-    assert_eq!(row.corrections.len(), 1);
-    let name = r
-        .name_row("2026-06", "proj", "orders")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(name.incarnations, vec![id().stream_id]);
-    // A replay lists it once.
-    r.apply_page(&[corr], "c2").await.unwrap();
-    let name = r
-        .name_row("2026-06", "proj", "orders")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(name.incarnations, vec![id().stream_id]);
+    for cursor in ["c1", "c2"] {
+        r.apply_page(std::slice::from_ref(&corr), cursor)
+            .await
+            .unwrap();
+        let row = r.month_row("2026-06", "proj").await.unwrap().unwrap();
+        assert_eq!(row.corrections.len(), 1);
+        let aggregate = r.container_row("2026-06", "proj").await.unwrap().unwrap();
+        assert_eq!(aggregate.corr, row.corr);
+        assert_eq!(row.corr.read_payload_bytes_delta, 12);
+    }
 }
 
 /// A month-final snapshot marks its segment's month final, and a later live
@@ -935,23 +837,17 @@ async fn a_month_final_snapshot_marks_its_segment_final_for_good() {
     let aug1 = crate::billing::month_start_ms(2026, 8);
     let july = |version: u64, final_: bool| {
         let mut env = snap(version, "2026-07", 10, 5, 100, final_);
-        if let UsagePayload::SegmentSnapshot(s) = &mut env.payload {
+        if let UsagePayload::ShardProject(s) = &mut env.payload {
             s.storage_accounted_through_ms = aug1;
             env.event_id = s.deterministic_event_id();
         }
         env
     };
-    let final_seen = |row: Option<MonthRow>| row.unwrap().segments[&0].final_seen;
+    let final_seen = |row: Option<MonthRow>| row.unwrap().shards[&0].final_seen;
     r.apply_page(&[july(5, true)], "c1").await.unwrap();
-    let row = r
-        .month_row("2026-07", "proj", &id().stream_id)
-        .await
-        .unwrap();
+    let row = r.month_row("2026-07", "proj").await.unwrap();
     assert!(final_seen(row), "the final marks the segment's month");
     r.apply_page(&[july(6, false)], "c2").await.unwrap();
-    let row = r
-        .month_row("2026-07", "proj", &id().stream_id)
-        .await
-        .unwrap();
+    let row = r.month_row("2026-07", "proj").await.unwrap();
     assert!(final_seen(row), "a later live snapshot leaves it final");
 }

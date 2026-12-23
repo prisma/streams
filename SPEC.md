@@ -133,7 +133,8 @@ contiguous key range in a single compaction tree:
 ```
 <hash16> S t                      tail: next_offset, last_ts, last Stream-Seq,
                                   cumulative logical bytes, the sealed boundary
-                                  (`absorbed`), unsealed page bytes, usage counters
+                                  (`absorbed`), unsealed page bytes, the container it
+                                  bills to and the stored bytes it owns
 <hash16> S P                      pending row: the stream's unsealed pages back to
                                   back, as merge operands (one per commit group); a
                                   seal puts the remainder. A page holds one append
@@ -144,8 +145,7 @@ contiguous key range in a single compaction tree:
                                   (src/crypto_page.rs, src/spill/pending.rs)
 <hash16> S c <consumer>           a stream consumer's durable cursor (root shard only,
                                   `src/consumer_cursor.rs`)
-<hash16> S s / G / ...            idempotent producer state, durable seal fence,
-                                  billing rows
+<hash16> S s / G / ...            idempotent producer state, durable seal fence
                                   (descriptors and tombstones live in the ops-bucket
                                   registry under `registry/v5/containers/...`, never
                                   in the shard log)
@@ -153,18 +153,19 @@ contiguous key range in a single compaction tree:
                                   dedup, message pages, the queue stream's tail);
                                   a queue's sealed message pages live in segment
                                   objects like any stream's (docs/QUEUES-DESIGN.md)
-<hash16> V ...                    usage month finals (its own family so a purge's
-                                  `hash ‖ 'S'` scan never reaches them)
 FF×16 Y                           shard identity row (`LAYOUT_VERSION u32 BE ‖ home u32 BE`,
                                   written once at log creation; `src/shard/open_index.rs`)
 FF×16 K <epoch> <seq>             seal directory row: one per seal, every chunk of
                                   its segment object with its offsets and routing-
                                   key summary (src/spill/directory.rs)
 FF×16 R <epoch> <seq>             the seal object's refcount row
+FF×16 B <home> <container>        the container's usage counters in this log: the
+                                  month's ingest and storage byte-time and the stored
+                                  bytes its streams own (src/billing/project_usage.rs)
 FF×16 G / I / H / X / ...         garbage rows (`G`), run-index pointers (`I`),
                                   purge heads (`H`), open-index repair marker (`X`),
-                                  usage outbox, indexes (`src/keyspace.rs`, sentinel
-                                  `FF×16` sorts after every entity's rows)
+                                  indexes (`src/keyspace.rs`, sentinel `FF×16` sorts
+                                  after every entity's rows)
 ```
 One compaction tree holds every family; the queue collector compacts the
 whole log, and a queue's sealed pages are reclaimed chunk by chunk by GC
@@ -379,7 +380,7 @@ in the segment objects alike; keys held in memory only while
 streams are active; crypto-erasure on deletion. *Boundaries:* routing keys
 are visible metadata (C10, L6); physical reclamation on delete and expiry
 is built (C6, L4, edge changes #230/#231, `src/shard/seal/gc.rs`): shard-log
-rows are purged ~10 minutes after delete once usage reaches the ledger, and
+rows are purged ~10 minutes after delete, and
 segment objects are deleted by reference count after a 10-minute grace once
 no live chunk remains (with the segment cleaner rewriting fragmented objects
 once dead bytes exceed half the object and pay for the copy). Until removal
@@ -454,8 +455,8 @@ lives, encryption, retention, erasure as built, backups) is
 - **C6 Deletion semantics**: a delete tombstones the stream at once (reads
   and writes answer 404/410). Its data is removed physically later (edge
   change #230): its shard-log rows (tail, pending pages, producers, seq
-  lanes, seal fence; not its billing row) about 10 minutes after the delete
-  once its usage reached the ledger, and each segment object once none of
+  lanes, seal fence) about 10 minutes after the delete, and each segment
+  object once none of
   its chunks is live, 10 minutes after the last one died and once no read
   that may hold it runs. A recreation's replaced incarnation is removed the
   same way, and so is an expired stream: about 10 minutes after its

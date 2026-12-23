@@ -49,36 +49,25 @@ pub(crate) fn inject_seal_open_faults(prefix: &str, n: u32) {
         .insert(prefix.to_string(), n);
 }
 
-/// Test-only: the billing ops each segment's replies refused unapplied
-/// (`BillingReply`'s drop), the same count `BILLING_OPS_REFUSED` keeps for
-/// the whole process, where every concurrent test whose retiring engine
-/// drops a billing op adds to it. Keyed by segment, so a test that owns its
-/// segment reads an exact count no concurrent test can change.
-fn billing_ops_refused() -> &'static Mutex<HashMap<[u8; 16], u64>> {
-    static M: std::sync::OnceLock<Mutex<HashMap<[u8; 16], u64>>> = std::sync::OnceLock::new();
-    M.get_or_init(|| Mutex::new(HashMap::new()))
+fn usage_read_faults() -> &'static Mutex<std::collections::HashSet<String>> {
+    static M: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
 }
 
-/// One billing op on `segment` refused unapplied.
-pub(super) fn count_billing_op_refused(segment: [u8; 16]) {
-    *billing_ops_refused()
-        .lock()
-        .unwrap()
-        .entry(segment)
-        .or_default() += 1;
+/// Arrange for the next read of `prefix`'s usage rows to fail.
+pub(crate) fn fail_usage_read(prefix: &str) {
+    usage_read_faults().lock().unwrap().insert(prefix.into());
 }
 
-/// The billing ops on `segment` refused unapplied so far.
-pub(super) fn billing_ops_refused_on(segment: &[u8; 16]) -> u64 {
-    billing_ops_refused()
-        .lock()
-        .unwrap()
-        .get(segment)
-        .copied()
-        .unwrap_or_default()
+/// One read of `prefix`'s usage rows: fails if it was arranged to.
+pub(super) fn usage_read_fault(prefix: &str) -> anyhow::Result<()> {
+    let failed = usage_read_faults().lock().unwrap().remove(prefix);
+    anyhow::ensure!(!failed, "injected usage read failure");
+    Ok(())
 }
 
-/// Test-only: billing-row reads a shard holds open until a test releases
+/// Test-only: row reads a shard holds open until a test releases
 /// them, counting the most in flight at once. Keyed by shard prefix, so
 /// concurrent tests cannot hold each other's reads.
 pub(super) struct HeldReads {
@@ -126,8 +115,8 @@ fn held_reads() -> &'static Mutex<HashMap<String, Arc<HeldReads>>> {
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Hold `prefix`'s billing-row reads from now on.
-pub(super) fn hold_billing_reads(prefix: &str) -> Arc<HeldReads> {
+/// Hold the reads named `prefix` from now on.
+fn hold_reads(prefix: &str) -> Arc<HeldReads> {
     let held = Arc::new(HeldReads::default());
     held_reads()
         .lock()
@@ -136,8 +125,8 @@ pub(super) fn hold_billing_reads(prefix: &str) -> Arc<HeldReads> {
     held
 }
 
-/// One billing-row read of `prefix`: held while its shard's reads are.
-pub(super) async fn held_billing_read(prefix: &str) {
+/// One read named `prefix`: held while those are.
+async fn held_read(prefix: &str) {
     let Some(held) = held_reads().lock().unwrap().get(prefix).cloned() else {
         return;
     };
@@ -150,28 +139,28 @@ pub(super) async fn held_billing_read(prefix: &str) {
 
 /// Hold `prefix`'s native-queue state-row loads from now on.
 pub(super) fn hold_native_state_reads(prefix: &str) -> Arc<HeldReads> {
-    hold_billing_reads(&format!("{prefix}#native-state"))
+    hold_reads(&format!("{prefix}#native-state"))
 }
 
 /// One native-queue state-row load of `prefix`: held while its shard's are.
 pub(super) async fn held_native_state_read(prefix: &str) {
-    held_billing_read(&format!("{prefix}#native-state")).await;
+    held_read(&format!("{prefix}#native-state")).await;
 }
 
 /// Hold `prefix`'s native-queue index walks from now on.
 pub(super) fn hold_native_index_reads(prefix: &str) -> Arc<HeldReads> {
-    hold_billing_reads(&format!("{prefix}#native-index"))
+    hold_reads(&format!("{prefix}#native-index"))
 }
 
 /// One native-queue index walk of `prefix`: held while its shard's are.
 pub(super) async fn held_native_index_read(prefix: &str) {
-    held_billing_read(&format!("{prefix}#native-index")).await;
+    held_read(&format!("{prefix}#native-index")).await;
 }
 
 /// Count `prefix`'s native-queue index rows and lane pages a warm-up walk
 /// reads from now on (`total`), holding none.
 pub(super) fn count_native_index_rows(prefix: &str) -> Arc<HeldReads> {
-    let counted = hold_billing_reads(&format!("{prefix}#native-index-row"));
+    let counted = hold_reads(&format!("{prefix}#native-index-row"));
     counted.release();
     counted
 }
@@ -187,123 +176,65 @@ pub(super) fn counted_native_index_row(prefix: &str) {
 /// Hold `prefix`'s native-queue row reads (a settle's delivery row, a range
 /// row) from now on.
 pub(super) fn hold_native_row_reads(prefix: &str) -> Arc<HeldReads> {
-    hold_billing_reads(&format!("{prefix}#native-row"))
+    hold_reads(&format!("{prefix}#native-row"))
 }
 
 /// One native-queue row read of `prefix`: held while its shard's are.
 pub(super) async fn held_native_row_read(prefix: &str) {
-    held_billing_read(&format!("{prefix}#native-row")).await;
+    held_read(&format!("{prefix}#native-row")).await;
 }
 
 /// Hold `prefix`'s consumer-row reads from now on.
 pub(super) fn hold_consumer_reads(prefix: &str) -> Arc<HeldReads> {
-    hold_billing_reads(&format!("{prefix}#consumer"))
+    hold_reads(&format!("{prefix}#consumer"))
 }
 
 /// One consumer-row read of `prefix`: held while its shard's are.
 pub(super) async fn held_consumer_read(prefix: &str) {
-    held_billing_read(&format!("{prefix}#consumer")).await;
+    held_read(&format!("{prefix}#consumer")).await;
 }
 
-/// Test-only: stage `meta` as a billed segment stores it (layout 6, f3):
-/// its static row, and its usage counters on a tail with `fields`. A test
-/// that seeded the JSON row and its dirty marker before seeds this.
-pub(crate) fn seed_billing(
+/// Test-only: stage a stream of `project` that owns `owned_bytes`: its tail
+/// with `fields`, and its open-index row.
+pub(crate) fn seed_billed(
     batch: &mut WriteBatch,
     hash: &[u8; 16],
-    meta: &crate::billing::SegmentBillingMetaV1,
+    (billed, owned_bytes): (&str, u64),
     fields: &TailFields,
 ) {
-    let usage = crate::billing::stored_meta::UsageCounters::of(meta);
-    batch.put(
-        crate::billing::billing_meta_key(hash),
-        crate::billing::stored_meta::encode_static(meta),
-    );
     let tail = TailFields {
-        usage,
+        usage: Some(crate::billing::tail_usage::TailUsage {
+            project: project(billed),
+            owned_bytes,
+        }),
         ..fields.clone()
     };
     batch.put(tail_key(hash), encode_tail(&tail));
     seed_indexes(batch, hash, &tail);
 }
 
-/// Test-only: the open-index rows a committed group leaves for `tail` (S3a §4.1): `'W'` while it
-/// holds unsealed pages, `'M'` at its usage version (unacknowledged).
+/// Test-only: the open-index row a committed group leaves for `tail` (S3a §4.1): `'W'` while it
+/// holds unsealed pages.
 pub(crate) fn seed_indexes(batch: &mut WriteBatch, hash: &[u8; 16], tail: &TailFields) {
     if tail.absorbed < tail.next {
         batch.put(super::open_index::unsealed_key(hash), []);
     }
-    if let Some(usage) = &tail.usage {
-        batch.put(
-            super::open_index::dirty_key(hash),
-            usage.usage_version.to_be_bytes(),
-        );
+}
+
+/// Test-only: the project id `id`.
+pub(crate) fn project(id: &str) -> crate::tenant::ProjectId {
+    crate::tenant::ProjectId::new(id).unwrap()
+}
+
+/// Test-only: every usage row `db` stores.
+pub(crate) async fn stored_usage(db: &Db) -> Vec<crate::billing::project_usage::StoredUsage> {
+    use crate::billing::project_usage::{decode_row, mark_key};
+    let mut rows = db.scan_prefix(mark_key(), ..).await.unwrap();
+    let mut out = Vec::new();
+    while let Some(kv) = rows.next().await.unwrap() {
+        out.push(decode_row(&kv.key, &kv.value).unwrap());
     }
-}
-
-/// Test-only: the version the engine's usage dirty set holds for `hash`.
-pub(crate) async fn usage_dirty_version(engine: &ShardEngine, hash: [u8; 16]) -> Option<u64> {
-    let dirty = engine.usage_dirty_scan().await.unwrap();
-    dirty.into_iter().find(|(h, _)| *h == hash).map(|(_, v)| v)
-}
-
-/// Test-only: `hash`'s billing meta as `db` stores it (layout 6, f3): its
-/// static row with the usage counters its tail carries.
-pub(crate) async fn stored_billing(
-    db: &Db,
-    hash: &[u8; 16],
-) -> Option<crate::billing::SegmentBillingMetaV1> {
-    let raw = db
-        .get(crate::billing::billing_meta_key(hash))
-        .await
-        .unwrap()?;
-    let mut meta = crate::billing::stored_meta::decode_static(&raw).unwrap();
-    let tail = db.get(tail_key(hash)).await.unwrap().unwrap();
-    if let Some(usage) = stored_tail(&tail).unwrap().usage {
-        usage.apply(&mut meta);
-    }
-    Some(meta)
-}
-
-/// Test-only: per shard log (by the address of its `Db`), how often a
-/// group staged a static billing row and how often the engine read one from
-/// the store (layout 6, f3).
-type RowIo = Mutex<HashMap<usize, (u64, u64)>>;
-fn billing_row_io() -> &'static RowIo {
-    static M: std::sync::OnceLock<RowIo> = std::sync::OnceLock::new();
-    M.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// A group of the shard log at `db` staged a static row.
-pub(super) fn count_static_row_staged(db: *const Db) {
-    billing_row_io()
-        .lock()
-        .unwrap()
-        .entry(db.addr())
-        .or_default()
-        .0 += 1;
-}
-
-/// The engine of the shard log at `db` read a static row from the store.
-pub(super) fn count_static_row_read(db: *const Db) {
-    billing_row_io()
-        .lock()
-        .unwrap()
-        .entry(db.addr())
-        .or_default()
-        .1 += 1;
-}
-
-/// (static rows staged, static rows read from the store) for `db`'s
-/// address since the process started: a freed log's address can be reused,
-/// so a test measures from a baseline it takes when it opens its log.
-pub(crate) fn billing_row_io_on(db: &Arc<Db>) -> (u64, u64) {
-    billing_row_io()
-        .lock()
-        .unwrap()
-        .get(&Arc::as_ptr(db).addr())
-        .copied()
-        .unwrap_or_default()
+    out
 }
 
 /// A requested seal, bounded: a seal that cannot finish (its remainder commit never applies) fails

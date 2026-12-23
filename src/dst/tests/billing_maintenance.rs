@@ -1,85 +1,8 @@
 //! Billing maintenance.
 
-use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, hreq, post_record, preq};
 use super::fixture_storage::{mem, open_engine, skey};
 use crate::dst::{FaultPlan, FaultStore, Outcome, Workload};
 use std::sync::Arc;
-
-/// Round-21 blocker 6: EXPIRY closes storage without any delete call.
-/// A stream whose TTL lapsed has a dead descriptor and a live gauge;
-/// the drain-time reconciler resubmits the closure until the gauge
-/// zeroes, and journals the lifecycle observation.
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "expiry_closes_the_storage_gauge; the fixture drains billing debt until the gauge closes, and each pass's own result is irrelevant to the closure it polls for; a handled result would only restate the poll"
-)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn expiry_closes_the_storage_gauge() {
-    let store = mem();
-    let (state, addr) = http_rig(store).await;
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    // TTL 1 second.
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/exp1",
-        &key,
-        br#"{"format":{"kind":"json"},"expiry":{"idle":"PT1S"}}"#,
-    )
-    .await;
-    if st != 201 {
-        // Product creation may not accept this expiry shape; fall back
-        // to the raw surface's ttl header.
-        let (st2, _, _) = hreq(
-            addr,
-            "PUT",
-            "/v1/stream/exp1",
-            &[
-                ("stream-encryption-key", PRISMA_KEY),
-                ("content-type", "application/json"),
-                ("stream-ttl", "1"),
-            ],
-            b"",
-        )
-        .await;
-        assert_eq!(st2, 201, "raw ttl create");
-    }
-    post_record(addr, "exp1", Some("k"), br#"{"n":1}"#).await;
-    let desc = state
-        .registry
-        .get(&state.deployment.raw_adapter_sref("exp1"))
-        .await
-        .unwrap()
-        .unwrap();
-    let seg = desc.resolve_segment("k");
-    let engine = state.engine_for(&seg.shard_route).await.unwrap();
-    let gauge_before = engine
-        .billing_meta(seg.identity)
-        .await
-        .unwrap()
-        .owned_frame_bytes_current;
-    assert!(gauge_before > 0);
-
-    // Let the TTL lapse, then run drains: the reconciler must close.
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-    state
-        .registry
-        .invalidate(&state.deployment.raw_adapter_sref("exp1"));
-    let mut closed = false;
-    for _ in 0..100 {
-        let _ = crate::billing::drain_once(&state).await;
-        if let Some(m) = engine.billing_meta(seg.identity).await
-            && m.owned_frame_bytes_current == 0
-        {
-            closed = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-    }
-    assert!(closed, "expiry never closed the storage gauge");
-    engine_shutdown(&state).await;
-}
 
 /// The stream's tail as its row is stored (the committer's staged view).
 async fn stored_tail(

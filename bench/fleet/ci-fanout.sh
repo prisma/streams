@@ -34,9 +34,9 @@ grep -q holding "$OUT.boot.log" || fail "rig never came up (see $OUT.boot.log)"
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 
 # ---- security boundary -------------------------------------------------
-[ "$(code -H "authorization: Bearer $AUTH" "$S1/v1/internal/queue-cursor/x")" = 401 ] \
+[ "$(code -H "authorization: Bearer $AUTH" "$S1/v1/internal/segment-read/x")" = 401 ] \
   || fail "customer bearer reached an internal route"
-[ "$(code -X POST "$S1/v1/internal/sweep-segment/x")" = 401 ] \
+[ "$(code "$S1/v1/internal/segment-scan/x")" = 401 ] \
   || fail "unauthenticated caller reached an internal route"
 [ "$(code -H "authorization: Bearer $FLEET_TOKEN" "$S1/v1/streams")" = 401 ] \
   || fail "the fleet-internal token authorized a product operation"
@@ -55,7 +55,7 @@ pass "every response carries Prisma-Streams-Origin"
 AUTH_TOKEN=$AUTH STREAM_KEY=$KEY LB=$LB A=$S1 B=$S2 \
   FAN_PHASE=verdicts FAN_STATE="$OUT/fanout-split.json" \
   python3 "$HERE/fanout-probe.py" || fail "cross-owner battery"
-pass "cross-owner reads/scan/pull/settle/deletion"
+pass "cross-owner reads/scan/consumer checkpoint"
 
 # ---- hierarchical + encoded names --------------------------------------
 H=(-H "authorization: Bearer $AUTH" -H "prisma-encryption-key: $KEY" -H "content-type: application/json")
@@ -98,6 +98,16 @@ if [ -f /tmp/ci-fanout-dead-skip ]; then rm -f /tmp/ci-fanout-dead-skip; fi
 # back for cross-instance metering, so run it BEFORE the kill leg on
 # future edits — for now, drive traffic through instance 1's surviving
 # ownership and verify the pipeline end to end on the rollup instance.
+# Usage is counted by container (edge change #315): the rig's container's
+# ingest once it stands still, then again after the leg's own appends.
+ingested() {
+  curl -s "${H[@]}" "$S1/v1/containers/proj_local/usage" | python3 -c 'import json,sys
+try:
+  d=json.load(sys.stdin); print(d.get("ingestPayloadBytes",0))
+except Exception: print(0)'
+}
+B0=$(ingested)
+for _ in $(seq 1 15); do sleep 12; B=$(ingested); [ "$B" = "$B0" ] && break; B0=$B; done
 TSTREAM="telem/leg-$$"
 [ "$(code -X PUT "${H[@]}" -d '{"format":{"kind":"json"}}' "$S1/v1/streams/$TSTREAM")" = 201 ] \
   || fail "telemetry leg create"
@@ -107,14 +117,11 @@ for i in 1 2 3 4; do
 done
 USAGE_OK=0
 for _ in $(seq 1 45); do
-  B=$(curl -s "${H[@]}" "$S1/v1/streams/$TSTREAM/usage/current" | python3 -c 'import json,sys
-try:
-  d=json.load(sys.stdin); print(d.get("ingestPayloadBytes",0))
-except Exception: print(0)')
-  if [ "$B" = "28" ]; then USAGE_OK=1; break; fi
+  B=$(ingested)
+  if [ "$((B - B0))" = 28 ]; then USAGE_OK=1; break; fi
   sleep 2
 done
-[ "$USAGE_OK" = 1 ] || fail "usage pipeline never reported the 4x7B appends (got '$B')"
+[ "$USAGE_OK" = 1 ] || fail "usage pipeline never reported the 4x7B appends (from $B0 to $B)"
 pass "usage pipeline live: 4 appends -> ledger -> rollup -> API (28 B)"
 
 echo "[ci-fanout] ALL CHECKS PASSED"

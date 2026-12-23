@@ -140,8 +140,9 @@ Notes:
 - **The stored-bytes figure lags.** It is the project's stored bytes
   after compression, as the usage rollup last counted them: about 10 s
   behind at the default cadence. A project can store past its limit by
-  what it writes in that time plus one request. After a delete, appends
-  are admitted again within 10-20 s. Reads, creates, deletes, seals and
+  what it writes in that time plus one request. A deleted stream's bytes
+  count until they are purged, about 10 minutes after the delete; appends
+  are admitted again 10-20 s after that (edge change #315). Reads, creates, deletes, seals and
   consumers are never refused on it, so a project at its limit can always
   delete to get under. Project usage
   (`GET /v1/containers/{project}/usage`) states the figure as
@@ -275,8 +276,8 @@ instead of sending it again. Source: `sdk/README.md` ("In plain words"),
 - **No invoices.** Usage is metered and shown, not charged.
 - **Delayed physical erasure on delete.** A deleted stream is gone from
   the API at once (`404`/`410`), and its encrypted shard-log rows are
-  purged about 10 minutes later once usage reaches the ledger (expired
-  streams become deleted tombstones about 10 minutes after expiry and purge
+  purged about 10 minutes later; until then its bytes count as stored
+  (expired streams become deleted tombstones about 10 minutes after expiry and purge
   the same way; edge changes #230/#231). Encrypted segment objects are
   deleted by reference count after a 10-minute grace once none of their
   chunks is live, and the segment cleaner rewrites fragmented objects when

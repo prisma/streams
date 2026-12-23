@@ -67,7 +67,7 @@ impl Fixture {
                 seq: Some("alpha".into()),
                 bytes: 7,
                 finish,
-                billing: None,
+                billing: Some(project("p")),
                 seal_gen: Some(10),
                 producer: Some(ProducerReq {
                     id: "writer".into(),
@@ -84,7 +84,7 @@ impl Fixture {
             reply,
         )
     }
-    fn group(&self, final_key: Vec<u8>) -> (Vec<CommitOp>, Vec<Reply>, Vec<CursorReply>) {
+    fn group(&self) -> (Vec<CommitOp>, Vec<Reply>, Vec<CursorReply>) {
         let (append, reply) = self.append(HASH, 0, AppendFinish::Open);
         let (last, last_reply) = self.append(FINAL, 0, AppendFinish::Close);
         let (duplicate, dup_reply) = self.append(HASH, 0, AppendFinish::Close);
@@ -113,11 +113,6 @@ impl Fixture {
                 last,
                 create,
                 conflict,
-                CommitOp::UsageAck {
-                    hash: HASH,
-                    scope: UsageAckScope::ThroughVersion(7),
-                    month_final_keys: vec![final_key],
-                },
             ],
             vec![reply, closed, fenced, dup_reply, refused_reply, last_reply],
             vec![created, conflicted],
@@ -148,13 +143,7 @@ impl Fixture {
             assert_eq!(handle.ring.lock().unwrap().bytes, 0);
         }
     }
-    async fn assert_rows(
-        &self,
-        mut expected: BTreeMap<Vec<u8>, Vec<u8>>,
-        final_key: &[u8],
-        start: i64,
-    ) -> u64 {
-        expected.remove(final_key);
+    async fn assert_rows(&self, mut expected: BTreeMap<Vec<u8>, Vec<u8>>, start: i64) -> u64 {
         let actual = self.rows().await;
         let mut total = 0;
         for hash in [HASH, FINAL] {
@@ -186,10 +175,9 @@ impl Fixture {
                 seq: Some("alpha".into()),
                 route: [9; 16],
                 unabsorbed_bytes: bytes,
-                // The seeded billed segment's counters ride its tail (f3).
-                usage: (hash == HASH).then_some(crate::billing::stored_meta::UsageCounters {
-                    usage_version: 8,
-                    ..Default::default()
+                usage: Some(crate::billing::tail_usage::TailUsage {
+                    project: project("p"),
+                    owned_bytes: bytes,
                 }),
                 ..Default::default()
             };
@@ -210,6 +198,14 @@ impl Fixture {
             crate::consumer_cursor::key(&HASH, "c"),
             first_row().encode(),
         );
+        // One usage row for both streams' project: two records, both pages.
+        let usage = crate::billing::project_usage::key(0, "p");
+        let row = crate::billing::project_usage::ProjectUsage::decode(&actual[&usage]).unwrap();
+        assert_eq!(
+            (row.seq(), row.owned_bytes()),
+            (1, i64::try_from(total).unwrap())
+        );
+        expected.insert(usage.clone(), actual[&usage].clone());
         let maintenance = self.engine.maintenance_snapshot();
         assert_eq!(maintenance.unabsorbed_frame_bytes, total);
         assert!((start..=now_ms()).contains(&maintenance.backlog_started_ms));
@@ -232,31 +228,16 @@ impl Fixture {
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn r03a_mixed_transaction_preserves_every_row_reply_and_publication() {
+    let _clock = crate::billing::billing_clock_lock().read().await;
     let fixture = Fixture::new().await;
-    let final_key = crate::billing::usage_month_final_key(&HASH, 2026, 7);
     let mut seed = WriteBatch::new();
-    seed_billing(
-        &mut seed,
-        &HASH,
-        &crate::billing::SegmentBillingMetaV1 {
-            v: 1,
-            stream_id: "owed".into(),
-            usage_version: 8,
-            ..Default::default()
-        },
-        &TailFields::default(),
-    );
-    seed.put(&final_key, b"owed snapshot");
     seed.put(seq_key(&[0xee; 16], &KEY), b"untouched");
     fixture.engine.db.write(seed).await.unwrap();
     let before = fixture.rows().await;
     for failure in [Some("required-read"), Some("write"), None] {
-        let (ops, mut replies, mut queue) = fixture.group(final_key.clone());
+        let (ops, mut replies, mut queue) = fixture.group();
         if failure == Some("required-read") {
-            billing_read_faults()
-                .lock()
-                .unwrap()
-                .insert("r03a-mixed".into(), ());
+            test_support::fail_usage_read("r03a-mixed");
         }
         if failure == Some("write") {
             fixture.engine.fail_next_group_for(HASH);
@@ -307,7 +288,7 @@ async fn r03a_mixed_transaction_preserves_every_row_reply_and_publication() {
             drop(dispatch);
             continue;
         }
-        let total = fixture.assert_rows(before.clone(), &final_key, start).await;
+        let total = fixture.assert_rows(before.clone(), start).await;
         for reply in &mut replies {
             assert!(matches!(
                 reply.try_recv(),

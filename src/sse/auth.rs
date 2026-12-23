@@ -471,11 +471,8 @@ impl futures_util::Stream for GatedSseBody {
                 if chunk.records > 0 {
                     sse_stats::DELIVERED_RECORDS
                         .fetch_add(chunk.records, std::sync::atomic::Ordering::Relaxed);
-                    this.state.billing.meter_read_chunk(
-                        &crate::billing::identity_of(&this.state, &this.desc),
-                        chunk.payload_bytes,
-                        chunk.records,
-                    );
+                    this.desc
+                        .meter_read_chunk(&this.state, chunk.payload_bytes, chunk.records);
                 }
                 // Data IS liveness: push the next keep-alive out.
                 this.heartbeat

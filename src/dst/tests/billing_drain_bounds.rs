@@ -1,5 +1,4 @@
-//! The usage drain's bounds: how many of a shard's dirty rows one drain
-//! round takes, and how long a graceful stop gives the round it owes (the
+//! The usage drain's bounds: how many project rows one drain round takes, and how long a graceful stop gives the round it owes (the
 //! owner's decision of 2026-10-08, T9); and a read batch's size, which one
 //! `_usage` record bounds.
 
@@ -11,56 +10,39 @@ use super::fixture_http::{
 use super::fixture_requests::hreq;
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::mem;
+use crate::billing::project_usage::{self, ProjectUsage};
 use crate::dst::{FaultPlan, FaultStore, ObjClass, StoreOp};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
-/// T9(a), edge change #121: one drain round takes up to 256 of each
-/// shard's dirty rows (64 before), so a shard that dirties N segments
-/// within one cadence has every snapshot in `_usage` after ceil(N / 256)
-/// rounds, not ceil(N / 64). 400 streams with one append each over the
-/// rig's shards, one of which holds more than 256 of them: the first
-/// round emits exactly min(rows, 256) snapshots of each shard and, once
-/// its acknowledgements apply, the second round the rest.
+/// One drain round sends up to 512 envelopes, so a log with rows of 600
+/// projects the ledger lacks has them all in `_usage` after two rounds, each
+/// once, in the order they changed; a third round appends nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn one_drain_round_takes_up_to_256_dirty_rows_of_each_shard() {
+async fn one_drain_round_takes_up_to_512_project_rows() {
     let _clock = crate::billing::billing_clock_lock().read().await;
-    // The sealer is not the subject (and the rig's fast one keeps a
-    // shard of this many segments from closing at the rig's stop).
-    let options = HttpRigOptions {
-        seal: Some(cold_sealer),
-        ..HttpRigOptions::default()
-    };
-    let rig = http_rig_build(mem(), RigRuntime::first(), options).await;
+    let rig = http_rig_build(mem(), RigRuntime::first(), HttpRigOptions::default()).await;
     let json = [("content-type", "application/json")];
-    for n in 0..400 {
-        let path = format!("/v1/stream/page-{n}");
-        assert_eq!(hreq(rig.addr, "PUT", &path, &json, b"").await.0, 201);
-        let appended = hreq(rig.addr, "POST", &path, &json, br#"[{"n":1}]"#).await;
-        assert_eq!(appended.0, 204);
+    let created = hreq(rig.addr, "PUT", "/v1/stream/many", &json, b"").await;
+    assert_eq!(created.0, 201);
+    let sref = rig.state.deployment.raw_adapter_sref("many");
+    let desc = super::billing_closure_debts::stored(&rig.state, &sref).await;
+    let engine = super::billing_closure_debts::engine_of(&rig.state, &desc, 0).await;
+    // As 600 billed groups would have left them, before the log's first read.
+    let now = crate::billing::billing_now_ms();
+    for n in 1..=600 {
+        let mut usage = ProjectUsage::opened(now);
+        usage.ingest(1, 7);
+        usage.stamp(n);
+        let key = project_usage::key(engine.home(), &format!("many-{n}"));
+        engine.db.put(&key, usage.encode()).await.unwrap();
     }
-    let dirty = dirty_rows(&rig.state).await;
-    assert_eq!(dirty.iter().sum::<usize>(), 400);
-    assert!(dirty.iter().any(|rows| *rows > 256), "{dirty:?}");
-    let first: usize = dirty.iter().map(|rows| (*rows).min(256)).sum();
-    let rest: usize = dirty.iter().map(|rows| rows.saturating_sub(256)).sum();
-    // The appends' read-side rows filled one bounded read batch, which
-    // rides the first round; the rest of the window is younger than 10 s.
-    let sealed_reads = rig.state.billing.unflushed_reads().2;
-    assert_eq!(sealed_reads, 1);
-    assert_eq!(
-        crate::billing::drain_once(&rig.state).await,
-        Ok(first + sealed_reads),
-        "one round takes up to 256 dirty rows of each shard {dirty:?}"
-    );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while dirty_rows(&rig.state).await.iter().sum::<usize>() != rest {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the first round's acknowledgements apply");
-    assert_eq!(crate::billing::drain_once(&rig.state).await, Ok(rest));
+    let mut rounds = Vec::new();
+    for _ in 0..3 {
+        rounds.push(crate::billing::drain_once(&rig.state).await.unwrap());
+    }
+    assert_eq!(rounds, [512, 88, 0]);
+    assert_eq!(rig.state.billing.usage_acks().through(engine.home()), 600);
     rig.shutdown().await;
 }
 
@@ -117,37 +99,24 @@ async fn a_graceful_stop_cuts_a_wedged_terminal_round_at_five_seconds() {
     rig.shutdown().await;
 }
 
-/// A project whose reads touch 1,000 streams within one 10 s window: every
+/// Reads of 1,000 projects within one 10 s window: every
 /// sealed read batch is one record of the drain's `_usage` append, so each
 /// must fit the per-record ceiling (131,072 bytes on the rig and in the
 /// release profile). A batch over it was refused, and the drain retried the
 /// same spooled batch forever: no usage of any project on the cell reached
 /// the ledger again. The drain empties the spool and the rollup bills every
-/// stream's reads exactly once, and another project's reads of the window.
+/// project's reads exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn reads_of_a_thousand_streams_in_one_window_bill_once_each() {
+async fn reads_of_a_thousand_projects_in_one_window_bill_once_each() {
     let _clock = crate::billing::billing_clock_lock().read().await;
     let rig = billed_rig("billcap-1k").await;
     let state = rig.state.clone();
-    let mut bystander = audit_identity(0);
-    bystander.container_id = "proj-bystander".into();
-    state.billing.meter_read(&bystander, audit_delta());
     for i in 0..1_000 {
         state.billing.meter_read(&audit_identity(i), audit_delta());
     }
     state.billing.reads().seal_if_aged(0);
     drain_until_spool_empty(&state).await;
     assert_billed_once(&state, 1_000).await;
-    let (year, month) = crate::billing::utc_year_month(crate::shard::now_ms());
-    let month = crate::billing::month_str(year, month);
-    let rollup = state.rollup.get().unwrap();
-    let project = &bystander.container_id;
-    let row = rollup.month_row(&month, project, &bystander.stream_id);
-    let row = row
-        .await
-        .unwrap()
-        .expect("the other project's reads are billed");
-    assert_eq!((row.read_operations, row.read_payload_bytes), (3, 1 << 20));
     rig.shutdown().await;
 }
 
@@ -204,9 +173,8 @@ async fn billed_rig(instance: &str) -> super::fixture_http::HttpRig {
 
 fn audit_identity(i: u32) -> crate::billing::BillingIdentity {
     crate::billing::BillingIdentity {
-        container_id: "proj-billcap".into(),
-        stream_id: format!("{i:032x}"),
-        stream_name: format!("audit/s{i:05}"),
+        // The longest container id, so 2,000 rows pass the record ceiling.
+        container_id: format!("{i:0>128}"),
     }
 }
 
@@ -232,9 +200,9 @@ async fn drain_until_spool_empty(state: &std::sync::Arc<crate::http::AppState>) 
     panic!("the read spool still holds {} batches", spool.depth().await);
 }
 
-/// The rollup consumes `_usage`, and each of the first `streams` audit
-/// streams carries exactly one window's reads.
-async fn assert_billed_once(state: &std::sync::Arc<crate::http::AppState>, streams: u32) {
+/// The rollup consumes `_usage`, and each of the first `projects` audit
+/// projects carries exactly one window's reads.
+async fn assert_billed_once(state: &std::sync::Arc<crate::http::AppState>, projects: u32) {
     let mut caught_up = false;
     for _ in 0..64 {
         if crate::billing::rollup_step(state).await.expect("rollup") == 0 {
@@ -246,119 +214,20 @@ async fn assert_billed_once(state: &std::sync::Arc<crate::http::AppState>, strea
     let (year, month) = crate::billing::utc_year_month(crate::shard::now_ms());
     let month = crate::billing::month_str(year, month);
     let rollup = state.rollup.get().unwrap();
-    for i in 0..streams {
+    for i in 0..projects {
         let id = audit_identity(i);
         let row = rollup
-            .month_row(&month, &id.container_id, &id.stream_id)
+            .month_row(&month, &id.container_id)
             .await
             .unwrap()
-            .unwrap_or_else(|| panic!("stream {i} has no month row"));
+            .unwrap_or_else(|| panic!("project {i} has no month row"));
         let billed = (
             row.read_payload_bytes,
             row.read_records,
             row.read_operations,
         );
-        assert_eq!(billed, (1 << 20, 1 << 10, 3), "stream {i}");
+        assert_eq!(billed, (1 << 20, 1 << 10, 3), "project {i}");
     }
-}
-
-/// Each open shard's dirty rows, for the shards that hold any.
-async fn dirty_rows(state: &crate::http::AppState) -> Vec<usize> {
-    let mut dirty = Vec::new();
-    for engine in state.shards.engines() {
-        let rows = engine.usage_dirty_scan().await.unwrap().len();
-        if rows > 0 {
-            dirty.push(rows);
-        }
-    }
-    dirty
-}
-
-fn padded_read_batch(seq: u64, pad_len: usize) -> crate::billing::ReadBatch {
-    crate::billing::ReadBatch {
-        source: crate::billing::MeterSource {
-            cell: "c".into(),
-            instance: "i".into(),
-            boot: "b".into(),
-        },
-        seq,
-        from_ms: 1,
-        to_ms: 2,
-        rows: vec![crate::billing::ReadRow {
-            identity: crate::billing::BillingIdentity {
-                container_id: "proj-cap".into(),
-                stream_id: "aa".repeat(8),
-                stream_name: "p".repeat(pad_len),
-            },
-            read_payload_bytes: 10,
-            read_records: 1,
-            read_operations: 1,
-            queue_operations: 0,
-            append_requests: 0,
-        }],
-    }
-}
-
-/// One drain round caps its encoded payload at 1,000,000 bytes: once
-/// admitted read batches bring the round near that ceiling, a dirty segment
-/// row waits for the next round; a smaller read batch still rides beside
-/// the dirty row in one round.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_drain_round_defers_dirty_rows_once_read_batches_fill_its_byte_budget() {
-    let _clock = crate::billing::billing_clock_lock().read().await;
-    let rig = http_rig_build(mem(), RigRuntime::first(), HttpRigOptions::default()).await;
-    let json = [("content-type", "application/json")];
-    assert_eq!(
-        hreq(rig.addr, "PUT", "/v1/stream/byte-cap", &json, b"")
-            .await
-            .0,
-        201
-    );
-    assert_eq!(
-        hreq(
-            rig.addr,
-            "POST",
-            "/v1/stream/byte-cap",
-            &json,
-            br#"[{"n":1}]"#
-        )
-        .await
-        .0,
-        204
-    );
-    assert_eq!(dirty_rows(&rig.state).await, vec![1]);
-
-    // ~999,600 B of read-batch envelopes: under 1,000,000 B alone, but
-    // adding the dirty row (~800 B with lifecycle headroom) crosses the cap
-    // while `body_bytes - row_bytes` stays below it.
-    rig.state.billing.requeue_reads(vec![
-        padded_read_batch(1, 499_500),
-        padded_read_batch(2, 499_500),
-    ]);
-    assert_eq!(
-        crate::billing::drain_once(&rig.state).await,
-        Ok(2),
-        "read batches fill the 1 MB round budget, deferring the dirty row"
-    );
-    assert_eq!(
-        dirty_rows(&rig.state).await,
-        vec![1],
-        "deferred dirty row stays dirty for the next round"
-    );
-
-    // Advance past the deferred cursor wrap so the next round revisits the
-    // deferred dirty row, then pair it with a ~2,000 B read batch (sum < 1 MB,
-    // product > 1 MB).
-    assert_eq!(crate::billing::drain_once(&rig.state).await, Ok(0));
-    rig.state
-        .billing
-        .requeue_reads(vec![padded_read_batch(3, 2_000)]);
-    assert_eq!(
-        crate::billing::drain_once(&rig.state).await,
-        Ok(2),
-        "small read batch and deferred dirty row ship together"
-    );
-    rig.shutdown().await;
 }
 
 /// Cold indebted shards obey the sweep's resident budget across discovery
@@ -448,10 +317,10 @@ async fn sweep_owned_outboxes_bounds_residency_and_tracks_custody_and_peak() {
     rig.shutdown().await;
 }
 
-/// The tombstone walk ignores live streams (never cold-opening their shards)
-/// and flags soft-deleted fork-retained sources on its pass.
+/// The tombstone walk opens no shard for a stream that is not dead: a live
+/// one, or a soft-deleted source its forks retain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn tombstone_walk_skips_cold_live_streams_and_flags_soft_deleted_sources() {
+async fn tombstone_walk_opens_no_shard_for_a_live_or_a_retained_stream() {
     let _serial = sweep_lock().lock().await;
     let _clock = crate::billing::billing_clock_lock().read().await;
     let rig = http_rig_build(mem(), RigRuntime::first(), HttpRigOptions::default()).await;
@@ -477,7 +346,6 @@ async fn tombstone_walk_skips_cold_live_streams_and_flags_soft_deleted_sources()
     );
     let sref = state.deployment.raw_adapter_sref("walk-live");
     let desc = state.registry.get(&sref).await.unwrap().unwrap();
-    let id = desc.dynamic_segment_identity(0);
     let prefix = state
         .shards
         .prefix_for(&desc.resolve_segment("").shard_route);
@@ -489,38 +357,16 @@ async fn tombstone_walk_skips_cold_live_streams_and_flags_soft_deleted_sources()
     state.shards.clear_holdoff(&prefix);
     crate::billing::sweep_open_peak_reset(&state);
 
-    // Live stream: walk must skip it without cold-opening its shard.
     crate::billing::tombstone_walk(&state).await;
-    assert_eq!(
-        crate::billing::sweep_open_peak(&state),
-        0,
-        "tombstone_walk must not cold-open a live stream's shard"
-    );
-    assert!(!state.shards.is_open(&prefix));
-
-    // Mark the same stream soft-deleted (fork-retained, not hard-deleted):
-    // walk must open its shard and persist `retained_by_forks = true`.
-    let updated = state
-        .registry
-        .cas_update(&sref, |d| {
-            d.soft_deleted = true;
-            true
-        })
-        .await
-        .unwrap();
-    assert!(updated);
+    let retained = state.registry.cas_update(&sref, |d| {
+        d.soft_deleted = true;
+        true
+    });
+    assert!(retained.await.unwrap());
     state.registry.invalidate(&sref);
     crate::billing::tombstone_walk(&state).await;
-    state.shards.clear_holdoff(&prefix);
-    let engine = state
-        .engine_for_quiet(&desc.resolve_segment("").shard_route)
-        .await
-        .unwrap();
-    let meta = engine.billing_meta(id).await.expect("billing meta");
-    assert!(
-        meta.retained_by_forks,
-        "tombstone_walk flags soft-deleted non-deleted sources"
-    );
+    assert_eq!(crate::billing::sweep_open_peak(&state), 0);
+    assert!(!state.shards.is_open(&prefix));
     rig.shutdown().await;
 }
 

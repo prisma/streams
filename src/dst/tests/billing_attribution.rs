@@ -174,53 +174,21 @@ async fn same_name_cross_project_usage_attributes_exactly() {
         }
     }
 
-    // Each project's invoice-grade answer: ITS volume, under ITS
-    // workspace, and nothing of the neighbor's.
-    let (st, _, b) = preq(
-        addr,
-        "GET",
-        "/v1/streams/inv/usage/current",
-        &[ekey, auth_a],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
-    let va: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(va["ingestRecords"], 2, "A records: {va}");
-    assert_eq!(
-        va["ingestPayloadBytes"],
-        (2 * pa.len()) as u64,
-        "A bytes: {va}"
-    );
-    assert_eq!(va["containerId"], "proj-a", "{va}");
-    let (st, _, b) = preq(
-        addr,
-        "GET",
-        "/v1/streams/inv/usage/current",
-        &[ekey, auth_b],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
-    let vb: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(vb["ingestRecords"], 3, "B records: {vb}");
-    assert_eq!(
-        vb["ingestPayloadBytes"],
-        (3 * pb.len()) as u64,
-        "B bytes: {vb}"
-    );
-    assert_eq!(vb["containerId"], "proj-b", "{vb}");
-
-    // Project-level rollups agree, each under its own path+principal.
+    // Each project's invoice-grade answer, under its own path+principal: ITS
+    // volume, and nothing of the neighbor's.
     let (st, _, b) = preq(addr, "GET", "/v1/containers/proj-a/usage", &[auth_a], b"").await;
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
     let pva: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(pva["containerId"], "proj-a", "{pva}");
     assert_eq!(pva["ingestRecords"], 2, "{pva}");
+    assert_eq!(pva["ingestPayloadBytes"], (2 * pa.len()) as u64, "{pva}");
     assert_eq!(pva.get("accountId"), None, "no workspace in usage: {pva}");
     let (st, _, b) = preq(addr, "GET", "/v1/containers/proj-b/usage", &[auth_b], b"").await;
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
     let pvb: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(pvb["containerId"], "proj-b", "{pvb}");
     assert_eq!(pvb["ingestRecords"], 3, "{pvb}");
+    assert_eq!(pvb["ingestPayloadBytes"], (3 * pb.len()) as u64, "{pvb}");
     assert_eq!(pvb.get("accountId"), None, "no workspace in usage: {pvb}");
     engine_shutdown(&state).await;
 }
@@ -415,14 +383,10 @@ async fn invoice_reconciliation_balances_and_detects_corruption() {
     let clean = rollup.reconcile_month(&month).await.expect("reconcile");
     assert!(clean.ok, "books must balance: {:?}", clean.mismatches);
     assert!(clean.projects >= 2, "both projects walked: {clean:?}");
-    assert!(clean.stream_rows >= 2, "stream rows walked: {clean:?}");
+    assert!(clean.month_rows >= 2, "month rows walked: {clean:?}");
 
-    // Both streams are LIVE and hold retained data: their rollup rows
-    // must show a nonzero storage gauge. The drain reconciler used to
-    // resolve dirty rows under the deployment tenant, "lose" every
-    // foreign-project descriptor, and spuriously billing-close live
-    // streams — the close zeroes the owned-bytes gauge, so storage
-    // byte-time silently stops accruing while data is served.
+    // Both projects hold retained data: their rollup rows must show a
+    // nonzero storage gauge.
     let mut live_rows = 0usize;
     let mut iter = rollup
         .db
@@ -431,22 +395,13 @@ async fn invoice_reconciliation_balances_and_detects_corruption() {
         .unwrap();
     while let Some(kv) = iter.next().await.unwrap() {
         let k = String::from_utf8_lossy(&kv.key).to_string();
-        if !k.contains("/proj-reca/") && !k.contains("/proj-recb/") {
+        if !k.ends_with("/proj-reca") && !k.ends_with("/proj-recb") {
             continue;
         }
         let row: crate::rollup::MonthRow = serde_json::from_slice(&kv.value).unwrap();
         live_rows += 1;
-        let gauge: u64 = row.segments.values().map(|s| s.gauge_bytes).sum();
-        assert!(
-            gauge > 0,
-            "live stream's storage gauge zeroed (spurious billing close): {k}"
-        );
-        for (seg, sm) in &row.segments {
-            assert!(
-                !sm.final_seen,
-                "live stream spuriously month-finalized: {k} segment {seg}"
-            );
-        }
+        let counted = |s: &crate::rollup::ShardMonth| s.gauge_bytes > 0 && !s.final_seen;
+        assert!(row.shards.values().all(counted), "zeroed or final: {k}");
     }
     assert_eq!(live_rows, 2, "both project rows walked");
 
@@ -495,8 +450,8 @@ async fn unowned_meter_events_count_the_containers_the_feed_does_not_know() {
     let before = unowned();
     for _ in 0..10_000 {
         assert_eq!(
-            crate::billing::identity_of(&state, &desc).container_id,
-            "proj-known"
+            crate::billing::billed_to(&state.auth, &desc).map(|id| id.container_id),
+            Some("proj-known".to_owned())
         );
     }
     let grew = unowned() - before;
@@ -509,7 +464,7 @@ async fn unowned_meter_events_count_the_containers_the_feed_does_not_know() {
     let gone = crate::registry::StreamDesc::try_from(persisted).expect("a valid descriptor");
     let before = unowned();
     for _ in 0..10_000 {
-        crate::billing::identity_of(&state, &gone);
+        crate::billing::billed_to(&state.auth, &gone);
     }
     let counted = unowned() - before;
     assert!(

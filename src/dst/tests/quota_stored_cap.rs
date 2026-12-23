@@ -2,9 +2,10 @@
 //! bytes reach its `max_stored_bytes` quota is refused new appends with
 //! `429 stored_bytes_limit`, by the figure the usage rollup publishes into
 //! admission's table. Its neighbour is not; a restarted server refuses it
-//! from its first append; a delete frees its quota once the drain and the
-//! rollup step.
+//! from its first append; a delete frees its quota once its purge ran and the
+//! drain and the rollup step.
 
+use super::fixture_billing::stream_owned;
 use super::fixture_cell::{Cell, CellSpec, NAMES, open_cell, project, roll_up};
 use super::fixture_http::engine_shutdown;
 use crate::project_policy::ProjectQuotas;
@@ -82,15 +83,13 @@ fn stored(cell: &Cell, i: usize) -> u64 {
     ours.map_or(0, |f| f.bytes)
 }
 
-/// What project `i`'s usage says each of its streams stores now, by name,
-/// and what its project usage says the project stores.
+/// What project `i`'s streams store now, by name, as their tails have it, and
+/// what its project usage says the project stores.
 async fn owned(cell: &Cell, i: usize, names: &[&str]) -> (Vec<u64>, u64) {
     let mut streams = Vec::new();
     for name in names {
-        let usage = cell
-            .json(i, "GET", &format!("/v1/streams/{name}/usage/current"))
-            .await;
-        streams.push(usage["ownedStoredBytesNow"].as_u64().unwrap());
+        let tenant = crate::tenant::ProjectId::new(&project(i)).unwrap();
+        streams.push(stream_owned(&cell.state, &tenant.stream_ref(name)).await);
     }
     let path = format!("/v1/containers/{}/usage", project(i));
     let usage = cell.json(i, "GET", &path).await;
@@ -145,11 +144,12 @@ fn reached(cell: &Cell, i: usize) -> usize {
 
 /// Stored-cap B4 (T6): P, on the cell's 256 KiB default, appends 32 KiB
 /// records until it is refused; it is refused exactly when the published
-/// figure reaches the quota, which its streams' usage and its project
+/// figure reaches the quota, which its streams' tails and its project
 /// usage both state, and stays refused. Q, on 1 MiB, stores past P's quota
 /// and is refused nothing. A restarted server refuses P on its first
 /// append, from the index its rollup publishes at install; once P deletes
-/// its largest stream and the drain and the rollup step, it appends again.
+/// its largest stream and the purge ran, it appends again (edge change #315:
+/// until then the deleted stream's bytes are still stored, and still count).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_project_at_its_stored_cap_is_refused_and_its_neighbour_is_not() {
     let _clock = crate::billing::billing_clock_lock().read().await;
@@ -194,7 +194,12 @@ async fn a_project_at_its_stored_cap_is_refused_and_its_neighbour_is_not() {
     let (streams, _) = owned(&cell, P, &NAMES).await;
     let largest = (0..NAMES.len()).max_by_key(|&s| streams[s]).unwrap();
     let path = format!("/v1/streams/{}", NAMES[largest]);
+    for engine in cell.state.shards.engines() {
+        super::purge_lifecycle::drive(&engine);
+    }
     assert_eq!(cell.call(P, "DELETE", &path, b"").await.0, 204);
+    roll_up(&cell.state).await;
+    assert_eq!(stored(&cell, P), at, "stored until its purge");
     freed(&cell, at - streams[largest]).await;
     let kept = NAMES[(largest + 1) % NAMES.len()];
     let (st, _, b) = append(&cell, P, kept, P_APPENDS + 2, P_RECORD).await;
@@ -202,10 +207,13 @@ async fn a_project_at_its_stored_cap_is_refused_and_its_neighbour_is_not() {
     engine_shutdown(&cell.state).await;
 }
 
-/// Step the drain and the rollup until P's table figure is `want`: a hard
-/// delete closes its segments' gauges in the background.
+/// Step the collectors, the drain and the rollup until P's table figure is
+/// `want`: a purge gives its stream's stored bytes back.
 async fn freed(cell: &Cell, want: u64) {
     for _ in 0..200 {
+        for engine in cell.state.shards.engines() {
+            engine.gc_pass().await;
+        }
         roll_up(&cell.state).await;
         if stored(cell, P) == want {
             return;

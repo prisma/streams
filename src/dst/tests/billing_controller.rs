@@ -1,7 +1,7 @@
 //! Bounded billing passes and cancellation at entered storage operations.
 
+use super::billing_closure_debts::purge_asked;
 use super::fixture_auth::{auth_rig, mint_token, rig_append, rig_create};
-use super::fixture_billing::ack_clean;
 use super::fixture_http::{HttpRigOptions, engine_shutdown, http_rig, http_rig_build};
 use super::fixture_requests::{PRISMA_KEY, hreq};
 use super::fixture_runtime::RigRuntime;
@@ -162,8 +162,7 @@ async fn usage_read_rows(
         .iter()
         .filter_map(|e| match &e.payload {
             crate::billing::UsagePayload::ReadBatch(b) => Some(&b.rows),
-            crate::billing::UsagePayload::SegmentSnapshot(_)
-            | crate::billing::UsagePayload::StreamLifecycle(_)
+            crate::billing::UsagePayload::ShardProject(_)
             | crate::billing::UsagePayload::UsageCorrection(_) => None,
         })
         .flatten()
@@ -180,9 +179,9 @@ async fn usage_read_rows(
         .collect()
 }
 
-/// (payload bytes, records) of each `_usage` segment snapshot of `stream`
+/// (payload bytes, records) of each `_usage` snapshot of the rig's project
 /// that carries ingest; none before the ledger exists.
-async fn usage_ingest(state: &Arc<crate::http::AppState>, stream: &str) -> Vec<(u64, u64)> {
+async fn usage_ingest(state: &Arc<crate::http::AppState>) -> Vec<(u64, u64)> {
     let key = state.billing.usage_key().unwrap();
     let read = crate::billing::system_read(state, crate::billing::USAGE_STREAM, &key, None);
     let Some((body, _)) = read.await.unwrap().filter(|(body, _)| !body.is_empty()) else {
@@ -192,12 +191,11 @@ async fn usage_ingest(state: &Arc<crate::http::AppState>, stream: &str) -> Vec<(
     envelopes
         .iter()
         .filter_map(|e| match &e.payload {
-            crate::billing::UsagePayload::SegmentSnapshot(s) => Some(s),
+            crate::billing::UsagePayload::ShardProject(s) => Some(s),
             crate::billing::UsagePayload::ReadBatch(_)
-            | crate::billing::UsagePayload::StreamLifecycle(_)
             | crate::billing::UsagePayload::UsageCorrection(_) => None,
         })
-        .filter(|s| s.identity.stream_name == stream && s.ingest_payload_bytes_month > 0)
+        .filter(|s| s.identity.container_id == "proj-test" && s.ingest_payload_bytes_month > 0)
         .map(|s| (s.ingest_payload_bytes_month, s.ingest_records_month))
         .collect()
 }
@@ -226,11 +224,11 @@ async fn an_append_after_a_drain_round_reaches_the_ledger_one_default_cadence_la
     .expect("the first round ends with the metrics emission");
     let appended = hreq(rig.addr, "POST", path, &json, br#"[{"n":1}]"#).await;
     assert_eq!(appended.0, 204);
-    assert!(usage_ingest(&state, "cadence").await.is_empty());
+    assert!(usage_ingest(&state).await.is_empty());
     let cadence = Duration::from_secs(8);
     let deadline = tokio::time::Instant::from_std(started + 2 * cadence);
     let reached = tokio::time::timeout_at(deadline, async {
-        while usage_ingest(&state, "cadence").await.is_empty() {
+        while usage_ingest(&state).await.is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         started.elapsed()
@@ -242,7 +240,7 @@ async fn an_append_after_a_drain_round_reaches_the_ledger_one_default_cadence_la
         "an append acknowledged after the first round reaches `_usage` at the next, one default cadence (8 s) after the loop started; it took {reached:?}"
     );
     let one_record = vec![(7, 1)]; // `{"n":1}`: 7 payload bytes
-    assert_eq!(usage_ingest(&state, "cadence").await, one_record);
+    assert_eq!(usage_ingest(&state).await, one_record);
     rig.shutdown().await;
 }
 
@@ -275,8 +273,6 @@ async fn graceful_stop_seals_and_drains_the_active_read_window() {
     .expect("the first round ends with the metrics emission");
     let identity = crate::billing::BillingIdentity {
         container_id: "proj".into(),
-        stream_id: "ab".repeat(8),
-        stream_name: "orders".into(),
     };
     state.billing.meter_read(
         &identity,
@@ -289,7 +285,7 @@ async fn graceful_stop_seals_and_drains_the_active_read_window() {
     );
     assert_eq!(
         state.billing.unflushed_reads(),
-        (1, 274, 0),
+        (1, 220, 0),
         "the window is younger than the flush interval: nothing seals before the stop"
     );
     let report = rig.tasks.shutdown(Duration::from_secs(5)).await;
@@ -364,16 +360,15 @@ async fn r09_tombstone_walk_advances_one_catalog_page_per_pass() {
     engine_shutdown(&state).await;
 }
 
-/// Bug 5 (enforce-mode cells): terminal-closure reconciliation is CELL-wide.
-/// A project that is not the deployment tenant owns three streams whose usage
-/// rows are acked CLEAN; one is then tombstoned with no delete-time close (a
-/// foreign owner, or a crash between the tombstone and the committer op) and
-/// one simply expires (nothing closes at expiry). Nothing dirties those rows
-/// again, so the walk is their only closer: it must zero both gauges and leave
-/// the live stream's alone. The walk used to page only the deployment tenant's
-/// catalog, so both gauges stayed nonzero and the rollup carried them monthly.
+/// Bug 5 (enforce-mode cells): the walk is CELL-wide. A project that is not
+/// the deployment tenant owns three streams; one is then tombstoned with no
+/// purge asked for (a foreign owner, or a crash between the tombstone and
+/// the request) and one simply expires (nothing purges at expiry). The walk
+/// is all that ends their stored bytes: it must ask for both purges, from the
+/// persisted instants, and leave the live stream alone. The walk used to page
+/// only the deployment tenant's catalog.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn tombstone_walk_closes_clean_terminal_rows_of_every_project() {
+async fn tombstone_walk_purges_terminal_streams_of_every_project() {
     let _clock = crate::billing::billing_clock_lock().read().await;
     let (_svc, state, addr) = auth_rig("proj-walk", &["c_walk"], None).await;
     let bearer = mint_token("c_walk", "proj-walk", 1, 1, "walk-1", 600);
@@ -388,84 +383,48 @@ async fn tombstone_walk_closes_clean_terminal_rows_of_every_project() {
         rows.push((sref, desc.resolve_segment("").identity));
     }
     let engine = state.shards.open("").expect("the rig's one shard is open");
-    // Ack every row CLEAN while its stream is alive: from here on the
-    // dirty-path reconciler never revisits them, only the walk can.
-    let ids: Vec<[u8; 16]> = rows.iter().map(|(_, identity)| *identity).collect();
-    ack_clean(&state, &engine, &ids).await;
-    for (sref, identity) in &rows {
-        let meta = engine.billing_meta(*identity).await.unwrap();
-        assert!(
-            meta.owned_frame_bytes_current > 0,
-            "{sref}: no gauge to leak"
-        );
-    }
-    // Terminal WITHOUT a close: the tombstone as delete_lifecycle writes it
-    // (stamp in the same write) minus submit_billing_closes, and an expiry.
-    let closed_at = crate::billing::billing_now_ms();
-    let tombstoned = state
-        .registry
-        .cas_update(&rows[0].0, |d| {
-            d.deleted = true;
-            d.logical_close_ms = Some(closed_at);
-            true
-        })
-        .await
-        .unwrap();
-    let lapsed = state
-        .registry
-        .cas_update(&rows[1].0, |d| {
-            d.expires_at_ms = Some(closed_at);
-            true
-        })
-        .await
-        .unwrap();
-    assert!(tombstoned && lapsed);
+    // Terminal WITHOUT a purge request: the tombstone as delete_lifecycle
+    // writes it, minus the request, and an expiry.
+    let delay = crate::application::creation::EXPIRY_TOMBSTONE_DELAY_MS;
+    let closed_at = crate::billing::billing_now_ms() - delay - 60_000;
+    let tombstoned = state.registry.cas_update(&rows[0].0, |d| {
+        d.deleted = true;
+        d.logical_close_ms = Some(closed_at);
+        true
+    });
+    assert!(tombstoned.await.unwrap());
+    let lapsed = state.registry.cas_update(&rows[1].0, |d| {
+        d.expires_at_ms = Some(closed_at + 1);
+        true
+    });
+    assert!(lapsed.await.unwrap());
     let submits = crate::billing::WALK_CLOSE_SUBMITS.load(Ordering::Relaxed);
-    // The close is a committer op: walk, then poll the durable gauges.
-    let mut closed = false;
-    for _ in 0..50 {
-        crate::billing::tombstone_walk(&state).await;
-        let mut open = 0u64;
-        for (_, identity) in &rows[..2] {
-            let meta = engine.billing_meta(*identity).await;
-            open += meta.map_or(0, |m| m.owned_frame_bytes_current);
-        }
-        if open == 0 {
-            closed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
+    crate::billing::tombstone_walk(&state).await;
+    assert!(crate::billing::WALK_CLOSE_SUBMITS.load(Ordering::Relaxed) >= submits + 2);
+    let mut asked = Vec::new();
+    for (_, id) in &rows {
+        asked.push(purge_asked(&engine, *id).await);
     }
-    assert!(
-        closed,
-        "a clean terminal row outside the deployment tenant kept its storage gauge; \
-         the rollup would carry it onto every later month"
-    );
-    assert!(
-        crate::billing::WALK_CLOSE_SUBMITS.load(Ordering::Relaxed) >= submits + 2,
-        "the WALK is what closed them"
-    );
-    let live = engine.billing_meta(rows[2].1).await.unwrap();
-    assert!(
-        live.owned_frame_bytes_current > 0,
-        "a live stream's gauge is not the walk's to close"
+    assert_eq!(
+        asked,
+        [Some(closed_at), Some(closed_at + 1), None],
+        "a dead stream outside the deployment tenant bills for ever, or a live one is purged"
     );
     engine_shutdown(&state).await;
 }
 
 /// Owner decision (second external review, a billing release blocker):
 /// recreating a name over an incarnation that expired while idle must not
-/// erase what that incarnation's storage still owes. Its row is acked
-/// CLEAN, it expires, and the name is recreated before the walk reaches it,
-/// so the walk never sees it again. Red before the fix: the old gauge stayed
-/// open through every sweep (the rollup carried it monthly). Now the
-/// recreation records a closure debt before it replaces the descriptor, the
-/// settlement pass closes the old gauge at its persisted expiry and then
-/// removes the debt, and the new incarnation's gauge is untouched. Also:
-/// a debt a recreation wrote before losing its race to a renewal (the
-/// incarnation is still stored and live) is dropped, never acted on.
+/// leave that incarnation's storage billing for ever: it expires and the name
+/// is recreated before the walk reaches it, so the walk never sees it again.
+/// The recreation records a closure debt before it replaces the descriptor,
+/// the settlement pass asks for the old incarnation's purge from its
+/// persisted expiry and then removes the debt, and the new incarnation is
+/// untouched. Also: a debt a recreation wrote before losing its race to a
+/// renewal (the incarnation is still stored and live) is dropped, never acted
+/// on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_recreation_over_an_idle_expired_incarnation_still_closes_its_storage() {
+async fn a_recreation_over_an_idle_expired_incarnation_still_purges_it() {
     let _clock = crate::billing::billing_clock_lock().read().await;
     let (_svc, state, addr) = auth_rig("proj-recreate", &["c_rec"], None).await;
     let bearer = mint_token("c_rec", "proj-recreate", 1, 1, "rec-1", 600);
@@ -474,46 +433,20 @@ async fn a_recreation_over_an_idle_expired_incarnation_still_closes_its_storage(
     for name in ["idle", "renewed"] {
         rig_create(addr, name, &bearer).await;
         assert_eq!(rig_append(addr, name, &bearer, r#"{"n":1}"#).await, 200);
-        let desc = state
-            .registry
-            .get(&project.stream_ref(name))
-            .await
-            .unwrap()
-            .unwrap();
-        rows.push(desc);
+        let desc = state.registry.get(&project.stream_ref(name)).await;
+        rows.push(desc.unwrap().unwrap());
     }
-    let prefix = |d: &crate::registry::StreamDesc| {
-        state.shards.prefix_for(&d.segment_route_by_id(0).unwrap())
-    };
-    assert_eq!(prefix(&rows[0]), prefix(&rows[1]), "the rig's one shard");
-    let engine = state
-        .shards
-        .open(&prefix(&rows[0]))
-        .expect("the stream's shard is open");
+    let engine = state.shards.open("").expect("the rig's one shard is open");
     let identity = |d: &crate::registry::StreamDesc| d.resolve_segment("").identity;
-    let ids: Vec<[u8; 16]> = rows.iter().map(identity).collect();
-    ack_clean(&state, &engine, &ids).await;
-    let open = |meta: Option<crate::billing::SegmentBillingMetaV1>| {
-        meta.map_or(0, |m| m.owned_frame_bytes_current)
-    };
-    assert!(
-        open(engine.billing_meta(identity(&rows[0])).await) > 0,
-        "no gauge to leak"
-    );
 
     // Idle expiry, then the name is recreated before any walk.
     let expired_at = crate::billing::billing_now_ms();
     let sref = project.stream_ref("idle");
-    assert!(
-        state
-            .registry
-            .cas_update(&sref, |d| {
-                d.expires_at_ms = Some(expired_at);
-                true
-            })
-            .await
-            .unwrap()
-    );
+    let lapsed = state.registry.cas_update(&sref, |d| {
+        d.expires_at_ms = Some(expired_at);
+        true
+    });
+    assert!(lapsed.await.unwrap());
     state.registry.invalidate(&sref);
     rig_create(addr, "idle", &bearer).await;
     let fresh = state.registry.get(&sref).await.unwrap().unwrap();
@@ -525,63 +458,28 @@ async fn a_recreation_over_an_idle_expired_incarnation_still_closes_its_storage(
 
     // A recreation that lost to a renewal: its debt names a live incarnation.
     state.registry.record_replaced(&rows[1]).await.unwrap();
-
-    let mut closed = false;
-    for _ in 0..50 {
-        crate::billing::tombstone_walk(&state).await;
-        crate::billing::replaced::settle_replaced(&state).await;
-        if open(engine.billing_meta(identity(&rows[0])).await) == 0 {
-            closed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
+    crate::billing::tombstone_walk(&state).await;
+    crate::billing::replaced::settle_replaced(&state).await;
+    let debts = state.registry.replaced_page(None, 64).await.unwrap();
+    assert!(debts.is_empty(), "every debt settles or is dropped");
+    let mut asked = Vec::new();
+    for desc in [&rows[0], &fresh, &rows[1]] {
+        asked.push(purge_asked(&engine, identity(desc)).await);
     }
-    assert!(
-        closed,
-        "the replaced incarnation kept its storage gauge; month close would carry it"
+    assert_eq!(
+        asked,
+        [Some(expired_at), None, None],
+        "the replaced incarnation alone is purged, from its expiry"
     );
-    // Its debt settles on the next pass, and the spurious one is gone.
-    let mut debts = usize::MAX;
-    for _ in 0..20 {
-        crate::billing::replaced::settle_replaced(&state).await;
-        debts = state.registry.replaced_page(None, 64).await.unwrap().len();
-        if debts == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
-    assert_eq!(debts, 0, "every debt settles or is dropped");
-    for (what, desc) in [
-        ("the new incarnation", &fresh),
-        ("the renewed stream", &rows[1]),
-    ] {
-        assert!(
-            open(engine.billing_meta(identity(desc)).await) > 0,
-            "{what}'s gauge is not the debt's to close"
-        );
-    }
     engine_shutdown(&state).await;
 }
 
-/// Whether `identity`'s storage gauge reads zero within ~400 ms: a close is
-/// a committer op, so it lands shortly after it is submitted.
-async fn gauge_closes(engine: &crate::shard::ShardEngine, identity: [u8; 16]) -> bool {
-    for _ in 0..20 {
-        let meta = engine.billing_meta(identity).await;
-        if meta.map_or(0, |m| m.owned_frame_bytes_current) == 0 {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    false
-}
-
 /// The settlement pass examines 64 debts per sweep. Debts that keep
-/// waiting (their incarnation is still stored and dead, so the walk closes
+/// waiting (their incarnation is still stored and dead, so the walk purges
 /// it) used to occupy those 64 slots on every sweep, because each pass
 /// listed from the start: a debt sorted after them never settled. Red
-/// before the cursor: the replaced incarnation behind 65 waiting debts kept
-/// its gauge through every pass. Now each pass resumes after the last debt
+/// before the cursor: the replaced incarnation behind 65 waiting debts was
+/// never purged. Now each pass resumes after the last debt
 /// it finished and wraps at the end, so it is reached on the next sweep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn the_closure_debt_pass_reaches_a_debt_behind_waiting_ones() {
@@ -610,22 +508,8 @@ async fn the_closure_debt_pass_reaches_a_debt_behind_waiting_ones() {
             .await
             .unwrap();
     }
-    let engine = state
-        .shards
-        .open(
-            &state
-                .shards
-                .prefix_for(&old.segment_route_by_id(0).unwrap()),
-        )
-        .expect("the stream's shard is open");
+    let engine = state.shards.open("").expect("the rig's one shard is open");
     let identity = old.resolve_segment("").identity;
-    ack_clean(&state, &engine, &[identity]).await;
-    assert!(
-        engine
-            .billing_meta(identity)
-            .await
-            .is_some_and(|m| m.owned_frame_bytes_current > 0)
-    );
     assert!(
         state
             .registry
@@ -639,15 +523,16 @@ async fn the_closure_debt_pass_reaches_a_debt_behind_waiting_ones() {
     state.registry.invalidate(&sref);
     rig_create(addr, "z-idle", &bearer).await;
 
-    let mut closed = false;
-    for _ in 0..6 {
+    let mut asked = None;
+    for _ in 0..3 {
         crate::billing::replaced::settle_replaced(&state).await;
-        closed = gauge_closes(&engine, identity).await;
-        if closed {
-            break;
-        }
+        asked = asked.or(purge_asked(&engine, identity).await);
     }
-    assert!(closed, "the debt behind 65 waiting ones was never reached");
+    assert_eq!(
+        asked,
+        Some(expired_at),
+        "the debt behind 65 waiting ones was never reached"
+    );
     engine_shutdown(&state).await;
 }
 
@@ -673,8 +558,6 @@ fn cancellation_read_envelope(at_ms: i64) -> crate::billing::UsageEnvelope {
             rows: vec![ReadRow {
                 identity: BillingIdentity {
                     container_id: "proj".into(),
-                    stream_id: "ab".repeat(8),
-                    stream_name: "orders".into(),
                 },
                 read_payload_bytes: 73,
                 read_records: 1,
@@ -742,13 +625,7 @@ async fn r09_active_rollup_cancels_entered_read_and_replays_ledger_once() {
     crate::billing::spawn_rollup(state.clone(), String::new(), &tasks);
     stop_entered_rollup(&tasks, &entered).await;
     assert_eq!(rollup.cursor().await.unwrap(), None);
-    assert!(
-        rollup
-            .month_row(&month, "proj", &"ab".repeat(8))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(rollup.month_row(&month, "proj").await.unwrap().is_none());
     source_store.release_hold();
     assert_eq!(crate::billing::rollup_step(&state).await.unwrap(), 1);
     assert_eq!(
@@ -763,11 +640,7 @@ async fn r09_active_rollup_cancels_entered_read_and_replays_ledger_once() {
         .unwrap();
     assert_eq!(after, before);
     rollup.apply_page(&[envelope], &after.1).await.unwrap();
-    let row = rollup
-        .month_row(&month, "proj", &"ab".repeat(8))
-        .await
-        .unwrap()
-        .unwrap();
+    let row = rollup.month_row(&month, "proj").await.unwrap().unwrap();
     assert_eq!(row.read_payload_bytes, 73);
     assert_eq!(row.read_records, 1);
     assert_eq!(row.read_operations, 1);
@@ -798,14 +671,14 @@ async fn r09_active_rollup_cancels_entered_publication_and_retains_artifact_debt
     rollup.db.flush().await.unwrap();
     let before = rollup.pending_artifacts(64).await.unwrap();
     assert_eq!(before.len(), 1);
-    let expected = serde_json::to_vec(&before[0].4).unwrap();
+    let expected = serde_json::to_vec(&before[0].3).unwrap();
     let entered = publication_store.hold_class(StoreOp::Put, ObjClass::Other, u64::MAX);
     let tasks = crate::tasks::TaskSupervisor::new();
     crate::billing::spawn_rollup(state.clone(), String::new(), &tasks);
     stop_entered_rollup(&tasks, &entered).await;
     let after = rollup.pending_artifacts(64).await.unwrap();
     assert_eq!(after.len(), 1);
-    assert_eq!(serde_json::to_vec(&after[0].4).unwrap(), expected);
+    assert_eq!(serde_json::to_vec(&after[0].3).unwrap(), expected);
     assert_eq!(
         rollup.cursor().await.unwrap().as_deref(),
         Some("source-page")
@@ -825,10 +698,9 @@ async fn r09_active_rollup_cancels_entered_publication_and_retains_artifact_debt
     );
     assert!(rollup.pending_artifacts(64).await.unwrap().is_empty());
     use object_store::ObjectStoreExt;
-    let (_, month, project, stream_id, _) = &before[0];
-    let path = object_store::path::Path::from(format!(
-        "telemetry/usage-monthly/{project}/{stream_id}/{month}.json"
-    ));
+    let (_, month, project, _) = &before[0];
+    let path =
+        object_store::path::Path::from(format!("telemetry/usage-monthly/{project}/{month}.json"));
     let published = state
         .data_store
         .get(&path)

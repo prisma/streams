@@ -1,6 +1,6 @@
 //! Read delivery observations and their ordered sealed batches share one owner.
 use super::read_records::{READ_BATCH_ROW_BYTES, split_rows};
-use super::{BillingIdentity, MeterSource, ReadBatch, ReadRow, is_reserved_stream};
+use super::{BillingIdentity, MeterSource, ReadBatch, ReadRow};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, atomic::AtomicU64};
 
@@ -98,9 +98,6 @@ impl ReadUsageAccumulator {
         reason = "ReadUsageAccumulator meter; a poisoned transfer may have only partly charged a delivery; silently accepting another observation would hide incomplete billing"
     )]
     pub(crate) fn meter(&self, id: &BillingIdentity, d: RowDelta) {
-        if is_reserved_stream(&id.stream_name) {
-            return;
-        }
         let mut state = self.state.lock().unwrap();
         self.observe_locked(&mut state, id, d);
     }
