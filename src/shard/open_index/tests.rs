@@ -426,12 +426,15 @@ async fn an_open_repairs_an_index_row_whose_tail_is_sealed() {
     );
 }
 
-/// `open` without the log's compactor: four flushed tables are SlateDB's `min_compaction_sources`,
-/// so a compactor would compact them while the test writes or measures (on Linux CI it did, mid
-/// load), and the layout under measurement would depend on its timing.
+/// `open` without the log's compactor or garbage collector: four flushed tables are SlateDB's
+/// `min_compaction_sources`, so a compactor would compact them while the test writes or measures
+/// (on Linux CI it did, mid load), and the garbage collector's startup sweep reads manifests
+/// (`db.get`) on a background task that races `load_or_rebuild_maintenance` once filter-pruned
+/// opens finish fast enough (`+23` `db.get`s).
 async fn open_uncompacted(store: &Arc<dyn ObjectStore>, path: &str) -> slatedb::Db {
     let settings = slatedb::config::Settings {
         compactor_options: None,
+        garbage_collector_options: None,
         ..Default::default()
     };
     crate::native_queue::compaction_guard::shard_log_builder(path, store.clone(), settings)
