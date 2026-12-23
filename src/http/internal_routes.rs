@@ -38,22 +38,10 @@ pub(crate) enum InternalOperation {
     SegmentClose,
     SealFence,
     SegmentScan,
-    QueueCursor,
-    ConsumerSweep,
     TelemetryAppend,
     /// A sealed segment's dedupe lanes, read by the owner of a successor
     /// segment (`segment_lanes`).
     SegmentLanes,
-    /// A consumer's Receive on a segment its home instance does not own
-    /// (`segment_consumer`).
-    SegmentReceive,
-    /// A consumer's Settle there.
-    SegmentSettle,
-    /// A waiting pull's readiness request there.
-    SegmentReady,
-    /// An append on behalf of an internal caller that does not own the
-    /// target segment (`segment_append`): a dead-letter copy.
-    SegmentAppend,
     /// How hot a segment is at its owner, asked before a merge
     /// (`segment_heat`).
     SegmentHeat,
@@ -69,14 +57,8 @@ impl InternalOperation {
             Self::SegmentClose => "segment-close",
             Self::SealFence => "seal-fence",
             Self::SegmentScan => "segment-scan",
-            Self::QueueCursor => "queue-cursor",
-            Self::ConsumerSweep => "consumer-sweep",
             Self::TelemetryAppend => "telemetry-append",
             Self::SegmentLanes => "segment-lanes",
-            Self::SegmentReceive => "segment-receive",
-            Self::SegmentSettle => "segment-settle",
-            Self::SegmentReady => "segment-ready",
-            Self::SegmentAppend => "segment-append",
             Self::SegmentHeat => "segment-heat",
         }
     }
@@ -114,14 +96,6 @@ pub(super) fn table() -> Router<Arc<AppState>> {
             post(super::internal_segment_close),
         )
         .route("/v1/internal/seal-fence/{*name}", post(internal_seal_fence))
-        .route(
-            "/v1/internal/sweep-segment/{*name}",
-            post(super::internal_sweep_segment),
-        )
-        .route(
-            "/v1/internal/queue-cursor/{*name}",
-            get(super::internal_queue_cursor),
-        )
         .route("/v1/internal/segment-scan/{*name}", get(segment_scan))
         .route(
             "/v1/internal/telemetry-append/{*name}",
@@ -132,29 +106,11 @@ pub(super) fn table() -> Router<Arc<AppState>> {
             get(segment_lanes::segment_lanes),
         )
         .route(
-            "/v1/internal/segment-receive/{*name}",
-            post(segment_consumer::segment_receive),
-        )
-        .route(
-            "/v1/internal/segment-settle/{*name}",
-            post(segment_consumer::segment_settle),
-        )
-        .route(
-            "/v1/internal/segment-ready/{*name}",
-            post(segment_consumer::segment_ready),
-        )
-        .route(
-            "/v1/internal/segment-append/{*name}",
-            post(segment_append::segment_append),
-        )
-        .route(
             "/v1/internal/segment-heat/{*name}",
             post(segment_heat::segment_heat),
         )
 }
 
-mod segment_append;
-mod segment_consumer;
 mod segment_heat;
 mod segment_lanes;
 

@@ -440,7 +440,7 @@ each refusal with stubbed `gh` and `npm`.
    AND paced) + installed-tarball SDK smoke.
 3. Build musl, e_machine gate, upload with `.rev`.
 4. WAN smoke on the retained edge (field gate or the scenario smoke
-   relevant to the change — e.g. `scripts/consumer-saga-smoke.sh`).
+   relevant to the change).
 5. `scripts/release-provenance.sh` → paste into
    RELEASE-PRODUCT-SURFACE.md → docs commit → tag.
 6. The SDK, after the RC is certified and by the owner (§7, "Publishing

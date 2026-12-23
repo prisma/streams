@@ -73,11 +73,6 @@ impl ResidentMap {
     }
 
     #[cfg(test)]
-    pub(in crate::shard) fn remove(&mut self, hash: &[u8; 16]) -> Option<Arc<StreamHandle>> {
-        self.map.remove(hash)
-    }
-
-    #[cfg(test)]
     pub(in crate::shard) fn contains_key(&self, hash: &[u8; 16]) -> bool {
         self.map.contains_key(hash)
     }

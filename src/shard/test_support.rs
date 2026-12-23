@@ -148,16 +148,6 @@ pub(super) async fn held_billing_read(prefix: &str) {
     held.in_flight.fetch_sub(1, Ordering::SeqCst);
 }
 
-/// Hold `prefix`'s queue-state loads from now on.
-pub(super) fn hold_queue_reads(prefix: &str) -> Arc<HeldReads> {
-    hold_billing_reads(&format!("{prefix}#queue"))
-}
-
-/// One queue-state load of `prefix`: held while its shard's are.
-pub(super) async fn held_queue_read(prefix: &str) {
-    held_billing_read(&format!("{prefix}#queue")).await;
-}
-
 /// Hold `prefix`'s native-queue state-row loads from now on.
 pub(super) fn hold_native_state_reads(prefix: &str) -> Arc<HeldReads> {
     hold_billing_reads(&format!("{prefix}#native-state"))
@@ -205,14 +195,14 @@ pub(super) async fn held_native_row_read(prefix: &str) {
     held_billing_read(&format!("{prefix}#native-row")).await;
 }
 
-/// Hold `prefix`'s consumer-record reads from now on.
-pub(super) fn hold_config_reads(prefix: &str) -> Arc<HeldReads> {
-    hold_billing_reads(&format!("{prefix}#config"))
+/// Hold `prefix`'s consumer-row reads from now on.
+pub(super) fn hold_consumer_reads(prefix: &str) -> Arc<HeldReads> {
+    hold_billing_reads(&format!("{prefix}#consumer"))
 }
 
-/// One consumer-record read of `prefix`: held while its shard's are.
-pub(super) async fn held_config_read(prefix: &str) {
-    held_billing_read(&format!("{prefix}#config")).await;
+/// One consumer-row read of `prefix`: held while its shard's are.
+pub(super) async fn held_consumer_read(prefix: &str) {
+    held_billing_read(&format!("{prefix}#consumer")).await;
 }
 
 /// Test-only: stage `meta` as a billed segment stores it (layout 6, f3):
@@ -391,4 +381,45 @@ impl ShardEngine {
             .find(|s| s.first() == offset)
             .map(|s| s.page().raw().clone())
     }
+}
+
+/// Test-only: `op` on `consumer` of `hash`, and its answer.
+pub(super) fn cursor_request(
+    hash: [u8; 16],
+    consumer: &str,
+    op: crate::consumer_cursor::CursorOp,
+) -> (CommitOp, CursorAnswer) {
+    let (resp, answer) = oneshot::channel();
+    let consumer = consumer.to_owned();
+    let request = CursorReq {
+        hash,
+        consumer,
+        op,
+        resp,
+    };
+    (CommitOp::Cursor(request), answer)
+}
+
+pub(super) type CursorAnswer =
+    oneshot::Receiver<Result<crate::consumer_cursor::CursorOut, AppendErr>>;
+
+/// Test-only: the deletion of a consumer `hash` does not have, which writes
+/// nothing, and its answer.
+pub(super) fn absent_consumer(hash: [u8; 16]) -> (CommitOp, CursorAnswer) {
+    let epoch = [0; 16];
+    cursor_request(
+        hash,
+        "c",
+        crate::consumer_cursor::CursorOp::Delete { epoch },
+    )
+}
+
+/// Test-only: a consumer's first checkpoint, of the zero incarnation.
+pub(super) fn first_checkpoint() -> crate::consumer_cursor::CursorOp {
+    crate::consumer_cursor::CursorOp::Put(crate::consumer_cursor::Checkpoint {
+        epoch: [0; 16],
+        at_ms: 5,
+        routing_key: None,
+        cursor: None,
+    })
 }

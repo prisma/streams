@@ -183,25 +183,8 @@ mod billing_usage;
 #[path = "tests/container_kind.rs"]
 mod container_kind;
 
-#[path = "tests/consumer_atomicity.rs"]
-mod consumer_atomicity;
-
-#[path = "tests/consumer_delete.rs"]
-mod consumer_delete;
-
-#[path = "tests/consumer_generations.rs"]
-mod consumer_generations;
-
-#[path = "tests/consumer_owners.rs"]
-mod consumer_owners;
 #[path = "tests/consumer_product.rs"]
 mod consumer_product;
-
-#[path = "tests/consumer_runs.rs"]
-mod consumer_runs;
-
-#[path = "tests/consumer_saga.rs"]
-mod consumer_saga;
 
 #[path = "tests/json_fidelity.rs"]
 mod json_fidelity;
@@ -485,9 +468,6 @@ mod review_readiness;
 
 #[path = "tests/append_application.rs"]
 mod append_application;
-
-#[path = "tests/consumer_dlq.rs"]
-mod consumer_dlq;
 
 #[path = "tests/read_application.rs"]
 mod read_application;

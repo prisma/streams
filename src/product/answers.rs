@@ -1,5 +1,5 @@
 //! The product's JSON success answers that no cache may store and no handler
-//! module of their own builds: the settle's (WIRE-MATRIX §2.16). `json_ok`
+//! module of their own builds, a consumer's (WIRE-MATRIX §2.12) among them. `json_ok`
 //! (`src/product.rs`) builds the same 200 without `Cache-Control` for the
 //! answers the matrix lists without it: the two usage routes (§2.19, §2.21)
 //! and the fleet-internal receivers. `retry_unavailable` gives every product
@@ -7,8 +7,30 @@
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-/// 200 with `value` as JSON and `Cache-Control: no-store`: the settle's
-/// outcome.
+/// The answer of a browser's preflight on the product surface (WIRE-MATRIX
+/// §2.0). Authorization is a forbidden-wildcard request header: a browser does
+/// not treat `*` as covering it, so a bearer request fails its preflight unless
+/// the list names it.
+pub(super) fn preflight() -> Response {
+    let headers = [
+        ("access-control-allow-origin", "*"),
+        (
+            "access-control-allow-methods",
+            "GET, PUT, POST, DELETE, OPTIONS",
+        ),
+        (
+            "access-control-allow-headers",
+            "authorization, content-type, prisma-encryption-key, \
+             prisma-routing-key, producer-id, producer-epoch, producer-seq, \
+             if-none-match",
+        ),
+        ("access-control-expose-headers", "*"),
+        ("access-control-max-age", "600"),
+    ];
+    (StatusCode::NO_CONTENT, headers).into_response()
+}
+
+/// 200 with `value` as JSON and `Cache-Control: no-store`.
 pub(super) fn json_ok_no_store(value: &serde_json::Value) -> Response {
     (
         StatusCode::OK,
@@ -160,19 +182,16 @@ mod tests {
             class: consumer::FailureClass::Conflict,
             code: "not_stream_owner",
             message: "x".into(),
-            details: None,
             retryable: true,
-            version: None,
             owner: owner.clone(),
             auth: None,
-            deletion_debt: None,
         };
         let mut queue = queues::fail(queues::FailureClass::Conflict, "not_stream_owner", "x");
         queue.retryable = true;
         queue.owner = owner;
         for response in [
             super::super::render_product_append_error(append),
-            super::super::consumer_failure_response(consumer),
+            super::super::consumers::failed(consumer),
             super::super::queues::failure_response(queue),
         ] {
             let replay = response.headers().get("streams-replay-to").cloned();

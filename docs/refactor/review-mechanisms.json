@@ -109,7 +109,7 @@
         {
           "file": "src/shard/billing_read_tests.rs",
           "name": "r13_failed_accounting_reads_preserve_group_and_newer_dirty_version",
-          "sha256": "85b0102a640bc84082802d7f2a3e580a7fac4ac8f26b2877c2b4e6b34659caa5"
+          "sha256": "34319fa96a540bff35e3378b2bff6fd23af365da6782d20ad84e3ff536e7254b"
         }
       ]
     },
@@ -329,35 +329,35 @@
       "obligations": [
         "R21"
       ],
-      "owner": "SDK async consumer iterator",
-      "mechanism": "Break/throw/return cleanup after recorded per-message decisions and parked pull cancellation",
-      "entered_proof": "A yielded message or pending pull entered before consumer cancellation",
-      "oracle": "Only processed decisions settle once; undecided messages retained; settlement/handler errors remain observable",
+      "owner": "SDK consumer loop over its durable cursor",
+      "mechanism": "A consumer's subscribe loop commits a page's cursor only once the loop has taken all of its records; break, throw, abort and a refused commit end it (layout 10, edge change #314: the lease iterator and its settlement are gone)",
+      "entered_proof": "A yielded record or a held long-poll entered before the loop ends",
+      "oracle": "The exact commit list: every page taken whole and no page left part way; handler and commit errors reach the caller",
       "configuration": {
         "runtime": "Node built package"
       },
-      "limitations": "Live consumer lease timing and Bun/Deno remain pending.",
+      "limitations": "Bun/Deno remain pending.",
       "execution": "requires_final_head_receipt",
       "tests": [
         {
           "file": "sdk/scripts/consumer-cleanup.test.mjs",
-          "name": "ack then break submits only the yielded message's decision",
-          "sha256": "1586f6015dbd6ec5e2ff6818e466e1f09bab5f01a9449b373b491c06ea9b3a44"
+          "name": "a page's cursor is committed once the loop has taken all of its records",
+          "sha256": "d594ae3bb9e19a67ba6b798c09381634bb7464ad56df4cd39019652ab86b009b"
         },
         {
           "file": "sdk/scripts/consumer-cleanup.test.mjs",
-          "name": "handler throw settles recorded decisions and retains the handler exception",
-          "sha256": "1586f6015dbd6ec5e2ff6818e466e1f09bab5f01a9449b373b491c06ea9b3a44"
+          "name": "a handler's exception ends the loop and commits nothing of its page",
+          "sha256": "d594ae3bb9e19a67ba6b798c09381634bb7464ad56df4cd39019652ab86b009b"
         },
         {
           "file": "sdk/scripts/consumer-cleanup.test.mjs",
-          "name": "settlement failure surfaces on break and remains visible beside handler failure",
-          "sha256": "1586f6015dbd6ec5e2ff6818e466e1f09bab5f01a9449b373b491c06ea9b3a44"
+          "name": "a commit the server refuses ends the loop with its error",
+          "sha256": "d594ae3bb9e19a67ba6b798c09381634bb7464ad56df4cd39019652ab86b009b"
         },
         {
           "file": "sdk/scripts/consumer-cleanup.test.mjs",
-          "name": "iterator return cancels an in-flight parked pull",
-          "sha256": "1586f6015dbd6ec5e2ff6818e466e1f09bab5f01a9449b373b491c06ea9b3a44"
+          "name": "an abort ends a loop waiting at the tail, every page it took committed",
+          "sha256": "d594ae3bb9e19a67ba6b798c09381634bb7464ad56df4cd39019652ab86b009b"
         }
       ]
     },
@@ -847,14 +847,14 @@
         {
           "file": "src/shard/retirement_tests.rs",
           "name": "r17b_late_successful_write_settles_without_publishing_retired_effects",
-          "sha256": "7ca186c6b6a7e8a5a377f0ce83726d071c5e497a12de9ac690bd9748e3df9745"
+          "sha256": "6d1d2c46db516ecacc646d7c6ded3c5a6da05ee20a46828448dafb2b90b73922"
         }
       ],
       "support_functions": [
         {
           "file": "src/shard/retirement_tests.rs",
           "name": "duplicate_order",
-          "sha256": "e5ede34dafe09be919f256ed44e0bd6b3bfd28fb34375b0e4d63acf30fa8cd54"
+          "sha256": "1214ad7a68d545772f296dcb93739937466f24e52bcc4f2dc622370a5b10de71"
         },
         {
           "file": "src/shard/retirement_tests.rs",
@@ -1125,9 +1125,9 @@
       "name": "r03a_mixed_transaction_preserves_every_row_reply_and_publication",
       "before_commit": "89884ab114b22929aa93707361e9e8d52c762bc2",
       "before_sha256": "940599f041678935429f3f7443f1f452085df84c9fa48c02ccf9578cf79f4c7f",
-      "after_sha256": "8089e69bb97b9a842d196cd3898308c7ae3f38862ea201cd5e91aee926f03e4e",
+      "after_sha256": "69afa480833808f5c35ffdf7b3396630806b5eff8dac2a4cd84ae2615192dc83",
       "finding": "R17-B/TLA-002-F2",
-      "reason": "Inspect the same groups through CommitHandoff.pending() instead of a bare vector. Every exact row/reply/accounting/publication assertion is unchanged. TLA-002-F2 then changed one assertion on purpose: a failed group no longer keeps its staged seal fence cached, so the cached fence is None after every failure. A staged fence that survives its failed group is not conservative once the SealSuperseded refusal it causes is definitive. The mutation-lane tests then commit the group through a helper that fails if the held dispatch gate holds it; no assertion changed. Layout 6 (f3, 2026-10-27): the billing meta is stored as a static binary row plus usage counters on the tail, and the usage dirty set is in memory, so the test seeds and reads them through `seed_billing`, `stored_billing` and `usage_dirty_version` where it seeded or read the JSON row and its dirty marker; the scenario, its inputs and its assertions are unchanged. Edge #303 (watch retirement before MVP): removes the TouchJournal/TouchFeed publication assertion from the mixed-group fixture while keeping every row, reply, accounting and ring/tail publication assertion unchanged."
+      "reason": "Inspect the same groups through CommitHandoff.pending() instead of a bare vector. Every exact row/reply/accounting/publication assertion is unchanged. TLA-002-F2 then changed one assertion on purpose: a failed group no longer keeps its staged seal fence cached, so the cached fence is None after every failure. A staged fence that survives its failed group is not conservative once the SealSuperseded refusal it causes is definitive. The mutation-lane tests then commit the group through a helper that fails if the held dispatch gate holds it; no assertion changed. Layout 6 (f3, 2026-10-27): the billing meta is stored as a static binary row plus usage counters on the tail, and the usage dirty set is in memory, so the test seeds and reads them through `seed_billing`, `stored_billing` and `usage_dirty_version` where it seeded or read the JSON row and its dirty marker; the scenario, its inputs and its assertions are unchanged. Edge #303 (watch retirement before MVP): removes the TouchJournal/TouchFeed publication assertion from the mixed-group fixture while keeping every row, reply, accounting and ring/tail publication assertion unchanged. Repinned for layout 10 (2026-12-23): its consumer-group operations became the durable cursor row's operations (`CommitOp::Cursor`); the group, its other operations and its assertions are unchanged."
     },
     {
       "file": "src/dst/tests/security_revocation.rs",

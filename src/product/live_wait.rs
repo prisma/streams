@@ -1,6 +1,6 @@
 //! `POST /v1/containers/{container}/live:wait`: the multiplexed wait (layout 6A
 //! package 2, docs/refactor/WIRE-MATRIX.md §2.24). One long-poll carries
-//! every tail, consumer-group pull and watch a client waits on, so a client
+//! every tail a client waits on, so a client
 //! waiting on twenty streams holds one connection, one place in the live
 //! pool and one in its project's share, not twenty of each.
 //!
@@ -12,21 +12,19 @@
 //!    subscription unit a watched stream (`admission::live_units`) and
 //!    reserves its answer, `maxBytes`;
 //! 2. resolves every subscription: one that fails (a stream the token's
-//!    grants do not cover, a wrong key, a missing consumer or watch) is
+//!    grants do not cover, a wrong key) is
 //!    answered with its error at once, without failing the rest;
 //! 3. parks (one place in the live pool and its project's share, however
 //!    many streams it watches) and answers every subscription that is
-//!    ready (tails with records past their cursor, groups whose walk
-//!    leases, watches touched, and any subscription from `now`, whose
-//!    cursor it pins); with none ready it waits on every watched stream's
+//!    ready (tails with records past their cursor, and any from `now`,
+//!    whose cursor it pins); with none ready it waits on every watched stream's
 //!    notifications, its reservation released, until one is ready or
 //!    `waitMs` (25 s at most) passes, then takes back what its woken tails
 //!    appended;
 //! 4. answers 200 `{"results": [...]}` with an entry per answered
-//!    subscription in request order (none at the deadline but its watches'
-//!    cursors), meters one read operation for the answer on its first
-//!    tail's stream, the records and bytes per tail, and one queue
-//!    operation per non-empty lease batch.
+//!    subscription in request order (none at the deadline), and meters one
+//!    read operation for the answer on its first tail's stream and the
+//!    records and bytes per tail.
 //!
 //! Tails share `maxBytes` evenly, so one hot stream cannot starve the
 //! rest: a tail with more to read answers `upToDate: false` and is ready
@@ -46,13 +44,11 @@ use tokio::time::Instant;
 use super::AppState;
 use super::{auth_failure_response, enforce_customer, perr, project_admission, with_product_cors};
 use crate::admission::live_units::UnitRefusal;
-use crate::application::consumer::ConsumerAccess;
 use crate::auth::RequestPrincipal;
 use crate::registry::StreamDesc;
 use crate::tenant::{ProjectId, Scope};
 
 mod cursor_memo;
-mod group;
 mod tail;
 mod wire;
 
@@ -167,6 +163,15 @@ async fn admitted(state: &Arc<AppState>, project: String, req: axum::extract::Re
                 false,
             );
         }
+        Err(wire::Invalid::Retired(message)) => {
+            return perr(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &message,
+                None,
+                false,
+            );
+        }
         Err(wire::Invalid::TooMany(n)) => return too_many(n),
     };
     let units = state.admission.live_units().take(
@@ -270,24 +275,18 @@ struct Serve<'a> {
 }
 
 /// A resolved subscription.
-enum Kind {
-    Tail(Box<tail::Tail>),
-    Group(Box<group::Group>),
-}
-
 struct Slot {
     index: usize,
-    kind: Kind,
+    tail: Box<tail::Tail>,
 }
 
 /// One answered subscription.
 enum Answer {
     Tail(Box<tail::TailAnswer>),
-    Group(group::GroupAnswer),
     Error(u16, serde_json::Value),
 }
 
-impl<'a> Serve<'a> {
+impl Serve<'_> {
     async fn serve(self, subs: Vec<wire::Sub>) -> Response {
         let deadline = self.deadline;
         let ids: Vec<String> = subs.iter().map(|s| s.id.clone()).collect();
@@ -296,21 +295,16 @@ impl<'a> Serve<'a> {
         for (index, sub) in subs.into_iter().enumerate() {
             let stream = sub.stream.clone();
             match self.prepare(sub).await {
-                Ok(kind) => slots.push(Slot { index, kind }),
+                Ok(tail) => slots.push(Slot { index, tail }),
                 Err(refusal) => {
                     crate::audit::observe_denial(self.state, &stream, &Method::POST, &refusal);
                     answers[index] = Some(error_answer(refusal).await);
                 }
             }
         }
-        let first_tail = slots.iter().find_map(|slot| match &slot.kind {
-            Kind::Tail(t) => Some(t.descriptor().clone()),
-            Kind::Group(_) => None,
-        });
+        let first_tail = slots.first().map(|slot| slot.tail.descriptor().clone());
         for slot in &mut slots {
-            if let Kind::Tail(t) = &mut slot.kind {
-                t.arm(self.state).await;
-            }
+            slot.tail.arm(self.state).await;
         }
         // A multiplexed wait is a wait for its whole life: parked from here,
         // so its first walks and their waits for read memory never count
@@ -330,71 +324,41 @@ impl<'a> Serve<'a> {
     }
 
     /// Resolve one subscription; `Err` is its answer.
-    async fn prepare(&self, sub: wire::Sub) -> Result<Kind, Refusal> {
+    async fn prepare(&self, sub: wire::Sub) -> Result<Box<tail::Tail>, Refusal> {
         let name = super::canonical_name(&sub.stream).map_err(Box::new)?;
         // mt-lint: allow(stream-ref-construction): the multiplexed wait's ingress — each subscription names its stream in the body, resolved here once under the request's verified project, as the product entry resolves its path
         let sref = self.project.stream_ref(&name);
-        match sub.spec {
-            wire::Spec::Tail(spec) => {
-                if let Some(p) = self.principal {
-                    p.require(Scope::RecordsRead)
-                        .and_then(|()| p.require_stream(&name))
-                        .map_err(|e| Box::new(auth_failure_response(&e)))?;
-                }
-                let tail = tail::Tail::prepare(self.state, &sref, spec);
-                Ok(Kind::Tail(Box::new(tail.await?)))
-            }
-            wire::Spec::Group(spec) => {
-                let access = self.access();
-                let group = group::Group::prepare(self.state, &access, sref, spec);
-                Ok(Kind::Group(Box::new(group.await?)))
-            }
+        if let Some(p) = self.principal {
+            p.require(Scope::RecordsRead)
+                .and_then(|()| p.require_stream(&name))
+                .map_err(|e| Box::new(auth_failure_response(&e)))?;
         }
+        let tail = tail::Tail::prepare(self.state, &sref, sub.tail);
+        Ok(Box::new(tail.await?))
     }
 
-    fn access(&self) -> ConsumerAccess<'a> {
-        match self.principal {
-            Some(p) => ConsumerAccess::Account(p),
-            None => ConsumerAccess::Deployment,
-        }
-    }
-
-    /// Answer every ready subscription and drop it from the wait. Ready
-    /// groups walk first (each reserving and releasing its own coverage), so
-    /// a request's own tail reservation never stalls a ready group under tight
-    /// read memory; then the parked request takes back what its ready tails
-    /// appended (no room by the deadline: its tails stay unanswered, as a
-    /// woken long-poll's do).
+    /// Answer every ready subscription and drop it from the wait. The parked
+    /// request first takes back what its ready tails appended (no room by the
+    /// deadline: its tails stay unanswered, as a woken long-poll's do).
     async fn act(&self, slots: &mut Vec<Slot>, answers: &mut [Option<Answer>]) {
-        let deadline = self.deadline;
-        for slot in slots.iter_mut() {
-            if let Kind::Group(g) = &mut slot.kind
-                && g.ready()
-                && let Some(answer) = self.walk(g, deadline).await
-            {
-                answers[slot.index] = Some(answer);
-            }
-        }
-        let ready_tails = slots
-            .iter()
-            .filter(|slot| matches!(&slot.kind, Kind::Tail(t) if t.ready()))
-            .count();
+        let ready_tails = slots.iter().filter(|slot| slot.tail.ready()).count();
         let tails_room = ready_tails == 0 || {
             let appended = slots
                 .iter()
-                .filter_map(|slot| match &slot.kind {
-                    Kind::Tail(t) if t.ready() => Some(t.appended()),
-                    Kind::Tail(_) | Kind::Group(_) => None,
-                })
+                .filter(|slot| slot.tail.ready())
+                .map(|slot| slot.tail.appended())
                 .try_fold(0u64, |sum, measured| measured.map(|m| sum + m));
-            crate::admission::park::resume_at_most(deadline, || appended).await
+            crate::admission::park::resume_at_most(self.deadline, || appended).await
         };
         let share = (self.max_bytes / ready_tails.max(1)).max(wire::MIN_MAX_BYTES);
         for slot in slots.iter_mut() {
-            let answer = match &mut slot.kind {
-                Kind::Tail(t) if t.elsewhere() => Some(unwatchable()),
-                Kind::Tail(t) if tails_room && t.ready() => self.read(t, share).await,
-                Kind::Tail(_) | Kind::Group(_) => None,
+            let t = &mut slot.tail;
+            let answer = if t.elsewhere() {
+                Some(unwatchable())
+            } else if tails_room && t.ready() {
+                self.read(t, share).await
+            } else {
+                None
             };
             if answer.is_some() {
                 answers[slot.index] = answer;
@@ -416,30 +380,7 @@ impl<'a> Serve<'a> {
         }
     }
 
-    /// One group walk with its coverage reserved until the deadline; no
-    /// room by then leaves the group unanswered. The walk first waits while
-    /// its project is in read debt, as a waiting pull's does (the walk that
-    /// leased nothing pays its coverage in `pull`).
-    async fn walk(&self, g: &mut group::Group, deadline: Instant) -> Option<Answer> {
-        use crate::admission::park::ReadReservation;
-        if !crate::admission::park::out_of_read_debt(deadline).await {
-            return None;
-        }
-        let reservation = crate::admission::park::reserve_read_until(g.coverage(), deadline).await;
-        if matches!(reservation, ReadReservation::NoRoom) {
-            return None;
-        }
-        let answer = match g.walk(self.state, &self.access()).await {
-            Ok(Some(answer)) => Some(Answer::Group(answer)),
-            Ok(None) => None,
-            Err(refusal) => Some(error_answer(refusal).await),
-        };
-        drop(reservation);
-        answer
-    }
-
-    /// Wait until a watched stream moves, a lease expires or the deadline
-    /// passes. Every notification is registered before the subscriptions are
+    /// Wait until a watched stream moves or the deadline passes. Every notification is registered before the subscriptions are
     /// looked at again, so none between is missed.
     async fn wait(&self, slots: &[Slot]) {
         let deadline = self.deadline;
@@ -447,7 +388,7 @@ impl<'a> Serve<'a> {
         for slot in slots {
             wakes_of(&mut wakes, slot, deadline);
         }
-        if slots.iter().any(Slot::ready) {
+        if slots.iter().any(|slot| slot.tail.ready()) {
             return;
         }
         tokio::select! {
@@ -506,48 +447,21 @@ impl<'a> Serve<'a> {
     }
 }
 
-impl Slot {
-    /// Whether the subscription may answer without waiting.
-    fn ready(&self) -> bool {
-        match &self.kind {
-            Kind::Tail(t) => t.ready(),
-            Kind::Group(g) => g.ready(),
-        }
-    }
-}
-
 type Wake<'w> = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'w>>;
 
-/// Register what wakes `slot`: its tail's commit notification or its group's
-/// segment notifications and earliest lease deadline.
+/// Register what wakes `slot`: its tail's commit notification.
 fn wakes_of<'w>(wakes: &mut FuturesUnordered<Wake<'w>>, slot: &'w Slot, deadline: Instant) {
     let signal = |notified: tokio::sync::futures::Notified<'w>| -> Wake<'w> {
         Box::pin(async move {
             notified.await;
         })
     };
-    match &slot.kind {
-        Kind::Tail(t) => {
-            wakes.extend(t.waiter().map(|w| signal(w.durable.notified())));
-            if let Some(at) = t.poll_at() {
-                wakes.push(Box::pin(async move {
-                    tokio::time::sleep_until(at.min(deadline)).await;
-                }));
-            }
-        }
-        Kind::Group(g) => {
-            wakes.extend(g.notified().into_iter().map(signal));
-            for foreign in g.foreign_wakes(deadline) {
-                wakes.push(Box::pin(async move {
-                    foreign.await;
-                }));
-            }
-            if let Some(at) = g.lease_deadline() {
-                wakes.push(Box::pin(async move {
-                    tokio::time::sleep_until(at.min(deadline)).await;
-                }));
-            }
-        }
+    let t = &slot.tail;
+    wakes.extend(t.waiter().map(|w| signal(w.durable.notified())));
+    if let Some(at) = t.poll_at() {
+        wakes.push(Box::pin(async move {
+            tokio::time::sleep_until(at.min(deadline)).await;
+        }));
     }
 }
 
@@ -569,11 +483,6 @@ impl<'a> Entry<'a> {
                     sealed: t.sealed,
                 }
             }
-            Answer::Group(g) => Entry::Group {
-                id,
-                backlog: g.backlog,
-                messages: g.messages,
-            },
             Answer::Error(status, error) => Entry::Error { id, status, error },
         }
     }
@@ -589,11 +498,6 @@ enum Entry<'a> {
         cursor: String,
         up_to_date: bool,
         sealed: bool,
-    },
-    Group {
-        id: &'a str,
-        backlog: u64,
-        messages: Box<RawValue>,
     },
     Error {
         id: &'a str,
@@ -618,16 +522,6 @@ async fn error_answer(refusal: Refusal) -> Answer {
 
 /// A subscription whose stream this instance does not serve: retryable, so
 /// a client waits on it per stream, where the fleet replays it.
-fn not_owner() -> Response {
-    perr(
-        StatusCode::MISDIRECTED_REQUEST,
-        "not_owner",
-        "this instance does not serve the stream; wait on it per stream",
-        None,
-        true,
-    )
-}
-
 fn unwatchable() -> Answer {
     Answer::Error(
         StatusCode::MISDIRECTED_REQUEST.as_u16(),

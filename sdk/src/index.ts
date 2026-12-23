@@ -203,68 +203,30 @@ export interface ScanRecord<T> {
   value: T;
 }
 
-export interface ConsumerConfig {
-  visibilityTimeoutMs?: number;
-  maxAttempts?: number;
-  deadLetterStream?: string;
-  maxBatchRecords?: number;
+/** Where a consumer stands, as the server stores it. */
+export interface ConsumerCheckpoint {
+  name: string;
+  /** `"beginning"`, or the `cursor` of a page this stream returned. */
+  cursor: string;
+  /** The routing key the consumer reads, or `null` when it names none. */
+  routingKey: string | null;
+  /** When it was last written (epoch ms, the server's clock). */
+  updatedAt: number;
 }
 
-export interface ConsumerMessage<T> {
-  id: string;
-  routingKey: string;
-  attempts: number;
-  leaseToken: string;
-  value: T;
-  ack(): void;
-  retry(options?: { delayMs?: number }): void;
-  extend(options: { visibilityMs: number }): void;
+/** What `stream.consumer()` writes. An omitted field keeps its stored value;
+ * a new consumer starts at `"beginning"` and names no routing key. */
+export interface ConsumerOptions {
+  cursor?: string;
+  routingKey?: string;
 }
 
-export interface PullOptions {
-  /** The most records one batch leases; the server caps it at the
-   * consumer's `maxBatchRecords`, which also applies when it is unset.
-   * A batch can hold several consecutive records of one routing key (a
-   * run), each with its own lease; no other pull receives the key while
-   * any of them is leased. Handle a key's messages in batch order, one at
-   * a time, to keep its order: a message retried (or left undecided)
-   * returns after the same key's later messages that were acknowledged. */
-  max?: number;
-  waitMs?: number;
-  visibilityMs?: number;
+export interface ConsumerReadOptions {
+  maxBytes?: number;
+}
+
+export interface ConsumerSubscribeOptions extends ConsumerReadOptions {
   signal?: AbortSignal;
-}
-
-export type ConsumerIteratorOutcome =
-  | { status: "closed" }
-  | { status: "failed"; error: unknown };
-
-export interface ConsumerIterator<T> extends AsyncIterableIterator<ConsumerMessage<T>> {
-  /** Always resolves, including when JavaScript preserves a loop body's
-   * exception over a concurrent settlement failure during return(). */
-  readonly closed: Promise<ConsumerIteratorOutcome>;
-}
-
-export interface PullBatch<T> {
-  messages: ConsumerMessage<T>[];
-  backlog: number;
-  /** Apply the recorded ack/retry/extend decisions in one request, sent
-   * again with the same decisions after a transport failure or a retryable
-   * 429/503. A replay reports an ack its first attempt applied as `stale`,
-   * and applies a retry or an extend that attempt applied again (counted
-   * `retried`/`extended`, its delay or visibility counted from the replay)
-   * unless the message was delivered again in between (then `stale`).
-   * Every call shares that one settlement. */
-  settle(): Promise<SettleResult>;
-}
-
-export interface SettleResult {
-  acked: number;
-  retried: number;
-  extended: number;
-  dlq: number;
-  stale: number;
-  backlog: number;
 }
 
 export interface SealOptions<T> {
@@ -351,14 +313,6 @@ export class StreamsError extends Error {
   code: string;
   retryable: boolean;
   details?: unknown;
-  /**
-   * On `consumer_deleting` conflicts: the DELETING incarnation's
-   * version token. If the process that started the deletion died
-   * without persisting it, pass this to `Consumer.delete()`'s wire
-   * equivalent (DELETE with `Streams-Consumer-Version`) to resume and
-   * finish the saga.
-   */
-  consumerVersion?: string;
   constructor(
     status: number,
     code: string,
@@ -790,8 +744,6 @@ async function errorFrom(res: Response): Promise<StreamsError> {
     try { await res.body?.cancel(); } catch (cause) { error.cause = cause; }
     return error;
   }
-  const consumerVersion =
-    productHeader(res, "consumer-version") ?? undefined;
   let code = "http_error";
   let message = `HTTP ${res.status}`;
   let retryable = res.status === 429 || res.status === 503;
@@ -848,7 +800,6 @@ async function errorFrom(res: Response): Promise<StreamsError> {
     return new ProducerSequenceReusedError(res.status, message);
   }
   const err = new StreamsError(res.status, code, message, retryable, details);
-  if (consumerVersion !== undefined) err.consumerVersion = consumerVersion;
   if (stated) statedRetryable.add(err);
   return err;
 }
@@ -1013,13 +964,6 @@ function refusalWait(
   if (!rides || !res.headers.has("retry-after")) return undefined;
   const left = started + rideThroughMs - Date.now();
   return left > 0 ? Math.min(Math.max(asked, 1000), left) : undefined;
-}
-
-/** A loop's reconnection: sleep `backoffMs` (abort-aware) and return the
- * next wait, doubled to at most 5 s; a successful request restarts at 1 s. */
-async function reconnectAfter(backoffMs: number, signal?: AbortSignal): Promise<number> {
-  await sleep(backoffMs, signal);
-  return Math.min(backoffMs * 2, 5000);
 }
 
 /** The client's multiplexed wait, or `undefined` where its subscriptions
@@ -1755,6 +1699,12 @@ export class Stream<T = unknown> {
   }
 
   async *subscribe(options?: SubscribeOptions): AsyncIterable<T> {
+    for await (const page of this._pages(options)) yield* page.records;
+  }
+
+  /** @internal `subscribe()` page by page: each page's records and the
+   * cursor after them. */
+  async *_pages(options?: SubscribeOptions): AsyncGenerator<{ records: T[]; cursor: string }> {
     // Catch-up from the requested position, then long-poll the tail.
     // The committed cursor only advances after a page's records are
     // fully yielded (spec §4.3).
@@ -1806,7 +1756,7 @@ export class Stream<T = unknown> {
           await sleep(1000, options?.signal);
           continue;
         }
-        for (const r of (entry.records ?? []) as T[]) yield r;
+        yield { records: (entry.records ?? []) as T[], cursor: entry.cursor ?? cursor };
         cursor = entry.cursor ?? cursor;
         if (entry.sealed && entry.upToDate) return;
         continue;
@@ -1852,8 +1802,9 @@ export class Stream<T = unknown> {
       }
       const records =
         res.status === 204 ? [] : ((await res.json()) as T[]) ?? [];
-      for (const r of records) yield r;
-      cursor = productHeader(res, "next-cursor") ?? cursor;
+      const next = productHeader(res, "next-cursor") ?? cursor;
+      yield { records, cursor: next };
+      cursor = next;
       const d = productHeader(res, "durable-cursor");
       if (d !== null) durableCursor = d;
       const sealed = productHeader(res, "sealed") === "true";
@@ -1887,21 +1838,15 @@ export class Stream<T = unknown> {
     }
   }
 
-  // ---- consumers (spec Stage 2) -------------------------------------
+  // ---- consumers ----------------------------------------------------
 
-  async consumer(name: string, config?: ConsumerConfig): Promise<Consumer<T>> {
-    const res = await req(
-      this.ctx,
-      "PUT",
-      this.path(`/consumers/${encodeURIComponent(name)}`),
-      { ...this.kh(), "content-type": "application/json" },
-      JSON.stringify(config ?? {}),
-    );
-    // The consumer's incarnation token ({stream epoch, generation},
-    // opaque). delete() sends it so a stale retry can never delete a
-    // RECREATED consumer of the same name.
-    const version = productHeader(res, "consumer-version") ?? "";
-    return new Consumer<T>(this.ctx, this, name, version);
+  /** The consumer `name` of this stream: a durable cursor the server keeps,
+   * created on first use. Without options it keeps the checkpoint an
+   * existing consumer has; `options.cursor` moves it there. */
+  async consumer(name: string, options?: ConsumerOptions): Promise<Consumer<T>> {
+    const consumer = new Consumer<T>(this.ctx, this, name);
+    await consumer._put(options ?? {});
+    return consumer;
   }
 
   /** @internal */
@@ -2134,227 +2079,85 @@ export class Producer<T> {
 // ---------------------------------------------------------------------
 // Consumer
 
-/** A pull's answer body. */
-interface PullBody<T> {
-  messages: Array<{
-    id: string;
-    routingKey: string;
-    attempts: number;
-    leaseToken: string;
-    value: T;
-  }>;
-  backlog: number;
-}
-
+/**
+ * A reader's durable place in a stream: one cursor the server keeps under the
+ * consumer's name. A process that stops resumes where it last committed.
+ *
+ * The last commit wins, whoever made it: run one reader per consumer (and per
+ * routing key), and use a native queue (`client.queue()`) to share work
+ * between competing workers.
+ */
 export class Consumer<T> {
-  private ctx: Ctx;
-  private stream: Stream<T>;
-  readonly name: string;
-  /**
-   * Opaque incarnation token ({stream epoch, consumer generation})
-   * from create/get. DELETE requires it: a deletion targets this exact
-   * incarnation, so a stale retry after a recreation gets an
-   * idempotent 204 instead of deleting the replacement.
-   */
-  readonly version: string;
+  constructor(
+    private readonly ctx: Ctx,
+    private readonly stream: Stream<T>,
+    readonly name: string,
+  ) {}
 
-  constructor(ctx: Ctx, stream: Stream<T>, name: string, version: string) {
-    this.ctx = ctx;
-    this.stream = stream;
-    this.name = name;
-    this.version = version;
-  }
-
-  private base(): string {
+  private path(): string {
     return this.stream._path(`/consumers/${encodeURIComponent(this.name)}`);
   }
 
-  async pull(options?: PullOptions): Promise<PullBatch<T>> {
-    const { signal, ...pullOptions } = options ?? {};
-    const res = await req(
-      this.ctx,
-      "POST",
-      `${this.base()}:pull`,
-      { ...this.stream._kh(), "content-type": "application/json" },
-      JSON.stringify(pullOptions),
-      signal,
-    );
-    return this.batchOf((await res.json()) as PullBody<T>);
+  /** @internal */
+  async _put(checkpoint: ConsumerOptions): Promise<ConsumerCheckpoint> {
+    const headers = { ...this.stream._kh(), "content-type": "application/json" };
+    const res = await req(this.ctx, "PUT", this.path(), headers, JSON.stringify(checkpoint));
+    return (await res.json()) as ConsumerCheckpoint;
   }
 
-  /** One wait of `messages()` through the client's multiplexed wait: the
-   * batch it leased, settled as a pull's is. */
-  private async muxBatch(sub: MuxSub, signal: AbortSignal): Promise<PullBatch<T>> {
-    const entry = await sub.next(signal);
-    const refused = entryError(entry);
-    if (refused !== undefined) throw refused;
-    return this.batchOf({
-      messages: (entry.messages ?? []) as PullBody<T>["messages"],
-      backlog: entry.backlog ?? 0,
+  /** The consumer's durable checkpoint. A deleted consumer is refused
+   * `consumer_not_found`. */
+  async get(options?: { signal?: AbortSignal }): Promise<ConsumerCheckpoint> {
+    const res = await req(this.ctx, "GET", this.path(), this.stream._kh(), undefined, options?.signal);
+    return (await res.json()) as ConsumerCheckpoint;
+  }
+
+  /** Store `cursor` (a page's `cursor`, or `"beginning"`) as the consumer's
+   * checkpoint, whatever it was. Resolves once it is durable; safe to send
+   * again. */
+  async commit(cursor: string, options?: { routingKey?: string }): Promise<ConsumerCheckpoint> {
+    return this._put({ cursor, routingKey: options?.routingKey });
+  }
+
+  /** The page after the checkpoint. It commits nothing: commit the page's
+   * `cursor` once its records are handled. */
+  async read(options?: ConsumerReadOptions): Promise<ReadPage<T>> {
+    const at = await this.get();
+    return this.stream.read({
+      maxBytes: options?.maxBytes,
+      from: at.cursor,
+      routingKey: at.routingKey ?? undefined,
     });
   }
 
-  private batchOf(body: PullBody<T>): PullBatch<T> {
-    const acks: Array<{ leaseToken: string }> = [];
-    const retries: Array<{ leaseToken: string; delayMs?: number }> = [];
-    const extends_: Array<{ leaseToken: string; visibilityMs: number }> = [];
-    let settlement: Promise<SettleResult> | undefined;
-    const decide = (record: () => void) => {
-      if (settlement) throw new Error("this batch's settlement has already started");
-      record();
-    };
-    const messages: ConsumerMessage<T>[] = body.messages.map((m) => ({
-      ...m,
-      ack: () => decide(() => { acks.push({ leaseToken: m.leaseToken }); }),
-      retry: (o?: { delayMs?: number }) =>
-        decide(() => { retries.push({ leaseToken: m.leaseToken, delayMs: o?.delayMs }); }),
-      extend: (o: { visibilityMs: number }) =>
-        decide(() => { extends_.push({ leaseToken: m.leaseToken, visibilityMs: o.visibilityMs }); }),
-    }));
-    const submit = async (): Promise<SettleResult> => {
-      if (acks.length + retries.length + extends_.length === 0) {
-        return { acked: 0, retried: 0, extended: 0, dlq: 0, stale: 0, backlog: body.backlog };
-      }
-      // A transport failure is replayed with the same decisions. The server
-      // applies a decision only to a lease of the generation it names: an
-      // ack the lost attempt applied removed its lease, so the replay counts
-      // it `stale`; a retry or an extend kept its lease and generation, so
-      // the replay applies it again and sets its deadline from the replay's
-      // time, unless a pull delivered the message again in between. A
-      // failure after the attempts is this batch's settlement failure;
-      // leases it did not settle expire and are delivered again.
-      const res2 = await req(
-        this.ctx,
-        "POST",
-        `${this.base()}:settle`,
-        { ...this.stream._kh(), "content-type": "application/json" },
-        JSON.stringify({ acks, retries, extends: extends_ }),
-      );
-      return (await res2.json()) as SettleResult;
-    };
-    return { messages, backlog: body.backlog, settle: () => settlement ??= submit() };
+  /** Every record from the checkpoint on, committing each page's cursor once
+   * the loop has taken all of its records. A loop that stops part way (a
+   * break, an exception, a crash) leaves that page uncommitted, so its
+   * records are delivered again: handle a record as one that may repeat. */
+  async *subscribe(options?: ConsumerSubscribeOptions): AsyncIterable<T> {
+    const at = await this.get(options).catch((error) => {
+      if (options?.signal?.aborted) return undefined;
+      throw error;
+    });
+    if (at === undefined) return;
+    let committed = at.cursor;
+    const pages = this.stream._pages({
+      ...options,
+      from: at.cursor,
+      routingKey: at.routingKey ?? undefined,
+    });
+    for await (const page of pages) {
+      yield* page.records;
+      if (page.cursor === committed) continue;
+      await this.commit(page.cursor);
+      committed = page.cursor;
+    }
   }
 
-  /** Pull-process-settle loop: `for await (const msg of consumer) { ...; msg.ack(); }` */
-  [Symbol.asyncIterator](): ConsumerIterator<T> {
-    return this.messages();
-  }
-
-  /** An iterator whose return() immediately cancels a parked pull.
-   * Recorded decisions are settled independently of pull cancellation. */
-  messages(options?: { signal?: AbortSignal }): ConsumerIterator<T> {
-    const controller = new AbortController();
-    const abort = () => controller.abort(options?.signal?.reason);
-    if (options?.signal?.aborted) abort();
-    else options?.signal?.addEventListener("abort", abort, { once: true });
-    let complete!: (outcome: ConsumerIteratorOutcome) => void;
-    const closed = new Promise<ConsumerIteratorOutcome>(resolve => { complete = resolve; });
-    const finish = (outcome: ConsumerIteratorOutcome) => {
-      options?.signal?.removeEventListener("abort", abort);
-      complete(outcome);
-    };
-    const consumer = this;
-    const generator = (async function* () {
-      let backoff = 1000;
-      // Pulls wait through the client's multiplexed wait (`liveMux`) until
-      // the cell says it has none or refuses this stream there.
-      let sub: MuxSub | undefined;
-      let perStream = false;
-      try {
-      while (!controller.signal.aborted) {
-        let batch: PullBatch<T>;
-        try {
-          if (!perStream) {
-            sub ??= liveMux(consumer.ctx)?.open({
-              kind: "group",
-              stream: consumer.stream.name,
-              key: consumer.stream._kh()["streams-encryption-key"]!,
-              group: consumer.name,
-            });
-            if (sub === undefined) perStream = true;
-          }
-          batch = sub !== undefined
-            ? await consumer.muxBatch(sub, controller.signal)
-            : await consumer.pull({ waitMs: 20000, signal: controller.signal });
-        } catch (error) {
-          if (controller.signal.aborted && error === controller.signal.reason) return;
-          if (error instanceof MuxUnavailable ||
-            (error instanceof StreamsError && PER_STREAM_CODES.has(error.code))) {
-            sub?.close();
-            sub = undefined;
-            perStream = true;
-            continue;
-          }
-          // A restart or a busy cell (a transport failure, or a 429/503
-          // after the request's own replays): pull again.
-          if (!retryableRequestError(error)) throw error;
-          backoff = await reconnectAfter(backoff, controller.signal);
-          continue;
-        }
-        backoff = 1000;
-        let processingFailed = false;
-        let processingError: unknown;
-        try {
-          for (const message of batch.messages) {
-            if (controller.signal.aborted) return;
-            yield message;
-          }
-        } catch (error) {
-          processingFailed = true;
-          processingError = error;
-          throw error;
-        } finally {
-          try {
-            await batch.settle();
-          } catch (error) {
-            if (processingFailed) {
-              throw new AggregateError([processingError, error], "consumer processing and settlement failed");
-            }
-            throw error;
-          }
-        }
-      }
-      } finally {
-        sub?.close();
-      }
-    })();
-    const observe = async (operation: Promise<IteratorResult<ConsumerMessage<T>, void>>) => {
-      try {
-        const result = await operation;
-        if (result.done) finish({ status: "closed" });
-        return result;
-      } catch (error) {
-        finish({ status: "failed", error });
-        throw error;
-      }
-    };
-    return {
-      closed,
-      [Symbol.asyncIterator]() { return this; },
-      next: () => observe(generator.next()),
-      return: () => { controller.abort(); return observe(generator.return()); },
-      throw: (error?: unknown) => { controller.abort(); return observe(generator.throw(error)); },
-    };
-  }
-
-  async config(): Promise<ConsumerConfig & { name: string }> {
-    const res = await req(this.ctx, "GET", this.base(), this.stream._kh());
-    return (await res.json()) as ConsumerConfig & { name: string };
-  }
-
-  /** Delete this consumer collection-wide. The server runs a
-   * generation-fenced saga against THIS incarnation (the request
-   * carries this object's version token): 204 means the targeted
-   * incarnation's delivery state is gone on every segment — including
-   * the case where someone else already deleted it, or deleted and
-   * recreated the name (the replacement is never touched). A 5xx means
-   * the deletion is incomplete — retry this call to resume it;
-   * progress is durable, so every retry advances. */
+  /** Delete the checkpoint. Not sent again after a transport failure: a
+   * deletion that succeeded would be refused `consumer_not_found`. */
   async delete(): Promise<void> {
-    const res = await req(this.ctx, "DELETE", this.base(), {
-      ...this.stream._kh(),
-      "streams-consumer-version": this.version,
-    });
+    await req(this.ctx, "DELETE", this.path(), this.stream._kh(), undefined, undefined, false);
   }
 }
 

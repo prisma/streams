@@ -6,6 +6,19 @@ the same version, and published from that candidate's tarball.
 
 ## Unreleased
 
+### Breaking
+
+- A stream consumer is a durable cursor (edge change #314). `stream.consumer(name,
+  { cursor?, routingKey? })` creates or moves it, and a `Consumer` has `get()`,
+  `commit(cursor)`, `delete()`, `read()` and `subscribe()`, which commits each
+  page once its records are taken. Leases are gone with `pull()`,
+  `messages()`, `for await (const message of consumer)`, `ack()`, `retry()`,
+  `extend()`, `settle()`, `ConsumerConfig` (`visibilityTimeoutMs`,
+  `maxAttempts`, `deadLetterStream`, `maxBatchRecords`), `Consumer.version` and
+  `StreamsError.consumerVersion`: competing workers use a native queue
+  (`client.queue()`). A deleted or replaced consumer is refused `404`
+  `consumer_not_found` (it was `unknown_consumer`).
+
 ### Added
 
 - Native queues SDK (`client.queue()`, `client.listQueues()`, `queue.create()`,
@@ -48,9 +61,8 @@ the same version, and published from that candidate's tarball.
   for all its subscriptions through ONE long-poll,
   `POST /v1/containers/{container}/live:wait` (renamed from
   `/v1/projects/{project}/live:wait` in edge change #253): every
-  `subscribe()` tail past its catch-up (`deliver: "durable"`), every
-  consumer iterator (`messages()`, `for await`) and every
-  `Watch.subscribe()`. A client waiting on twenty streams holds one
+  `subscribe()` tail past its catch-up (`deliver: "durable"`), a
+  consumer's included. A client waiting on twenty streams holds one
   connection for its waits, not twenty; the iterators, their signatures
   and what they deliver are unchanged. A cell without the route (`404`) is
   waited on per stream for the client's life, and so is a stream the cell

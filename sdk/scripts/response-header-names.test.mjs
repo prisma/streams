@@ -8,7 +8,7 @@ import { StreamsClient, WrongCellError } from "../dist/index.js";
 // header named Prisma-* (edge change #176), and the server sends each also
 // as Streams-<Name>. This fake server answers as a client behind the edge
 // sees the cell: its answers carry only the Streams- names, never a Prisma-
-// one. Paging, long-poll subscribe, scan, the consumer version and the
+// one. Paging, long-poll subscribe, scan, and the
 // wrong-cell header all work from them.
 const KEY = "A".repeat(43);
 const PAGE = 2;
@@ -58,17 +58,6 @@ function cell() {
       const last = from + 1 >= records.length;
       const headers = last ? { "streams-scan-complete": "true" } : { "streams-next-scan-cursor": `c${from + 1}` };
       return answer(res, 200, [{ routingKey: "", value: records[from] }], headers);
-    }
-    if (path === "/v1/streams/orders/consumers/workers" && req.method === "PUT") {
-      return answer(res, 201, { name: "workers" }, { "streams-consumer-version": "v7" });
-    }
-    if (path === "/v1/streams/orders/consumers/workers" && req.method === "DELETE") {
-      const version = req.headers["streams-consumer-version"];
-      if (version === "v7") {
-        res.writeHead(204);
-        return res.end();
-      }
-      return answer(res, 400, { error: { code: "missing_consumer_version", message: String(version), retryable: false } });
     }
     answer(res, 404, { error: { code: "not_found", message: path, retryable: false } });
   });
@@ -149,17 +138,6 @@ test("scan follows Streams-Next-Scan-Cursor to Streams-Scan-Complete", async () 
     const seen = [];
     for await (const item of orders.scan()) seen.push(item.value.n);
     assert.deepEqual(seen, [1, 2, 3]);
-  });
-});
-
-test("a consumer's delete sends the version its create read from Streams-Consumer-Version", async () => {
-  await withCell(async ({ orders, requests }) => {
-    const workers = await orders.consumer("workers");
-    await workers.delete();
-    assert.deepEqual(requests.slice(-2), [
-      "PUT /v1/streams/orders/consumers/workers",
-      "DELETE /v1/streams/orders/consumers/workers",
-    ]);
   });
 });
 

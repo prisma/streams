@@ -12,7 +12,6 @@ pub(crate) mod creation;
 pub(crate) mod request_work;
 
 pub(crate) mod consumer;
-pub(crate) mod consumer_remote;
 pub(crate) mod peer_call;
 
 pub(crate) mod names;

@@ -148,14 +148,14 @@ async fn workload_jwt_operations_scope_the_internal_surface() {
     .await;
     assert_eq!(st, 401, "segment-read token reached telemetry-append: {st}");
 
-    // consumer-sweep must not open segment scans.
+    // segment-heat must not open segment scans.
     let cs = format!(
         "Bearer {}",
-        sr2_workload_jwt(FLEET_KID, &["consumer-sweep"], now)
+        sr2_workload_jwt(FLEET_KID, &["segment-heat"], now)
     );
     let ca = ("authorization", cs.as_str());
     let (st, _, _) = hreq(addr, "GET", "/v1/internal/segment-scan/opx", &[ca], b"").await;
-    assert_eq!(st, 401, "consumer-sweep token reached segment-scan: {st}");
+    assert_eq!(st, 401, "segment-heat token reached segment-scan: {st}");
 
     // An UNKNOWN operation name grants nothing.
     let junk = format!(

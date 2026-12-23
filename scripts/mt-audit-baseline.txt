@@ -9,14 +9,11 @@ internal-target	src/product.rs	h("streams-internal-seg").and_then(|v| v.parse::<
 internal-target	src/product.rs	let matches = h("streams-internal-identity")
 internal-target	src/product/tests.rs	"streams-internal-identity",
 internal-target	src/product/tests.rs	"streams-internal-seg",
-stream-hash	src/application/consumer/delivery.rs	keys_map.insert(r.off, crate::crypto::stream_hash(&r.rkey));
 stream-hash	src/application/creation/initialization.rs	key_hash: crate::crypto::stream_hash(""),
 stream-hash	src/bin/keys.rs	let hash = crypto::stream_hash(&stream);
 stream-hash	src/crypto/compress_tests.rs	let hash = stream_hash("s");
 stream-hash	src/crypto/tests.rs	let hash = stream_hash("s1");
 stream-hash	src/dst/runtime.rs	key_hash: crate::crypto::stream_hash(rk),
-stream-hash	src/dst/tests/consumer_atomicity.rs	keys_map.insert(0, crate::crypto::stream_hash("k0"));
-stream-hash	src/dst/tests/consumer_atomicity.rs	keys_map.insert(1, crate::crypto::stream_hash("k1"));
 stream-hash	src/dst/tests/durability_fences.rs	key_hash: crate::crypto::stream_hash(""),
 stream-hash	src/dst/tests/fixture_storage.rs	key_hash: crate::crypto::stream_hash(""),
 stream-hash	src/dst/tests/fixture_storage.rs	key_hash: crate::crypto::stream_hash(rk),

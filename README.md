@@ -11,11 +11,11 @@ The service exposes **three HTTP surfaces** (plus container-level endpoints):
 
 - **`/v1/streams/{name}` — the Prisma product streams API** (the primary
   streams product). Typed collections with routing-key records, producer
-  sessions, consumer groups, watches, and a seal lifecycle. Uses `Streams-*`
+  sessions, durable-cursor consumers, and a seal lifecycle. Uses `Streams-*`
   headers (also accepted as `Prisma-*`, though the Compute edge strips
   `Prisma-*`) and product cursors. Paired with
-  `POST /v1/containers/{container}/live:wait` for multiplexed tail, consumer,
-  and watch long-polls, and `GET /v1/containers/{container}/usage`. This is
+  `POST /v1/containers/{container}/live:wait` for multiplexed tail
+  long-polls, and `GET /v1/containers/{container}/usage`. This is
   what the [`@prisma/streams` SDK](./sdk/) speaks and what applications
   should build against.
 - **`/v1/queues/{name}` — the Prisma native queues API**
@@ -58,8 +58,7 @@ The service exposes **three HTTP surfaces** (plus container-level endpoints):
   encrypted under a caller-supplied key (`Streams-Encryption-Key`, also
   accepted as `Prisma-Encryption-Key`) the service never stores. Backups are ciphertext.
 - **Product lifecycle.** Typed creation documents, producer sessions with
-  exactly-once semantics, consumer groups (pull/settle, leases, per-key FIFO,
-  DLQ), watches with signed observation URLs, multiplexed container
+  exactly-once semantics, durable-cursor consumers, multiplexed container
   `live:wait`, native queues, and a generation-fenced seal state machine
   (Open → Sealing → Sealed). Stream forking currently exists only on the raw
   `/v1/stream/{name}` Durable Streams surface (internal-only under enforce).

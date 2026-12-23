@@ -3,7 +3,7 @@
 > **Status: pre-cutover for the API surface.** The engine, storage and
 > operational material below is current. The customer-facing API is
 > not: the product surface, its routes, the typed creation document,
-> consumer groups, watches and the layout-version gate are specified in
+> consumers, watches and the layout-version gate are specified in
 > `handover/prisma_streams_surface_spec_prelaunch_hard_cutover/` and
 > reported in `docs/RELEASE-PRODUCT-SURFACE.md`. Where the two disagree
 > about the API, those documents win.
@@ -50,7 +50,7 @@ tails, routing-key reads) re-architected so that:
 | D2 | ACK point = object-store durability | product requirement; implemented via SlateDB's durable-seq watermark (writes applied with `await_durable=false`, acked when `DbStatus.durable_seq` passes their seqnum) |
 | D3 | **Dynamic shard topology** (extendible-hashing trie): shards are bit-prefixes of the stream hash; the service starts at **one shard** and splits a hot shard into its two children (doubling *that* shard) via SlateDB clone-with-projection; merges via manifest-union | separates the scaling unit from the isolation unit (stream); restores cross-stream WAL bundling; the PUT-cost floor and operational footprint scale *with actual usage* instead of a provisioned shard count; each split is one metadata-only operation on one shard, never a global resharding |
 | D4 | One **shard log** SlateDB per shard: ingest, durable+speculative tails, transient tail storage | group commit across all streams on the shard → PUT rate ∝ active shards (bounded), not active streams |
-| D5 | **Two-tier storage** (introduced in layout 6, now `LAYOUT_VERSION = 8` in `src/registry.rs` with entity-tagged keyspaces in `src/keyspace.rs` and shard identity in `src/shard/open_index.rs`): each shard's sealer moves its streams' unsealed pages out of the shard log into immutable **segment objects**, one per seal, located by the seal directory (§3.6) | the shard log's memtable never carries pages into an L0, sealed reads cost one ranged GET per chunk, and a stream's physical size is the length of its chunks plus its unsealed bytes (G10). It replaced the absorber and the per-shard history partitions (layout 6A decision D4) |
+| D5 | **Two-tier storage** (introduced in layout 6, now `LAYOUT_VERSION = 10` in `src/registry.rs` with entity-tagged keyspaces in `src/keyspace.rs` and shard identity in `src/shard/open_index.rs`): each shard's sealer moves its streams' unsealed pages out of the shard log into immutable **segment objects**, one per seal, located by the seal directory (§3.6) | the shard log's memtable never carries pages into an L0, sealed reads cost one ranged GET per chunk, and a stream's physical size is the length of its chunks plus its unsealed bytes (G10). It replaced the absorber and the per-shard history partitions (layout 6A decision D4) |
 | D6 | **One shared bucket** for the three roles (ops, shard logs, data; roles and streams are key prefixes), not per-stream buckets. The decision was three shared buckets, one per role. The binary takes one bucket name (`SLATE_S3_BUCKET`) and one credential pair, and since 2026-09-29 it accepts no per-role bucket argument (edge record #80, which awaits the owner's ratification): a split of the roles over buckets is a code change | avoids bucket-quota and provisioning friction at billions of streams; isolation moves into cryptography (D7); per-stream physical accounting comes from the per-stream DB manifest. Tigris has a global namespace with no per-prefix throughput limits, so bucket *pools* are unnecessary; splitting into pools remains a later option if provider limits ever appear |
 | D7 | Per-stream encryption keys attached to requests, never persisted; **payloads encrypted under per-routing-key subkeys**, since layout 5 as pages under page keys derived from them, with random nonces (see §3.7) | the shard log and the segment objects store the same pages: one append request's records of one routing key, compressed together when that pays, then encrypted once ([docs/crypto-page-v6.md](docs/crypto-page-v6.md)); history copies them without decrypting; tenant deletion = crypto-erasure + async prefix delete. (The original design, per-record ciphertext with deterministic nonces and a block-transformer-encrypted history tier, was replaced by random-nonce frames in R01 and by pages in layout 5.) |
 | D8 | No zstd dictionaries | complexity rejected; per-page zstd (layout 5) is enough |
@@ -125,7 +125,7 @@ contiguous key range — a split is a single `projection_range` per child.
 ### 3.3 Keyspaces
 
 Shard log (one SlateDB per shard; payload bytes are ciphertext). Under
-**`LAYOUT_VERSION = 8`** (`src/keyspace.rs`, `src/registry.rs`,
+**`LAYOUT_VERSION = 10`** (`src/keyspace.rs`, `src/registry.rs`,
 `src/shard/open_index.rs`), every per-entity key starts with the 16-byte
 entity hash (`RouteHash` leading 3 bytes + rest of `SegmentHash`) followed
 by a family byte, so a shard's rows (a bit prefix of the hash) are one
@@ -142,8 +142,10 @@ contiguous key range in a single compaction tree:
                                   routing key, nonce); the body is zstd-1
                                   compressed when that pays, then encrypted once
                                   (src/crypto_page.rs, src/spill/pending.rs)
-<hash16> S s / q / G / ...        idempotent producer state, legacy consumer-group
-                                  queue state, durable seal fence, billing rows
+<hash16> S c <consumer>           a stream consumer's durable cursor (root shard only,
+                                  `src/consumer_cursor.rs`)
+<hash16> S s / G / ...            idempotent producer state, durable seal fence,
+                                  billing rows
                                   (descriptors and tombstones live in the ops-bucket
                                   registry under `registry/v5/containers/...`, never
                                   in the shard log)
@@ -238,7 +240,7 @@ stalls the watermark until backpressure (429) surfaces.
   routing-key summary excludes the key without a GET, and filters fetched
   and unsealed pages by their clear headers. Unlimited key cardinality.
 
-### 3.6 The sealer (layout 6+, now `LAYOUT_VERSION = 8`)
+### 3.6 The sealer (layout 6+, now `LAYOUT_VERSION = 10`)
 
 Per shard, on the owner (`src/shard/seal.rs`): a committed page is appended
 to its stream's pending row as a merge operand and held in memory by the
@@ -510,8 +512,8 @@ lives, encryption, retention, erasure as built, backups) is
   per-stream ingest capacity and billed ingest bytes all measure these
   stored bytes (the project append quota and the queued-body charge are
   taken before the parse, on the client body, which is never smaller).
-  Every read surface (reads, scans, SSE, cross-node reads, consumer
-  Receive `value`, dead-letter copies) returns them unchanged; server-side
+  Every read surface (reads, scans, SSE, cross-node reads) returns them
+  unchanged; server-side
   interpretation (watch keys) parses them correctly rounded and renders
   numbers as JavaScript's `String(v)`. Identities cover client bytes: a
   producer retry must be byte-identical to be a duplicate, and a retry
@@ -535,11 +537,6 @@ lives, encryption, retention, erasure as built, backups) is
   seal the old build completed is answered as `AlreadySealed`, not the
   idempotent success. Roll out when no descriptor owes a final
   (`SealState::owes_final`), or accept and release-note this.
-- **Dead-letter copies** embed the source record's stored text, and a pass
-  that finds the message's own `dlq:{consumer}:{message}` producer already
-  committed at sequence 0 (`producer_sequence_reused`) settles the source
-  lease: that sequence is the delivery. A copy committed by an earlier build
-  just before a crash therefore no longer blocks its message for good.
 - **Watch keys** render every number as the SDK's `String(v)`: integral
   values of 2^63 and beyond no longer saturate to `i64::MAX`, and decimals
   from 1e-6 are no longer written in exponent form.
@@ -703,7 +700,7 @@ Authoritative launch verdicts live in [docs/READINESS.md](./docs/READINESS.md),
 open work in [docs/reviews/2026-09-hardening/NEXT-WORK.md](./docs/reviews/2026-09-hardening/NEXT-WORK.md),
 and the full wire contract in [docs/refactor/WIRE-MATRIX.md](./docs/refactor/WIRE-MATRIX.md).
 
-- **Built — storage and shard engine (`LAYOUT_VERSION = 8`):**
+- **Built — storage and shard engine (`LAYOUT_VERSION = 10`):**
   SlateDB 0.17.0 (`prisma/slatedb` fork) per-shard committer/acker pipeline
   with group-commit pump (`WAL_FLUSH_GAP_MS=100` write tier, D22); entity-tagged
   shard keyspaces (`src/keyspace.rs`, `src/shard/open_index.rs`); per-page
@@ -715,8 +712,8 @@ and the full wire contract in [docs/refactor/WIRE-MATRIX.md](./docs/refactor/WIR
   `streams-keys` CLI (`src/bin/keys.rs`).
 - **Built — HTTP surfaces and SDK:**
   - `/v1/streams/{name}` product API (`src/product.rs`): typed collections,
-    routing-key records, producer sessions, consumer groups (pull/settle/leases/DLQ),
-    watches with signed observation URLs, generation-fenced sealing, `Streams-*` /
+    routing-key records, producer sessions, durable-cursor consumers, generation-fenced
+    sealing, `Streams-*` /
     `Prisma-*` header aliases (`src/header_alias.rs`).
   - `/v1/queues/{name}` native queues (`src/product/queues.rs`, `src/native_queue/`,
     [docs/QUEUES-DESIGN.md](./docs/QUEUES-DESIGN.md)).

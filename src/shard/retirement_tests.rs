@@ -1,7 +1,6 @@
 #![cfg(test)]
 //! R17-B: stop a real transaction after staging/write, with its WAL held.
 use super::*;
-use crate::queue::QueueOp;
 use crate::spill::pending::{parse_pages, pending_key};
 use slatedb::config::{DurabilityLevel, ReadOptions};
 use std::time::Duration;
@@ -245,18 +244,9 @@ async fn duplicate_order(retire: bool, attach_first: bool) {
     let pause = engine.pause_completion(CompletionPhase::NoWrite);
     let commit = engine.test_hold_commit().await;
     let (request, mut retry) = fixture.append();
-    let (tx, mut config) = oneshot::channel();
+    let (op, mut config) = test_support::absent_consumer(HASH);
     engine.try_enqueue(request).unwrap();
-    engine
-        .tx
-        .try_send(CommitOp::Queue {
-            hash: HASH,
-            op: QueueOp::ConfigGet {
-                consumer: "c".into(),
-            },
-            resp: tx,
-        })
-        .unwrap();
+    engine.tx.try_send(op).unwrap();
     drop(commit);
     pause.entered().await;
     if attach_first {
@@ -268,7 +258,7 @@ async fn duplicate_order(retire: bool, attach_first: bool) {
                 .unwrap()
                 .pending()
                 .last()
-                .is_some_and(|g| g.effects.acks.len() == 2 && g.effects.queue_acks.len() == 1)
+                .is_some_and(|g| g.effects.acks.len() == 2 && g.effects.cursor_acks.len() == 1)
         })
         .await;
     }
@@ -417,20 +407,11 @@ async fn r17b_late_successful_write_settles_without_publishing_retired_effects()
         },
         segment_id: 0,
     }));
-    let (config_tx, config) = oneshot::channel();
+    let first = test_support::first_checkpoint();
+    let (op, config) = test_support::cursor_request(HASH, "c", first);
     let (close_tx, closed) = oneshot::channel();
     engine.try_enqueue(request).unwrap();
-    engine
-        .tx
-        .try_send(CommitOp::Queue {
-            hash: HASH,
-            op: QueueOp::ConfigPut {
-                consumer: "c".into(),
-                cfg: Default::default(),
-            },
-            resp: config_tx,
-        })
-        .unwrap();
+    engine.tx.try_send(op).unwrap();
     engine
         .try_close(CloseReq {
             hash: SECOND,
@@ -510,7 +491,7 @@ async fn r17b_late_successful_write_settles_without_publishing_retired_effects()
     );
     assert!(
         replacement
-            .get(crate::queue::config_key(&HASH, "c"))
+            .get(crate::consumer_cursor::key(&HASH, "c"))
             .await
             .unwrap()
             .is_some()

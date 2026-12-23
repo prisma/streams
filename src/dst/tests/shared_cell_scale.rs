@@ -16,7 +16,7 @@ use super::fixture_http::engine_shutdown;
 use super::fixture_livefeed::hub_sse_collect;
 use super::fixture_requests::preq;
 use crate::project_policy::ProjectQuotas;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// A1 (reads, scans, metadata, catalog, forks): for EVERY project and
 /// every reused name, the read of every routing key from the beginning
@@ -119,19 +119,17 @@ async fn fork_attempt_creates_nothing(cell: &Cell, i: usize) {
     );
 }
 
-/// A1 (consumer and producer surfaces): every project's group `g1` on
-/// `orders` drains exactly its own records, and producer `p-1` at
+/// A1 (consumer and producer surfaces): every project's consumer `g1` on
+/// `orders` holds exactly the cursor its project read, and producer `p-1` at
 /// sequence 0 is new in every project once and a duplicate only within
 /// its own project afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn consumer_groups_and_producers_stay_inside_their_project() {
+async fn consumers_and_producers_stay_inside_their_project() {
     let cell = open_cell(CellSpec::open(cell_scale())).await;
     cell.create_everywhere().await;
-    let ledger = seed(&cell).await;
-    for_each(cell.projects, |i| {
-        group_drains_exactly_its_own(&cell, &ledger, i)
-    })
-    .await;
+    seed(&cell).await;
+    for_each(cell.projects, |i| consumer_keeps_its_own_cursor(&cell, i)).await;
+    for_each(cell.projects, |i| own_cursor_is_kept(&cell, i)).await;
     for duplicate in [false, true] {
         for_each(cell.projects, |i| produce_once(&cell, i, duplicate)).await;
     }
@@ -147,63 +145,38 @@ async fn consumer_groups_and_producers_stay_inside_their_project() {
     engine_shutdown(&cell.state).await;
 }
 
-/// Configure `g1` on `orders`, then pull and acknowledge until a pull is
-/// empty: the delivered records are exactly project `i`'s.
-async fn group_drains_exactly_its_own(cell: &Cell, ledger: &Ledger, i: usize) {
-    let path = "/v1/streams/orders/consumers/g1";
-    let (st, _, b) = cell.call(i, "PUT", path, b"{}").await;
-    assert_eq!(
-        st,
-        201,
-        "{} g1: {}",
-        project(i),
-        String::from_utf8_lossy(&b)
-    );
-    let mut got = Vec::new();
-    for _ in 0..16 {
-        let pull = format!("{path}:pull");
-        let (st, _, b) = cell.call(i, "POST", &pull, br#"{"max":100}"#).await;
-        assert_eq!(
-            st,
-            200,
-            "{} pull: {}",
-            project(i),
-            String::from_utf8_lossy(&b)
-        );
-        let v: Value = serde_json::from_slice(&b).unwrap();
-        let msgs = v["messages"].as_array().unwrap();
-        if msgs.is_empty() {
-            break;
-        }
-        let acks: Vec<String> = msgs
-            .iter()
-            .map(|m| {
-                format!(
-                    r#"{{"leaseToken":"{}"}}"#,
-                    m["leaseToken"].as_str().unwrap()
-                )
-            })
-            .collect();
-        let settle = format!(r#"{{"acks":[{}]}}"#, acks.join(","));
-        let (st, _, b) = cell
-            .call(i, "POST", &format!("{path}:settle"), settle.as_bytes())
-            .await;
-        assert_eq!(
-            st,
-            200,
-            "{} settle: {}",
-            project(i),
-            String::from_utf8_lossy(&b)
-        );
-        got.extend(msgs.iter().map(|m| {
-            (
-                m["routingKey"].as_str().unwrap().to_string(),
-                m["value"].clone(),
-            )
-        }));
-    }
-    got.sort_by_key(|(_, v)| marker(v));
-    assert_eq!(got, ledger.stream(i, 0), "{} g1 delivered", project(i));
+const CONSUMER: &str = "/v1/streams/orders/consumers/g1";
+
+/// Project `i`'s cursor past its records of `orders` under `k0`.
+async fn read_cursor(cell: &Cell, i: usize) -> String {
+    let path = "/v1/streams/orders/records?routingKey=k0";
+    let (st, headers, b) = cell.call(i, "GET", path, b"").await;
+    assert_eq!(st, 200, "{}: {}", project(i), String::from_utf8_lossy(&b));
+    headers["prisma-next-cursor"].clone()
+}
+
+/// Checkpoint `g1` at project `i`'s own cursor; the next project's, of the
+/// same stream name, consumer name and encryption key, is refused.
+async fn consumer_keeps_its_own_cursor(cell: &Cell, i: usize) {
+    let checkpoint = async |cursor: String| {
+        let body = json!({"cursor": cursor, "routingKey": "k0"}).to_string();
+        let (st, _, b) = cell.call(i, "PUT", CONSUMER, body.as_bytes()).await;
+        (st, serde_json::from_slice::<Value>(&b).unwrap())
+    };
+    let (st, made) = checkpoint(read_cursor(cell, i).await).await;
+    assert_eq!(st, 201, "{} g1: {made}", project(i));
+    let foreign = read_cursor(cell, (i + 1) % cell.projects).await;
+    let (st, refused) = checkpoint(foreign).await;
+    let refused = (st, refused["error"]["code"].as_str());
+    assert_eq!(refused, (400, Some("invalid_cursor")), "{}", project(i));
+}
+
+/// With every project's `g1` written, project `i`'s is still its own.
+async fn own_cursor_is_kept(cell: &Cell, i: usize) {
+    let own = read_cursor(cell, i).await;
+    let row = cell.json(i, "GET", CONSUMER).await;
+    let got = (row["cursor"].as_str(), row["routingKey"].as_str());
+    assert_eq!(got, (Some(own.as_str()), Some("k0")), "{}", project(i));
 }
 
 /// Append producer `p-1` sequence 0 on `events`/`kp`; the answer must

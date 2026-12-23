@@ -415,7 +415,7 @@ async fn segment_close_receiver_scopes_authorizes_and_is_idempotent() {
         .await
         .unwrap()
         .unwrap();
-    let target = crate::product::InternalTarget::of(&desc, 0).unwrap();
+    let target = crate::application::read_remote::InternalTarget::of(&desc, 0).unwrap();
     let th: Vec<(String, String)> = target
         .headers()
         .iter()

@@ -16,7 +16,7 @@ Catalogue source: `docs/dst/SCENARIO-CATALOG.md` (189 scenarios).
 ## Counts
 
 - scenarios inventoried: **189**
-- mapped to concrete tests: **143** (full 118, partial 23, external 2)
+- mapped to concrete tests: **143** (full 119, partial 22, external 2)
 - unmapped (no concrete test): **46**
 
 Status labels as recorded in the catalogue:
@@ -92,9 +92,9 @@ Existing/Strengthen/L1-now entries are the gaps that matter
 - **HIS-028** (Existing fork/campaign gate): GC cached inventory cannot suppress work — Campaign/fork-level per the label; no src test found for stale boot inventory + obsolete object rediscovery before TTL dead zone.
 - **HIS-029** (L1-now/fork): Latest-version probe gap fallback — GAP: no test for the N known / N+1 missing / N+2 present probe-gap fallback.
 - **HIS-030** (L2-sim/performance): GC concurrent delete throughput and partial failure
-- **QUE-006** (L1-now): Retry and extend race — GAP: the settle API carries acks/retries/extends (src/product.rs:6763) but no test forces stale retry/ack/extend orderings; only settle-side stale fencing exists (9409, 24621).
-- **QUE-010** (L1-now): Consumer merge lineage — GAP: only split lineage (9604) exists; no consumer-across-merge test.
-- **QUE-012** (L2-sim/performance): Bounded queue-state loading
+- **QUE-006** (L1-now): Retry and extend race — Retired with layout 10 (edge change #314): a stream consumer is one durable cursor row; it leases, settles, redelivers and dead-letters nothing. Native queues keep their own leases (docs/QUEUES-DESIGN.md).
+- **QUE-010** (L1-now): Consumer merge lineage — Retired with layout 10 (edge change #314): a stream consumer is one durable cursor row; it leases, settles, redelivers and dead-letters nothing. Native queues keep their own leases (docs/QUEUES-DESIGN.md).
+- **QUE-012** (L2-sim/performance): Bounded queue-state loading — Retired with layout 10 (edge change #314): a stream consumer is one durable cursor row; it leases, settles, redelivers and dead-letters nothing. Native queues keep their own leases (docs/QUEUES-DESIGN.md).
 - **RES-007** (L2 performance): Reject storm protection
 - **RES-008** (L2 CPU model/L3 benchmark): Event-loop starvation model
 - **SEC-008** (L1-now): Catalog transient GET failure — GAP: registry failpoints fail_next_get/fail_next_list exist but are used by the consumer-saga (24317) and quota-seed (29601) tests, not by a catalog page-walk test.

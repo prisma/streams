@@ -177,7 +177,8 @@ fn desc_with(name: &str, epoch_hex: &str) -> StreamDesc {
 }
 
 fn target_headers(d: &StreamDesc, seg: u32) -> HeaderMap {
-    let t = InternalTarget::of(d, seg).expect("descriptor has an epoch");
+    let t = crate::application::read_remote::InternalTarget::of(d, seg)
+        .expect("descriptor has an epoch");
     let mut h = HeaderMap::new();
     for (k, v) in t.headers() {
         h.insert(k, axum::http::HeaderValue::from_str(&v).unwrap());

@@ -650,7 +650,6 @@ mod tests {
             applied: Default::default(),
             producers: HashMap::new(),
             seqs: HashMap::new(),
-            queue: Default::default(),
             hot: Default::default(),
             pending: Default::default(),
         }

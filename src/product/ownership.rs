@@ -6,7 +6,7 @@
 //! (`CreationService::foreign_create`). A queue never splits, so any queue
 //! request for a foreign shard is refused from the ring alone (`foreign_queue`).
 //! A non-create stream request (`Append`, `AppendBatch`, `Read`, `Subscribe`,
-//! `Scan`, `ConsumerPull`, `ConsumerSettle`, `WatchWait`) whose default shard
+//! `Scan`, or one on a consumer, whose row is the root shard's) whose default shard
 //! is foreign checks its descriptor once: if the stream is alive, not a queue
 //! stream, and no segment of it belongs to this instance, it answers
 //! `409 not_stream_owner` with `Streams-Replay-To` and `Retry-After: 1` before
@@ -76,8 +76,9 @@ fn shard_bound_stream(route: &super::ProductRoute, op: ProductOperation) -> Opti
             | Op::Read
             | Op::Subscribe
             | Op::Scan
-            | Op::ConsumerPull
-            | Op::ConsumerSettle
+            | Op::ConsumerPut
+            | Op::ConsumerGet
+            | Op::ConsumerDelete
     ) {
         return None;
     }
@@ -314,8 +315,9 @@ mod tests {
             (&recs, Op::Read),
             (&recs, Op::Subscribe),
             (&col, Op::Scan),
-            (&cons, Op::ConsumerPull),
-            (&cons, Op::ConsumerSettle),
+            (&cons, Op::ConsumerPut),
+            (&cons, Op::ConsumerGet),
+            (&cons, Op::ConsumerDelete),
         ] {
             assert_eq!(shard_bound_stream(route, op), Some("s"), "{op:?}");
         }
@@ -324,9 +326,6 @@ mod tests {
             (&col, Op::Metadata),
             (&col, Op::Delete),
             (&col, Op::Seal),
-            (&cons, Op::ConsumerPut),
-            (&cons, Op::ConsumerGet),
-            (&cons, Op::ConsumerDelete),
             (&usage, Op::Usage),
             (&usage, Op::Append),
         ] {

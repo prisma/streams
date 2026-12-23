@@ -91,8 +91,7 @@ async fn hierarchical_names_do_not_shadow_subresources() {
 
     // That URL is the consumer route, always — a creation document sent
     // there is a bad consumer config, never a collection called
-    // `shop/consumers/records`. Which is why such a name is refused
-    // wherever one can still be written down: as a dead-letter target.
+    // `shop/consumers/records`.
     let (st, _, b) = preq(
         addr,
         "PUT",
@@ -104,21 +103,6 @@ async fn hierarchical_names_do_not_shadow_subresources() {
     assert_eq!(st, 400);
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(v["error"]["code"], "invalid_config");
-    let (st, _, b) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/shop/consumers/w",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("content-type", "application/json"),
-        ],
-        br#"{"deadLetterStream":"shop/consumers/records"}"#,
-    )
-    .await;
-    assert_eq!(st, 400, "an unaddressable name is not a usable target");
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["error"]["code"], "invalid_config");
-
     // A colon is legal in a name; only the known verbs are verbs.
     let (st, _, _) = preq(
         addr,

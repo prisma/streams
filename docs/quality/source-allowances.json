@@ -122,44 +122,9 @@
     {
       "category": "by-path-module",
       "count": 1,
-      "owner": "crate::consumer_atomicity",
-      "path": "src/dst/dst_tests.rs",
-      "syntax": "path = \"tests/consumer_atomicity.rs\""
-    },
-    {
-      "category": "by-path-module",
-      "count": 1,
-      "owner": "crate::consumer_delete",
-      "path": "src/dst/dst_tests.rs",
-      "syntax": "path = \"tests/consumer_delete.rs\""
-    },
-    {
-      "category": "by-path-module",
-      "count": 1,
-      "owner": "crate::consumer_dlq",
-      "path": "src/dst/dst_tests.rs",
-      "syntax": "path = \"tests/consumer_dlq.rs\""
-    },
-    {
-      "category": "by-path-module",
-      "count": 1,
-      "owner": "crate::consumer_generations",
-      "path": "src/dst/dst_tests.rs",
-      "syntax": "path = \"tests/consumer_generations.rs\""
-    },
-    {
-      "category": "by-path-module",
-      "count": 1,
       "owner": "crate::consumer_product",
       "path": "src/dst/dst_tests.rs",
       "syntax": "path = \"tests/consumer_product.rs\""
-    },
-    {
-      "category": "by-path-module",
-      "count": 1,
-      "owner": "crate::consumer_saga",
-      "path": "src/dst/dst_tests.rs",
-      "syntax": "path = \"tests/consumer_saga.rs\""
     },
     {
       "category": "by-path-module",
@@ -892,62 +857,6 @@
     {
       "category": "effect",
       "count": 2,
-      "owner": "crate::a_receive_after_delete_in_the_same_group_is_refused",
-      "path": "src/dst/tests/consumer_atomicity.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 2,
-      "owner": "crate::receive_then_delete_in_one_group_leaves_no_stale_lease",
-      "path": "src/dst/tests/consumer_atomicity.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 2,
-      "owner": "crate::settle_then_delete_in_one_group_leaves_no_stale_rows",
-      "path": "src/dst/tests/consumer_atomicity.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::a_parked_pull_cannot_lease_after_its_generation_was_deleted",
-      "path": "src/dst/tests/consumer_delete.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 2,
-      "owner": "crate::same_group_config_puts_see_each_other",
-      "path": "src/dst/tests/consumer_delete.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::a_parked_saga_never_touches_a_recreated_stream",
-      "path": "src/dst/tests/consumer_generations.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::a_saga_refresh_failure_is_retryable_not_stable",
-      "path": "src/dst/tests/consumer_saga.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::a_saga_vanished_collection_is_idempotent_success",
-      "path": "src/dst/tests/consumer_saga.rs",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 2,
       "owner": "crate::a_fence_waits_for_durability_before_reporting_closed",
       "path": "src/dst/tests/durability_fences.rs",
       "syntax": "tokio::spawn"
@@ -1369,13 +1278,6 @@
       "category": "exception",
       "count": 1,
       "owner": "crate::classify_route",
-      "path": "src/product.rs",
-      "syntax": "allow (clippy :: result_large_err , reason = \"transport boundary returns Axum wire response directly; application errors stay compact\")"
-    },
-    {
-      "category": "exception",
-      "count": 1,
-      "owner": "crate::consumer_key",
       "path": "src/product.rs",
       "syntax": "allow (clippy :: result_large_err , reason = \"transport boundary returns Axum wire response directly; application errors stay compact\")"
     },
@@ -2061,20 +1963,6 @@
     {
       "category": "macro-dsl",
       "count": 1,
-      "owner": "crate::config_value",
-      "path": "src/application/consumer.rs",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::relay_sweep_segment",
-      "path": "src/application/consumer_remote.rs",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
       "owner": "crate::macro(tokio::task_local)",
       "path": "src/application/read_retention_probe.rs",
       "syntax": "tokio::task_local"
@@ -2256,35 +2144,7 @@
     },
     {
       "category": "macro-dsl",
-      "count": 2,
-      "owner": "crate::a_failed_settle_leaves_no_phantom_acks",
-      "path": "src/dst/tests/consumer_atomicity.rs",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
       "count": 1,
-      "owner": "crate::r07_failed_dlq_commit_retains_source_lease_and_exact_retry_settles_once",
-      "path": "src/dst/tests/consumer_dlq.rs",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::a_bounded_cleanup_drains_residue_without_touching_the_live_generation",
-      "path": "src/dst/tests/consumer_generations.rs",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::a_stale_cleanup_replay_never_touches_a_recreated_generation",
-      "path": "src/dst/tests/consumer_generations.rs",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 2,
       "owner": "crate::product_consumer_drains_lineage_across_split",
       "path": "src/dst/tests/consumer_product.rs",
       "syntax": "serde_json::json"
@@ -3005,13 +2865,6 @@
     },
     {
       "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate::queue_keys",
-      "path": "src/golden_tests.rs",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
       "count": 2,
       "owner": "crate::shard_keys",
       "path": "src/golden_tests.rs",
@@ -3140,13 +2993,6 @@
       "category": "unresolved-glob",
       "count": 1,
       "owner": "crate",
-      "path": "src/shard/queue_codec_tests.rs",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
       "path": "src/shard/retirement_tests.rs",
       "syntax": "compiler-resolved import; syntax cannot infer exports"
     },
@@ -3197,48 +3043,6 @@
       "count": 1,
       "owner": "crate",
       "path": "src/shard/transaction/publish.rs",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
-      "path": "src/shard/transaction/queue/cleanup.rs",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
-      "path": "src/shard/transaction/queue/config.rs",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
-      "path": "src/shard/transaction/queue/load.rs",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 2,
-      "owner": "crate",
-      "path": "src/shard/transaction/queue/mod.rs",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
-      "path": "src/shard/transaction/queue/receive.rs",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
-      "path": "src/shard/transaction/queue/settle.rs",
       "syntax": "compiler-resolved import; syntax cannot infer exports"
     },
     {

@@ -32,10 +32,8 @@ use std::sync::{Mutex, PoisonError};
 
 use bytes::Bytes;
 
-/// The index cache's budget: 32 MiB less the lane cache's 4 MiB
-/// (`shard::ShardEngine::LANE_CACHE_BYTES`) and the consumer frontier
-/// memo's 2 MiB (`application::consumer::frontier::FRONTIER_MEMO_BYTES`),
-/// carved from it so the budget lines' sum is unchanged
+/// The index cache's budget, beside the lane cache's
+/// (`shard::ShardEngine::LANE_CACHE_BYTES`) in the budget lines' sum
 /// (`budget::INDEX_AND_READ_BYTES`).
 pub(crate) const INDEX_CACHE_BYTES: u64 = 26 << 20;
 /// The largest value the index cache keeps. A footer has one entry per

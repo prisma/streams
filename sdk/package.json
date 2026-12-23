@@ -1,7 +1,7 @@
 {
   "name": "@prisma/streams",
   "version": "0.3.0-beta.1",
-  "description": "Prisma Streams product SDK — encrypted, append-only collections with routing keys and consumers",
+  "description": "Prisma Streams product SDK — encrypted, append-only collections with routing keys and durable consumers",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -19,7 +19,7 @@
     "event-streaming",
     "append-only",
     "encryption",
-    "consumer-groups"
+    "durable-cursors"
   ],
   "type": "module",
   "main": "./dist/index.js",

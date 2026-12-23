@@ -565,30 +565,27 @@ async fn a_split_drains_due_archive_batches_when_resident_map_is_at_budget() {
     engine_shutdown(&state).await;
 }
 
-/// Resident-segment internal calls and consumer settles (Carbon R1 3(b-i) /
-/// Astra #14–#15): when an incarnation has archived lineage pages, resident
-/// `segment-ready`, `segment-lanes`, and `:settle` calls must load zero
-/// archive pages instead of hydrating the whole archive on every request.
+/// Resident-segment internal calls and consumer checkpoints (Carbon R1
+/// 3(b-i) / Astra #14–#15): when an incarnation has archived lineage pages, a
+/// resident `segment-lanes` and a consumer's checkpoint and its read must load
+/// zero archive pages instead of hydrating the whole archive on every request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn resident_settle_and_internal_routes_load_zero_archive_pages() {
+async fn a_consumer_and_internal_routes_load_zero_archive_pages() {
     use super::fixture_http::http_rig_at;
-    use super::fixture_requests::{create_consumer, hreq};
+    use super::fixture_requests::hreq;
     use super::fixture_runtime::RigRuntime;
-    use crate::application::consumer_remote::ReadyRequest;
     use crate::application::read_remote::InternalTarget;
 
     let _l = gap_lock().lock().await;
     let store = mem();
     let (a, addr_a) = http_rig(store.clone()).await;
     create_json_stream(addr_a, "zero-arc").await;
-    create_consumer(addr_a, "zero-arc", "w", b"{}").await;
     let sref = a.deployment.raw_adapter_sref("zero-arc");
     for n in 0..22 {
         round(&a, &sref, n, || async {}).await;
     }
     let desc = stored(&a, &sref).await;
     assert_eq!(desc.archive_pages().len(), 1);
-    let live_id = live_segment(&a, &sref).await;
     let sealed_resident = desc
         .segments
         .as_ref()
@@ -599,55 +596,12 @@ async fn resident_settle_and_internal_routes_load_zero_archive_pages() {
         .unwrap()
         .seg_id;
 
-    // Append to the resident live segment and pull its lease token on `a`.
-    post_record(addr_a, "zero-arc", Some("ka"), br#"{"n":1}"#).await;
-    let (st, _, raw) = preq(
-        addr_a,
-        "POST",
-        "/v1/streams/zero-arc/consumers/w:pull",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"max":1}"#,
-    )
-    .await;
-    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
-    let pull_json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    let tok = pull_json["messages"][0]["leaseToken"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
     // Shut down `a` and open `b` on the same store with a cold lineage cache.
     engine_shutdown(&a).await;
     let (b, addr_b) = http_rig_at(store, RigRuntime::incarnation(1)).await;
     assert_eq!(b.registry.lineage_pages_held().0, 0);
 
-    // 1. Resident `segment-ready` loads 0 archive pages.
-    let owned_live = InternalTarget::of(&desc, live_id).unwrap().headers();
-    let mut hdrs_live: Vec<(&str, &str)> =
-        owned_live.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    hdrs_live.extend([
-        ("authorization", "Bearer dst-internal-token"),
-        ("content-type", "application/json"),
-    ]);
-    let ready_body = serde_json::to_vec(&ReadyRequest {
-        consumer: "w".into(),
-        generation: 1,
-        wait_ms: 0,
-        seen: None,
-    })
-    .unwrap();
-    let (st, _, raw) = hreq(
-        addr_b,
-        "POST",
-        "/v1/internal/segment-ready/zero-arc",
-        &hdrs_live,
-        &ready_body,
-    )
-    .await;
-    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
-    assert_eq!(b.registry.lineage_pages_held().0, 0);
-
-    // 2. Resident sealed `segment-lanes` loads 0 archive pages.
+    // 1. Resident sealed `segment-lanes` loads 0 archive pages.
     let owned_sealed = InternalTarget::of(&desc, sealed_resident)
         .unwrap()
         .headers();
@@ -660,118 +614,15 @@ async fn resident_settle_and_internal_routes_load_zero_archive_pages() {
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
     assert_eq!(b.registry.lineage_pages_held().0, 0);
 
-    // 3. Consumer `:settle` for a resident lease token loads 0 archive pages.
-    let settle_body = format!(r#"{{"acks":[{{"leaseToken":"{tok}"}}]}}"#);
-    let (st, _, raw) = preq(
-        addr_b,
-        "POST",
-        "/v1/streams/zero-arc/consumers/w:settle",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        settle_body.as_bytes(),
-    )
-    .await;
-    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
-    assert_eq!(b.registry.lineage_pages_held().0, 0);
-    engine_shutdown(&b).await;
-}
-
-/// Merge–resplit diamond (Astra #2): while segment A (low half) holds an
-/// active lease blocking M (merged A+B), M's full range must propagate into
-/// the consumer frontier so re-split high child H cannot deliver `kh=20`
-/// before M delivers `kh=10`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_blocked_merged_segment_holds_back_its_re_split_high_child_until_drained() {
-    use super::fixture_requests::create_consumer;
-    use crate::registry::StreamDesc;
-    use serde_json::Value;
-
-    let (state, addr) = http_rig(mem()).await;
-    let name = "diamond";
-    let key_hdr = [("prisma-encryption-key", PRISMA_KEY)];
-    create_json_stream(addr, name).await;
-    create_consumer(addr, name, "w", br#"{"maxBatchRecords":2}"#).await;
-    let at = StreamDesc::key_point("kh");
-    let low = (0u32..)
-        .map(|n| format!("l{n}"))
-        .find(|k| StreamDesc::key_point(k) < at)
-        .unwrap();
-    let sref = state.deployment.raw_adapter_sref(name);
-    let post = |k: String, n: i64| async move {
-        let body = format!(r#"{{"k":"{k}","n":{n}}}"#);
-        post_record(addr, name, Some(&k), body.as_bytes()).await;
-    };
-    let pull_w = |max: usize| async move {
-        let body = format!(r#"{{"max":{max}}}"#);
-        let (st, _, raw) = preq(
-            addr,
-            "POST",
-            "/v1/streams/diamond/consumers/w:pull",
-            &key_hdr,
-            body.as_bytes(),
-        )
-        .await;
-        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
-        let v: Value = serde_json::from_slice(&raw).unwrap();
-        let msgs = v["messages"].as_array().cloned().unwrap_or_default();
-        let recs: Vec<(String, i64)> = msgs
-            .iter()
-            .map(|m| {
-                (
-                    m["routingKey"].as_str().unwrap().into(),
-                    m["value"]["n"].as_i64().unwrap(),
-                )
-            })
-            .collect();
-        let toks: Vec<String> = msgs
-            .iter()
-            .map(|m| m["leaseToken"].as_str().unwrap().into())
-            .collect();
-        (recs, toks)
-    };
-    let ack_w = |toks: Vec<String>| async move {
-        let items: Vec<String> = toks
-            .iter()
-            .map(|t| format!(r#"{{"leaseToken":"{t}"}}"#))
-            .collect();
-        let body = format!(r#"{{"acks":[{}]}}"#, items.join(","));
-        let (st, _, _) = preq(
-            addr,
-            "POST",
-            "/v1/streams/diamond/consumers/w:settle",
-            &key_hdr,
-            body.as_bytes(),
-        )
-        .await;
-        assert_eq!(st, 200);
-    };
-
-    assert!(crate::scaler3::execute_split(&state, &sref, 0, at).await);
-    post(low.clone(), 1).await;
-    let (recs, tokens_a) = pull_w(1).await;
-    assert_eq!(recs, vec![(low, 1)]);
-    assert!(crate::scaler3::execute_merge(&state, &sref, 1, 2).await);
-    post("kh".into(), 10).await;
-    assert!(crate::scaler3::execute_split(&state, &sref, 3, at).await);
-    post("kh".into(), 20).await;
-
-    let (early, _) = pull_w(2).await;
-    assert!(
-        early.is_empty(),
-        "H must not deliver kh=20 while M is blocked: {early:?}"
-    );
-
-    ack_w(tokens_a).await;
-    let mut rest = Vec::new();
-    for _ in 0..8 {
-        let (recs, toks) = pull_w(2).await;
-        if recs.is_empty() {
-            break;
-        }
-        ack_w(toks).await;
-        rest.extend(recs);
+    // 2. A consumer's checkpoint and its read load 0 archive pages.
+    let consumer = "/v1/streams/zero-arc/consumers/w";
+    for (method, want) in [("PUT", 201), ("GET", 200)] {
+        let key = [("prisma-encryption-key", PRISMA_KEY)];
+        let (st, _, raw) = preq(addr_b, method, consumer, &key, b"").await;
+        assert_eq!(st, want, "{method}: {}", String::from_utf8_lossy(&raw));
+        assert_eq!(b.registry.lineage_pages_held().0, 0);
     }
-    assert_eq!(rest, vec![("kh".to_string(), 10), ("kh".to_string(), 20)]);
-    engine_shutdown(&state).await;
+    engine_shutdown(&b).await;
 }
 
 async fn run_skewed_high_churn(state: &State, sref: &crate::tenant::TenantStreamRef, mid: u64) {
@@ -801,57 +652,25 @@ async fn run_skewed_high_churn(state: &State, sref: &crate::tenant::TenantStream
     }
 }
 
-/// Option 8A + consumer deletion sweep: skewed split/merge churn under a
-/// long-lived sibling archives root + churning history, and deleting a
-/// consumer sweeps its rows on archived segments too.
+/// Option 8A: skewed split/merge churn under a long-lived sibling archives
+/// root + churning history. A consumer's row is the root shard's, whichever
+/// segments leave the descriptor: its checkpoint in the archived root segment
+/// is served after the churn, and it is deleted once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn skewed_split_merge_archives_and_consumer_deletion_sweeps_archived_segments() {
-    use super::fixture_requests::hreq;
-    use crate::registry::StreamDesc;
-    use serde_json::Value;
-
+async fn skewed_split_merge_archives_the_root_and_its_consumer_keeps_its_checkpoint() {
     let (state, addr) = http_rig(mem()).await;
     let name = "skew-arc";
-    let key_hdr = [("prisma-encryption-key", PRISMA_KEY)];
+    let key = [("prisma-encryption-key", PRISMA_KEY)];
     create_json_stream(addr, name).await;
-    let (st, ch, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/skew-arc/consumers/w",
-        &key_hdr,
-        b"{}",
-    )
-    .await;
-    assert_eq!(st, 201);
-    let cver = ch["prisma-consumer-version"].clone();
-    let mid = 0x8000_0000_0000_0000u64;
-    let high_key = (0u32..)
-        .map(|n| format!("hi{n}"))
-        .find(|k| StreamDesc::key_point(k) >= mid)
-        .unwrap();
-    post_record(addr, name, Some(&high_key), br#"{"n":0}"#).await;
-    let (st, _, raw) = preq(
-        addr,
-        "POST",
-        "/v1/streams/skew-arc/consumers/w:pull",
-        &key_hdr,
-        br#"{"max":1}"#,
-    )
-    .await;
+    post_record(addr, name, None, br#"{"n":0}"#).await;
+    let (st, h, _) = preq(addr, "GET", "/v1/streams/skew-arc/records", &key, b"").await;
     assert_eq!(st, 200);
-    let v: Value = serde_json::from_slice(&raw).unwrap();
-    let tok = v["messages"][0]["leaseToken"].as_str().unwrap();
-    let settle = format!(r#"{{"acks":[{{"leaseToken":"{tok}"}}]}}"#);
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        "/v1/streams/skew-arc/consumers/w:settle",
-        &key_hdr,
-        settle.as_bytes(),
-    )
-    .await;
-    assert_eq!(st, 200);
+    let consumer = "/v1/streams/skew-arc/consumers/w";
+    let body = serde_json::json!({"cursor": h["prisma-next-cursor"]}).to_string();
+    let (st, _, stored_row) = preq(addr, "PUT", consumer, &key, body.as_bytes()).await;
+    assert_eq!(st, 201, "{}", String::from_utf8_lossy(&stored_row));
 
+    let mid = 1u64 << 63;
     let sref = state.deployment.raw_adapter_sref(name);
     assert!(crate::scaler3::execute_split(&state, &sref, 0, mid).await);
     run_skewed_high_churn(&state, &sref, mid).await;
@@ -859,38 +678,11 @@ async fn skewed_split_merge_archives_and_consumer_deletion_sweeps_archived_segme
     assert!(!desc.archive_pages().is_empty());
     assert!(desc.segments.as_ref().unwrap().get(0).is_none());
 
-    let del_hdr = [key_hdr[0], ("prisma-consumer-version", cver.as_str())];
-    let (st, _, body) = preq(
-        addr,
-        "DELETE",
-        "/v1/streams/skew-arc/consumers/w",
-        &del_hdr,
-        b"",
-    )
-    .await;
-    assert_eq!(st, 204, "{}", String::from_utf8_lossy(&body));
-    let full = state.registry.get_whole(&sref).await.unwrap().unwrap();
-    let target0 = crate::application::read_remote::InternalTarget::of(&full, 0)
-        .unwrap()
-        .headers();
-    let mut hdrs: Vec<(&str, &str)> = target0.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    hdrs.push(("authorization", "Bearer dst-internal-token"));
-    hdrs.push(("streams-internal-consumer", "w"));
-    hdrs.push(("streams-internal-gen", "1"));
-    let (st, _, raw_cur) = hreq(
-        addr,
-        "GET",
-        "/v1/internal/queue-cursor/skew-arc",
-        &hdrs,
-        b"",
-    )
-    .await;
-    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw_cur));
-    let cur: Value = serde_json::from_slice(&raw_cur).unwrap();
-    assert_eq!(
-        cur["cursor"].as_u64(),
-        Some(0),
-        "deleting consumer must sweep archived segment 0's cursor back to 0: {cur}"
-    );
+    let (st, _, row) = preq(addr, "GET", consumer, &key, b"").await;
+    assert_eq!((st, row), (200, stored_row));
+    for want in [204, 404] {
+        let (st, _, _) = preq(addr, "DELETE", consumer, &key, b"").await;
+        assert_eq!(st, want);
+    }
     engine_shutdown(&state).await;
 }

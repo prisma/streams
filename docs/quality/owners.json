@@ -2241,14 +2241,6 @@
       "reason": "Queue key verification; compile the canonical codec and its generation tests directly; no copied key parser or substitute consumer types."
     },
     {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::tests::macro(proptest::proptest)",
-      "path": "src/queue.rs",
-      "syntax": "proptest::proptest",
-      "reason": "Queue key and lease-window properties; the pinned generator covers validated names and full-width generation/offset values; all cases execute the production codec."
-    },
-    {
       "category": "effect",
       "count": 1,
       "owner": "crate::contend",
@@ -2987,30 +2979,6 @@
     {
       "category": "effect",
       "count": 2,
-      "owner": "crate::a_receive_after_delete_in_the_same_group_is_refused",
-      "path": "src/dst/tests/consumer_atomicity.rs",
-      "reason": "Same-group ordering fixture owns the delete and receive operation handles; both are joined after the held commit is released. Concurrent staging is required for the receive to follow the delete in one write group.",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 2,
-      "owner": "crate::receive_then_delete_in_one_group_leaves_no_stale_lease",
-      "path": "src/dst/tests/consumer_atomicity.rs",
-      "reason": "Same-group atomicity fixture owns the receive and delete operation handles; both are joined after the held commit is released. Concurrent staging is required for the operations to share one write group.",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 2,
-      "owner": "crate::settle_then_delete_in_one_group_leaves_no_stale_rows",
-      "path": "src/dst/tests/consumer_atomicity.rs",
-      "reason": "Same-group atomicity fixture owns the settle and delete operation handles; both are joined after the held commit is released. Concurrent staging is required for the operations to share one write group.",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 2,
       "owner": "crate::a_fence_waits_for_durability_before_reporting_closed",
       "path": "src/dst/tests/durability_fences.rs",
       "reason": "Durability fence fixture owns the held close and the takeover handle; both are joined after dispatch is released. Concurrent execution is required to observe the takeover pending behind the barrier.",
@@ -3182,46 +3150,6 @@
       "owner": "crate::rider_and_seal_in_one_group",
       "path": "src/dst/tests/billing_maintenance.rs",
       "reason": "Test-only rider and seal: two tasks enqueue an append and a requested seal behind a held commit gate so both land in one group; the scenario releases the gate and joins both before asserting.",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::a_parked_pull_cannot_lease_after_its_generation_was_deleted",
-      "path": "src/dst/tests/consumer_delete.rs",
-      "reason": "Parked pull fixture owns the pull handle; it is released and joined before its lease verdict is checked. Concurrent execution is required to delete the generation while the pull is parked.",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 2,
-      "owner": "crate::same_group_config_puts_see_each_other",
-      "path": "src/dst/tests/consumer_delete.rs",
-      "reason": "Same-group configuration fixture owns both put handles; both are joined after the held commit is released. Concurrent staging is required for the puts to share one write group.",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::a_parked_saga_never_touches_a_recreated_stream",
-      "path": "src/dst/tests/consumer_generations.rs",
-      "reason": "Parked saga fixture owns the deletion handle; it is released and joined before the replacement is examined. Concurrent execution is required to recreate the stream while the saga is parked.",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::a_saga_refresh_failure_is_retryable_not_stable",
-      "path": "src/dst/tests/consumer_saga.rs",
-      "reason": "Saga refresh fixture owns the deletion handle; it is joined after the injected refresh failure. Concurrent execution is required to fail the refresh inside the saga's window.",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::a_saga_vanished_collection_is_idempotent_success",
-      "path": "src/dst/tests/consumer_saga.rs",
-      "reason": "Vanished collection fixture owns the deletion handle; it is joined after the collection is removed underneath it. Concurrent execution is required for the saga to observe the vanished collection.",
       "syntax": "tokio::spawn"
     },
     {
@@ -3545,46 +3473,6 @@
       "syntax": "compiler-resolved import; syntax cannot infer exports"
     },
     {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::trace_gather",
-      "path": "src/history/gather.rs",
-      "reason": "Test-only drain trace of the gather pass; the DST harness switches it on through the process environment, and it prints the staged frames without touching absorber state.",
-      "syntax": "std::env::var"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
-      "path": "src/postings_cache/admission_tests.rs",
-      "reason": "Postings cache test module imports its enclosing production owner; the compiler resolves the parent exports and the fixtures pin the slice budget and admission proofs.",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
-      "path": "src/postings_cache/straddle_tests.rs",
-      "reason": "Postings cache test module imports its enclosing production owner; the compiler resolves the parent exports and the fixtures pin the slice budget and admission proofs.",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
-      "path": "src/postings_cache/tests.rs",
-      "reason": "Postings cache test module imports its enclosing production owner; the compiler resolves the parent exports and the fixtures pin the slice budget and admission proofs.",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::macro(proptest::proptest)",
-      "path": "src/postings_cache/tests.rs",
-      "reason": "Postings cache coverage property; generated absorbed boundaries, chunk ends and run positions drive the production cold load and write-through install against a real store, so a slice can never claim past its load target or hide a later install.",
-      "syntax": "proptest::proptest"
-    },
-    {
       "category": "macro-dsl",
       "count": 1,
       "owner": "crate::macro(proptest::proptest)",
@@ -3737,14 +3625,6 @@
       "syntax": "serde_json::json"
     },
     {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::product_consumer_pull",
-      "path": "src/product/consumer_pull.rs",
-      "reason": "The pull reply document {messages, backlog} is framed with the serde macro; its wire shape is pinned by the consumer_product DST tests and WIRE-MATRIX §2.15.",
-      "syntax": "serde_json::json"
-    },
-    {
       "category": "by-path-module",
       "count": 1,
       "owner": "crate::lb",
@@ -3873,22 +3753,6 @@
       "syntax": "compiler-resolved import; syntax cannot infer exports"
     },
     {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
-      "path": "src/shard/queue_publication_tests.rs",
-      "reason": "Shard engine test module imports its enclosing production owner; the compiler resolves the parent exports and the fixtures pin the review scenarios they are named after.",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
-      "path": "src/history/bounded_discovery_tests.rs",
-      "reason": "Discovery test module imports its enclosing production owner; the compiler resolves the parent exports and the fixture pins the pending capacity bound.",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
       "category": "effect",
       "count": 1,
       "owner": "crate::TaskSupervisor::launch_shutdown",
@@ -3911,14 +3775,6 @@
       "path": "src/dst/trace_store_tests/streams.rs",
       "reason": "Trace-store regression leaks one abandoned list stream on purpose so its lifetime guard never runs and reset must refuse; nothing else escapes the test.",
       "syntax": "std::mem::forget"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::HistoryPartition::open",
-      "path": "src/shard/history_partition.rs",
-      "reason": "The one history opener per partition: it outlives the request that started it, is joined through the partition's own state and publishes its result on a watch; no request-scoped supervisor may own it.",
-      "syntax": "tokio::spawn"
     },
     {
       "category": "effect",
@@ -4327,22 +4183,6 @@
       "path": "src/product/usage.rs",
       "reason": "Usage answers are rendered as JSON documents through serde_json's literal macro; the shape is the customer usage contract and no other DSL is embedded.",
       "syntax": "json"
-    },
-    {
-      "category": "effect",
-      "count": 1,
-      "owner": "crate::Absorber::start",
-      "path": "src/history/test_support.rs",
-      "reason": "Test-only absorber start; the DST fixtures drive the absorber through a bare task they abort themselves, so no supervisor is involved.",
-      "syntax": "tokio::spawn"
-    },
-    {
-      "category": "unresolved-glob",
-      "count": 1,
-      "owner": "crate",
-      "path": "src/history/test_support.rs",
-      "reason": "History test support imports its enclosing owner; the compiler resolves the parent exports and the helper only starts an absorber for fixtures.",
-      "syntax": "compiler-resolved import; syntax cannot infer exports"
     },
     {
       "category": "unresolved-glob",
@@ -5579,9 +5419,9 @@
     {
       "category": "macro-dsl",
       "count": 1,
-      "owner": "crate::Serve < 'a >::wait",
+      "owner": "crate::Serve < '_ >::wait",
       "path": "src/product/live_wait.rs",
-      "reason": "The multiplexed wait races its watched streams' notifications against its deadline (WIRE-MATRIX §2.24); either arm only ends the wait and the losing futures are dropped (notify registrations, and touch-journal waiters the journal reaps); pinned by dst_tests::live_wait.",
+      "reason": "The multiplexed wait races its watched streams' notifications against its deadline (WIRE-MATRIX §2.24); either arm only ends the wait and the losing futures are dropped (notify registrations); pinned by dst_tests::live_wait.",
       "syntax": "tokio::select"
     },
     {
@@ -6067,14 +5907,6 @@
     {
       "category": "global",
       "count": 1,
-      "owner": "crate::memo::MEMO",
-      "path": "src/application/consumer/frontier.rs",
-      "reason": "The process's consumer frontier memo (consumer::frontier::FRONTIER_MEMO_BYTES, a spill::budget line carved from the index cache): one byte budget for the process; entries are facts about durable consumer cursors (a sealed segment a consumer generation drained), keyed by registry instance, stream incarnation, generation and consumer, and any entry may be dropped at any time.",
-      "syntax": "std :: sync :: LazyLock < Memo >"
-    },
-    {
-      "category": "global",
-      "count": 1,
       "owner": "crate::<PageCache as Default>::default::INSTANCES",
       "path": "src/registry/lineage_archive.rs",
       "reason": "The next registry number of the process: each registry takes one at construction so a process-wide memo of facts about its incarnations (the consumer frontier memo) never mixes two registries' incarnations, as two instances in one test process would; a counter, no runtime or tenant state.",
@@ -6383,6 +6215,70 @@
       "path": "src/auth_feed/tigris.rs",
       "reason": "Mirrors spawn_refresher's cooperative cancellation loop: selects between cancellation, cadence tick, and rate-limited kid_wakeup before polling Tigris, then cancels promptly if shutdown arrives mid-poll.",
       "syntax": "tokio::select"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::rendered",
+      "path": "src/product/consumers.rs",
+      "reason": "A consumer answer's body, its row's four fields (WIRE-MATRIX §2.12); the compiler checks the expansion and dst_tests::consumer_product asserts the answer.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::numbered",
+      "path": "src/dst/tests/consumer_product.rs",
+      "reason": "A numbered record padded to most of a smallest page, appended by the durable-cursor consumer DSTs; serde macro output is compiled and read back by the DST.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 2,
+      "owner": "crate::a_consumer_checkpoints_a_read_cursor_and_resumes_after_it",
+      "path": "src/dst/tests/consumer_product.rs",
+      "reason": "A checkpoint's request body or the answer expected of it (layout 10); serde macro output is compiled and asserted by the DST.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 3,
+      "owner": "crate::a_consumer_refuses_a_cursor_that_is_not_its_own",
+      "path": "src/dst/tests/consumer_product.rs",
+      "reason": "A checkpoint's request body or the answer expected of it (layout 10); serde macro output is compiled and asserted by the DST.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::product_consumer_drains_lineage_across_split",
+      "path": "src/dst/tests/consumer_product.rs",
+      "reason": "A checkpoint's request body or the answer expected of it (layout 10); serde macro output is compiled and asserted by the DST.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 2,
+      "owner": "crate::consumed",
+      "path": "src/dst/tests/cross_shard_scaling.rs",
+      "reason": "A checkpoint's request body or the answer expected of it (layout 10); serde macro output is compiled and asserted by the DST.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::skewed_split_merge_archives_the_root_and_its_consumer_keeps_its_checkpoint",
+      "path": "src/dst/tests/lineage_archive.rs",
+      "reason": "A checkpoint's request body or the answer expected of it (layout 10); serde macro output is compiled and asserted by the DST.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::consumer_keeps_its_own_cursor",
+      "path": "src/dst/tests/shared_cell_scale.rs",
+      "reason": "A checkpoint's request body or the answer expected of it (layout 10); serde macro output is compiled and asserted by the DST.",
+      "syntax": "serde_json::json"
     }
   ]
 }

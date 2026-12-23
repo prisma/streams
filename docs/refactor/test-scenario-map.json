@@ -1993,13 +1993,14 @@
     "status": "Existing",
     "tests": [
       {
-        "name": "product_consumer_per_key_fifo",
+        "name": "a_consumer_is_created_once_and_leases_nothing",
         "file": "src/dst/tests/consumer_product.rs",
-        "line": 120
+        "line": 164
       }
     ],
     "mapped": true,
-    "coverage": "full"
+    "coverage": "full",
+    "note": "Retired with layout 10 (edge change #314): a stream consumer is one durable cursor row; it leases, settles, redelivers and dead-letters nothing. Native queues keep their own leases (docs/QUEUES-DESIGN.md)."
   },
   {
     "id": "QUE-002",
@@ -2007,13 +2008,14 @@
     "status": "Existing",
     "tests": [
       {
-        "name": "product_consumer_expiry_and_stale_fencing",
+        "name": "a_consumer_is_created_once_and_leases_nothing",
         "file": "src/dst/tests/consumer_product.rs",
-        "line": 226
+        "line": 164
       }
     ],
     "mapped": true,
-    "coverage": "full"
+    "coverage": "full",
+    "note": "Retired with layout 10 (edge change #314): a stream consumer is one durable cursor row; it leases, settles, redelivers and dead-letters nothing. Native queues keep their own leases (docs/QUEUES-DESIGN.md)."
   },
   {
     "id": "QUE-003",
@@ -2021,14 +2023,14 @@
     "status": "L1-now",
     "tests": [
       {
-        "name": "a_failed_queue_write_leaves_no_phantom_leases",
-        "file": "src/dst/tests/consumer_atomicity.rs",
-        "line": 12
+        "name": "r03_a_consumer_answer_shares_its_groups_failure_and_dispatch",
+        "file": "src/shard/consumer_cursor_tests.rs",
+        "line": 200
       }
     ],
     "mapped": true,
     "coverage": "full",
-    "note": "STATUS.md 'forced': failed group write leaves no phantom lease; exact retry re-leases exactly once. IMPLEMENTED since catalogue."
+    "note": "A checkpoint answers once its group is durable, and a refused group leaves no row. Leases and settles: retired with layout 10 (edge change #314): a stream consumer is one durable cursor row; it leases, settles, redelivers and dead-letters nothing. Native queues keep their own leases (docs/QUEUES-DESIGN.md)."
   },
   {
     "id": "QUE-004",
@@ -2036,14 +2038,14 @@
     "status": "L1-now",
     "tests": [
       {
-        "name": "a_failed_settle_leaves_no_phantom_acks",
-        "file": "src/dst/tests/consumer_atomicity.rs",
-        "line": 112
+        "name": "r03_a_consumer_answer_shares_its_groups_failure_and_dispatch",
+        "file": "src/shard/consumer_cursor_tests.rs",
+        "line": 200
       }
     ],
     "mapped": true,
     "coverage": "full",
-    "note": "Explicit 'QUE-004' comment at 16156. STATUS.md 'forced': same tokens settle on retry (acked == 3)."
+    "note": "A checkpoint answers once its group is durable, and a refused group leaves no row. Leases and settles: retired with layout 10 (edge change #314): a stream consumer is one durable cursor row; it leases, settles, redelivers and dead-letters nothing. Native queues keep their own leases (docs/QUEUES-DESIGN.md)."
   },
   {
     "id": "QUE-005",
@@ -2051,14 +2053,14 @@
     "status": "Existing",
     "tests": [
       {
-        "name": "product_consumer_expiry_and_stale_fencing",
+        "name": "a_consumer_is_created_once_and_leases_nothing",
         "file": "src/dst/tests/consumer_product.rs",
-        "line": 226
+        "line": 164
       }
     ],
     "mapped": true,
     "coverage": "full",
-    "note": "Visibility expiry redelivers with attempts+1."
+    "note": "Retired with layout 10 (edge change #314): a stream consumer is one durable cursor row; it leases, settles, redelivers and dead-letters nothing. Native queues keep their own leases (docs/QUEUES-DESIGN.md)."
   },
   {
     "id": "QUE-006",
@@ -2066,7 +2068,7 @@
     "status": "L1-now",
     "tests": [],
     "mapped": false,
-    "note": "GAP: the settle API carries acks/retries/extends (src/product.rs:6763) but no test forces stale retry/ack/extend orderings; only settle-side stale fencing exists (9409, 24621)."
+    "note": "Retired with layout 10 (edge change #314): a stream consumer is one durable cursor row; it leases, settles, redelivers and dead-letters nothing. Native queues keep their own leases (docs/QUEUES-DESIGN.md)."
   },
   {
     "id": "QUE-007",
@@ -2074,19 +2076,14 @@
     "status": "Existing/strengthen",
     "tests": [
       {
-        "name": "product_consumer_dlq_flow",
+        "name": "a_consumer_is_created_once_and_leases_nothing",
         "file": "src/dst/tests/consumer_product.rs",
-        "line": 320
-      },
-      {
-        "file": "src/dst/tests/consumer_dlq.rs",
-        "name": "r07_failed_dlq_commit_retains_source_lease_and_exact_retry_settles_once",
-        "line": 13
+        "line": 164
       }
     ],
     "mapped": true,
-    "coverage": "partial",
-    "note": "Controlled target group-write failure fires; source lease/cursor and target durable count remain unchanged. Exact retry creates one durable DLQ record then settles source once; another retry is stale and creates no duplicate. Crash after DLQ commit before source settlement is still a separate pending matrix leg."
+    "coverage": "full",
+    "note": "Retired with layout 10 (edge change #314): a stream consumer is one durable cursor row; it leases, settles, redelivers and dead-letters nothing. Native queues keep their own leases (docs/QUEUES-DESIGN.md)."
   },
   {
     "id": "QUE-008",
@@ -2100,7 +2097,7 @@
       }
     ],
     "mapped": true,
-    "note": "The typed append boundary now directly proves expected_epoch rejects a same-name replacement before write, including the boundary used by DLQ. A configured consumer/DLQ operation parked across target delete/recreate is still pending; this adjacent test is not claimed as that end-to-end race.",
+    "note": "The typed append boundary proves expected_epoch rejects a same-name replacement before write. The consumer/DLQ half: retired with layout 10 (edge change #314): a stream consumer is one durable cursor row; it leases, settles, redelivers and dead-letters nothing. Native queues keep their own leases (docs/QUEUES-DESIGN.md).",
     "coverage": "partial"
   },
   {
@@ -2111,7 +2108,7 @@
       {
         "name": "product_consumer_drains_lineage_across_split",
         "file": "src/dst/tests/consumer_product.rs",
-        "line": 429
+        "line": 215
       }
     ],
     "mapped": true,
@@ -2123,7 +2120,7 @@
     "status": "L1-now",
     "tests": [],
     "mapped": false,
-    "note": "GAP: only split lineage (9604) exists; no consumer-across-merge test."
+    "note": "Retired with layout 10 (edge change #314): a stream consumer is one durable cursor row; it leases, settles, redelivers and dead-letters nothing. Native queues keep their own leases (docs/QUEUES-DESIGN.md)."
   },
   {
     "id": "QUE-011",
@@ -2131,56 +2128,37 @@
     "status": "L1-now",
     "tests": [
       {
-        "name": "a_stale_delete_retry_cannot_delete_the_replacement_consumer",
-        "file": "src/dst/tests/consumer_generations.rs",
-        "line": 199
+        "name": "a_replaced_streams_consumer_is_not_the_replacements",
+        "file": "src/dst/tests/consumer_product.rs",
+        "line": 194
       },
       {
-        "name": "a_parked_pull_cannot_lease_after_its_generation_was_deleted",
-        "file": "src/dst/tests/consumer_delete.rs",
-        "line": 238
+        "name": "a_groups_operations_on_one_consumer_see_each_other",
+        "file": "src/shard/consumer_cursor_tests.rs",
+        "line": 93
       },
       {
-        "name": "consumer_fence_survives_ownership_move",
-        "file": "src/dst/tests/consumer_saga.rs",
-        "line": 404
+        "name": "a_row_of_another_incarnation_is_absent_and_a_foreign_cursor_writes_nothing",
+        "file": "src/shard/consumer_cursor_tests.rs",
+        "line": 141
       },
       {
-        "name": "queue_config_delete_is_group_local",
-        "file": "src/dst/tests/consumer_atomicity.rs",
-        "line": 229
-      },
-      {
-        "name": "receive_then_delete_in_one_group_leaves_no_stale_lease",
-        "file": "src/dst/tests/consumer_atomicity.rs",
-        "line": 392
-      },
-      {
-        "name": "settle_then_delete_in_one_group_leaves_no_stale_rows",
-        "file": "src/dst/tests/consumer_atomicity.rs",
-        "line": 521
-      },
-      {
-        "name": "a_receive_after_delete_in_the_same_group_is_refused",
-        "file": "src/dst/tests/consumer_atomicity.rs",
-        "line": 669
-      },
-      {
-        "name": "a_split_consumers_deletion_fails_one_segment_then_retries_clean",
-        "file": "src/dst/tests/consumer_delete.rs",
-        "line": 18
+        "name": "skewed_split_merge_archives_the_root_and_its_consumer_keeps_its_checkpoint",
+        "file": "src/dst/tests/lineage_archive.rs",
+        "line": 660
       }
     ],
     "mapped": true,
     "coverage": "full",
-    "note": "IMPLEMENTED since catalogue across rounds 14-19: delete/recreate incarnation fencing (23749), parked pull vs delete (17048), group-local delete semantics (16271-16681), split cleanup retry (16839), fence across ownership move (24621)."
+    "note": "A deletion is one row's, in the root shard: group-local with checkpoints, blind to another incarnation's row, and complete across splits, merges and archived segments (layout 10, edge change #314)."
   },
   {
     "id": "QUE-012",
     "title": "Bounded queue-state loading",
     "status": "L2-sim/performance",
     "tests": [],
-    "mapped": false
+    "mapped": false,
+    "note": "Retired with layout 10 (edge change #314): a stream consumer is one durable cursor row; it leases, settles, redelivers and dead-letters nothing. Native queues keep their own leases (docs/QUEUES-DESIGN.md)."
   },
   {
     "id": "WAT-001",
@@ -2327,19 +2305,19 @@
         "line": 78
       },
       {
-        "name": "dead_letter_link_requires_a_shared_key",
-        "file": "src/dst/tests/consumer_product.rs",
-        "line": 555
-      },
-      {
         "name": "seal_requests_are_identified_and_validated_exactly",
         "file": "src/dst/tests/seal_coordination.rs",
         "line": 480
+      },
+      {
+        "name": "a_consumer_refuses_a_cursor_that_is_not_its_own",
+        "file": "src/dst/tests/consumer_product.rs",
+        "line": 109
       }
     ],
     "mapped": true,
     "coverage": "partial",
-    "note": "Create-resume, DLQ-config, and seal key-check-before-intent legs covered; wrong-key fork and consumer-config legs not separately driven. (11899 line 11955: 'A wrong key must not move the lifecycle at all.')"
+    "note": "Create-resume, consumer-checkpoint, and seal key-check-before-intent legs covered; the wrong-key fork leg is not separately driven. (11899 line 11955: 'A wrong key must not move the lifecycle at all.')"
   },
   {
     "id": "SEC-005",
@@ -2508,12 +2486,12 @@
       },
       {
         "file": "sdk/scripts/consumer-cleanup.test.mjs",
-        "name": "iterator return cancels an in-flight parked pull"
+        "name": "an abort ends a loop waiting at the tail, every page it took committed"
       }
     ],
     "mapped": true,
     "coverage": "full",
-    "note": "Existing real-server smoke aborts fetch. Controlled Node runtime tests park a pull and capture the actual five-second Retry-After timer. The operation is pending before abort, then must complete and clear the held timer before its callback is released; no replay. Mocked transport legs do not substitute for the pending Bun/Deno/live-server runtime matrix."
+    "note": "Existing real-server smoke aborts fetch. Controlled Node runtime tests hold a consumer loop's long poll at the tail and capture the actual five-second Retry-After timer. The operation is pending before abort, then must complete and clear the held timer before its callback is released; no replay. Mocked transport legs do not substitute for the pending Bun/Deno/live-server runtime matrix."
   },
   {
     "id": "SDK-003",
@@ -2741,16 +2719,11 @@
         "name": "idle_stream_handles_evict_and_reload",
         "file": "src/dst/tests/history_recovery.rs",
         "line": 104
-      },
-      {
-        "name": "consumer_fence_survives_ownership_move",
-        "file": "src/dst/tests/consumer_saga.rs",
-        "line": 404
       }
     ],
     "mapped": true,
     "coverage": "full",
-    "note": "Fence (engine-resident), durable handle state reload, and consumer-generation fence across move. Dirty-marker leg covered via 3870/4714 family."
+    "note": "Fence (engine-resident) and durable handle state reload. Dirty-marker leg covered via 3870/4714 family. A consumer keeps no handle state (layout 10)."
   },
   {
     "id": "RES-003",

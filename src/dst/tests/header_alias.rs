@@ -72,22 +72,14 @@ async fn streams_named_request_headers_serve_the_product_surface() {
         "nothing on the default key"
     );
 
-    let cfg = br#"{"visibilityTimeoutMs":5000,"maxAttempts":3}"#;
-    let (st, _, b) = preq(addr, "PUT", "/v1/streams/al/consumers/w", &key, cfg).await;
+    let consumer = "/v1/streams/al/consumers/w";
+    let (st, _, b) = preq(addr, "PUT", consumer, &key, b"{}").await;
     assert_eq!(st, 201, "consumer create: {}", String::from_utf8_lossy(&b));
-    let (st, h, _) = preq(addr, "GET", "/v1/streams/al/consumers/w", &key, b"").await;
+    let (st, _, _) = preq(addr, "GET", consumer, &key, b"").await;
     assert_eq!(st, 200);
-    let version = h
-        .get("prisma-consumer-version")
-        .expect("response keeps the Prisma- name")
-        .clone();
-    let delete = [
-        ("streams-encryption-key", PRISMA_KEY),
-        ("streams-consumer-version", version.as_str()),
-    ];
-    let (st, _, b) = preq(addr, "DELETE", "/v1/streams/al/consumers/w", &delete, b"").await;
+    let (st, _, b) = preq(addr, "DELETE", consumer, &key, b"").await;
     assert_eq!(st, 204, "consumer delete: {}", String::from_utf8_lossy(&b));
-    let (st, _, _) = preq(addr, "GET", "/v1/streams/al/consumers/w", &key, b"").await;
+    let (st, _, _) = preq(addr, "GET", consumer, &key, b"").await;
     assert_eq!(st, 404, "the consumer is gone");
     engine_shutdown(&state).await;
 }
@@ -174,7 +166,7 @@ async fn the_product_preflight_allows_the_streams_forms() {
         .split(',')
         .map(|name| name.trim().to_string())
         .collect();
-    for name in ["encryption-key", "routing-key", "consumer-version"] {
+    for name in ["encryption-key", "routing-key"] {
         assert!(allowed.contains(&format!("prisma-{name}")), "{allowed:?}");
         assert!(allowed.contains(&format!("streams-{name}")), "{allowed:?}");
     }
@@ -239,7 +231,6 @@ async fn product_answers_send_each_prisma_response_header_as_its_streams_name() 
         "scan-complete",
         "durable-cursor",
         "pending-from",
-        "consumer-version",
     ] {
         assert!(
             exposed.contains(&format!("prisma-{name}").as_str()),
@@ -253,10 +244,6 @@ async fn product_answers_send_each_prisma_response_header_as_its_streams_name() 
     let (st, h, _) = preq(addr, "GET", "/v1/streams/rs:scan", &key, b"").await;
     assert_eq!(st, 200);
     assert_mirrored("scan", &h, &["prisma-scan-complete"]);
-    let cfg = br#"{"visibilityTimeoutMs":5000,"maxAttempts":3}"#;
-    let (st, h, _) = preq(addr, "PUT", "/v1/streams/rs/consumers/w", &key, cfg).await;
-    assert_eq!(st, 201);
-    assert_mirrored("consumer create", &h, &["prisma-consumer-version"]);
     let (st, _, _) = preq(addr, "POST", "/v1/streams/rs:seal", &key, b"{}").await;
     assert!(st == 200 || st == 204, "seal: {st}");
     let (st, h, _) = preq(addr, "GET", "/v1/streams/rs/records", &key, b"").await;

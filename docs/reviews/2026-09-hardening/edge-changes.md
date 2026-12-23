@@ -4645,6 +4645,31 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by owner approval (2026-12-23).
 - **Check against commit:** written with the change.
 
+### #314 (this record's commit) — A stream consumer is one durable cursor its reader checkpoints; consumer leases, settlement and dead letters are native queues' alone, and stored layout 10 replaces 9
+
+- **Program item:** Wave 3 performance, cost and simplification program (W3.1). Retires what #3, #10, #20, #105, #114, #123, #200-#202 (the group half) and #306 changed.
+- **Surface:** product and fleet-internal; the stored layout; `@prisma/streams`.
+- **Endpoint:** `PUT`/`GET`/`DELETE /v1/streams/{name}/consumers/{consumer}` (`src/product/consumers.rs`, `src/application/consumer.rs`, `src/consumer_cursor.rs`, `src/shard/transaction/consumer_cursor.rs`); `POST …/consumers/{consumer}:pull` and `:settle`; `POST /v1/containers/{project}/live:wait`; `/v1/internal/{sweep-segment,queue-cursor,segment-receive,segment-settle,segment-ready,segment-append}`; `src/registry.rs` (`LAYOUT_VERSION`).
+- **Condition:** every consumer request, and every open of a cell another layout wrote.
+- **Before:** A consumer was a configuration in the stream's descriptor (`visibilityTimeoutMs`, `maxAttempts`, `deadLetterStream`, `maxBatchRecords`) and a cursor, leases and ack rows in every segment's shard. `:pull` leased records, `:settle` acked, retried, extended or dead-lettered them, `live:wait` waited for a `group`, instances called each other to serve segments they did not own, and `DELETE` needed the `Prisma-Consumer-Version` its create answered and ran a three-phase deletion over every segment, answering `409 consumer_deleting` meanwhile. The layout was 9.
+- **After:**
+  - A consumer is one row in the stream's root shard: a cursor, an optional routing key and when it was written. `PUT` with `{cursor?, routingKey?}` creates it (`201`) or moves it (`200`) and answers `{name, cursor, routingKey, updatedAt}` once durable. It is unconditional: the last checkpoint wins, backward too; an omitted field keeps its stored value; a new consumer starts at `"beginning"`. `cursor` must be `"beginning"` or a `Prisma-Next-Cursor` this stream returned, of the consumer's routing key if it names one, else `400 invalid_cursor` with nothing written.
+  - `GET` answers the row, under `metadata.read` or `consumers.pull`. `DELETE` removes it and answers `204`; it takes no version header. Both answer `404 consumer_not_found` when there is none (`GET` answered `404 unknown_consumer`, and `DELETE` of a deleted consumer `204`). A stream deleted and created again under the name has none of the earlier one's consumers.
+  - A reader reads the ordinary records routes from the cursor it stored. Nothing is leased, so nothing redelivers but a reader that did not checkpoint.
+  - `:pull` and `:settle` answer `405 method_not_allowed`, and a `live:wait` subscription of `kind: "group"` `400 invalid_request` (`kind: "tail"` is unchanged). The six internal routes are gone.
+  - `Prisma-Consumer-Version` and its `Streams-` alias are gone from requests, answers and the CORS lists. A credential may still hold `consumers.settle` and `dlq.configure`; no operation asks for them.
+  - Consumer requests meter nothing (a pull and a settle counted a queue operation and a pull its payload); the reads they resume meter as reads.
+  - `GET /v1/debug/load` no longer reports `consumer_fence_entries` and `consumer_fence_max_generation`.
+  - `LAYOUT_VERSION` is 10. A log or descriptor of layout 9 is refused as every other layout is (`unsupported_storage_layout`, "another layout or home"): the cell is recreated (RUNBOOK).
+- **Retry semantics:** a checkpoint or a deletion a move or a split refuses is `503 temporarily_unavailable`, retryable, and safe to send again. A `DELETE` sent again after one that succeeded answers `404 consumer_not_found`.
+- **Who is affected:** every client of stream consumers: competing workers, leases, retries and dead letters move to native queues (`/v1/queues`), which this does not change. Raw streams and forks are unchanged. SDK: `stream.consumer(name, {cursor?, routingKey?})` and `Consumer.{get, commit, delete, read, subscribe}` replace `pull`, `messages`, the iterator, `settle` and `ConsumerConfig`. No customer cell exists; every cell is recreated for the layout.
+- **Given up:** shared work between competing readers of a stream, and a deletion that proves which incarnation it deletes.
+- **Deployment comparison:** Not applicable: a cell is recreated at layout 10, never upgraded in place, and members of the two versions never share one.
+- **Pinning tests:** `consumer_cursor::tests::*`, `shard::consumer_cursor_tests::*`, `dst::dst_tests::consumer_product::*`, `dst::dst_tests::cross_shard_scaling::single_stream_on_one_shard_scales_across_two_servers_with_lanes_consumers_and_tails`, `golden_tests::consumer_rows::*`, `registry::tests::layout_gate_refuses_foreign_namespaces`, `shard::open_index::tests::*`, `sdk/scripts/consumer-cleanup.test.mjs`.
+- **Risk grade and reason:** high for a client of the leases, which are gone; low for data: one row written and read through the group commit replaces rows in every segment and six internal calls.
+- **Status:** RATIFIED by owner approval (2026-12-23), the unconditional `PUT` included.
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

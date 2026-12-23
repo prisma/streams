@@ -90,7 +90,7 @@ Limits, error answers and retry rules are in
   per-record maximum age yet. A stream may be created with an expiry
   (`expiry: {idle}` or `{at}`), after which it ends as a deleted stream
   does (`docs/refactor/WIRE-MATRIX.md` §2.2). The segment-object storage
-  stack (`LAYOUT_VERSION = 8`) is built; per-stream max-age retention
+  stack (`LAYOUT_VERSION = 10`) is built; per-stream max-age retention
   policies remain unbuilt (NEXT-WORK item 2).
 - Storage is unlimited: a project has no stored-bytes limit unless the
   operator sets it one as a cost guard (edge change #244;
@@ -142,7 +142,7 @@ Limits, error answers and retry rules are in
 - No data reset is planned for the beta: the owner chose to open it after
   the segment-object storage cutover (NEXT-WORK "What the public beta is"),
   so no layout change forces one. That storage stack is built and the code
-  writes **`LAYOUT_VERSION = 8`** (`src/registry.rs`, `src/shard/open_index.rs`,
+  writes **`LAYOUT_VERSION = 10`** (`src/registry.rs`, `src/shard/open_index.rs`,
   `src/keyspace.rs`), which comprises layout 6's sealer and segment objects,
   the container rename (edge change #253), and layout 8's entity-tagged
   keyspaces (`hash16 ‖ 'S'|'Q'|'V'`, sentinel `FF×16`) and shard identity row.

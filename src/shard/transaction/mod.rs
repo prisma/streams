@@ -11,6 +11,7 @@ use super::*;
 mod append;
 pub(in crate::shard) mod barrier;
 mod billing;
+mod consumer_cursor;
 mod finalize;
 mod hot;
 mod ledger_check;
@@ -20,7 +21,6 @@ mod overlay;
 mod pace;
 mod prepare;
 mod publish;
-mod queue;
 mod seal;
 use overlay::StreamOverlay;
 #[derive(Default)]
@@ -33,7 +33,7 @@ pub(super) struct CommitTransaction<'a> {
     batch: WriteBatch,
     effects: DurableEffects,
     streams: HashMap<[u8; 16], StreamOverlay>,
-    billing_rows: HashMap<[u8; 16], Option<crate::billing::SegmentBillingMetaV1>>,
+    rows: prepare::GroupRows,
     stats: GroupStats,
     extra_writes: bool,
     changed: bool,
@@ -58,7 +58,7 @@ impl<'a> CommitTransaction<'a> {
             }
             return;
         }
-        let billing_rows = match Self::billing_rows(engine, &ops).await {
+        let rows = match Self::group_rows(engine, &ops).await {
             Ok(rows) => rows,
             Err(error) => {
                 tracing::error!(shard = %engine.prefix, "accounting group read failed: {error}");
@@ -84,7 +84,7 @@ impl<'a> CommitTransaction<'a> {
             batch: WriteBatch::new(),
             effects: DurableEffects::default(),
             streams: HashMap::new(),
-            billing_rows,
+            rows,
             stats: GroupStats::default(),
             extra_writes: false,
             changed: false,
@@ -115,13 +115,8 @@ impl<'a> CommitTransaction<'a> {
             | CommitOp::SealFence(SealFenceReq { resp, .. }) => {
                 let _ = resp.send(Err(error));
             }
-            CommitOp::Queue { resp, .. } => {
-                let message = match error {
-                    AppendErr::Internal(message) => message,
-                    AppendErr::Moved => "shard fenced/moved; retry".into(),
-                    other => format!("{other:?}"),
-                };
-                let _ = resp.send(Err(message));
+            CommitOp::Cursor(CursorReq { resp, .. }) => {
+                let _ = resp.send(Err(error));
             }
             // A billing op answers its own refusal as it drops here
             // (`BillingReply`); the other ops carry no reply.
@@ -135,18 +130,18 @@ impl<'a> CommitTransaction<'a> {
     async fn stage(&mut self, op: CommitOp) {
         let op = match op {
             CommitOp::Seal(seal) => return self.stage_seal(*seal).await,
+            CommitOp::Cursor(req) => return self.cursor(req),
             op => op,
         };
         let hash = match &op {
             CommitOp::Append(r) => r.hash,
             CommitOp::Close(r) => r.hash,
             CommitOp::SealFence(r) => r.hash,
-            CommitOp::Queue { hash, .. } => *hash,
             CommitOp::NativeQueue { hash, .. } => *hash,
             CommitOp::UsageAck { hash, .. } => *hash,
             CommitOp::BillingClose { hash, .. } => *hash,
             CommitOp::BillingRetained { hash, .. } => *hash,
-            CommitOp::Seal(_) => return,
+            CommitOp::Seal(_) | CommitOp::Cursor(_) => return,
         };
 
         // Temporarily take one overlay to stage through the owner without
@@ -154,7 +149,7 @@ impl<'a> CommitTransaction<'a> {
         let mut local = match self.streams.remove(&hash) {
             Some(local) => local,
             None => match self.engine.stream_handle(hash).await {
-                Ok(handle) => StreamOverlay::new(handle, self.billing_rows.remove(&hash).flatten()),
+                Ok(handle) => StreamOverlay::new(handle, self.rows.billing.remove(&hash).flatten()),
                 Err(error) => {
                     Self::reject_op(op, AppendErr::Internal(error.to_string()));
                     return;
@@ -165,7 +160,6 @@ impl<'a> CommitTransaction<'a> {
             CommitOp::Append(req) => self.append(&mut local, hash, req).await,
             CommitOp::Close(req) => self.close(&mut local, hash, req).await,
             CommitOp::SealFence(req) => self.fence(&mut local, hash, req).await,
-            CommitOp::Queue { op, resp, .. } => self.queue(&mut local, hash, op, resp).await,
             CommitOp::NativeQueue { op, resp, .. } => {
                 self.native_queue(&mut local, hash, op, resp).await
             }
@@ -180,7 +174,7 @@ impl<'a> CommitTransaction<'a> {
             CommitOp::BillingRetained { retained, resp, .. } => {
                 self.billing_retained_answered(&mut local, retained, resp)
             }
-            CommitOp::Seal(_) => {}
+            CommitOp::Seal(_) | CommitOp::Cursor(_) => {}
         }
         local.frames.seal_only = false;
         self.streams.insert(hash, local);

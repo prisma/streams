@@ -15,12 +15,6 @@ pub(crate) struct PeerCall<'a> {
     pub timeout: std::time::Duration,
 }
 
-/// The base64 form a stream key travels in.
-pub(crate) fn key_header(key: &crate::crypto::StreamKey) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.encode(key.0)
-}
-
 impl PeerCall<'_> {
     /// The request for `url` under `bearer`: the body, the bound target's
     /// headers and the stream key.

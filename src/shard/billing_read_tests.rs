@@ -1,6 +1,7 @@
 //! R13: failed accounting reads preserve the group and the newer dirty version.
 //! A billing close that would change nothing is skipped whole.
 #![cfg(test)]
+use super::test_support::absent_consumer;
 use super::*;
 use crate::spill::pending::{parse_pages, pending_key};
 
@@ -51,19 +52,9 @@ async fn r13_failed_accounting_reads_preserve_group_and_newer_dirty_version() {
                     .unwrap()
                     .insert("r13".into(), ());
             }
-            let accounting = accounting_op(action, hash, &final_key);
-            let (tx, rx) = oneshot::channel();
+            let (op, rx) = absent_consumer(hash);
             engine
-                .commit_group(vec![
-                    CommitOp::Queue {
-                        hash,
-                        op: crate::queue::QueueOp::ConfigGet {
-                            consumer: "c".into(),
-                        },
-                        resp: tx,
-                    },
-                    accounting,
-                ])
+                .commit_group(vec![op, accounting_op(action, hash, &final_key)])
                 .await;
             assert!(
                 rx.await.unwrap().is_err(),

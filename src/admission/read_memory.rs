@@ -272,8 +272,8 @@ impl ReadHold {
     }
 
     /// Reserve `bytes` in both ledgers as `reserve` does, without waiting:
-    /// `None` when either has no room now. A read that does not reserve is
-    /// deferred by its caller, not refused, so no memory shed is counted.
+    /// `None` when either has no room now. Tests hold memory with it.
+    #[cfg(test)]
     pub(crate) fn try_reserve(
         ctl: &AdmissionController,
         project: Option<ProjectReadBytes>,

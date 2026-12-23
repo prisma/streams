@@ -71,17 +71,6 @@ impl super::ShardEngine {
     #[cfg(test)]
     pub(crate) const LANE_CACHE_BYTES: u64 = lane_cache::LANE_CACHE_BYTES;
 
-    /// Whether every group this engine applied is durable: nothing its
-    /// store shows a reader now can still be lost with the engine. A reader
-    /// that keeps what it read as final (a consumer's drained segment) asks
-    /// after its read: a group that wrote what it saw is then durable, or
-    /// still counted here.
-    pub(crate) fn applied_is_durable(&self) -> bool {
-        self.in_flight
-            .lock()
-            .is_ok_and(|handoff| handoff.pending().is_empty())
-    }
-
     /// The lane rows segment `identity` itself holds for routing key
     /// `key_hash`, as this engine's store has them: its row of producer
     /// `producer` and, when `seq`, its Stream-Seq row. A segment's own
@@ -107,33 +96,6 @@ impl super::ShardEngine {
         };
         let seq = seq.map(|raw| decode_seq_row(&raw)).transpose()?;
         Ok((producer, seq))
-    }
-
-    /// Test helper: push or clear a synthetic in-flight group (`seq = 0`) so
-    /// callers outside `mod shard` can exercise `applied_is_durable() == false`
-    /// without blocking subsequent real commits (`seq > 0`).
-    #[cfg(test)]
-    pub(crate) fn test_set_in_flight(&self, active: bool) {
-        if active {
-            self.in_flight
-                .lock()
-                .unwrap()
-                .publication()
-                .unwrap()
-                .push(super::InFlightGroup {
-                    seq: 0,
-                    written_at: std::time::Instant::now(),
-                    queue_wait_us: 0,
-                    encode_us: 0,
-                    write_us: 0,
-                    reqs: 1,
-                    records_n: 0,
-                    bytes: 0,
-                    effects: super::DurableEffects::default(),
-                });
-        } else {
-            let _ = self.in_flight.lock().unwrap().take_durable(0);
-        }
     }
 }
 
@@ -453,28 +415,6 @@ mod tests {
             None,
             Default::default(),
         );
-        assert!(engine.applied_is_durable());
-        engine
-            .in_flight
-            .lock()
-            .unwrap()
-            .publication()
-            .unwrap()
-            .push(super::super::InFlightGroup {
-                seq: 1,
-                written_at: std::time::Instant::now(),
-                queue_wait_us: 0,
-                encode_us: 0,
-                write_us: 0,
-                reqs: 1,
-                records_n: 0,
-                bytes: 0,
-                effects: super::super::DurableEffects::default(),
-            });
-        assert!(!engine.applied_is_durable());
-        let _ = engine.in_flight.lock().unwrap().take_durable(1);
-        assert!(engine.applied_is_durable());
-
         let id = [0x21u8; 16];
         let kh = [0x31u8; 16];
         let row: ProducerRow = (2, 7, 19, [0x44; 16]);

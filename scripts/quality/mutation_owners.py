@@ -56,7 +56,6 @@ OWNERS = (
     owner('retained', 'src/retained_bytes.rs', 'retained_bytes::', 'harness-lib'),
     owner('quota', 'src/quota/bucket.rs', 'quota_bucket::', 'harness-lib'),
     owner('cursors', 'src/product_cursor/decode.rs', 'product_cursor::', 'harness-lib'),
-    owner('queue', 'src/queue.rs', 'queue::', 'harness-lib'),
     owner('rollup_allocation', 'src/rollup/allocation.rs', 'rollup_allocation::', 'harness-lib'),
     owner('rollup_storage', 'src/rollup/storage.rs', 'rollup_storage::', 'harness-lib'),
     owner('tasks', 'src/tasks.rs', 'tasks::'),
@@ -90,16 +89,13 @@ OWNERS = (
     # never let a token pass that verification would refuse (lead decision
     # of 2026-10-20 under the owner's delegation of 2026-10-17).
     owner('auth_verified', 'src/auth/verified.rs', 'auth::'),
-    # The four tenant-memory owners Q3(d) deferred until they settled after
+    # The tenant-memory owners Q3(d) deferred until they settled after
     # the Q1 and C7 work (public-beta phase B item B10): the read
     # reservation, the request scope that carries it and the request's store
-    # work, the product surface's memory backstops, and a pull's parked wait.
+    # work, and the product surface's memory backstops.
     # Past the triage's filters, each names the legs that alone killed a
     # hand-applied mutant of its file: the store debit and the registry-write
-    # and catalog binds (`a_create_pays_...`, `a_listing_pays_...`), and a
-    # woken pull's coverage retake (`a_woken_pull`). C7 (a) adds its two
-    # legs: an empty pull pays its coverage, and a parked pull of a project
-    # in read debt does not walk again.
+    # and catalog binds (`a_create_pays_...`, `a_listing_pays_...`).
     owner('admission_read_memory', 'src/admission/read_memory.rs',
           'dst_tests::read_reserve:: admission:: dst_tests::read_memory:: dst_tests::live_wait::'),
     owner('admission_park', 'src/admission/park.rs',
@@ -107,8 +103,7 @@ OWNERS = (
           'dst_tests::split_release_hold:: '
           'dst_tests::shared_cell_hostile::a_create_pays_for_its_registry_writes '
           'dst_tests::shared_cell_hostile::a_listing_pays_for_the_descriptors_it_reads '
-          'dst_tests::quota_stream_seed:: '
-          'dst_tests::shared_cell_capacity::empty_pulls_are_held dst_tests::shared_cell_capacity::a_parked_pull '
+          'dst_tests::quota_stream_seed:: dst_tests::parked_handles:: '
           'dst_tests::fair_shed:: dst_tests::live_wait:: dst_tests::queue_overload:: dst_tests::weighted_shares::'),
     owner('product_read_failure', 'src/product/read_failure.rs',
           'dst_tests::read_reserve:: product::tests:: product::read_failure:: dst_tests::read_application:: dst_tests::reads_engine_closed::'),
@@ -154,11 +149,6 @@ OWNERS = (
           'admission::tests:: bootstrap::tests::a_server_that_sets_nothing_sheds_writes'),
     owner('quota_offered', 'src/quota/offered.rs',
           'quota::offered:: dst_tests::fair_shed:: dst_tests::weighted_shares::'),
-    owner('consumer_pull_wait', 'src/application/consumer/pull_wait.rs',
-          'application::consumer::pull_wait:: dst_tests::parked_handles:: '
-          'dst_tests::parked_waits:: dst_tests::consumer_ dst_tests::read_memory::a_woken_pull'
-          ' dst_tests::shared_cell_capacity::empty_pulls_are_held dst_tests::shared_cell_capacity::a_parked_pull'
-          ' dst_tests::live_wait::'),
     owner('shard_directory', 'src/shard_directory.rs',
           'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'shard_directory:: shard::task_lifecycle_tests:: sharddir::supersede:: '
           'dst_tests::shard_ownership::a_fleet_instance_opens_only_once_a_view_is_known dst_tests::fleet_handoff_drain::'),
@@ -397,7 +387,6 @@ OWNERS = (
     owner('http_read', 'src/http/read.rs', 'dst_tests::reads_raw:: dst_tests::reads_history:: dst_tests::read_application:: dst_tests::read_page_limits:: dst_tests::reads_applied_history:: dst_tests::sse_delivery:: dst_tests::reads_engine_closed::'),
     owner('http_telemetry_append', 'src/http/telemetry_append.rs', 'security_workload:: reserved_streams_append'),
     owner('http_forward', 'src/http/forward.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: dst_tests::fleet_handoff_paced:: ' 'http::forward:: dst_tests::forward_to_owner:: dst_tests::forward_hops:: dst_tests::seal_fence_relay:: dst_tests::livefeed_ownership:: dst_tests::fleet_handoff_reads::'),
-    owner('queue_cleanup', 'src/shard/transaction/queue/cleanup.rs', 'shard::'),
     owner('transaction_append', 'src/shard/transaction/append.rs', 'shard::'),
     owner('record', 'src/shard/record.rs', 'shard::'),
     owner('record_pages', 'src/shard/record/pages.rs', 'shard::'),
@@ -422,7 +411,6 @@ OWNERS = (
     owner('quota_append_charge', 'src/quota/append_charge.rs', 'quota:: dst_tests::quota_stored_cap::'),
     owner('quota_pin', 'src/quota/pin.rs', 'quota::'),
     owner('quota_parked', 'src/quota/parked.rs', 'quota::parked:: dst_tests::parked_waits::a_projects_'
-          ' dst_tests::shared_cell_capacity::empty_pulls_are_held dst_tests::shared_cell_capacity::a_parked_pull'
           ' dst_tests::fair_shed:: dst_tests::weighted_shares::'),
     owner('quota_pressure', 'src/quota/pressure.rs', 'quota::'),
     owner('quota_read_reservation', 'src/quota/read_reservation.rs', 'quota::read_reservation:: dst_tests::read_memory::a_project_at_its_memory_line'),
@@ -490,11 +478,9 @@ OWNERS = (
     owner('shard_resident', 'src/shard/resident.rs',
           'shard:: dst_tests::topology_policy::one_stream_carrying'),
     owner('transaction_publish', 'src/shard/transaction/publish.rs', 'shard::'),
-    owner('queue_config', 'src/shard/transaction/queue/config.rs', 'shard::'),
-    owner('queue_load', 'src/shard/transaction/queue/load.rs', 'shard::'),
-    owner('queue_dispatch', 'src/shard/transaction/queue/mod.rs', 'shard::'),
-    owner('queue_receive', 'src/shard/transaction/queue/receive.rs', 'shard::'),
-    owner('queue_settle', 'src/shard/transaction/queue/settle.rs', 'shard::'),
+    owner('transaction_consumer_cursor', 'src/shard/transaction/consumer_cursor.rs',
+          'shard::consumer_cursor_tests:: shard::transaction_tests:: shard::retirement_tests:: '
+          'dst_tests::consumer_product::'),
     owner('commit_op', 'src/shard/commit_op.rs', 'shard::'),
     owner('queue_maintenance', 'src/shard/queue_maintenance.rs', 'native_queue'),
     owner('nq_submit', 'src/shard/native_queue_submit.rs', 'native_queue queue_overload::'),
@@ -520,7 +506,6 @@ OWNERS = (
     owner('record_scan_tests', 'src/shard/record_scan_tests.rs', 'shard::'),
     owner('read_budget_tests', 'src/shard/read_budget_tests.rs', 'shard::'),
     owner('retirement_tests', 'src/shard/retirement_tests.rs', 'shard::'),
-    owner('queue_codec_tests', 'src/shard/queue_codec_tests.rs', 'shard::'),
     owner('durability_frontier_tests', 'src/shard/durability_frontier_tests.rs', 'shard::'),
     owner('read_budget', 'src/application/read_budget.rs', 'application::read'),
     owner('read_decode', 'src/application/read_decode.rs', 'dst_tests::read_reserve:: application::read'),
@@ -707,12 +692,6 @@ OWNERS = (
           'dst_tests::runtime_engine_lifecycle::r17a_each_required_engine_exit_changes_real_health_and_readyz '
           'dst_tests::shard_ownership::a_fleet_instance_is_unready_until_its_first_view'),
     owner('http_close_identity', 'src/http/close_identity.rs', 'http::close_identity:: dst_tests::seal_fencing:: dst_tests::seal_coordination:: dst_tests::security_seal::'),
-    # A consumer's calls on a segment its home does not own, and the
-    # internal append relay's receiver (A2, A3).
-    owner('http_segment_consumer', 'src/http/internal_routes/segment_consumer.rs',
-          'dst_tests::consumer_owners::'),
-    owner('http_segment_append', 'src/http/internal_routes/segment_append.rs',
-          'dst_tests::consumer_owners::a_dead_letter_copy application::append::relay::'),
     # The merge heat route (A5).
     owner('http_segment_heat', 'src/http/internal_routes/segment_heat.rs',
           'dst_tests::scaler_merge_probe::'),
@@ -731,14 +710,13 @@ OWNERS = (
     # 14(b)); the owner decided the row on 2026-10-12 (OWNER-DECISIONS-2 X1 (b)).
     owner('store_timing', 'src/store_timing.rs',
           'store_timing:: dst_tests::shared_cell_hostile::a_create_pays_for_its_registry_writes'),
-    # A pull's and a settle's delivery, the dead-letter handoff included
-    # (phase B item B7); the owner decided the row on 2026-10-12
-    # (OWNER-DECISIONS-2 X1 (b)).
-    owner('consumer_delivery', 'src/application/consumer/delivery.rs',
-          'application::consumer:: dst_tests::consumer_product:: dst_tests::consumer_dlq:: '
-          'dst_tests::consumer_runs:: dst_tests::consumer_atomicity:: dst_tests::consumer_generations:: '
-          'dst_tests::shared_cell_capacity::a_poisoning_settle_reads_only_what_its_project_can_hold '
-          'dst_tests::shared_cell_capacity::empty_pulls_are_held dst_tests::shared_cell_capacity::a_parked_pull'),
+    # A stream consumer's durable cursor row (layout 10): its codec and merge, and
+    # the service that authorizes a checkpoint, a read and a deletion.
+    owner('consumer_cursor', 'src/consumer_cursor.rs',
+          'consumer_cursor golden_tests::consumer_rows:: dst_tests::consumer_product::'),
+    owner('consumer_service', 'src/application/consumer.rs',
+          'dst_tests::consumer_product:: dst_tests::security_modes:: dst_tests::security_operations:: '
+          'dst_tests::shared_cell_scale::consumers_ dst_tests::cross_shard_scaling::single_stream_on_one_shard'),
     owner('sse_source', 'src/sse/source.rs', 'sse:: livefeed_engine_retired'),
     owner('sse_source_tests', 'src/sse/source/tests.rs', 'sse::'),
     owner('sse_source_spans', 'src/sse/source/spans.rs', 'sse::'),
@@ -782,9 +760,9 @@ OWNERS = (
     owner('product_append_body', 'src/product/append_body.rs',
           'product::tests:: dst_tests::append_application:: dst_tests::producer_protocol:: '
           'dst_tests::quota_enforcement::'),
-    owner('product_consumer_pull', 'src/product/consumer_pull.rs',
-          'dst_tests::consumer_product:: dst_tests::consumer_delete:: dst_tests::consumer_dlq:: '
-          'dst_tests::quota_read_volume::'),
+    owner('product_consumers', 'src/product/consumers.rs',
+          'dst_tests::consumer_product:: dst_tests::security_operations:: product::answers:: '
+          'product::queues::failure_tests:: dst_tests::security_modes::'),
     owner('product_internal', 'src/product/internal.rs',
           'product::tests:: dst_tests::runtime_sweep:: dst_tests::read_peer_compatibility:: '
           'dst_tests::product_descriptor_reads::'),
@@ -855,17 +833,10 @@ OWNERS = (
           'dst_tests::persistence_faults:: dst_tests::l0_watermark:: dst_tests::split_barrier::'),
     owner('append_predecessor', 'src/application/append/predecessor.rs',
           'application::append:: dst_tests::segment_lanes:: dst_tests::producer_protocol::'),
-    owner('append_relay', 'src/application/append/relay.rs',
-          'application::append::relay:: dst_tests::consumer_owners::'),
-    owner('consumer_frontier', 'src/application/consumer/frontier.rs',
-          'application::consumer::frontier:: dst_tests::consumer_owners::'),
-    owner('consumer_walk', 'src/application/consumer/walk.rs',
-          'dst_tests::consumer_owners:: dst_tests::consumer_product:: dst_tests::consumer_runs:: '
-          'dst_tests::consumer_dlq::'),
     owner('application_lineage', 'src/application/lineage.rs',
           'application::lineage:: dst_tests::segment_lanes:: dst_tests::lineage_archive::'),
     owner('application_peer_call', 'src/application/peer_call.rs',
-          'dst_tests::segment_lanes:: dst_tests::consumer_owners:: dst_tests::scaler_merge_probe::'),
+          'dst_tests::segment_lanes:: dst_tests::scaler_merge_probe::'),
     owner('registry_lineage_archive', 'src/registry/lineage_archive.rs',
           'registry::replaced::lineage_archive:: dst_tests::lineage_archive::'),
     owner('scaler_merge_probe', 'src/scaler3/merge_probe.rs',

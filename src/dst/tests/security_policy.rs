@@ -2,7 +2,7 @@
 
 use super::fixture_auth::{FLEET_KID, sr_rig, sr2_workload_jwt};
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{PRISMA_KEY, create_json_stream, hreq, preq};
+use super::fixture_requests::hreq;
 use super::fixture_storage::mem;
 
 /// SR-4 (Søren review): resurrection safety survives snapshot
@@ -393,46 +393,6 @@ async fn stored_references_bind_inside_the_referring_project() {
         .unwrap()
         .unwrap();
     assert!(td.fork_children.is_empty() && !td.deleted);
-
-    // ---- DLQ-binding leg ----
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    create_json_stream(addr, "dlq4d-main").await;
-    // The target exists ONLY in the foreign project.
-    state
-        .registry
-        .create(foreign_desc("dlq4d-tgt", &format!("{:032x}", 0xd1_u64)))
-        .await
-        .unwrap();
-    let (st, _, body) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/dlq4d-main/consumers/c1",
-        &key,
-        br#"{"deadLetterStream":"dlq4d-tgt"}"#,
-    )
-    .await;
-    assert_eq!(st, 400, "{}", String::from_utf8_lossy(&body));
-    let e: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        e["error"]["code"], "unknown_dead_letter_stream",
-        "a foreign project's same-named stream must be invisible to the DLQ link"
-    );
-    // Creating the target in THIS project (same key) makes the exact
-    // same config valid.
-    create_json_stream(addr, "dlq4d-tgt").await;
-    let (st, _, body) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/dlq4d-main/consumers/c1",
-        &key,
-        br#"{"deadLetterStream":"dlq4d-tgt"}"#,
-    )
-    .await;
-    assert!(
-        st == 200 || st == 201,
-        "{st}: {}",
-        String::from_utf8_lossy(&body)
-    );
     engine_shutdown(&state).await;
 }
 

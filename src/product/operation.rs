@@ -41,8 +41,6 @@ pub(crate) enum ProductOperation {
     ConsumerPut,
     ConsumerGet,
     ConsumerDelete,
-    ConsumerPull,
-    ConsumerSettle,
     Usage,
 }
 
@@ -75,8 +73,6 @@ impl ProductOperation {
                 (Method::PUT, None) => Some(Self::ConsumerPut),
                 (Method::GET, None) => Some(Self::ConsumerGet),
                 (Method::DELETE, None) => Some(Self::ConsumerDelete),
-                (Method::POST, Some("pull")) => Some(Self::ConsumerPull),
-                (Method::POST, Some("settle")) => Some(Self::ConsumerSettle),
                 _ => None,
             },
             // The entry ignores a verb on this route; so does the
@@ -85,37 +81,36 @@ impl ProductOperation {
         }
     }
 
-    /// The §6.1 scope a request demands: its named operation's. `None` when
-    /// it names no operation, because the entry refuses it by route after
-    /// the gate has authenticated it and checked its prefix.
-    pub(crate) fn demanded_scope(
+    /// The §6.1 scopes a request demands one of: its named operation's.
+    /// `None` when it names no operation, because the entry refuses it by
+    /// route after the gate has authenticated it and checked its prefix.
+    pub(crate) fn demanded_scopes(
         route: &ProductRoute,
         verb: Option<&str>,
         method: &Method,
-    ) -> Option<Scope> {
-        Self::resolve(route, verb, method).map(Self::scope)
+    ) -> Option<&'static [Scope]> {
+        Self::resolve(route, verb, method).map(Self::scopes)
     }
 
-    /// §6.1. Scopes that depend on the body (such as a DLQ link on a
-    /// consumer) are checked where the body is parsed.
-    fn scope(self) -> Scope {
+    /// §6.1: one of these authorizes the operation; the refusal names the
+    /// first.
+    fn scopes(self) -> &'static [Scope] {
         match self {
-            Self::Create => Scope::Create,
-            // Reading a consumer's config/positions is stream metadata;
-            // changing it is configuration.
-            Self::Metadata | Self::ConsumerGet => Scope::MetadataRead,
-            Self::Delete | Self::Seal => Scope::LifecycleManage,
+            Self::Create => &[Scope::Create],
+            Self::Metadata => &[Scope::MetadataRead],
+            // A consumer's checkpoint is stream metadata, and what a reader
+            // resumes from; moving or deleting it is configuration.
+            Self::ConsumerGet => &[Scope::MetadataRead, Scope::ConsumersPull],
+            Self::Delete | Self::Seal => &[Scope::LifecycleManage],
             // `:scan` pages back decrypted record bodies: a bulk record
             // read, so a metadata-only credential (which a create/monitor
             // service legitimately holds, along with the stream key)
             // cannot export records, and revoking records.read cuts record
             // access.
-            Self::Scan | Self::Read | Self::Subscribe => Scope::RecordsRead,
-            Self::Append | Self::AppendBatch => Scope::RecordsAppend,
-            Self::ConsumerPut | Self::ConsumerDelete => Scope::ConsumersConfigure,
-            Self::ConsumerPull => Scope::ConsumersPull,
-            Self::ConsumerSettle => Scope::ConsumersSettle,
-            Self::Usage => Scope::UsageRead,
+            Self::Scan | Self::Read | Self::Subscribe => &[Scope::RecordsRead],
+            Self::Append | Self::AppendBatch => &[Scope::RecordsAppend],
+            Self::ConsumerPut | Self::ConsumerDelete => &[Scope::ConsumersConfigure],
+            Self::Usage => &[Scope::UsageRead],
         }
     }
 }

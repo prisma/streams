@@ -1,7 +1,7 @@
 /**
  * The client's multiplexed wait (`POST /v1/containers/{p}/live:wait`, layout
- * 6A package 2): every `subscribe()` tail and consumer iterator of one client
- * waits through one long-poll, not one each.
+ * 6A package 2): every `subscribe()` tail of one client waits through one
+ * long-poll, not one each.
  *
  * A subscription takes part in a request only while its iterator waits for
  * its next answer (`next()`), so an iterator still processing what it was
@@ -9,13 +9,8 @@
  * passed. Every answer ends its request; the subscriptions it did not
  * answer join the next one at once.
  *
- * A request that carries a consumer group is never aborted: an answer lost
- * after the server leased messages for it would hold them until their
- * visibility window passes. A request without one is aborted and sent
- * again whenever a subscription joins or leaves, so a new subscription
- * waits at once. A subscription that joins while a group's request is in
- * flight waits in a second request that ends when that one does, and the
- * two merge at the next answer.
+ * A request leases nothing, so it is aborted and sent again whenever a
+ * subscription joins or leaves: a new subscription waits at once.
  *
  * The server keeps nothing between requests, so a restart or a lost
  * connection costs one request; transport failures and retryable refusals
@@ -26,14 +21,11 @@
 
 /** A subscription as the request names it. */
 export interface MuxSpec {
-  kind: "tail" | "group";
+  kind: "tail";
   stream: string;
   key: string;
   cursor?: string;
   routingKey?: string;
-  group?: string;
-  max?: number;
-  visibilityMs?: number;
 }
 
 /** One answered subscription, as the server renders it. */
@@ -43,8 +35,6 @@ export interface MuxEntry {
   cursor?: string;
   upToDate?: boolean;
   sealed?: boolean;
-  backlog?: number;
-  messages?: unknown[];
   status?: number;
   error?: { code: string; message: string; retryable: boolean; details?: unknown };
 }
@@ -79,12 +69,6 @@ const WAIT_MS = 25_000;
 const JOIN_DEBOUNCE_MS = 20;
 /** The most subscriptions one request carries, as the server caps it. */
 const MAX_SUBS = 256;
-/** The shortest wait a second request takes beside a group's: it ends
- * with that one, but never sooner than this, so a group's answer that
- * arrives after its client-side deadline does not make a burst of
- * zero-length waits. */
-const MIN_SIDE_WAIT_MS = 1000;
-
 interface Waiter {
   resolve(entry: MuxEntry): void;
   reject(error: unknown): void;
@@ -93,8 +77,6 @@ interface Waiter {
 interface Flight {
   subs: Set<MuxSub>;
   controller: AbortController;
-  groups: boolean;
-  deadline: number;
 }
 
 export class LiveMux {
@@ -116,12 +98,11 @@ export class LiveMux {
     return sub;
   }
 
-  /** `sub` leaves: a request without a group that carries it is sent again
-   * without it. */
+  /** `sub` leaves: the request that carries it is sent again without it. */
   close(sub: MuxSub): void {
     this.subs.delete(sub);
     for (const flight of this.flights) {
-      if (flight.subs.has(sub) && !flight.groups) flight.controller.abort();
+      if (flight.subs.has(sub)) flight.controller.abort();
     }
     this.schedule();
   }
@@ -152,33 +133,23 @@ export class LiveMux {
     }
     const pending = [...this.subs].filter((s) => s.waiting() && !this.inFlight(s));
     if (pending.length === 0) return;
-    // Merge: a request that leases nothing is ended and sent again with
-    // the newcomers.
+    // Merge: the requests in flight are ended and sent again with the
+    // newcomers.
     for (const flight of [...this.flights]) {
-      if (flight.groups) continue;
       this.flights.delete(flight);
       flight.controller.abort();
       pending.push(...[...flight.subs].filter((s) => this.subs.has(s) && s.waiting()));
     }
-    const groupDeadline = Math.max(0, ...[...this.flights].map((f) => f.deadline));
-    const waitMs = groupDeadline > 0
-      ? Math.max(MIN_SIDE_WAIT_MS, Math.min(WAIT_MS, groupDeadline - Date.now()))
-      : WAIT_MS;
     for (let i = 0; i < pending.length; i += MAX_SUBS) {
-      void this.run(new Set(pending.slice(i, i + MAX_SUBS)), waitMs);
+      void this.run(new Set(pending.slice(i, i + MAX_SUBS)));
     }
   }
 
-  private async run(subs: Set<MuxSub>, waitMs: number): Promise<void> {
-    const flight: Flight = {
-      subs,
-      controller: new AbortController(),
-      groups: [...subs].some((s) => s.spec.kind === "group"),
-      deadline: Date.now() + waitMs,
-    };
+  private async run(subs: Set<MuxSub>): Promise<void> {
+    const flight: Flight = { subs, controller: new AbortController() };
     this.flights.add(flight);
     const body = JSON.stringify({
-      waitMs,
+      waitMs: WAIT_MS,
       subs: [...subs].map((s) => ({ id: s.id, ...s.spec })),
     });
     let results: MuxEntry[] | undefined;
@@ -190,7 +161,7 @@ export class LiveMux {
     }
     this.flights.delete(flight);
     // An aborted request's subscriptions already wait in its successor: an
-    // answer that raced the abort is dropped (it leased nothing).
+    // answer that raced the abort is dropped.
     if (flight.controller.signal.aborted) results = undefined;
     if (results !== undefined) {
       this.backoffMs = 1000;
@@ -200,8 +171,8 @@ export class LiveMux {
         if (entry !== undefined) sub.answer(entry);
       }
     } else if (failure?.kind === "unsupported") {
-      // Subscriptions in another request (a group's, never aborted) take
-      // their answer and learn it at their next `next()`.
+      // Subscriptions in another request (past the cap of one) take their
+      // answer and learn it at their next `next()`.
       this.unavailable = true;
       for (const sub of this.subs) if (!this.inFlight(sub)) sub.fail(new MuxUnavailable());
       return;

@@ -123,10 +123,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::crypto::{FrameHeader, StreamKey, derive_subkey, encrypt_frame};
-use crate::product::{
-    internal_queue_cursor, internal_segment_scan, internal_sref, internal_sweep_segment,
-    verify_internal_target,
-};
+use crate::product::{internal_segment_scan, internal_sref, verify_internal_target};
 use crate::registry::{Registry, StreamDesc};
 use crate::shard::{ShardEngine, now_ms};
 use crate::{header_alias::aliased, history::KeyCache};
@@ -273,18 +270,6 @@ impl AppState {
 }
 
 impl AppState {
-    pub(crate) fn consumer_service(
-        self: &Arc<Self>,
-    ) -> Arc<crate::application::consumer::ConsumerService> {
-        Arc::new(crate::application::consumer::ConsumerService {
-            registry: self.registry.clone(),
-            shards: self.shards.clone(),
-            peer: self.peer.clone(),
-            keys: self.keys.clone(),
-            append: Arc::new(self.append_service().internal()),
-        })
-    }
-
     pub(crate) fn creation_service(
         self: &Arc<Self>,
     ) -> Arc<crate::application::creation::CreationService> {
@@ -729,14 +714,6 @@ async fn debug_load(State(state): State<Arc<AppState>>) -> Response {
         .iter()
         .map(|e| e.seal_fence_stats())
         .fold((0usize, 0u64), |a, v| (a.0 + v.0, a.1.max(v.1)));
-    // Consumer-fence rollup (round 17): same unbounded-by-design map,
-    // same visibility rule.
-    let (cfence_entries, cfence_max_gen) = state
-        .shards
-        .engines()
-        .iter()
-        .map(|e| e.consumer_fence_stats())
-        .fold((0usize, 0u64), |a, v| (a.0 + v.0, a.1.max(v.1)));
     axum::Json(serde_json::json!({
         "inflight_now": now,
         "inflight_peak": peak,
@@ -830,8 +807,6 @@ async fn debug_load(State(state): State<Arc<AppState>>) -> Response {
             "registry_cache": state.registry.cache_len(), "registry_retained_bytes": state.registry.retained_bytes(),
             "seal_fence_entries": fence_entries,
             "seal_fence_max_generation": fence_max_gen,
-            "consumer_fence_entries": cfence_entries,
-            "consumer_fence_max_generation": cfence_max_gen,
         },
         "scaler": state.runtime.scaler.stats_json(),
         // Routing state as THIS instance sees it — the fleet

@@ -48,13 +48,9 @@ pub(crate) enum CommitOp {
         /// Answered like the close's.
         resp: BillingReply,
     },
-    /// Queue-profile state transition (PROFILES.md §7): serialized with
-    /// appends, durable at the watermark like everything else.
-    Queue {
-        hash: [u8; 16],
-        op: crate::queue::QueueOp,
-        resp: oneshot::Sender<Result<crate::queue::QueueOut, String>>,
-    },
+    /// A stream consumer's checkpoint or deletion (`consumer_cursor`):
+    /// serialized with appends, durable at the watermark like everything else.
+    Cursor(CursorReq),
     /// Native queue operation (docs/QUEUES-DESIGN.md): serialized with
     /// appends, durable at the watermark like everything else.
     NativeQueue {

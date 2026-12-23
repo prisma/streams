@@ -19,72 +19,54 @@ const PROJECT: &str = "proj-ops";
 const CREDENTIAL: &str = "c-ops";
 
 /// Every operation the product entry dispatches, on a stream that never
-/// exists (every handler refuses fast and nothing is created), with the one
-/// scope the gate must demand. A new `ProductOperation` variant needs a row
+/// exists (every handler refuses fast and nothing is created), with the
+/// scopes one of which the gate must demand. A new `ProductOperation` variant needs a row
 /// here: the agreement test below proves the gate resolves SOME operation
 /// wherever the entry dispatches, and only this table proves it is the
 /// operation with the right scope.
-const OPERATIONS: [(&str, &str, Option<Scope>); 16] = [
-    ("PUT", "/v1/streams/opgrid", Some(Scope::Create)),
-    ("GET", "/v1/streams/opgrid", Some(Scope::MetadataRead)),
-    ("DELETE", "/v1/streams/opgrid", Some(Scope::LifecycleManage)),
-    (
-        "POST",
-        "/v1/streams/opgrid:seal",
-        Some(Scope::LifecycleManage),
-    ),
-    ("GET", "/v1/streams/opgrid:scan", Some(Scope::RecordsRead)),
+const OPERATIONS: [(&str, &str, &[Scope]); 14] = [
+    ("PUT", "/v1/streams/opgrid", &[Scope::Create]),
+    ("GET", "/v1/streams/opgrid", &[Scope::MetadataRead]),
+    ("DELETE", "/v1/streams/opgrid", &[Scope::LifecycleManage]),
+    ("POST", "/v1/streams/opgrid:seal", &[Scope::LifecycleManage]),
+    ("GET", "/v1/streams/opgrid:scan", &[Scope::RecordsRead]),
     (
         "POST",
         "/v1/streams/opgrid/records",
-        Some(Scope::RecordsAppend),
+        &[Scope::RecordsAppend],
     ),
     (
         "POST",
         "/v1/streams/opgrid/records:batch",
-        Some(Scope::RecordsAppend),
+        &[Scope::RecordsAppend],
     ),
-    (
-        "GET",
-        "/v1/streams/opgrid/records",
-        Some(Scope::RecordsRead),
-    ),
+    ("GET", "/v1/streams/opgrid/records", &[Scope::RecordsRead]),
     (
         "GET",
         "/v1/streams/opgrid/records:long-poll",
-        Some(Scope::RecordsRead),
+        &[Scope::RecordsRead],
     ),
     (
         "GET",
         "/v1/streams/opgrid/records:sse",
-        Some(Scope::RecordsRead),
+        &[Scope::RecordsRead],
     ),
     (
         "PUT",
         "/v1/streams/opgrid/consumers/c",
-        Some(Scope::ConsumersConfigure),
+        &[Scope::ConsumersConfigure],
     ),
     (
         "GET",
         "/v1/streams/opgrid/consumers/c",
-        Some(Scope::MetadataRead),
+        &[Scope::MetadataRead, Scope::ConsumersPull],
     ),
     (
         "DELETE",
         "/v1/streams/opgrid/consumers/c",
-        Some(Scope::ConsumersConfigure),
+        &[Scope::ConsumersConfigure],
     ),
-    (
-        "POST",
-        "/v1/streams/opgrid/consumers/c:pull",
-        Some(Scope::ConsumersPull),
-    ),
-    (
-        "POST",
-        "/v1/streams/opgrid/consumers/c:settle",
-        Some(Scope::ConsumersSettle),
-    ),
-    ("GET", "/v1/streams/opgrid/usage", Some(Scope::UsageRead)),
+    ("GET", "/v1/streams/opgrid/usage", &[Scope::UsageRead]),
 ];
 
 /// Requests the entry refuses by route, with the refusal a fully scoped
@@ -105,7 +87,7 @@ const UNDISPATCHABLE: [(&str, &str, u16, &str); 6] = [
         "method_not_allowed",
     ),
     (
-        "GET",
+        "POST",
         "/v1/streams/opgrid/consumers/c:pull",
         405,
         "method_not_allowed",
@@ -188,8 +170,7 @@ fn claim(scopes: impl Iterator<Item = Scope>) -> String {
 }
 
 /// One request under a credential republished at `grant_version` holding
-/// exactly `scopes`. The consumer version header lets a consumer DELETE
-/// reach its own scope check.
+/// exactly `scopes`.
 async fn scoped_call(
     svc: &crate::auth::AuthService,
     addr: std::net::SocketAddr,
@@ -198,11 +179,9 @@ async fn scoped_call(
     grant_version: u64,
 ) -> (u16, String) {
     let bearer = rig_scoped_bearer(svc, PROJECT, CREDENTIAL, scopes, grant_version);
-    let version = crate::product::consumer_version_token(&[0; 16], 1);
     let headers = [
         ("authorization", bearer.as_str()),
         ("prisma-encryption-key", PRISMA_KEY),
-        ("prisma-consumer-version", version.as_str()),
     ];
     let (method, path) = request;
     let (status, _, body) = preq(addr, method, path, &headers, b"").await;
@@ -221,40 +200,23 @@ async fn refused_by_route(answer: Response) -> bool {
 }
 
 /// Item 73: each operation the entry dispatches is refused without its §6.1
-/// scope and passes the gate with that scope alone. The watch wait carries
-/// no scope: its handler verifies a capability instead.
+/// scopes, naming the first, and passes the gate with any one of them alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn every_dispatched_operation_demands_exactly_its_scope() {
     let (svc, state, addr) = auth_rig(PROJECT, &[CREDENTIAL], None).await;
     let mut grant_version = 1;
-    for (method, path, scope) in OPERATIONS {
-        let others = Scope::ALL.into_iter().filter(|s| Some(*s) != scope);
-        let without = if scope.is_some() {
-            claim(others)
-        } else {
-            String::new()
-        };
+    for (method, path, scopes) in OPERATIONS {
+        let without = claim(Scope::ALL.into_iter().filter(|s| !scopes.contains(s)));
         grant_version += 1;
         let answer = scoped_call(&svc, addr, (method, path), &without, grant_version).await;
-        let Some(scope) = scope else {
-            assert_ne!(answer.1, "missing_scope", "{method} {path} needs no scope");
-            continue;
-        };
         let missing = (403, "missing_scope".to_string());
-        assert_eq!(
-            answer,
-            missing,
-            "{method} {path} without {}",
-            scope.as_str()
-        );
-        grant_version += 1;
-        let only = scoped_call(&svc, addr, (method, path), scope.as_str(), grant_version).await;
-        assert_ne!(
-            only.1,
-            "missing_scope",
-            "{method} {path} with only {}",
-            scope.as_str()
-        );
+        assert_eq!(answer, missing, "{method} {path} without {scopes:?}");
+        for scope in scopes {
+            grant_version += 1;
+            let alone = scope.as_str();
+            let only = scoped_call(&svc, addr, (method, path), alone, grant_version).await;
+            assert_ne!(only.1, "missing_scope", "{method} {path} with only {alone}");
+        }
     }
     engine_shutdown(&state).await;
 }

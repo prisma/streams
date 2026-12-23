@@ -1,6 +1,6 @@
 //! The multiplexed wait's request body and its limits
 //! (docs/refactor/WIRE-MATRIX.md §2.24): one long-poll carrying a client's
-//! tails and consumer-group pulls. Every bound is checked before anything is
+//! tails. Every bound is checked before anything is
 //! resolved, so a malformed body costs no store work.
 use std::collections::HashSet;
 use std::time::Duration;
@@ -36,6 +36,8 @@ struct SubBody {
     cursor: Option<String>,
     routing_key: Option<String>,
     deliver: Option<String>,
+    /// The fields of a consumer group's subscription, retired with layout
+    /// 10: read only to name it in its refusal.
     group: Option<String>,
     max: Option<usize>,
     visibility_ms: Option<u64>,
@@ -52,12 +54,7 @@ pub(super) struct Request {
 pub(super) struct Sub {
     pub(super) id: String,
     pub(super) stream: String,
-    pub(super) spec: Spec,
-}
-
-pub(super) enum Spec {
-    Tail(TailSpec),
-    Group(GroupSpec),
+    pub(super) tail: TailSpec,
 }
 
 pub(super) struct TailSpec {
@@ -67,18 +64,14 @@ pub(super) struct TailSpec {
     pub(super) applied: bool,
 }
 
-pub(super) struct GroupSpec {
-    pub(super) key: String,
-    pub(super) group: String,
-    pub(super) max: Option<usize>,
-    pub(super) visibility_ms: Option<u64>,
-}
-
-/// Why a body is refused (400 `invalid_body`, or 429
-/// `live_subscription_limit` for too many subscriptions).
+/// Why a body is refused (400 `invalid_body`, 400 `invalid_request` for a
+/// consumer group, or 429 `live_subscription_limit` for too many
+/// subscriptions).
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Invalid {
     Body(String),
+    /// A subscription kind this route no longer serves.
+    Retired(String),
     TooMany(usize),
 }
 
@@ -125,59 +118,37 @@ impl Request {
 
 impl SubBody {
     fn validated(self) -> Result<Sub, Invalid> {
-        let field = |kind: &str, name: &str| {
-            Invalid::Body(format!(
-                "subscription {:?}: a {kind} takes no {name}",
-                self.id
-            ))
-        };
-        let need = |kind: &str, name: &str| {
-            Invalid::Body(format!("subscription {:?}: a {kind} needs {name}", self.id))
-        };
-        let spec = match self.kind.as_str() {
-            "tail" => {
-                if self.group.is_some() || self.max.is_some() || self.visibility_ms.is_some() {
-                    return Err(field("tail", "group, max or visibilityMs"));
-                }
-                let applied = match self.deliver.as_deref() {
-                    None | Some("durable") => false,
-                    Some("applied") => true,
-                    Some(_) => {
-                        return Err(Invalid::Body(format!(
-                            "subscription {:?}: deliver must be \"durable\" or \"applied\"",
-                            self.id
-                        )));
-                    }
-                };
-                Spec::Tail(TailSpec {
-                    key: self.key.clone().ok_or_else(|| need("tail", "key"))?,
-                    cursor: self.cursor.clone(),
-                    routing_key: self.routing_key.clone().unwrap_or_default(),
-                    applied,
-                })
-            }
+        let invalid = |why: &str| Invalid::Body(format!("subscription {:?}: {why}", self.id));
+        match self.kind.as_str() {
+            "tail" => {}
             "group" => {
-                if self.cursor.is_some() || self.routing_key.is_some() || self.deliver.is_some() {
-                    return Err(field("group", "cursor, routingKey or deliver"));
-                }
-                Spec::Group(GroupSpec {
-                    key: self.key.clone().ok_or_else(|| need("group", "key"))?,
-                    group: self.group.clone().ok_or_else(|| need("group", "group"))?,
-                    max: self.max,
-                    visibility_ms: self.visibility_ms,
-                })
-            }
-            other => {
-                return Err(Invalid::Body(format!(
-                    "subscription {:?}: kind {other:?} is not tail or group",
+                return Err(Invalid::Retired(format!(
+                    "subscription {:?}: kind \"group\" is retired; tail the stream from its consumer's cursor",
                     self.id
                 )));
             }
+            other => return Err(invalid(&format!("kind {other:?} is not tail"))),
+        }
+        if self.group.is_some() || self.max.is_some() || self.visibility_ms.is_some() {
+            return Err(invalid("a tail takes no group, max or visibilityMs"));
+        }
+        let applied = match self.deliver.as_deref() {
+            None | Some("durable") => false,
+            Some("applied") => true,
+            Some(_) => return Err(invalid("deliver must be \"durable\" or \"applied\"")),
         };
+        let key = self.key.ok_or_else(|| {
+            Invalid::Body(format!("subscription {:?}: a tail needs key", self.id))
+        })?;
         Ok(Sub {
             id: self.id,
             stream: self.stream,
-            spec,
+            tail: TailSpec {
+                key,
+                cursor: self.cursor,
+                routing_key: self.routing_key.unwrap_or_default(),
+                applied,
+            },
         })
     }
 }
@@ -185,8 +156,8 @@ impl SubBody {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_MAX_BYTES, GroupSpec, Invalid, MAX_MAX_BYTES, MAX_SUBS, MAX_WAIT, MIN_MAX_BYTES,
-        Request, Spec, TailSpec,
+        DEFAULT_MAX_BYTES, Invalid, MAX_MAX_BYTES, MAX_SUBS, MAX_WAIT, MIN_MAX_BYTES, Request,
+        TailSpec,
     };
     use std::time::Duration;
 
@@ -216,30 +187,36 @@ mod tests {
         assert_eq!(r.max_bytes, MAX_MAX_BYTES);
     }
 
+    /// A consumer group's subscription (before layout 10) is refused whole,
+    /// under its own code, whatever fields it carries.
     #[test]
-    fn every_kind_names_its_own_fields_only() {
+    fn a_group_subscription_is_refused_as_retired() {
+        for group in [
+            r#"{"subs":[{"id":"g","kind":"group","stream":"b","key":"k","group":"g1","max":3,"visibilityMs":500}]}"#,
+            r#"{"subs":[{"id":"t","kind":"tail","stream":"a","key":"k"},{"id":"g","kind":"group","stream":"a"}]}"#,
+        ] {
+            assert!(matches!(parse(group), Err(Invalid::Retired(_))), "{group}");
+        }
+    }
+
+    #[test]
+    fn a_tail_names_its_own_fields_only() {
         let r = parse(
-            r#"{"subs":[
-              {"id":"t","kind":"tail","stream":"a","key":"k","cursor":"now","routingKey":"r","deliver":"applied"},
-              {"id":"g","kind":"group","stream":"b","key":"k","group":"g1","max":3,"visibilityMs":500}]}"#,
+            r#"{"subs":[{"id":"t","kind":"tail","stream":"a","key":"k","cursor":"now","routingKey":"r","deliver":"applied"}]}"#,
         )
         .unwrap();
         assert!(matches!(
-            &r.subs[0].spec,
-            Spec::Tail(TailSpec { cursor: Some(c), routing_key, applied: true, .. }) if c == "now" && routing_key == "r"
-        ));
-        assert!(matches!(
-            &r.subs[1].spec,
-            Spec::Group(GroupSpec { group, max: Some(3), visibility_ms: Some(500), .. }) if group == "g1"
+            &r.subs[0].tail,
+            TailSpec { cursor: Some(c), routing_key, applied: true, .. } if c == "now" && routing_key == "r"
         ));
         for bad in [
             r#"{"subs":[{"id":"t","kind":"tail","stream":"a","key":"k","group":"g"}]}"#,
-            r#"{"subs":[{"id":"g","kind":"group","stream":"a","key":"k","group":"g","cursor":"c"}]}"#,
-            r#"{"subs":[{"id":"g","kind":"group","stream":"a","key":"k","group":"g","seen":"s"}]}"#,
+            r#"{"subs":[{"id":"t","kind":"tail","stream":"a","key":"k","max":3}]}"#,
+            r#"{"subs":[{"id":"t","kind":"tail","stream":"a","key":"k","visibilityMs":5}]}"#,
+            r#"{"subs":[{"id":"t","kind":"tail","stream":"a","key":"k","seen":"s"}]}"#,
             r#"{"subs":[{"id":"w","kind":"watch","stream":"a","key":"k"}]}"#,
             r#"{"subs":[{"id":"w","kind":"watch","stream":"a","key":"k","watch":"x","watchKey":"00ff"}]}"#,
             r#"{"subs":[{"id":"t","kind":"tail","stream":"a"}]}"#,
-            r#"{"subs":[{"id":"g","kind":"group","stream":"a","key":"k"}]}"#,
             r#"{"subs":[{"id":"t","kind":"sse","stream":"a","key":"k"}]}"#,
             r#"{"subs":[{"id":"t","kind":"tail","stream":"a","key":"k","deliver":"soon"}]}"#,
             r#"{"subs":[{"id":"t","kind":"tail","stream":"a","key":"k","extra":1}]}"#,

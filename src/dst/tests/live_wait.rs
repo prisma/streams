@@ -83,10 +83,6 @@ fn tail(id: &str, stream: &str, cursor: &str) -> Value {
     json!({"id": id, "kind": "tail", "stream": stream, "key": PRISMA_KEY, "cursor": cursor})
 }
 
-fn group(id: &str, stream: &str) -> Value {
-    json!({"id": id, "kind": "group", "stream": stream, "key": PRISMA_KEY, "group": "g"})
-}
-
 /// Each tail's cursor, pinned by a wait from `now`.
 async fn pinned(state: &State, addr: SocketAddr, streams: &[&str]) -> Vec<String> {
     let subs: Vec<Value> = streams
@@ -102,18 +98,6 @@ async fn pinned(state: &State, addr: SocketAddr, streams: &[&str]) -> Vec<String
             e["cursor"].as_str().unwrap().to_string()
         })
         .collect()
-}
-
-/// Commands this runtime's shard engines have queued for their committers:
-/// appends and queue operations (a group walk's configuration read and its
-/// Receive each count one).
-fn commits(state: &State) -> u64 {
-    state
-        .shards
-        .engines_by_prefix()
-        .iter()
-        .map(|(_, engine)| engine.appends_enqueued())
-        .sum()
 }
 
 /// The active billing window's counters for `name`'s incarnation.
@@ -341,125 +325,10 @@ async fn a_wait_on_twenty_streams_parks_once_and_too_many_subscriptions_are_refu
     engine_shutdown(&state).await;
 }
 
-/// A group whose consumer has nothing to deliver waits without a walk:
-/// before its first delivery and after it settled everything, a whole
-/// wait commits nothing (no configuration read, no Receive); an append
-/// wakes it with the record leased to it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_drained_group_waits_without_walking_and_an_append_wakes_it_leased() {
-    let (state, addr) = http_rig(mem()).await;
-    create(addr, "q1", br#"{"format":{"kind":"json"}}"#).await;
-    let (st, _, _) = preq(addr, "PUT", "/v1/streams/q1/consumers/g", &[KEY], b"{}").await;
-    assert_eq!(st, 201);
-    let idle = json!({"waitMs": 400, "subs": [group("g", "q1")]});
-    let before = commits(&state);
-    let (_, answer, took) = live_wait(addr, project(&state), &[], &idle).await;
-    assert_eq!(answer, json!({"results": []}));
-    assert_eq!(
-        commits(&state) - before,
-        0,
-        "a new consumer on an empty stream"
-    );
-    assert!(took >= Duration::from_millis(400));
-    let woken = json!({"waitMs": 10_000, "subs": [group("g", "q1")]});
-    for n in [5, 6] {
-        let waiting = live_wait(addr, project(&state), &[], &woken);
-        let appending = async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            append(addr, "q1", "k", &json!({"n": n})).await;
-        };
-        let ((_, answer, took), ()) = futures_util::future::join(waiting, appending).await;
-        let leased = &entry(&answer, "g")["messages"];
-        assert_eq!(leased.as_array().unwrap().len(), 1, "{answer}");
-        assert_eq!(
-            (
-                &leased[0]["value"],
-                &leased[0]["routingKey"],
-                &leased[0]["attempts"]
-            ),
-            (&json!({"n": n}), &json!("k"), &json!(1))
-        );
-        assert!(took < Duration::from_secs(3), "woken after {took:?}");
-        let ack = json!({"acks": [{"leaseToken": leased[0]["leaseToken"]}]});
-        let (st, _, _) = preq(
-            addr,
-            "POST",
-            "/v1/streams/q1/consumers/g:settle",
-            &[KEY],
-            ack.to_string().as_bytes(),
-        )
-        .await;
-        assert_eq!(st, 200);
-        let before = commits(&state);
-        let (_, answer, _) = live_wait(addr, project(&state), &[], &idle).await;
-        assert_eq!(answer, json!({"results": []}));
-        assert_eq!(commits(&state) - before, 0, "settled through {n}: drained");
-    }
-    engine_shutdown(&state).await;
-}
-
-/// A lease the wait delivered and the client never settled is delivered
-/// again through the next wait at its deadline, attempt 2: an expiry
-/// commits nothing, so only the lease deadline the group watches wakes it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn an_unsettled_lease_is_redelivered_through_the_wait_at_its_deadline() {
-    let (state, addr) = http_rig(mem()).await;
-    create(addr, "q2", br#"{"format":{"kind":"json"}}"#).await;
-    let cfg = br#"{"visibilityTimeoutMs":1000}"#;
-    let (st, _, _) = preq(addr, "PUT", "/v1/streams/q2/consumers/g", &[KEY], cfg).await;
-    assert_eq!(st, 201);
-    append(addr, "q2", "a", &json!({"n": 1})).await;
-    let body = json!({"waitMs": 10_000, "subs": [group("g", "q2")]});
-    let (_, answer, _) = live_wait(addr, project(&state), &[], &body).await;
-    assert_eq!(entry(&answer, "g")["messages"][0]["attempts"], json!(1));
-    let (_, answer, took) = live_wait(addr, project(&state), &[], &body).await;
-    let again = &entry(&answer, "g")["messages"][0];
-    assert_eq!(
-        (&again["value"], &again["attempts"]),
-        (&json!({"n": 1}), &json!(2))
-    );
-    assert!(took < Duration::from_secs(4), "redelivered after {took:?}");
-    engine_shutdown(&state).await;
-}
-
-/// A drained group woken by a small append reserves what was appended, not
-/// a whole 4 MiB coverage: with all but 512 KiB of the instance's read
-/// memory held elsewhere it still delivers at once, where a whole-coverage
-/// reservation would wait out the deadline and answer empty.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_woken_group_reserves_what_was_appended_not_a_whole_coverage() {
-    let (state, addr) = http_rig(mem()).await;
-    create(addr, "q3", br#"{"format":{"kind":"json"}}"#).await;
-    let (st, _, _) = preq(addr, "PUT", "/v1/streams/q3/consumers/g", &[KEY], b"{}").await;
-    assert_eq!(st, 201);
-    let first = json!({"waitMs": 100, "subs": [group("g", "q3")]});
-    let (_, answer, _) = live_wait(addr, project(&state), &[], &first).await;
-    assert_eq!(answer, json!({"results": []}), "the consumer is drained");
-    state.admission.set_read_memory_capacity(4 << 20);
-    let held = crate::admission::read_memory::ReadHold::try_reserve(
-        &state.admission,
-        None,
-        0,
-        (4 << 20) - (512 << 10),
-    )
-    .expect("room for the elsewhere-held reads");
-    let body = json!({"waitMs": 3_000, "maxBytes": 4096, "subs": [group("g", "q3")]});
-    let waiting = live_wait(addr, project(&state), &[], &body);
-    let appending = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        append(addr, "q3", "k", &json!({"n": 9})).await;
-    };
-    let ((_, answer, took), ()) = futures_util::future::join(waiting, appending).await;
-    assert_eq!(entry(&answer, "g")["messages"][0]["value"], json!({"n": 9}));
-    assert!(took < Duration::from_secs(2), "delivered after {took:?}");
-    drop(held);
-    engine_shutdown(&state).await;
-}
-
 const PROJECT: &str = "proj-live";
 
 /// `c-full` holds every scope over every name; `c-a` reads records and
-/// pulls under "a" only; `c-pull` only pulls, over every name.
+/// pulls under "a" only; `c-pull` reads no records, over every name.
 fn bearers(svc: &crate::auth::AuthService) -> (String, String, String) {
     let all = Scope::ALL.map(Scope::as_str).join(" ");
     let under_a = crate::tenant::normalize_prefix_set(&["a"]).unwrap();
@@ -714,55 +583,6 @@ async fn a_wait_reserves_its_answer_and_is_refused_when_read_memory_is_held() {
     engine_shutdown(&state).await;
 }
 
-/// A drained group woken by more than the free read memory reserves what
-/// was appended: its walk waits for room rather than reading past it, so
-/// with 64 KiB free and 160 KiB appended the wait answers empty at its
-/// deadline, the messages still unleased for the next wait.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_woken_group_waits_for_room_for_what_was_appended() {
-    let (state, addr) = http_rig(mem()).await;
-    create(addr, "q4", br#"{"format":{"kind":"json"}}"#).await;
-    let (st, _, _) = preq(addr, "PUT", "/v1/streams/q4/consumers/g", &[KEY], b"{}").await;
-    assert_eq!(st, 201);
-    state.admission.set_read_memory_capacity(1 << 20);
-    let held = crate::admission::read_memory::ReadHold::try_reserve(
-        &state.admission,
-        None,
-        0,
-        (1 << 20) - (64 << 10),
-    )
-    .expect("all but 64 KiB of the read memory");
-    let body = json!({"waitMs": 1_500, "maxBytes": 4096, "subs": [group("g", "q4")]});
-    let waiting = live_wait(addr, project(&state), &[], &body);
-    let pad = "x".repeat(2_000);
-    let appending = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let batch: Vec<Value> = (0..80).map(|n| json!({"n": n, "pad": pad})).collect();
-        let (st, _, b) = preq(
-            addr,
-            "POST",
-            "/v1/streams/q4/records:batch",
-            &[KEY, ("prisma-routing-key", "k")],
-            serde_json::to_vec(&batch).unwrap().as_slice(),
-        )
-        .await;
-        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
-    };
-    let ((_, answer, took), ()) = futures_util::future::join(waiting, appending).await;
-    assert_eq!(answer, json!({"results": []}));
-    assert!(
-        took >= Duration::from_millis(1_500),
-        "answered after {took:?}"
-    );
-    drop(held);
-    // An undrained group's walk reserves a whole coverage (4 MiB): room as
-    // the instance's read memory has it (a quarter of the shed line).
-    state.admission.set_read_memory_capacity(64 << 20);
-    let (_, answer, _) = live_wait(addr, project(&state), &[], &body).await;
-    assert_eq!(entry(&answer, "g")["messages"][0]["value"]["n"], json!(0));
-    engine_shutdown(&state).await;
-}
-
 /// A tail polling through a split's seal window holds its answer's read
 /// reservation only while it reads: between polls it waits with nothing
 /// reserved, as a parked wait does.
@@ -802,85 +622,6 @@ async fn a_tail_polling_through_a_seal_window_releases_its_reservation_between_p
 fn gap_tail_of(stream: &str, cursor: &str) -> Value {
     json!({"id": "t", "kind": "tail", "stream": stream, "key": PRISMA_KEY,
            "routingKey": "ga", "cursor": cursor})
-}
-
-/// A wait is parked from its start, not only once nothing was ready: a
-/// first walk of a group with a backlog that waits for read memory waits
-/// parked, outside the write gate's active requests, so a cell full of
-/// such waits never sheds its writers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_wait_waiting_for_read_memory_on_its_first_walk_waits_parked() {
-    let (state, addr) = http_rig(mem()).await;
-    create(addr, "q5", br#"{"format":{"kind":"json"}}"#).await;
-    let (st, _, _) = preq(addr, "PUT", "/v1/streams/q5/consumers/g", &[KEY], b"{}").await;
-    assert_eq!(st, 201);
-    append_batch(addr, "q5", 80, 2_000).await;
-    state.admission.set_read_memory_capacity(1 << 20);
-    let held = crate::admission::read_memory::ReadHold::try_reserve(
-        &state.admission,
-        None,
-        0,
-        (1 << 20) - (64 << 10),
-    )
-    .expect("all but 64 KiB of the read memory");
-    let body = json!({"waitMs": 1_500, "maxBytes": 4096, "subs": [group("g", "q5")]});
-    let waiting = live_wait(addr, project(&state), &[], &body);
-    let looking = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        state.admission.parked()
-    };
-    let ((_, answer, _), parked) = futures_util::future::join(waiting, looking).await;
-    assert_eq!((parked, &answer), (1, &json!({"results": []})));
-    drop(held);
-    engine_shutdown(&state).await;
-}
-
-/// A group with a small backlog is walked under a reservation sized to the
-/// records past its consumer's cursor at their mean payload (twenty of
-/// ~120 B: 20 x (120 + 64) + 4 KiB), not a whole 4 MiB coverage: with all
-/// but 16 KiB of the read memory held elsewhere, a first wait leases its
-/// backlog at once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_group_with_a_small_backlog_reserves_its_backlog_not_a_whole_coverage() {
-    let (state, addr) = http_rig(mem()).await;
-    create(addr, "q6", br#"{"format":{"kind":"json"}}"#).await;
-    let (st, _, _) = preq(addr, "PUT", "/v1/streams/q6/consumers/g", &[KEY], b"{}").await;
-    assert_eq!(st, 201);
-    append_batch(addr, "q6", 20, 100).await;
-    state.admission.set_read_memory_capacity(4 << 20);
-    let held = crate::admission::read_memory::ReadHold::try_reserve(
-        &state.admission,
-        None,
-        0,
-        (4 << 20) - (16 << 10),
-    )
-    .expect("all but 16 KiB of the read memory");
-    let body = json!({"waitMs": 3_000, "maxBytes": 4096, "subs": [group("g", "q6")]});
-    let (_, answer, took) = live_wait(addr, project(&state), &[], &body).await;
-    assert_eq!(
-        entry(&answer, "g")["messages"][0]["value"]["n"],
-        json!(0),
-        "{answer}"
-    );
-    assert!(took < Duration::from_secs(2), "leased after {took:?}");
-    drop(held);
-    engine_shutdown(&state).await;
-}
-
-/// `n` records of about `pad` bytes appended to `name` in one batch under
-/// routing key `k`.
-async fn append_batch(addr: SocketAddr, name: &str, n: usize, pad: usize) {
-    let pad = "x".repeat(pad);
-    let batch: Vec<Value> = (0..n).map(|i| json!({"n": i, "pad": pad})).collect();
-    let (st, _, b) = preq(
-        addr,
-        "POST",
-        &format!("/v1/streams/{name}/records:batch"),
-        &[KEY, ("prisma-routing-key", "k")],
-        serde_json::to_vec(&batch).unwrap().as_slice(),
-    )
-    .await;
-    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
 }
 
 /// A tail on the live child's owner proxies a sealed ancestor on another peer
@@ -954,43 +695,4 @@ async fn a_tail_on_the_live_childs_owner_drains_a_sealed_ancestor_on_another_pee
     assert!(took_a < Duration::from_millis(500), "waited {took_a:?}");
     engine_shutdown(&a).await;
     engine_shutdown(&b).await;
-}
-
-/// Mixed tail + group `live:wait` under tight read memory (Astra #13):
-/// walking ready groups before reserving tail memory prevents a single
-/// request's own tail reservation from stalling its group's `reserve_read_until`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_mixed_tail_and_group_live_wait_does_not_self_stall_under_tight_read_memory() {
-    let (state, addr) = http_rig(mem()).await;
-    create(addr, "mtail", br#"{"format":{"kind":"json"}}"#).await;
-    create(addr, "mgrp", br#"{"format":{"kind":"json"}}"#).await;
-    super::fixture_requests::create_consumer(addr, "mgrp", "w", b"{}").await;
-    let big: Value =
-        serde_json::from_str(&format!(r#"{{"p":"{}"}}"#, "x".repeat(400 << 10))).unwrap();
-    append(addr, "mtail", "k", &big).await;
-    append(addr, "mgrp", "k", &big).await;
-
-    // 600 KiB fits either the 400 KiB tail or the 400 KiB group walk, not both held together.
-    state.admission.set_read_memory_capacity(600 << 10);
-    let body: Value = serde_json::from_str(&format!(
-        r#"{{"waitMs":1500,"maxBytes":524288,"subs":[{{"id":"t","kind":"tail","stream":"mtail","key":"{PRISMA_KEY}","routingKey":"k","cursor":"beginning"}},{{"id":"g","kind":"group","stream":"mgrp","key":"{PRISMA_KEY}","group":"w"}}]}}"#
-    ))
-    .unwrap();
-    let (st, ans, took) = live_wait(addr, project(&state), &[], &body).await;
-    assert_eq!(st, 200, "{ans}");
-    assert_eq!(
-        entry(&ans, "t")["records"].as_array().map(Vec::len),
-        Some(1),
-        "{ans}"
-    );
-    assert_eq!(
-        entry(&ans, "g")["messages"].as_array().map(Vec::len),
-        Some(1),
-        "{ans}"
-    );
-    assert!(
-        took < Duration::from_millis(800),
-        "mixed wait self-stalled for {took:?}"
-    );
-    engine_shutdown(&state).await;
 }

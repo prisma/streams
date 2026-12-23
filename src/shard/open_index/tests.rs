@@ -51,7 +51,7 @@ async fn a_new_log_records_its_layout_and_home_and_reopens() {
     let path = crate::sharddir::shard_db_path("01");
     let db = open(&store, &path).await.unwrap();
     let stored = db.get(&super::identity_key()).await.unwrap().unwrap();
-    assert_eq!(crate::crypto::hex(&stored), "0000000900000001");
+    assert_eq!(crate::crypto::hex(&stored), "0000000a00000001");
     assert_eq!(
         super::identity_key(),
         [[0xFF; 16].as_slice(), b"Y"].concat()
@@ -74,7 +74,7 @@ async fn an_open_refuses_a_log_of_another_layout_or_home() {
     let cases = [
         ("a layout 7 log: rows and no identity", vec![tail]),
         ("a layout 8 identity", vec![identity(8, 2)]),
-        ("another home's identity", vec![identity(9, 3)]),
+        ("another home's identity", vec![identity(10, 3)]),
     ];
     for (case, rows) in cases {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -91,7 +91,7 @@ async fn an_open_refuses_a_log_of_another_layout_or_home() {
             "{case}: {message}"
         );
         assert!(
-            message.contains("this binary's 0000000900000002"),
+            message.contains("this binary's 0000000a00000002"),
             "{case}: {message}"
         );
         // The refusal wrote nothing: the log holds exactly what it held.
@@ -154,12 +154,12 @@ async fn a_log_at_an_operation_born_home_opens_only_with_its_identity_row() {
     assert_eq!(super::recorded_home(&db).await.unwrap(), Some(7));
     db.close().await.unwrap();
     let other: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    seed(&other, "shards/10-7", &[identity(9, 2)]).await;
+    seed(&other, "shards/10-7", &[identity(10, 2)]).await;
     let refusal = open(&other, "shards/10-7").await.err().unwrap();
     assert!(
         refusal
             .to_string()
-            .contains("this binary's 0000000900000007"),
+            .contains("this binary's 0000000a00000007"),
         "{refusal}"
     );
     for path in [

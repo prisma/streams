@@ -3,19 +3,14 @@
 //! estimated pressure is over its line (`project_memory_gate`), an APPEND
 //! while the instance is over its RSS shed line, its body read and dropped
 //! rather than buffered (`application::append::memory_gate`, in `body`), and
-//! a PAGE
-//! READ (a records read or long-poll, or a scan) and a CONSUMER PULL
-//! reserve the bytes they may hold before they run
+//! a PAGE READ (a records read or long-poll, or a scan) reserves the bytes
+//! it may hold before it runs
 //! (`admission::read_memory`). Established SSE delivery and every other
 //! read continue while a project is engaged.
 //!
 //! A read reserves `min(maxBytes, 8 MiB)`, the route's own page budget
 //! (`product_read`, `product_scan`): an unparseable `maxBytes` reserves
-//! the cap and is refused 400 by the route, as before. A pull, which also
-//! passes the write gate, reserves what one walk of its lineage reads
-//! before it leases (`PULL_COVERAGE_BYTES`), once its body is buffered, so
-//! its own reservation never weighs on its own body (landing call C1); its
-//! batch replaces the reservation when it renders. Its project's memory
+//! the cap and is refused 400 by the route, as before. Its project's memory
 //! line makes it wait, then refuses it (429 `container_memory_pressure`, as
 //! a write's); the instance's read memory makes it wait, then refuses it
 //! (503 `read_memory_busy`). Both are retryable after 1 s.
@@ -52,7 +47,6 @@ use super::{
 use crate::admission::WriteRefusal;
 use crate::admission::body::BodyRefusal;
 use crate::admission::read_memory::{ReadHold, ReadRefusal};
-use crate::application::consumer::PULL_COVERAGE_BYTES;
 use crate::auth::RequestPrincipal;
 use crate::quota::QuotaGuard;
 use crate::registry::{CatalogPage, Registry};
@@ -61,8 +55,7 @@ use crate::tenant::ProjectId;
 /// The memory backstops for one admitted request on the product surface
 /// before its body (`path` is the route's whole wildcard path, subresource
 /// and verb included): a write's latch, a registry write's store budget
-/// and a page read's reservation; a pull reserves its coverage in `body`,
-/// after its body. The refusal to answer with, or `None` to serve it.
+/// and a page read's reservation. The refusal to answer with, or `None` to serve it.
 pub(crate) async fn refusal(
     state: &AppState,
     principal: Option<&RequestPrincipal>,
@@ -308,10 +301,8 @@ pub(super) fn memory_pressure(project: Option<&ProjectId>) -> Response {
 }
 
 /// The request's body: a `POST` or `PUT` buffers it under its project's
-/// memory line (`admission::body`), and a consumer pull then reserves its
-/// coverage, so the pull's own reservation is never one of the bytes its
-/// body is buffered beside (landing call C1). Every other method discards
-/// its body without polling it. `Err` is the refusal to answer.
+/// memory line (`admission::body`). Every other method discards its body
+/// without polling it. `Err` is the refusal to answer.
 pub(crate) async fn body(
     state: &AppState,
     principal: Option<&RequestPrincipal>,
@@ -328,20 +319,14 @@ pub(crate) async fn body(
         return Err(Box::new(shed));
     }
     let weight = weight_of(principal);
-    let buffered = crate::admission::body::buffer_within(
+    crate::admission::body::buffer_within(
         incoming,
         state.config.cli.max_request_body_bytes,
         principal.and_then(|p| state.quotas.pressure_handle(&p.project_id)),
         state.admission.project_memory_line(weight),
     )
     .await
-    .map_err(|refusal| Box::new(body_refusal(refusal, principal)))?;
-    if let Some(coverage) = pull_coverage(method, path)
-        && let Some(refusal) = reserve(state, project_of(principal), weight, coverage).await
-    {
-        return Err(Box::new(refusal));
-    }
-    Ok(buffered)
+    .map_err(|refusal| Box::new(body_refusal(refusal, principal)))
 }
 
 /// Only a `POST` or a `PUT` buffers its body.
@@ -414,19 +399,6 @@ fn body_refusal(refusal: BodyRefusal, principal: Option<&RequestPrincipal>) -> R
             false,
         ),
         BodyRefusal::MemoryPressure => memory_pressure(project_of(principal)),
-    }
-}
-
-/// The coverage a consumer pull on the route `path` reserves once its body
-/// is buffered: `None` for every other request.
-fn pull_coverage(method: &Method, path: &str) -> Option<u64> {
-    if method != Method::POST || strip_verb(path).1 != Some("pull") {
-        return None;
-    }
-    let route = classify_route(path).ok()?;
-    match route {
-        ProductRoute::Consumer { .. } => u64::try_from(PULL_COVERAGE_BYTES).ok(),
-        _ => None,
     }
 }
 

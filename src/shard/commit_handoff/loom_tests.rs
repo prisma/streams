@@ -98,22 +98,22 @@ fn quality_handoff_attachment_moves_each_reply_once() {
     let mut handoff = CommitHandoff::default();
     handoff.publication().unwrap().push(group(1));
     let (reply, _receiver) = tokio::sync::oneshot::channel();
-    let (queue_reply, _queue_receiver) = tokio::sync::oneshot::channel();
+    let (cursor_reply, _cursor_receiver) = tokio::sync::oneshot::channel();
     let mut effects = DurableEffects::default();
     effects
         .acks
         .push((reply, Err(super::super::AppendErr::Moved)));
     effects
-        .queue_acks
-        .push((queue_reply, Err("probe".to_owned())));
+        .cursor_acks
+        .push((cursor_reply, Err(super::super::AppendErr::Moved)));
     assert!(matches!(handoff.attach(&mut effects), Attachment::Pending));
     assert!(effects.acks.is_empty());
-    assert!(effects.queue_acks.is_empty());
+    assert!(effects.cursor_acks.is_empty());
     assert!(handoff.take_durable(0).is_empty());
     let claimed = handoff.take_durable(1);
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].effects.acks.len(), 1);
-    assert_eq!(claimed[0].effects.queue_acks.len(), 1);
+    assert_eq!(claimed[0].effects.cursor_acks.len(), 1);
     assert!(matches!(handoff.attach(&mut effects), Attachment::Durable));
     assert!(handoff.retire().unwrap().is_empty());
     assert!(matches!(handoff.attach(&mut effects), Attachment::Retired));

@@ -37,7 +37,7 @@ older doc, THIS table wins.
 `docs/MULTITENANCY.md` — that document is the contract; the
 stage-by-stage conversion inventory is `docs/MULTITENANCY-MAP.md`).
 Core multitenancy engineering tracked there (§20) is implemented:
-container-qualified identity everywhere (`LAYOUT_VERSION = 8`,
+container-qualified identity everywhere (`LAYOUT_VERSION = 10`,
 succeeding layout 4; edge change #253), per-request verified principals
 with exact ownership/grant version checks (`src/auth/`),
 container quotas (`src/quota/`; workspace container caps live in

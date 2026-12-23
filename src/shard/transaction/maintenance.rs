@@ -105,6 +105,14 @@ impl CommitTransaction<'_> {
             }
         }
     }
+    /// The segment's durable fence row; `None` for one never fenced. A row
+    /// that cannot be read verifies nothing.
+    async fn stored_seal_fence(&self, hash: [u8; 16]) -> Result<Option<u64>, AppendErr> {
+        let stored = self.engine.db.get(seal_fence_key(&hash)).await;
+        stored
+            .and_then(|raw| raw.map(|raw| decode_cursor(&raw)).transpose())
+            .map_err(|error| AppendErr::Internal(format!("seal_fence_unverified: {error}")))
+    }
     /// The segment's seal fence: the engine cache, or on first use the
     /// durable row that a fence in this or any earlier engine wrote.
     #[expect(
@@ -115,16 +123,10 @@ impl CommitTransaction<'_> {
         if let Some(fence) = self.engine.seal_fences.lock().unwrap().get(&hash).copied() {
             return Ok(fence);
         }
-        let unverified =
-            |error: String| AppendErr::Internal(format!("seal_fence_unverified: {error}"));
-        let durable = match self.engine.db.get(seal_fence_key(&hash)).await {
-            Ok(Some(raw)) => {
-                crate::queue::decode_counter(&raw).map_err(|e| unverified(e.into()))?
-            }
-            // Never fenced: nothing to cache, so the map keeps holding only
-            // fenced segments (seal_fence_stats counts them).
-            Ok(None) => return Ok(0),
-            Err(error) => return Err(unverified(error.to_string())),
+        // Never fenced: nothing to cache, so the map keeps holding only
+        // fenced segments (seal_fence_stats counts them).
+        let Some(durable) = self.stored_seal_fence(hash).await? else {
+            return Ok(0);
         };
         let mut fences = self.engine.seal_fences.lock().unwrap();
         let fence = fences.entry(hash).or_insert(durable);

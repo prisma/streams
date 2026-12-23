@@ -26,7 +26,7 @@ mkdir -p "$OUT"
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 AUTH=localsoak
-# The standard test key (same literal consumer-saga-smoke.sh defaults to).
+# The standard test key.
 KEY=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=
 # Distinct from AUTH: /v1/internal/* is a separate trust boundary and the
 # server refuses to start fleet mode without its own credential.

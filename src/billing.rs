@@ -545,36 +545,6 @@ pub(crate) fn meter_read_chunk(
     );
 }
 
-/// Meter a queue operation with delivered payload (pull; redelivery
-/// meters again by design §4.2).
-pub(crate) fn meter_pull(
-    state: &crate::http::AppState,
-    desc: &crate::registry::StreamDesc,
-    bytes: u64,
-    records: u64,
-) {
-    state.billing.meter_read(
-        &identity_of(state, desc),
-        RowDelta {
-            read_payload_bytes: bytes,
-            read_records: records,
-            queue_operations: 1,
-            ..Default::default()
-        },
-    );
-}
-
-/// Meter a zero-data queue operation (settle/extend/config).
-pub(crate) fn meter_queue_op(state: &crate::http::AppState, desc: &crate::registry::StreamDesc) {
-    state.billing.meter_read(
-        &identity_of(state, desc),
-        RowDelta {
-            queue_operations: 1,
-            ..Default::default()
-        },
-    );
-}
-
 /// Count an accepted append request (informational dimension §4.5; the
 /// BILLED ingest bytes come from the committer, not this counter).
 pub(crate) fn meter_append_request(

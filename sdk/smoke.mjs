@@ -96,15 +96,21 @@ const scanned = [];
 for await (const rec of orders.scan()) scanned.push(rec.routingKey);
 check("scan sees every record once", scanned.length === 5, JSON.stringify(scanned));
 
-// Consumer: a pull leases each key's run in offset order (#123) + ack
-// via batch settle: c1's four records and c2's one.
-const workers = await orders.consumer("fulfilment", { maxAttempts: 3 });
-const batch = await workers.pull({ max: 10 });
-const leased = JSON.stringify(batch.messages.map((m) => `${m.routingKey}:${m.value.n}`));
-check("pull leases each key's run", leased === '["c1:0","c1:1","c1:2","c1:3","c2:0"]', leased);
-for (const m of batch.messages) m.ack();
-const settled = await batch.settle();
-check("settle acks", settled.acked === 5, `acked ${settled.acked}`);
+// Consumer: a durable cursor. A page read from it commits nothing; its
+// cursor, committed, is where the next loop starts, past c1's four records.
+const workers = await orders.consumer("fulfilment", { routingKey: "c1" });
+check("a new consumer starts at the beginning", (await workers.get()).cursor === "beginning");
+const page = await workers.read();
+const numbers = JSON.stringify(page.records.map((r) => r.n));
+check("a consumer reads its routing key", numbers === "[0,1,2,3]", numbers);
+await workers.commit(page.cursor);
+const resumed = await (await orders.consumer("fulfilment")).get();
+check("a commit is the consumer's durable checkpoint",
+  resumed.cursor === page.cursor && resumed.routingKey === "c1", JSON.stringify(resumed));
+check("the next page starts after it", (await workers.read()).records.length === 0);
+await workers.delete();
+check("a deleted consumer is gone",
+  await workers.get().then(() => false, (e) => e.code === "consumer_not_found"));
 
 // Cancellation actually ends the in-flight long poll.
 {

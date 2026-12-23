@@ -3,7 +3,7 @@
 //! The transport serves every request through `InflightTicket::serve`, so
 //! the request's own in-flight ticket is in scope for exactly as long as
 //! its handler runs. A wait deep inside an application operation (the
-//! read long-poll's tail wait, the consumer pull's wait, the watch wait)
+//! read long-poll's tail wait, a queue claim's, a multiplexed wait's)
 //! parks THAT request with `park`, without every layer between the
 //! transport and the wait carrying the ticket down. A verified request
 //! also binds its project's share of the live pool (`bind_principal`)
@@ -18,8 +18,8 @@
 //! what a woken long-poll measures, `resume_at_most`), settled when its
 //! page renders, and attached to the response body when the handler
 //! returns, so the page's bytes stay counted until the body ends. A read
-//! beside that page (a settle's dead-letter handoff) reserves its own bytes
-//! without waiting (`try_reserve_read`) and holds them itself.
+//! beside that page (a waiting claim's) reserves its own bytes within its
+//! wait (`reserve_read_until`) and holds them itself.
 //!
 //! And it counts the registry store work the request's own task makes
 //! (public-beta phase B step 14(b)): `store_timing` charges each registry
@@ -29,13 +29,6 @@
 //! outside a served request (the committer, sweeps, other tasks) is
 //! charged to no one, and neither is work a request runs through
 //! `uncharged_when_complete` that completes (the stream-count seed walk).
-//!
-//! And it counts what a consumer pull's walks read before they lease
-//! (public-beta phase B C7, decided (a) by the owner on 2026-10-12): a walk
-//! notes its coverage (`note_coverage`), and when a walk leased nothing
-//! the pull's wait has the bound project pay what was noted from its
-//! read-byte bucket, debt allowed (`pay_coverage`), and, woken, waits
-//! parked while the project is in read debt (`out_of_read_debt`).
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,8 +57,6 @@ struct Request {
     refused: OnceLock<ReadRefusal>,
     /// The weighted registry store work the request's task has made.
     weight: AtomicU64,
-    /// The bytes its walks read that it has not paid for yet.
-    coverage: AtomicU64,
     /// What fair shedding made of it (`judge_load`).
     verdict: OnceLock<Verdict>,
     /// Its place among the requests waiting on a move or an open (`waits_on_owner`).
@@ -107,7 +98,6 @@ impl InflightTicket {
             read: read.clone(),
             refused: OnceLock::new(),
             weight: AtomicU64::new(0),
-            coverage: AtomicU64::new(0),
             verdict: OnceLock::new(),
             waiting: OnceLock::new(),
             moved_from: OnceLock::new(),
@@ -249,58 +239,6 @@ pub(crate) fn charge_store_weight(weight: u64) {
         .unwrap_or(());
 }
 
-/// Note `bytes` a consumer pull's walk read before it leased, which the
-/// served request pays if the walk leased nothing (`pay_coverage`);
-/// nothing outside one.
-pub(crate) fn note_coverage(bytes: u64) {
-    REQUEST
-        .try_with(|request| {
-            request.coverage.fetch_add(bytes, Ordering::Relaxed);
-        })
-        .unwrap_or(());
-}
-
-/// The served request's walk leased nothing: its bound project pays the
-/// coverage noted since it last paid from its read-byte bucket. A request
-/// with no bound project pays nothing.
-pub(crate) fn pay_coverage() {
-    REQUEST
-        .try_with(|request| {
-            let bytes = request.coverage.swap(0, Ordering::Relaxed);
-            if let Some(share) = request.share.get() {
-                share.debit_read(bytes, crate::shard::now_ms());
-            }
-        })
-        .unwrap_or(());
-}
-
-/// Wait until the served request's bound project is out of read debt, or
-/// `deadline`, the wait's own, passes; the caller keeps its `Parked`
-/// across this. False: the deadline passed first. True outside a served
-/// request or for a request with no bound project.
-pub(crate) async fn out_of_read_debt(deadline: tokio::time::Instant) -> bool {
-    loop {
-        let debt = REQUEST
-            .try_with(|request| {
-                let share = request.share.get()?;
-                share.read_debt(crate::shard::now_ms())
-            })
-            .ok()
-            .flatten();
-        let Some(debt) = debt else {
-            return true;
-        };
-        let now = tokio::time::Instant::now();
-        let until = now
-            .checked_add(debt)
-            .map_or(deadline, |at| at.min(deadline));
-        tokio::time::sleep_until(until).await;
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-    }
-}
-
 /// Run `work` in the served request, which pays nothing for the registry
 /// store work `work` makes if it completes (`Ok`): the weight charged
 /// before it is restored once it returns. Work that fails, or is dropped
@@ -340,7 +278,7 @@ pub(crate) fn settle_read(served: u64, unreserved: impl FnOnce() -> ReadHold) {
 }
 
 /// What a read beside the served request's page reserved
-/// (`try_reserve_read`).
+/// (`reserve_read_until`).
 pub(crate) enum ReadReservation {
     /// The bytes, held in both ledgers until the hold drops.
     Reserved(ReadHold),
@@ -353,30 +291,11 @@ pub(crate) enum ReadReservation {
 }
 
 /// Reserve `bytes` for a read the served request makes beside the page its
-/// admission reserved (a settle's dead-letter handoff, public-beta phase B
-/// item B7), in its bound project's read bytes under the project's line and
-/// in the instance's read memory, without waiting. The hold is the
-/// caller's, for as long as it holds what it read: it is never bound to the
-/// request, where a second read's hold would not bind and so would drop at
-/// once.
-pub(crate) fn try_reserve_read(bytes: u64) -> ReadReservation {
-    REQUEST
-        .try_with(|request| {
-            let ctl = &request.ticket.ctl;
-            let project = request.share.get().map(ParkShare::read_bytes);
-            let weight = request.share.get().map_or(1, ParkShare::byte_weight);
-            ReadHold::try_reserve(ctl, project, ctl.project_memory_line(weight), bytes)
-                .map_or(ReadReservation::NoRoom, |hold| {
-                    ReadReservation::Reserved(hold.weighted(weight))
-                })
-        })
-        .unwrap_or(ReadReservation::Unscoped)
-}
-
-/// Reserve `bytes` for a read the served request makes beside its page, as
-/// `try_reserve_read` does, waiting for room until `deadline` (a
-/// multiplexed wait's group walk, whose coverage the answer's hold does not
-/// cover). `NoRoom`: none came by then.
+/// admission reserved, in its bound project's read bytes under the
+/// project's line and in the instance's read memory, waiting for room until
+/// `deadline`. `NoRoom`: none came by then. The hold is the caller's, for
+/// as long as it holds what it read: it is never bound to the request,
+/// where a second read's hold would not bind and so would drop at once.
 pub(crate) async fn reserve_read_until(
     bytes: u64,
     deadline: tokio::time::Instant,
@@ -524,13 +443,6 @@ pub(crate) fn park() -> Option<Parked> {
         })
         .ok()
         .flatten()
-}
-
-/// The served request's wait ended with a page to render: take its whole
-/// read reservation, released while it waited, again (`resume_at_most`
-/// with no measure).
-pub(crate) async fn resume(deadline: tokio::time::Instant) -> bool {
-    resume_at_most(deadline, || None).await
 }
 
 /// The served request's wait ended with a page to render: take its read

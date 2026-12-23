@@ -1,13 +1,23 @@
 #![cfg(test)]
 //! R03-A: every row and batch-dependent effect of one mixed transaction.
 use super::*;
-use crate::queue::{ConsumerConfig, ConsumerLifecycle, ConsumerRecord, QueueOp, QueueOut};
+use crate::consumer_cursor::{ConsumerCursor, CursorOp, CursorOut};
 use std::{collections::BTreeMap, time::Duration};
 const HASH: [u8; 16] = [103; 16];
 const FINAL: [u8; 16] = [104; 16];
 const KEY: [u8; 16] = [7; 16];
 type Reply = oneshot::Receiver<Result<AppendAck, AppendErr>>;
-type QueueReply = oneshot::Receiver<Result<QueueOut, String>>;
+type CursorReply = test_support::CursorAnswer;
+
+/// The row `test_support::first_checkpoint` leaves.
+fn first_row() -> ConsumerCursor {
+    ConsumerCursor {
+        epoch: [0; 16],
+        updated_at_ms: 5,
+        routing_key: None,
+        cursor: crate::consumer_cursor::BEGINNING.into(),
+    }
+}
 
 struct Fixture {
     engine: Arc<ShardEngine>,
@@ -74,15 +84,17 @@ impl Fixture {
             reply,
         )
     }
-    fn group(&self, final_key: Vec<u8>) -> (Vec<CommitOp>, Vec<Reply>, Vec<QueueReply>) {
+    fn group(&self, final_key: Vec<u8>) -> (Vec<CommitOp>, Vec<Reply>, Vec<CursorReply>) {
         let (append, reply) = self.append(HASH, 0, AppendFinish::Open);
         let (last, last_reply) = self.append(FINAL, 0, AppendFinish::Close);
         let (duplicate, dup_reply) = self.append(HASH, 0, AppendFinish::Close);
         let (refused, refused_reply) = self.append(HASH, 1, AppendFinish::Open);
         let (close, closed) = oneshot::channel();
         let (fence, fenced) = oneshot::channel();
-        let (create, created) = oneshot::channel();
-        let (conflict, conflicted) = oneshot::channel();
+        let (create, created) =
+            test_support::cursor_request(HASH, "c", test_support::first_checkpoint());
+        let other = CursorOp::Delete { epoch: [1; 16] };
+        let (conflict, conflicted) = test_support::cursor_request(HASH, "c", other);
         (
             vec![
                 append,
@@ -99,23 +111,8 @@ impl Fixture {
                 duplicate,
                 refused,
                 last,
-                CommitOp::Queue {
-                    hash: HASH,
-                    op: QueueOp::ConfigPut {
-                        consumer: "c".into(),
-                        cfg: Default::default(),
-                    },
-                    resp: create,
-                },
-                CommitOp::Queue {
-                    hash: HASH,
-                    op: QueueOp::ConfigLifecycle {
-                        consumer: "c".into(),
-                        expect_gen: 2,
-                        deleting: true,
-                    },
-                    resp: conflict,
-                },
+                create,
+                conflict,
                 CommitOp::UsageAck {
                     hash: HASH,
                     scope: UsageAckScope::ThroughVersion(7),
@@ -210,13 +207,8 @@ impl Fixture {
         // The generation-8 seal fence persists its own row (TLA-002-F1).
         expected.insert(seal_fence_key(&HASH), 8u64.to_le_bytes().to_vec());
         expected.insert(
-            crate::queue::config_key(&HASH, "c"),
-            serde_json::to_vec(&ConsumerRecord {
-                generation: 1,
-                state: ConsumerLifecycle::Active,
-                config: ConsumerConfig::default(),
-            })
-            .unwrap(),
+            crate::consumer_cursor::key(&HASH, "c"),
+            first_row().encode(),
         );
         let maintenance = self.engine.maintenance_snapshot();
         assert_eq!(maintenance.unabsorbed_frame_bytes, total);
@@ -302,7 +294,6 @@ async fn r03a_mixed_transaction_preserves_every_row_reply_and_publication() {
                 assert!(!state.applied.closed);
                 assert!(state.producers.is_empty());
                 assert!(state.seqs.is_empty());
-                assert!(state.queue.consumers.is_empty());
             }
             assert_eq!(
                 engine.seal_fences.lock().unwrap().get(&HASH).copied(),
@@ -335,7 +326,7 @@ async fn r03a_mixed_transaction_preserves_every_row_reply_and_publication() {
             assert_eq!(
                 (
                     effects.acks.len(),
-                    effects.queue_acks.len(),
+                    effects.cursor_acks.len(),
                     effects.tails.len(),
                     effects.ring_pub.len(),
                     effects.usage.len()
@@ -360,16 +351,13 @@ async fn r03a_mixed_transaction_preserves_every_row_reply_and_publication() {
                 assert_eq!(ack.closed, index != 0);
             }
         }
-        let conflict = queue.pop().unwrap().await.unwrap().unwrap_err();
-        assert!(conflict.starts_with("consumer_generation_conflict"));
-        assert!(matches!(
+        let other_incarnation = queue.pop().unwrap().await.unwrap().unwrap();
+        assert_eq!(other_incarnation, CursorOut::Missing);
+        let (row, created) = (first_row(), true);
+        assert_eq!(
             queue.pop().unwrap().await.unwrap().unwrap(),
-            QueueOut::Config {
-                created: true,
-                conflict: false,
-                ..
-            }
-        ));
+            CursorOut::Written { row, created }
+        );
         let _dispatch_finished = engine.test_hold_dispatch().await;
         assert_eq!(fixture.usage.plaintext_bytes.load(Ordering::SeqCst), 14);
         assert_eq!(fixture.usage.frame_bytes.load(Ordering::SeqCst), total);

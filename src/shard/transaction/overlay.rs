@@ -8,9 +8,6 @@ pub(super) struct ProducerOverlay {
 }
 #[derive(Default)]
 pub(super) struct QueueOverlay {
-    pub state: Option<crate::queue::QueueState>,
-    // mt-lint: allow(name-keyed-map): consumer names are scoped by the transaction's tenant-qualified stream hash
-    pub configs: HashMap<String, crate::queue::ConsumerRecord>,
     /// The native queue's rows staged by this group (§5).
     pub native: Option<super::native_queue::stage::NativeStage>,
 }
@@ -143,8 +140,8 @@ impl StreamOverlay {
 impl StreamOverlay {
     /// Publish this group's applied effects into its stream's state: the
     /// tail (with a billed group's usage counters and static meta, layout 6
-    /// f3), its unsealed pages (b1, less those a seal took), the pressure attribution, producers,
-    /// sequences and queue rows.
+    /// f3), its unsealed pages (b1, less those a seal took), the pressure attribution, producers
+    /// and sequences.
     pub(super) fn publish_into(&self, st: &mut StreamState) {
         st.applied = self.fields.clone();
         for page in &self.frames.pending {
@@ -171,9 +168,6 @@ impl StreamOverlay {
             advanced: self.fields.next != self.base.next,
         };
         st.lanes_applied(&applied, super::super::lane_rows::lane_cache::lane_cache());
-        if let Some(q) = &self.queue.state {
-            st.queue = (*q).clone();
-        }
     }
 }
 impl StreamOverlay {

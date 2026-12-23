@@ -9,7 +9,7 @@ import unittest
 
 import mutants_width
 from mutants_width import CAPS, JOB_FIXED_MINUTES, MAX_JOBS, PUSH_MODEL, Refused, deal
-from mutation_owners import OWNERS, MutationOwner
+from mutation_owners import MutationOwner
 
 ROOT = Path(__file__).resolve().parents[2]
 PUSH1 = Path(__file__).with_name('fixtures') / 'push1-in-diff-counts.txt'
@@ -19,6 +19,15 @@ def push1_counts():
     """Layout 8's push (dbfed12ca): 384 in-diff mutants of 55 owners."""
     rows = (line.split() for line in PUSH1.read_text().splitlines() if line.strip())
     return {name: int(count) for name, count in rows}
+
+
+def push1_owners():
+    """The owners that push had, whichever of them the registry still names;
+    these ran in the invariants crate."""
+    harness = {'batch', 'retained', 'quota', 'cursors', 'queue', 'rollup_allocation', 'rollup_storage'}
+    return tuple(MutationOwner(name, (f'src/{name}.rs',), ('o::',),
+                               'harness-lib' if name in harness else 'service-lib')
+                 for name in push1_counts())
 
 
 def service(count):
@@ -50,8 +59,8 @@ class PushDeal(unittest.TestCase):
     def test_layout_8s_push_lands_every_owner_once_in_far_fewer_jobs(self):
         counts = push1_counts()
         self.assertEqual((sum(counts.values()), sum(1 for c in counts.values() if c)), (384, 55))
-        dealt = deal(counts)
-        self.assert_every_part_once_and_under_the_cap(counts, OWNERS, dealt)
+        dealt = deal(counts, push1_owners())
+        self.assert_every_part_once_and_under_the_cap(counts, push1_owners(), dealt)
         self.assertEqual(dealt.cap, CAPS[0])
         self.assertEqual(dealt.width, len(dealt.groups))
         self.assertLessEqual(dealt.width, 25)  # 40 jobs under the old deal, five cancelled
@@ -111,9 +120,11 @@ class PushDeal(unittest.TestCase):
 
     def test_the_digest_names_the_counts_and_the_grouping(self):
         counts = push1_counts()
-        dealt = deal(counts)
-        self.assertEqual(dealt.digest, deal(dict(reversed(counts.items()))).digest)
-        self.assertNotEqual(dealt.digest, deal({**counts, 'billing': counts['billing'] + 1}).digest)
+        owners = push1_owners()
+        dealt = deal(counts, owners)
+        self.assertEqual(dealt.digest, deal(dict(reversed(counts.items())), owners).digest)
+        more = {**counts, 'billing': counts['billing'] + 1}
+        self.assertNotEqual(dealt.digest, deal(more, owners).digest)
         self.assertRegex(dealt.digest, r'^[0-9a-f]{16}$')
 
     def test_the_push_model_charges_a_baseline_per_owner_per_job(self):

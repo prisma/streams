@@ -760,8 +760,8 @@ pub(crate) fn product_auth_gate(
         let route = classify_route(path)?;
         let principal = enforce_customer(state, headers)?;
         let (_, verb) = strip_verb(path);
-        if let Some(scope) = ProductOperation::demanded_scope(&route, verb, method)
-            && let Err(e) = principal.require(scope)
+        if let Some(scopes) = ProductOperation::demanded_scopes(&route, verb, method)
+            && let Err(e) = principal.require_any(scopes)
         {
             return Err(crate::audit::tag_project(
                 auth_failure_response(&e),
@@ -805,8 +805,7 @@ pub(crate) fn with_product_cors(mut resp: Response) -> Response {
         HeaderValue::from_static(
             "content-type, retry-after, prisma-next-cursor, prisma-up-to-date, \
              prisma-sealed, prisma-next-scan-cursor, prisma-scan-complete, \
-             prisma-routing-key, prisma-durable-cursor, prisma-pending-from, \
-             prisma-consumer-version",
+             prisma-routing-key, prisma-durable-cursor, prisma-pending-from",
         ),
     );
     resp
@@ -815,10 +814,6 @@ pub(crate) fn with_product_cors(mut resp: Response) -> Response {
 /// Everything under `/v1/streams/{*path}`: subresource suffixes are
 /// parsed here because stream names are hierarchical (spec Stage 8:
 /// explicit matching before wildcard interpretation).
-#[expect(
-    clippy::unwrap_used,
-    reason = "product_entry; the preflight response builder holds a fixed status and literal ASCII header values, so building it cannot fail, and every handler the entry dispatches to (the consumer pull now with its identity resolved here) decides its own wire status; mapping a builder error into a substitute response would report a status the handler never decided"
-)]
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -838,26 +833,7 @@ pub(crate) async fn product_entry(
     // preflight carries no credentials by definition (the browser sends
     // Authorization only on the actual request).
     if method == Method::OPTIONS {
-        return Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .header("access-control-allow-origin", "*")
-            .header(
-                "access-control-allow-methods",
-                "GET, PUT, POST, DELETE, OPTIONS",
-            )
-            // Authorization is a forbidden-wildcard request header: a
-            // browser does NOT treat `*` as covering it, so a bearer
-            // request fails preflight even though everything else works.
-            .header(
-                "access-control-allow-headers",
-                "authorization, content-type, prisma-encryption-key, \
-                 prisma-routing-key, producer-id, producer-epoch, producer-seq, \
-                 if-none-match, prisma-consumer-version",
-            )
-            .header("access-control-expose-headers", "*")
-            .header("access-control-max-age", "600")
-            .body(Body::empty())
-            .unwrap();
+        return answers::preflight();
     }
     // Entry owns verification and admission; preserve its explicit authority.
     let principal = authorization.principal().cloned();
@@ -969,57 +945,14 @@ pub(crate) async fn product_entry(
             name,
             consumer: cname,
         } => {
-            let access = match &authorization {
-                ProductAuthorization::Principal(p) => {
-                    crate::application::consumer::ConsumerAccess::Account(p)
-                }
-                ProductAuthorization::Deployment => {
-                    crate::application::consumer::ConsumerAccess::Deployment
-                }
-                ProductAuthorization::Preflight => {
-                    return perr(
-                        StatusCode::FORBIDDEN,
-                        "unauthorized",
-                        "consumer authorization required",
-                        None,
-                        false,
-                    );
-                }
-            };
-            return match (method.clone(), verb) {
-                (Method::PUT, None) => {
-                    product_consumer_put(state, &tenant, name, cname, headers, body, access).await
-                }
-                (Method::GET, None) => {
-                    product_consumer_get(state, &tenant, name, cname, headers, access).await
-                }
-                (Method::DELETE, None) => {
-                    product_consumer_delete(state, &tenant, name, cname, headers, access).await
-                }
-                (Method::POST, Some("pull")) => {
-                    let sref = tenant.stream_ref(&name);
-                    product_consumer_pull(state, sref, cname, headers, body, access).await
-                }
-                (Method::POST, Some("settle")) => {
-                    product_consumer_settle(
-                        state.clone(),
-                        &tenant,
-                        name.clone(),
-                        cname,
-                        headers,
-                        body,
-                        access,
-                    )
-                    .await
-                }
-                _ => perr(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "method_not_allowed",
-                    "consumers accept PUT/GET/DELETE and POST :pull/:settle",
-                    None,
-                    false,
-                ),
-            };
+            return state
+                .consumer_entry(
+                    tenant.stream_ref(&name),
+                    cname,
+                    (&method, verb),
+                    (&authorization, &headers, &body),
+                )
+                .await;
         }
         ProductRoute::Usage { name } => {
             return match method {
@@ -1084,7 +1017,7 @@ pub(crate) async fn product_entry(
 /// `x/consumers/records`, where the trailing segment is a consumer
 /// named "records" and not a records subresource, since no collection
 /// may be called `x/consumers`.
-use crate::application::names::split_subresource;
+use crate::application::names::{split_subresource, valid_consumer_name};
 
 fn product_key(headers: &HeaderMap) -> Option<String> {
     let key = headers.get("prisma-encryption-key")?;
@@ -2123,212 +2056,7 @@ fn render_product_read(
     response.body(Body::from(payload)).unwrap()
 }
 
-// ---- Stage 2a: consumer groups --------------------------------------
-
-use crate::application::names::valid_consumer_name;
-
-// (desc, stream key, epoch) or an error response — the shared entry
-// discipline for every consumer operation.
-
-// Config ops live on the PARENT identity's committer lane.
-
-/// Opaque consumer version: `{stream_epoch, consumer_generation}`,
-/// base64url-encoded. Returned from consumer PUT/GET as
-/// `Prisma-Consumer-Version` and REQUIRED on DELETE — a deletion names
-/// an incarnation, never a name (round-17 P0: a stale retry by name
-/// deleted the replacement consumer; an unpinned saga could rebind to
-/// a recreated stream). Not signed: possessing delete authorization is
-/// the capability, the token only pins WHICH incarnation it targets.
-pub(crate) use crate::application::consumer::consumer_version_token;
-
-fn consumer_failure_response(error: crate::application::consumer::ConsumerFailure) -> Response {
-    use crate::application::consumer::FailureClass as C;
-    if let Some(debt) = &error.deletion_debt {
-        tracing::debug!(stream=%debt.stream,consumer=%debt.consumer,generation=debt.generation,epoch=%crate::crypto::hex(&debt.epoch),code=error.code,"consumer cleanup remains resumable");
-    }
-
-    if let Some(auth) = error.auth {
-        return auth_failure_response(&auth);
-    }
-    let status = match error.class {
-        C::Invalid => StatusCode::BAD_REQUEST,
-        C::Denied => StatusCode::FORBIDDEN,
-        C::Missing => StatusCode::NOT_FOUND,
-        C::Conflict => StatusCode::CONFLICT,
-        C::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-        C::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    let mut response = perr(
-        status,
-        error.code,
-        &error.message,
-        error.details.map(|details| *details),
-        error.retryable,
-    );
-    if error.code == "wrong_key" {
-        response = crate::audit::tag(response, "wrong_key");
-    }
-    if let Some(version) = error
-        .version
-        .and_then(|v| axum::http::HeaderValue::from_str(&v).ok())
-    {
-        response
-            .headers_mut()
-            .insert("prisma-consumer-version", version);
-    }
-    if let Some(owner) = error
-        .owner
-        .and_then(|v| axum::http::HeaderValue::from_str(&v).ok())
-    {
-        response.headers_mut().insert("streams-replay-to", owner);
-    }
-    answers::retry_unavailable(error.code, response)
-}
-#[expect(
-    clippy::unwrap_used,
-    reason = "consumer_config_response; the version token is printable ASCII and the other headers are literals, so building the response cannot fail; mapping a builder error into a substitute response would report a wire status the handler never decided"
-)]
-fn consumer_config_response(
-    cname: &str,
-    out: &crate::application::consumer::ConfigOutcome,
-) -> Response {
-    Response::builder()
-        .status(if out.created {
-            StatusCode::CREATED
-        } else {
-            StatusCode::OK
-        })
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(
-            "prisma-consumer-version",
-            consumer_version_token(&out.epoch, out.record.generation),
-        )
-        .body(Body::from(
-            crate::application::consumer::config_value(cname, &out.record.config).to_string(),
-        ))
-        .unwrap()
-}
-#[allow(
-    clippy::result_large_err,
-    reason = "transport boundary returns Axum wire response directly; application errors stay compact"
-)]
-fn consumer_key(headers: &HeaderMap) -> Result<String, Response> {
-    product_key(headers).ok_or_else(|| {
-        perr(
-            StatusCode::BAD_REQUEST,
-            "missing_key",
-            "Prisma-Encryption-Key required",
-            None,
-            false,
-        )
-    })
-}
-async fn authorize_consumer(
-    service: &Arc<crate::application::consumer::ConsumerService>,
-    sref: &crate::tenant::TenantStreamRef,
-    cname: String,
-    headers: &HeaderMap,
-    auth: (
-        &crate::application::consumer::ConsumerAccess<'_>,
-        crate::tenant::Scope,
-    ),
-) -> Result<crate::application::consumer::AuthorizedStreamContext, Box<Response>> {
-    let key = require_product_key(headers)?;
-    service
-        .authorize(sref, cname, &key, auth.0, auth.1)
-        .await
-        .map_err(|e| Box::new(consumer_failure_response(e)))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "product_consumer_put; the product handler takes every extractor and authorization part the entry resolved; a request struct would exist only for this signature"
-)]
-async fn product_consumer_put(
-    state: Arc<AppState>,
-    tenant: &crate::tenant::ProjectId,
-    name: String,
-    cname: String,
-    headers: HeaderMap,
-    body: Bytes,
-    access: crate::application::consumer::ConsumerAccess<'_>,
-) -> Response {
-    let service = state.consumer_service();
-    let context = match authorize_consumer(
-        &service,
-        &tenant.stream_ref(&name),
-        cname.clone(),
-        &headers,
-        (&access, crate::tenant::Scope::ConsumersConfigure),
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(r) => return *r,
-    };
-    let doc = if body.is_empty() {
-        crate::application::consumer::ConfigInput::default()
-    } else {
-        match serde_json::from_slice::<crate::application::consumer::ConfigInput>(&body) {
-            Ok(d) => d,
-            Err(e) => {
-                return perr(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_config",
-                    &format!("consumer config: {e}"),
-                    None,
-                    false,
-                );
-            }
-        }
-    };
-    match crate::application::consumer::put(context, doc, access).await {
-        Ok(out) => consumer_config_response(&cname, &out),
-        Err(e) => consumer_failure_response(e),
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "product_consumer_get; the product handler takes every extractor and authorization part the entry resolved; a request struct would exist only for this signature"
-)]
-async fn product_consumer_get(
-    state: Arc<AppState>,
-    tenant: &crate::tenant::ProjectId,
-    name: String,
-    cname: String,
-    headers: HeaderMap,
-    access: crate::application::consumer::ConsumerAccess<'_>,
-) -> Response {
-    let service = state.consumer_service();
-    let context = match authorize_consumer(
-        &service,
-        &tenant.stream_ref(&name),
-        cname.clone(),
-        &headers,
-        (&access, crate::tenant::Scope::MetadataRead),
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(r) => return *r,
-    };
-    match crate::application::consumer::get(context).await {
-        Ok(out) => consumer_config_response(&cname, &out),
-        Err(e) => consumer_failure_response(e),
-    }
-}
-
-// Per-step cleanup budgets (rows staged per committer submit) and the
-// per-REQUEST step budget. A million-row residue is deleted across
-// many bounded, durably-committed steps — each retryable request makes
-// monotone progress against the reduced durable row set instead of
-// rebuilding one unbounded batch (round-17 P0).
-// Segments are physically independent (own engines, own rows): sweep
-// them concurrently, boundedly.
-
-// ---- fleet-internal segment fan-out (cross-owner consumer ops) ------
+// ---- fleet-internal segment pages -----------------------------------
 
 #[expect(
     clippy::unwrap_used,
@@ -2341,8 +2069,6 @@ fn json_ok(v: &serde_json::Value) -> Response {
         .body(Body::from(v.to_string()))
         .unwrap()
 }
-
-pub(crate) use crate::application::read_remote::InternalTarget;
 
 /// §16 receiver side, step one: construct the registry identity FROM
 /// THE SENDER'S project header — never from the deployment tenant —
@@ -2454,189 +2180,6 @@ pub(crate) fn verify_internal_target(
         return Err(stale("identity"));
     }
     Ok((seg_id, identity))
-}
-//
-// A split child lives on its own shard route, so a consumer's segments
-// can be owned by different instances. The saga driver and the pull
-// walk relay the per-segment piece to its owner over the fleet-internal
-// endpoints below (bearer = the fleet's shared token; depth is one —
-// the handlers never relay again). Ownership 409s from the handlers
-// flow back and the caller surfaces its normal retryable error.
-
-/// Fleet-internal sweep target: run bounded ConfigDeleteStep rounds for
-/// ONE locally-owned segment. fence_below arrives from the caller so
-/// the generation-fenced cleanup semantics (round 17) hold unchanged.
-#[expect(
-    clippy::expect_used,
-    reason = "internal_sweep_segment; the outcome is rendered only after the typed registry prelude and the incarnation check admitted the target, and it derives Serialize with plain fields, so converting it to a JSON value cannot fail; a fallible conversion would turn a completed operation into a spurious wire error"
-)]
-pub(crate) async fn internal_sweep_segment(
-    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-    axum::extract::Path(name): axum::extract::Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !crate::http::fleet_operation_authorized(
-        &state,
-        &headers,
-        crate::http::InternalOperation::ConsumerSweep,
-    ) {
-        return crate::http::internal_unauthorized();
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Doc {
-        consumer: String,
-        seg_id: u32,
-        fence_below: u64,
-        max_steps: i64,
-    }
-    let doc: Doc = match serde_json::from_slice(&body) {
-        Ok(d) => d,
-        Err(e) => {
-            return perr(
-                StatusCode::BAD_REQUEST,
-                "invalid_body",
-                &e.to_string(),
-                None,
-                false,
-            );
-        }
-    };
-    let sref = match internal_sref(&headers, &name) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let desc = match internal::internal_desc(&state.registry, &sref).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
-    // ABA GUARD (round-19): a stale sweep must never fence or delete a
-    // RECREATED stream's consumer state. Verified before the engine is
-    // even opened, so a mismatch touches nothing.
-    let (seg_id, identity) = match verify_internal_target(&desc, &headers) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    if seg_id != doc.seg_id {
-        return perr(
-            StatusCode::BAD_REQUEST,
-            "invalid_target",
-            "segment header and body disagree",
-            None,
-            false,
-        );
-    }
-    let Some(route) = desc.segment_route_by_id(seg_id) else {
-        return perr(
-            StatusCode::BAD_REQUEST,
-            "unknown_segment",
-            "segment is not part of this incarnation",
-            None,
-            false,
-        );
-    };
-    match state
-        .consumer_service()
-        .sweep_local(
-            InternalTarget {
-                project_id: desc.project_id.clone(),
-                stream_epoch: desc.epoch(),
-                seg_id,
-                identity,
-            },
-            route,
-            doc.consumer,
-            doc.fence_below,
-            doc.max_steps,
-        )
-        .await
-    {
-        Ok(out) => json_ok(&serde_json::to_value(out).expect("sweep outcome serializable")),
-        Err(e) => consumer_failure_response(e),
-    }
-}
-
-/// Fleet-internal consumer-cursor probe for ONE locally-owned segment:
-/// (queue cursor, durable tail). Lets a pull walk skip a FOREIGN drained
-/// predecessor and yield past a FOREIGN empty live sibling without
-/// taking the segment's engine — the two cases whole-request replay
-/// cannot converge on (each owner would bounce on the other's segment).
-#[expect(
-    clippy::expect_used,
-    reason = "internal_queue_cursor; the position is rendered only after the typed registry prelude and the incarnation check admitted the target, and it derives Serialize with plain fields, so converting it to a JSON value cannot fail; a fallible conversion would turn a completed operation into a spurious wire error"
-)]
-pub(crate) async fn internal_queue_cursor(
-    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-    axum::extract::Path(name): axum::extract::Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    if !crate::http::fleet_operation_authorized(
-        &state,
-        &headers,
-        crate::http::InternalOperation::QueueCursor,
-    ) {
-        return crate::http::internal_unauthorized();
-    }
-    let q = |h: &str| {
-        headers
-            .get(h)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-    };
-    let (Some(consumer), Some(cgen)) = (
-        q("streams-internal-consumer"),
-        q("streams-internal-gen").and_then(|v| v.parse::<u64>().ok()),
-    ) else {
-        return perr(
-            StatusCode::BAD_REQUEST,
-            "invalid_body",
-            "consumer/gen headers required",
-            None,
-            false,
-        );
-    };
-    let sref = match internal_sref(&headers, &name) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let desc = match internal::internal_desc(&state.registry, &sref).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
-    // ABA GUARD: cursor/tail state of a RECREATED stream must never be
-    // reported to a caller holding the previous incarnation.
-    let (seg_id, identity) = match verify_internal_target(&desc, &headers) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let Some(route) = desc.segment_route_by_id(seg_id) else {
-        return perr(
-            StatusCode::BAD_REQUEST,
-            "unknown_segment",
-            "segment is not part of this incarnation",
-            None,
-            false,
-        );
-    };
-    match state
-        .consumer_service()
-        .queue_position(
-            InternalTarget {
-                project_id: desc.project_id.clone(),
-                stream_epoch: desc.epoch(),
-                seg_id,
-                identity,
-            },
-            route,
-            &consumer,
-            cgen,
-        )
-        .await
-    {
-        Ok(out) => json_ok(&serde_json::to_value(out).expect("queue position serializable")),
-        Err(e) => consumer_failure_response(e),
-    }
 }
 
 /// Fleet-internal scan-page source: read_merged over the wire for ONE
@@ -2769,131 +2312,6 @@ pub(crate) async fn internal_segment_scan(
         "end": out.end,
         "completed": out.completed,
     }))
-}
-
-#[expect(
-    clippy::unwrap_used,
-    reason = "product_consumer_delete; the response builder holds a fixed status and literal ASCII header values, so building it cannot fail; mapping a builder error into a substitute response would report a wire status the handler never decided"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "product_consumer_delete; the product handler takes every extractor and authorization part the entry resolved; a request struct would exist only for this signature"
-)]
-async fn product_consumer_delete(
-    state: Arc<AppState>,
-    tenant: &crate::tenant::ProjectId,
-    name: String,
-    cname: String,
-    headers: HeaderMap,
-    access: crate::application::consumer::ConsumerAccess<'_>,
-) -> Response {
-    let key = match consumer_key(&headers) {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    let Some(token) = headers
-        .get("prisma-consumer-version")
-        .and_then(|v| v.to_str().ok())
-    else {
-        return perr(
-            StatusCode::BAD_REQUEST,
-            "missing_consumer_version",
-            "DELETE requires Prisma-Consumer-Version (returned by consumer create/get, and by the consumer_deleting conflict); a deletion targets an incarnation, not a name",
-            None,
-            false,
-        );
-    };
-    let Some(version) = crate::application::consumer::parse_consumer_version(token) else {
-        return perr(
-            StatusCode::BAD_REQUEST,
-            "invalid_consumer_version",
-            "Prisma-Consumer-Version is not a version token from this server",
-            None,
-            false,
-        );
-    };
-    match crate::application::consumer::delete(
-        state.consumer_service(),
-        tenant.stream_ref(&name),
-        cname,
-        key,
-        version,
-        access,
-    )
-    .await
-    {
-        Ok(_) => Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::empty())
-            .unwrap(),
-        Err(e) => consumer_failure_response(e),
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "product_consumer_settle; the product handler takes every extractor and authorization part the entry resolved; a request struct would exist only for this signature"
-)]
-async fn product_consumer_settle(
-    state: Arc<AppState>,
-    tenant: &crate::tenant::ProjectId,
-    name: String,
-    cname: String,
-    headers: HeaderMap,
-    body: Bytes,
-    access: crate::application::consumer::ConsumerAccess<'_>,
-) -> Response {
-    let service = state.consumer_service();
-    let context = match authorize_consumer(
-        &service,
-        &tenant.stream_ref(&name),
-        cname.clone(),
-        &headers,
-        (&access, crate::tenant::Scope::ConsumersSettle),
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(r) => return *r,
-    };
-    let context = match service.active(context).await {
-        Ok(c) => c,
-        Err(e) => return consumer_failure_response(e),
-    };
-    settle_authorized(&state, context, &body).await
-}
-
-/// The settle under an authorized, active consumer context. An accepted
-/// settle, one whose tokens were all stale included, is one queue
-/// operation (§4.5), counted against the incarnation the context was
-/// authorized for, with no second descriptor read and before the answer
-/// exists; a refusal counts nothing.
-async fn settle_authorized(
-    state: &AppState,
-    context: crate::application::consumer::AuthorizedConsumerContext,
-    body: &[u8],
-) -> Response {
-    let doc = match serde_json::from_slice::<crate::application::consumer::SettleInput>(body) {
-        Ok(d) => d,
-        Err(e) => {
-            return perr(
-                StatusCode::BAD_REQUEST,
-                "invalid_body",
-                &format!("settle request: {e}"),
-                None,
-                false,
-            );
-        }
-    };
-    let desc = context.descriptor().clone();
-    match crate::application::consumer::settle(context, doc).await {
-        Ok(out) => {
-            crate::billing::meter_queue_op(state, &desc);
-            json_ok_no_store(&out.to_json())
-        }
-        Err(e) => consumer_failure_response(e),
-    }
 }
 
 /// GET /v1/streams — the paginated product catalog (spec Stage 8 §10).
@@ -3036,15 +2454,13 @@ pub(crate) async fn product_list(
 }
 
 mod answers;
-use answers::json_ok_no_store;
 mod read_failure;
 pub(crate) use read_failure::render_product_read_failure;
 mod append_body;
 use append_body::{capacity_refused, names_a_producer, parse_append_body, refuse_if_sealed};
 mod append_error;
 use append_error::render_product_append_error;
-mod consumer_pull;
-use consumer_pull::product_consumer_pull;
+mod consumers;
 mod internal;
 pub(crate) mod live_wait;
 mod operation;

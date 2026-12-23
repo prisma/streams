@@ -127,20 +127,9 @@ impl LineageScope {
 
 /// The registry's bounded cache of loaded pages, least recently used out
 /// first.
+#[derive(Default)]
 pub(in crate::registry) struct PageCache {
     pages: Mutex<Pages>,
-    /// This registry's number among the process's registries.
-    instance: u64,
-}
-
-impl Default for PageCache {
-    fn default() -> Self {
-        static INSTANCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Self {
-            pages: Mutex::default(),
-            instance: INSTANCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        }
-    }
 }
 
 /// A cached page's identity: the stream, its incarnation and the page.
@@ -434,13 +423,6 @@ impl Registry {
             epoch,
             identity,
         })
-    }
-
-    /// This registry's number among the process's registries: what scopes a
-    /// process-wide memo of facts about its incarnations, so two registries
-    /// in one process (two instances in a test) never share one.
-    pub(crate) fn instance(&self) -> u64 {
-        self.cache.lineage.instance
     }
 
     /// The serving descriptor of `sref` as its whole lineage view: every
@@ -774,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_page_bytes_and_cache_boundaries_and_instance_ids() {
+    fn archive_page_bytes_and_cache_boundaries() {
         let mut s1 = churned(2).segments.remove(0);
         s1.predecessors = Vec::with_capacity(3);
         s1.successors = Vec::with_capacity(5);
@@ -842,14 +824,6 @@ mod tests {
             exact_cache.put(k(2), &filler);
             assert_eq!(exact_cache.held().0, 2, "exact budget keeps both pages");
         }
-
-        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let cell = crate::tenant::CellId::new("cell-inst").unwrap();
-        let r1 = Registry::new(store.clone(), &cell);
-        let r2 = Registry::new(store.clone(), &cell);
-        let r3 = Registry::new(store, &cell);
-        assert!(r1.instance() != r2.instance() && r2.instance() != r3.instance());
-        assert!(r1.instance() > 0 && r3.instance() > 1);
     }
 
     #[tokio::test(crate = "crate::test_rt")]

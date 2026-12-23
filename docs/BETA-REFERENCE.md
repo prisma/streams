@@ -31,18 +31,15 @@ shared bounds), `src/auth/ceiling.rs` (`CellCeiling::effective`; its test
 
 ## Request headers
 
-Send the stream key, a routing key and a consumer's version under their
-`Streams-` names:
+Send the stream key and a routing key under their `Streams-` names:
 
 | Header | Carries |
 |---|---|
 | `Streams-Encryption-Key` | the stream's key, on every request that reads or writes a stream |
 | `Streams-Routing-Key` | an append's routing key (absent: the default key) |
-| `Streams-Consumer-Version` | the consumer version a consumer `DELETE` names |
 
 The server also accepts each under its older `Prisma-` name
-(`Prisma-Encryption-Key`, `Prisma-Routing-Key`,
-`Prisma-Consumer-Version`), with the same value rules. Do not rely on
+(`Prisma-Encryption-Key`, `Prisma-Routing-Key`), with the same value rules. Do not rely on
 those names on a beta cell: the Prisma Compute edge in front of
 `*.prisma.build` removes every request header whose name starts with
 `Prisma-`, so the cell never sees it and answers `400 missing_key`. A
@@ -64,7 +61,6 @@ response header under both names, with the same value: read the
 | `Streams-Sealed` | `true` when the stream is sealed |
 | `Streams-Durable-Cursor`, `Streams-Pending-From` | a `deliver=applied` read's durable cursor and its first provisional record |
 | `Streams-Next-Scan-Cursor`, `Streams-Scan-Complete` | a `:scan` page's next cursor, or `true` on its last page |
-| `Streams-Consumer-Version` | a consumer's version (create, get, and the `consumer_deleting` conflict) |
 | `Streams-Error-Code` | `wrong_cell` on a refusal that has no body to say so |
 | `Streams-Origin` | present on every answer that came from a Streams server (not from the edge) |
 
@@ -121,19 +117,6 @@ Notes:
   than the SDK's replays. Create streams one at a time, or ahead of when
   you need them. Source: edge changes #143 and #162;
   `src/quota/parked.rs`, `src/store_timing.rs`.
-- **Empty consumer pulls pay for what they read.** Before it leases, a
-  pull reads up to 4 MiB of the stream from the consumer's cursor. A pull
-  that leases nothing (every record before it is leased to another pull,
-  or blocked behind its key's lease) pays those bytes from the read-byte
-  rate, as a pull that delivers pays for its batch. At 3,750,000 bytes a
-  second that is about one empty pull a second over 3 MiB of leased
-  records. While the project is in debt, its pulls, reads and scans are
-  refused `429 container_rate_limit` with a `Retry-After` of the seconds
-  until the debt clears, and a pull waiting with `waitMs` does not look
-  again until the debt clears: new records reach it later, or it answers
-  `{"messages": []}` at its deadline. Pull with a `max` that takes what
-  you can process, and settle leases promptly. Source: edge change #175;
-  `src/quota/parked.rs`, `src/application/consumer/pull_wait.rs`.
 - **A heavy project is shed first.** When the server is over its memory
   line, a project that sent more than 1/8 of the requests the server
   received in the last 5-10 s (counting its requests its own limits

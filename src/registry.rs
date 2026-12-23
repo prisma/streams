@@ -181,9 +181,9 @@ pub(crate) struct PersistedDescriptor {
 }
 
 /// The storage-layout generation this binary writes and the ONLY one it
-/// reads; no layout bridges (pre-launch hard cutover). Layout 9 indexes
-/// mixed-key sealed pages by segment-salted fingerprints and refuses layout 8.
-pub(crate) const LAYOUT_VERSION: u32 = 9;
+/// reads; no layout bridges (pre-launch hard cutover). Layout 10 keeps a stream
+/// consumer as one durable cursor row (`consumer_cursor`) and refuses layout 9.
+pub(crate) const LAYOUT_VERSION: u32 = 10;
 
 /// Seal-in-progress marker (audit P0). Present = Sealing: normal
 /// appends are refused, only the matching seal operation may write its

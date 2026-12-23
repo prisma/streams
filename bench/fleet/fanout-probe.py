@@ -191,27 +191,17 @@ for nm, base in BASES.items():
         sbad.append(f"{nm}:{n}/{total} {err}")
 verdict("scan-all-bases-exact", not sbad, str(sbad))
 
-# ---- 2c. pull + settle + saga through the LB ----
-st, h, _ = req("PUT", f"{LB}/v1/streams/{S}/consumers/cfan",
-               {"visibilityTimeoutMs": 30000}, JH)
-ver = hget(h, "Prisma-Consumer-Version")
-st2, _, b2 = req("POST", f"{LB}/v1/streams/{S}/consumers/cfan:pull", {"max": 5}, JH)
-msgs = json.loads(b2).get("messages", []) if st2 == 200 else []
-verdict("pull-delivers", st2 == 200 and len(msgs) > 0, f"{st2}/{len(msgs)}")
-if msgs:
-    st4, _, b4 = req("POST", f"{LB}/v1/streams/{S}/consumers/cfan:settle",
-                     {"acks": [{"leaseToken": m["leaseToken"]} for m in msgs]}, JH)
-    verdict("settle-acks", st4 == 200, f"{st4}:{b4[:100]!r}")
-del_st, db = None, b""
-for _ in range(20):
-    del_st, _, db = req("DELETE", f"{LB}/v1/streams/{S}/consumers/cfan",
-                        None, {**H, "prisma-consumer-version": ver})
-    if del_st == 503:
-        time.sleep(1); continue
-    break
-verdict("saga-delete", del_st == 204, f"{del_st}:{db[:120]!r}")
-st3, _, _ = req("GET", f"{LB}/v1/streams/{S}/consumers/cfan")
-verdict("saga-post-delete-404", st3 == 404, str(st3))
+# ---- 2c. a durable-cursor consumer through the LB ----
+C = f"{LB}/v1/streams/{S}/consumers/cfan"
+st, _, b = req("PUT", C, {"routingKey": KEYS[0]}, JH)
+verdict("consumer-create", st == 201, f"{st}:{b[:100]!r}")
+st2, _, b2 = req("GET", C)
+at = json.loads(b2).get("cursor") if st2 == 200 else None
+verdict("consumer-get", at == "beginning", f"{st2}:{b2[:100]!r}")
+del_st, _, db = req("DELETE", C)
+verdict("consumer-delete", del_st == 204, f"{del_st}:{db[:120]!r}")
+st3, _, _ = req("GET", C)
+verdict("consumer-post-delete-404", st3 == 404, str(st3))
 
 print("\n[fanout] ===== verdicts =====")
 for k, v in verdicts.items():

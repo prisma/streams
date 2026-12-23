@@ -47,11 +47,11 @@ async fn stage(
     state.registry.get(&sref).await.unwrap().unwrap()
 }
 
-fn target(desc: &crate::registry::StreamDesc) -> crate::product::InternalTarget {
-    crate::product::InternalTarget::of(desc, 0).unwrap()
+fn target(desc: &crate::registry::StreamDesc) -> crate::application::read_remote::InternalTarget {
+    crate::application::read_remote::InternalTarget::of(desc, 0).unwrap()
 }
 
-fn target_headers(target: &crate::product::InternalTarget) -> Headers {
+fn target_headers(target: &crate::application::read_remote::InternalTarget) -> Headers {
     target
         .headers()
         .iter()
@@ -194,7 +194,7 @@ async fn seal_fence_receiver_binds_target_and_generation() {
     let bound = target(&desc);
     let engine = owner_engine(&state, &desc).await;
     let reserved = format!("?fence_to={RESERVED}");
-    let corrupt = |edit: fn(&mut crate::product::InternalTarget)| {
+    let corrupt = |edit: fn(&mut crate::application::read_remote::InternalTarget)| {
         let mut t = target(&desc);
         edit(&mut t);
         target_headers(&t)

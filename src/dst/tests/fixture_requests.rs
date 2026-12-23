@@ -228,28 +228,6 @@ pub(super) async fn drain_no_closure(
 
 pub(super) const PRISMA_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
 
-/// The consumer's incarnation token from GET (round 17: DELETE names
-/// an incarnation, never a name). Callers on a Deleting/Deleted record
-/// must capture the token BEFORE deletion begins.
-pub(super) async fn consumer_version(
-    addr: std::net::SocketAddr,
-    stream: &str,
-    cname: &str,
-) -> String {
-    let (st, h, _) = preq(
-        addr,
-        "GET",
-        &format!("/v1/streams/{stream}/consumers/{cname}"),
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 200, "consumer_version: GET {stream}/{cname} -> {st}");
-    h.get("prisma-consumer-version")
-        .expect("prisma-consumer-version header")
-        .clone()
-}
-
 pub(super) async fn preq(
     addr: std::net::SocketAddr,
     method: &str,

@@ -123,7 +123,7 @@ impl CommitTransaction<'_> {
             .stream_handle(hash)
             .await
             .map_err(|e| e.to_string())?;
-        let mut local = StreamOverlay::new(handle, self.billing_rows.remove(&hash).flatten());
+        let mut local = StreamOverlay::new(handle, self.rows.billing.remove(&hash).flatten());
         local.frames.seal_only = true;
         Ok(local)
     }

@@ -237,7 +237,7 @@ async fn reserved_ids_are_dropped_from_the_feed() {
     engine_shutdown(&cell.state).await;
 }
 
-/// A8 (M1): four tenants park 32 long-polls and 16 consumer pulls each
+/// A8 (M1): four tenants park 48 long-polls each
 /// (192 parked against an instance bound of 64). Parked waits are not
 /// writes in flight: the victim's append and its own long-poll are
 /// admitted.
@@ -250,24 +250,10 @@ async fn a_parked_crowd_never_sheds_the_victims_writes() {
             cell.call(i, "PUT", "/v1/streams/orders", CREATE).await.0,
             201
         );
-        let (st, _, _) = cell
-            .call(i, "PUT", "/v1/streams/orders/consumers/g1", b"{}")
-            .await;
-        assert_eq!(st, 201);
     }
-    let pull = "/v1/streams/orders/consumers/g1:pull";
     let cell = &cell;
-    let crowd = futures_util::future::join_all((0..4).map(|i| async move {
-        let polls = burst(cell, i, ("GET", PARK, b""), 32, true);
-        let pulls = burst(
-            cell,
-            i,
-            ("POST", pull, br#"{"max":1,"waitMs":2000}"#),
-            16,
-            true,
-        );
-        futures_util::future::join(polls, pulls).await
-    }));
+    let crowd = (0..4).map(|i| burst(cell, i, ("GET", PARK, b""), 48, true));
+    let crowd = futures_util::future::join_all(crowd);
     let victim = async {
         let ((append, read), (poll, _, _)) = futures_util::future::join(
             victim_turn(cell, 4),

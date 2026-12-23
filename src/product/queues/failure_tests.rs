@@ -62,16 +62,13 @@ fn only_retryable_native_queue_unavailability_gains_a_default_delay() {
 #[test]
 fn a_stream_consumer_with_the_same_error_code_keeps_its_retry_schedule() {
     use crate::application::consumer::{ConsumerFailure, FailureClass};
-    let response = super::super::consumer_failure_response(ConsumerFailure {
+    let response = super::super::consumers::failed(ConsumerFailure {
         class: FailureClass::Unavailable,
         code: "queue_unavailable",
         message: "refused".into(),
         retryable: true,
-        details: None,
-        version: None,
         owner: None,
         auth: None,
-        deletion_debt: None,
     });
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers().get(header::RETRY_AFTER), None);

@@ -21,6 +21,14 @@ pub(crate) struct SealFenceReq {
     pub resp: oneshot::Sender<Result<AppendAck, AppendErr>>,
 }
 
+/// One operation on one stream consumer's row (`crate::consumer_cursor`).
+pub(crate) struct CursorReq {
+    pub hash: [u8; 16],
+    pub consumer: String,
+    pub op: crate::consumer_cursor::CursorOp,
+    pub resp: oneshot::Sender<Result<crate::consumer_cursor::CursorOut, AppendErr>>,
+}
+
 #[derive(Debug)]
 pub(crate) enum EnqueueError {
     Full,
@@ -35,7 +43,7 @@ pub(super) type RingPublication = (Arc<StreamHandle>, RingBatch);
 #[derive(Default)]
 pub(super) struct DurableEffects {
     pub acks: Vec<ReplyEffect<AppendAck, AppendErr>>,
-    pub queue_acks: Vec<ReplyEffect<crate::queue::QueueOut, String>>,
+    pub cursor_acks: Vec<ReplyEffect<crate::consumer_cursor::CursorOut, AppendErr>>,
     pub native_acks: Vec<ReplyEffect<crate::native_queue::NqOut, crate::native_queue::NqRefusal>>,
     /// Each stream's tail, and whether to wake its durable waiters (not
     /// for a stream whose only op in the group was a seal).
@@ -57,7 +65,7 @@ impl DurableEffects {
         for (reply, result) in self.acks {
             let _ = reply.send(result);
         }
-        for (reply, result) in self.queue_acks {
+        for (reply, result) in self.cursor_acks {
             let _ = reply.send(result);
         }
         for (reply, result) in self.native_acks {
@@ -80,8 +88,8 @@ impl DurableEffects {
         for (reply, _) in self.acks {
             let _ = reply.send(Err(error.clone()));
         }
-        for (reply, _) in self.queue_acks {
-            let _ = reply.send(Err(queue_error.clone()));
+        for (reply, _) in self.cursor_acks {
+            let _ = reply.send(Err(error.clone()));
         }
         for (reply, _) in self.native_acks {
             let _ = reply.send(Err(crate::native_queue::NqRefusal::Internal(
@@ -252,27 +260,6 @@ mod tests {
         assert!(!seal_authorized(None, true, 1));
         assert!(!seal_authorized(Some(1), true, 2));
         assert!(seal_authorized(Some(2), true, 2));
-    }
-}
-
-/// A request from a deleted generation cannot inherit leases or cursor state
-/// from a replacement. Bind legacy empty state, reset older state, preserve
-/// the same generation; the actor stages any refusal in DurableEffects.
-pub(super) enum ConsumerGeneration {
-    Bind,
-    Reset,
-    Continue,
-    Fenced { current: u64 },
-}
-pub(super) fn decide_consumer_generation(current: u64, requested: u64) -> ConsumerGeneration {
-    if current == 0 {
-        ConsumerGeneration::Bind
-    } else if current > requested {
-        ConsumerGeneration::Fenced { current }
-    } else if current < requested {
-        ConsumerGeneration::Reset
-    } else {
-        ConsumerGeneration::Continue
     }
 }
 

@@ -29,10 +29,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::MethodRouter;
 
 /// `(alias, name)`: every request header the product surface reads.
-pub(crate) const REQUEST_ALIASES: [(&str, &str); 3] = [
+pub(crate) const REQUEST_ALIASES: [(&str, &str); 2] = [
     ("streams-encryption-key", "prisma-encryption-key"),
     ("streams-routing-key", "prisma-routing-key"),
-    ("streams-consumer-version", "prisma-consumer-version"),
 ];
 
 /// `route` with every `Streams-<Name>` request header folded into its
@@ -138,17 +137,15 @@ pub(crate) fn stamp(headers: &mut HeaderMap, origin_marker: &str) {
 /// Exact `access-control-expose-headers` literal set by `product::with_product_cors`.
 const PRODUCT_CORS_EXPOSE: &str = "content-type, retry-after, prisma-next-cursor, prisma-up-to-date, \
              prisma-sealed, prisma-next-scan-cursor, prisma-scan-complete, \
-             prisma-routing-key, prisma-durable-cursor, prisma-pending-from, \
-             prisma-consumer-version";
+             prisma-routing-key, prisma-durable-cursor, prisma-pending-from";
 
 /// Pre-mirrored form of [`PRODUCT_CORS_EXPOSE`], identical to the dynamic loop.
 const PRODUCT_CORS_EXPOSE_MIRRORED: &str = "content-type, retry-after, prisma-next-cursor, prisma-up-to-date, \
              prisma-sealed, prisma-next-scan-cursor, prisma-scan-complete, \
              prisma-routing-key, prisma-durable-cursor, prisma-pending-from, \
-             prisma-consumer-version, streams-next-cursor, streams-up-to-date, \
+             streams-next-cursor, streams-up-to-date, \
              streams-sealed, streams-next-scan-cursor, streams-scan-complete, \
-             streams-routing-key, streams-durable-cursor, streams-pending-from, \
-             streams-consumer-version";
+             streams-routing-key, streams-durable-cursor, streams-pending-from";
 
 /// The `Streams-` name of a lower-case `prisma-<rest>` header name:
 /// `streams-<rest>`, or `<rest>` itself when it already starts with
@@ -174,7 +171,6 @@ fn static_streams_header(header: &str) -> Option<HeaderName> {
         "prisma-routing-key" => "streams-routing-key",
         "prisma-durable-cursor" => "streams-durable-cursor",
         "prisma-pending-from" => "streams-pending-from",
-        "prisma-consumer-version" => "streams-consumer-version",
         "prisma-watch-cursor" => "streams-watch-cursor",
         "prisma-stream-closed" => "streams-stream-closed",
         "prisma-error-code" => "streams-error-code",

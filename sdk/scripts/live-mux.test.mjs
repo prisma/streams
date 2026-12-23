@@ -4,8 +4,8 @@ import { createServer } from "node:http";
 import test from "node:test";
 import { StreamsClient, StreamsError } from "../dist/index.js";
 
-// The multiplexed wait (layout 6A package 2): a client's subscribe() tails,
-// consumer iterators and watch subscriptions wait through ONE
+// The multiplexed wait (layout 6A package 2): a client's subscribe() tails
+// wait through ONE
 // `POST /v1/containers/{p}/live:wait` at a time; a cell without the route
 // (404) or a stream it refuses there (`not_owner`) is waited on per stream.
 const KEY = "A".repeat(43);
@@ -54,9 +54,6 @@ async function cell({ onWait, waitStatus } = {}) {
       }
       res.writeHead(204, { "streams-next-cursor": cursor, "streams-up-to-date": "true" });
       return res.end();
-    }
-    if (req.method === "POST" && url.pathname.endsWith(":settle")) {
-      return res.end(JSON.stringify({ acked: JSON.parse(body).acks.length, retried: 0, extended: 0, dlq: 0, stale: 0, backlog: 0 }));
     }
     res.writeHead(404);
     res.end(JSON.stringify({ error: { code: "not_found", message: url.pathname, retryable: false } }));
@@ -171,41 +168,6 @@ test("a subscription's own refusal throws on its iterator only", async () => {
   await assert.rejects(denied.next(), (e) => e instanceof StreamsError && e.status === 403 && e.code === "prefix_denied");
   assert.deepEqual(await ok.next(), { done: false, value: { ok: 1 } });
   controller.abort();
-  c.close();
-});
-
-test("a consumer's batch comes through the wait, is settled by its pull's settle, and rejoins after", async () => {
-  let round = 0;
-  const c = await cell({
-    onWait: async (body) => {
-      round++;
-      const g = body.subs.find((s) => s.kind === "group");
-      if (round === 1) {
-        return [{ id: g.id, backlog: 0, messages: [{ id: "m1", routingKey: "k", attempts: 1, leaseToken: "L1", value: { job: 1 } }] }];
-      }
-      await pause(20);
-      return [];
-    },
-  });
-  const client = c.client();
-  const stream = client.stream("jobs", { encryptionKey: KEY });
-  const { Consumer } = await import("../dist/index.js");
-  const consumer = new Consumer(client["ctx"], stream, "workers", "v1");
-  const it = consumer.messages();
-  const first = await it.next();
-  assert.deepEqual([first.value.id, first.value.value], ["m1", { job: 1 }]);
-  assert.deepEqual(
-    c.waits[0].subs.map((s) => [s.kind, s.stream, s.group, s.key]),
-    [["group", "jobs", "workers", KEY]],
-  );
-  first.value.ack();
-  const second = it.next();
-  await pause(60);
-  const settle = c.requests.find((r) => r.path === "/v1/streams/jobs/consumers/workers:settle");
-  assert.deepEqual(JSON.parse(settle.body).acks, [{ leaseToken: "L1" }]);
-  assert.ok(c.waits.length >= 2 && c.waits[1].subs[0].kind === "group", "rejoined after its settlement");
-  await it.return();
-  await Promise.race([second, pause(100)]);
   c.close();
 });
 

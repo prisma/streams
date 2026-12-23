@@ -1,653 +1,249 @@
-//! Consumer product.
+//! Durable-cursor stream consumers (layout 10): one row a consumer in the
+//! stream's root shard, written by `PUT`, read by `GET`, deleted by `DELETE`.
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{engine_shutdown, http_rig};
-use super::fixture_requests::{
-    PRISMA_KEY, consumer_version, create_consumer, create_json_stream, post_record, preq,
-};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, post_record, preq};
 use super::fixture_storage::mem;
+use std::net::SocketAddr;
 
-/// Stage 2a: consumer config lifecycle — idempotent create, conflict,
-/// get, delete.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn product_consumer_config_lifecycle() {
-    let store = mem();
-    let (state, addr) = http_rig(store).await;
-    create_json_stream(addr, "cc").await;
-    let cfg = br#"{"visibilityTimeoutMs":5000,"maxAttempts":3}"#;
-    let (st, _, b) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/cc/consumers/work",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        cfg,
-    )
-    .await;
-    assert_eq!(st, 201, "{}", String::from_utf8_lossy(&b));
-    let (st, _, _) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/cc/consumers/work",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        cfg,
-    )
-    .await;
-    assert_eq!(st, 200, "identical config is idempotent");
-    let (st, _, b) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/cc/consumers/work",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"visibilityTimeoutMs":9000}"#,
-    )
-    .await;
-    assert_eq!(st, 409);
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["error"]["code"], "consumer_config_conflict");
-    let (st, _, b) = preq(
-        addr,
-        "GET",
-        "/v1/streams/cc/consumers/work",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 200);
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["visibilityTimeoutMs"], 5000);
-    assert_eq!(v["maxAttempts"], 3);
-    let (st, _, _) = preq(
-        addr,
-        "GET",
-        "/v1/streams/cc/consumers/nope",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 404);
-    // Round 16: deletion is the generation-fenced saga — 204 means
-    // collection-wide, GET 404s afterwards, and a retried DELETE is
-    // an idempotent 204 on the tombstone. Round 17: the request names
-    // the INCARNATION via its version token; the retry reuses the same
-    // token against the tombstone.
-    let ver = consumer_version(addr, "cc", "work").await;
-    let (st, _, b) = preq(
-        addr,
-        "DELETE",
-        "/v1/streams/cc/consumers/work",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-consumer-version", ver.as_str()),
-        ],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 204, "{}", String::from_utf8_lossy(&b));
-    let (st, _, _) = preq(
-        addr,
-        "GET",
-        "/v1/streams/cc/consumers/work",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 404, "a deleted consumer must be gone");
-    let (st, _, _) = preq(
-        addr,
-        "DELETE",
-        "/v1/streams/cc/consumers/work",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-consumer-version", ver.as_str()),
-        ],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 204, "delete retry is idempotent on the tombstone");
-    engine_shutdown(&state).await;
+const KEY: [(&str, &str); 1] = [("prisma-encryption-key", PRISMA_KEY)];
+
+/// `method` on consumer `path` with `body`: the status and the JSON answer.
+async fn consumer(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (u16, serde_json::Value) {
+    let path = format!("/v1/streams/{path}");
+    let (st, _, b) = preq(addr, method, &path, &KEY, body).await;
+    (st, serde_json::from_slice(&b).unwrap_or_default())
 }
 
-/// Stage 2a §2.3: per-key FIFO — a key with an active lease blocks its
-/// later records for every other pull (the run one pull leases is
-/// `consumer_runs`); other keys flow; the ack unblocks.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn product_consumer_per_key_fifo() {
-    let store = mem();
-    let (state, addr) = http_rig(store).await;
-    create_json_stream(addr, "cf").await;
-    for (k, n) in [("a", 0), ("a", 1), ("b", 0)] {
-        let body = format!("{{\"k\":\"{k}\",\"n\":{n}}}");
-        post_record(addr, "cf", Some(k), body.as_bytes()).await;
-    }
-    create_consumer(addr, "cf", "w", b"{}").await;
-    let mut msgs: Vec<serde_json::Value> = Vec::new();
-    // One record, then a second pull: a run leases a key's records to one
-    // pull only, so a/1 waits behind a/0 while b flows.
-    for max in [1, 10] {
-        let (st, _, b) = preq(
-            addr,
-            "POST",
-            "/v1/streams/cf/consumers/w:pull",
-            &[("prisma-encryption-key", PRISMA_KEY)],
-            format!("{{\"max\":{max}}}").as_bytes(),
-        )
-        .await;
-        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
-        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-        msgs.extend(v["messages"].as_array().unwrap().iter().cloned());
-    }
-    let got: Vec<(String, i64)> = msgs
-        .iter()
-        .map(|m| {
-            (
-                m["routingKey"].as_str().unwrap().to_string(),
-                m["value"]["n"].as_i64().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        got,
-        vec![("a".into(), 0), ("b".into(), 0)],
-        "a/1 must be blocked behind a/0's active lease"
-    );
-    let a0_token = msgs[0]["leaseToken"].as_str().unwrap().to_string();
-
-    // Ack a/0: a/1 becomes deliverable. The settle's answer is never
-    // stored (WIRE-MATRIX §2.16).
-    let body = format!("{{\"acks\":[{{\"leaseToken\":\"{a0_token}\"}}]}}");
-    let (st, h, b) = preq(
-        addr,
-        "POST",
-        "/v1/streams/cf/consumers/w:settle",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        body.as_bytes(),
-    )
-    .await;
-    assert_eq!(
-        (st, h.get("cache-control").map(String::as_str)),
-        (200, Some("no-store"))
-    );
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["acked"], 1);
-    let (st, _, b) = preq(
-        addr,
-        "POST",
-        "/v1/streams/cf/consumers/w:pull",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"max":10}"#,
-    )
-    .await;
-    assert_eq!(st, 200);
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    let msgs = v["messages"].as_array().unwrap();
-    assert_eq!(msgs.len(), 1);
-    assert_eq!(msgs[0]["routingKey"], "a");
-    assert_eq!(msgs[0]["value"]["n"], 1);
-    assert_eq!(msgs[0]["attempts"], 1);
-    engine_shutdown(&state).await;
-}
-
-/// Stage 2a §2.7: visibility expiry redelivers with attempts+1; a stale
-/// (superseded) lease token is counted and cannot settle.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn product_consumer_expiry_and_stale_fencing() {
-    let store = mem();
-    let (state, addr) = http_rig(store).await;
-    create_json_stream(addr, "cv").await;
-    post_record(addr, "cv", Some("k"), b"{\"n\":0}").await;
-    create_consumer(addr, "cv", "w", b"{}").await;
-    let (st, _, b) = preq(
-        addr,
-        "POST",
-        "/v1/streams/cv/consumers/w:pull",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"visibilityMs":1000}"#,
-    )
-    .await;
-    assert_eq!(st, 200);
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    let first = v["messages"][0]["leaseToken"].as_str().unwrap().to_string();
-    assert_eq!(v["messages"][0]["attempts"], 1);
-
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-    let (st, _, b) = preq(
-        addr,
-        "POST",
-        "/v1/streams/cv/consumers/w:pull",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"visibilityMs":30000}"#,
-    )
-    .await;
-    assert_eq!(st, 200);
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["messages"][0]["attempts"], 2, "expired lease redelivers");
-    let fresh = v["messages"][0]["leaseToken"].as_str().unwrap().to_string();
-
-    // The superseded first token is stale: counted, cannot ack.
-    let body = format!("{{\"acks\":[{{\"leaseToken\":\"{first}\"}}]}}");
-    let (st, _, b) = preq(
-        addr,
-        "POST",
-        "/v1/streams/cv/consumers/w:settle",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        body.as_bytes(),
-    )
-    .await;
-    assert_eq!(st, 200);
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["acked"], 0);
-    assert_eq!(v["stale"], 1);
-    // The fresh token acks.
-    let body = format!("{{\"acks\":[{{\"leaseToken\":\"{fresh}\"}}]}}");
-    let (st, _, b) = preq(
-        addr,
-        "POST",
-        "/v1/streams/cv/consumers/w:settle",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        body.as_bytes(),
-    )
-    .await;
-    assert_eq!(st, 200);
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["acked"], 1);
-    engine_shutdown(&state).await;
-}
-
-/// Stage 2a §2.8: exceeding maxAttempts appends ONE record to the
-/// dead-letter stream (durable before the source settles) and the
-/// source message leaves the queue.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn product_consumer_dlq_flow() {
-    let store = mem();
-    let (state, addr) = http_rig(store).await;
-    for s in ["cd", "cd-dlq"] {
-        let path = format!("/v1/streams/{s}");
-        let (st, _, _) = preq(
-            addr,
-            "PUT",
-            &path,
-            &[("prisma-encryption-key", PRISMA_KEY)],
-            br#"{"format":{"kind":"json"}}"#,
-        )
-        .await;
-        assert_eq!(st, 201);
-    }
-    post_record(addr, "cd", Some("p"), b"{\"poison\":true}").await;
-    create_consumer(
-        addr,
-        "cd",
-        "w",
-        br#"{"maxAttempts":1,"deadLetterStream":"cd-dlq"}"#,
-    )
-    .await;
-    // Attempt 1, then let it expire.
-    let (st, _, b) = preq(
-        addr,
-        "POST",
-        "/v1/streams/cd/consumers/w:pull",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        br#"{"visibilityMs":1000}"#,
-    )
-    .await;
-    assert_eq!(st, 200);
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["messages"].as_array().unwrap().len(), 1);
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-    // The next pull classifies it poison: DLQ append + source settle.
-    let (st, _, b) = preq(
-        addr,
-        "POST",
-        "/v1/streams/cd/consumers/w:pull",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        b"{}",
-    )
-    .await;
+/// One page of at most `max_bytes` of `name`'s key `rk` from `cursor`: its
+/// records' `n` and the next cursor.
+async fn page(
+    addr: SocketAddr,
+    name: &str,
+    rk: &str,
+    cursor: &str,
+    max_bytes: usize,
+) -> (Vec<u64>, String) {
+    let path =
+        format!("/v1/streams/{name}/records?routingKey={rk}&cursor={cursor}&maxBytes={max_bytes}");
+    let (st, h, b) = preq(addr, "GET", &path, &KEY, b"").await;
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert!(
-        v["messages"].as_array().unwrap().is_empty(),
-        "poison is not redelivered"
-    );
-    // DLQ stream holds exactly one record with the source metadata.
-    let (st, _, b) = preq(
-        addr,
-        "GET",
-        "/v1/streams/cd-dlq/records",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 200);
-    let recs: Vec<serde_json::Value> = serde_json::from_slice(&b).unwrap();
-    assert_eq!(recs.len(), 1, "exactly one DLQ record");
-    assert_eq!(recs[0]["sourceStream"], "cd");
-    assert_eq!(recs[0]["consumer"], "w");
-    assert_eq!(recs[0]["routingKey"], "p");
-    assert_eq!(recs[0]["attempts"], 1);
-    assert_eq!(recs[0]["value"]["poison"], true);
-    // Queue is drained: another pull with the key unblocked and empty
-    // backlog.
-    let (st, _, b) = preq(
-        addr,
-        "POST",
-        "/v1/streams/cd/consumers/w:pull",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        b"{}",
-    )
-    .await;
-    assert_eq!(st, 200);
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert!(v["messages"].as_array().unwrap().is_empty());
+    let records: Vec<serde_json::Value> = serde_json::from_slice(&b).unwrap();
+    let numbers = records.iter().map(|r| r["n"].as_u64().unwrap()).collect();
+    (numbers, h["prisma-next-cursor"].clone())
+}
+
+/// `n` records of key `rk` on `name`, each most of a smallest page (4 KiB).
+async fn numbered(addr: SocketAddr, name: &str, rk: &str, n: u64) {
+    for i in 0..n {
+        let body = serde_json::json!({"n": i, "pad": "x".repeat(3000)}).to_string();
+        post_record(addr, name, Some(rk), body.as_bytes()).await;
+    }
+}
+
+/// The consumer answer's error code.
+fn code(answer: &serde_json::Value) -> &str {
+    answer["error"]["code"].as_str().unwrap_or_default()
+}
+
+/// A consumer is one durable row: a first `PUT` creates it at the beginning,
+/// a `PUT` of a read's cursor checkpoints it unconditionally, an omitted
+/// field keeps its stored value, `GET` returns it, the next page starts
+/// after the checkpoint, and `DELETE` removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_consumer_checkpoints_a_read_cursor_and_resumes_after_it() {
+    let (state, addr) = http_rig(mem()).await;
+    create_json_stream(addr, "cc").await;
+    numbered(addr, "cc", "k", 4).await;
+    let path = "cc/consumers/work";
+    let (st, made) = consumer(addr, "PUT", path, b"").await;
+    assert_eq!(st, 201, "{made}");
+    let at = made["updatedAt"].as_i64().unwrap();
+    assert!(at > 0);
+    let begins = serde_json::json!({
+        "name": "work", "cursor": "beginning", "routingKey": null, "updatedAt": at,
+    });
+    assert_eq!(made, begins);
+    assert_eq!(consumer(addr, "GET", path, b"").await, (200, begins));
+
+    let (first, next) = page(addr, "cc", "k", "beginning", 1).await;
+    assert_eq!(first, [0]);
+    let put = serde_json::json!({"cursor": next, "routingKey": "k"}).to_string();
+    let (st, moved) = consumer(addr, "PUT", path, put.as_bytes()).await;
+    assert_eq!((st, &moved["cursor"]), (200, &put_value(&put)["cursor"]));
+    assert_eq!(moved["routingKey"], "k");
+    assert!(moved["updatedAt"].as_i64().unwrap() >= at);
+    let (_, got) = consumer(addr, "GET", path, b"").await;
+    assert_eq!(got, moved, "GET returns the durable checkpoint");
+    let resumed = page(addr, "cc", "k", got["cursor"].as_str().unwrap(), 1 << 20).await;
+    assert_eq!(resumed.0, [1, 2, 3]);
+
+    let (st, kept) = consumer(addr, "PUT", path, b"{}").await;
+    assert_eq!((st, &kept["cursor"]), (200, &moved["cursor"]));
+    assert_eq!(kept["routingKey"], "k", "an omitted field keeps its value");
+    let (st, back) = consumer(addr, "PUT", path, br#"{"cursor":"beginning"}"#).await;
+    assert_eq!((st, &back["cursor"]), (200, &"beginning".into()));
+
+    assert_eq!(consumer(addr, "DELETE", path, b"").await.0, 204);
+    let (st, gone) = consumer(addr, "GET", path, b"").await;
+    assert_eq!((st, code(&gone)), (404, "consumer_not_found"));
+    let (st, gone) = consumer(addr, "DELETE", path, b"").await;
+    assert_eq!((st, code(&gone)), (404, "consumer_not_found"));
     engine_shutdown(&state).await;
 }
 
-/// Stage 2a §2.9: consumption across a split — the sealed predecessor's
-/// backlog delivers (and settles) fully before any successor record,
-/// per-key order holds end to end, exactly once.
-#[expect(
-    clippy::excessive_nesting,
-    reason = "product_consumer_drains_lineage_across_split; the fixture nests the drained verdict inside the empty-page branch of its pull loop; flattening it would separate the verdict from the page that proves it"
-)]
+fn put_value(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap()
+}
+
+/// A checkpoint names a position of this stream: a cursor of another stream,
+/// of another token kind, edited, or of another routing key than the
+/// consumer's is refused, and the stored checkpoint stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_consumer_refuses_a_cursor_that_is_not_its_own() {
+    let (state, addr) = http_rig(mem()).await;
+    for name in ["mine", "theirs"] {
+        create_json_stream(addr, name).await;
+        numbered(addr, name, "k", 2).await;
+    }
+    let path = "mine/consumers/w";
+    let (_, mine) = page(addr, "mine", "k", "beginning", 1).await;
+    let (_, theirs) = page(addr, "theirs", "k", "beginning", 1).await;
+    let put = serde_json::json!({"cursor": mine, "routingKey": "k"}).to_string();
+    let (st, stored) = consumer(addr, "PUT", path, put.as_bytes()).await;
+    assert_eq!(st, 201, "{stored}");
+    let mut edited = mine.clone().into_bytes();
+    edited[70] = if edited[70] == b'A' { b'B' } else { b'A' };
+    let edited = String::from_utf8(edited).unwrap();
+    for (cursor, routing_key) in [
+        (theirs.as_str(), None),
+        (edited.as_str(), None),
+        ("now", None),
+        ("", None),
+        ("0000000000000000_0000000000000001", None),
+        (mine.as_str(), Some("other")),
+    ] {
+        let mut body = serde_json::json!({"cursor": cursor});
+        if let Some(rk) = routing_key {
+            body["routingKey"] = rk.into();
+        }
+        let (st, refused) = consumer(addr, "PUT", path, body.to_string().as_bytes()).await;
+        assert_eq!((st, code(&refused)), (400, "invalid_cursor"), "{body}");
+    }
+    // The stored cursor is of key "k": another routing key alone cannot take it.
+    let (st, refused) = consumer(addr, "PUT", path, br#"{"routingKey":"other"}"#).await;
+    assert_eq!((st, code(&refused)), (400, "invalid_cursor"));
+    for body in [&br#"{"visibilityTimeoutMs":5}"#[..], b"[]", b"{"] {
+        let (st, refused) = consumer(addr, "PUT", path, body).await;
+        assert_eq!((st, code(&refused)), (400, "invalid_config"));
+    }
+    let other_key = [(
+        "prisma-encryption-key",
+        "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg",
+    )];
+    for method in ["PUT", "GET", "DELETE"] {
+        let url = "/v1/streams/mine/consumers/w";
+        let (st, _, b) = preq(addr, method, url, &other_key, b"").await;
+        let refused = serde_json::from_slice(&b).unwrap();
+        assert_eq!((st, code(&refused)), (403, "wrong_key"), "{method}");
+    }
+    let long = serde_json::json!({"routingKey": "r".repeat(1025)}).to_string();
+    let (st, refused) = consumer(addr, "PUT", path, long.as_bytes()).await;
+    assert_eq!((st, code(&refused)), (400, "invalid_routing_key"));
+    assert_eq!(consumer(addr, "GET", path, b"").await, (200, stored));
+    engine_shutdown(&state).await;
+}
+
+/// Eight creations of one consumer at once make it once, and every one of
+/// them answers after its row is durable. The leases, settles and group
+/// waits of the consumers before layout 10 are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_consumer_is_created_once_and_leases_nothing() {
+    let (state, addr) = http_rig(mem()).await;
+    create_json_stream(addr, "once").await;
+    let path = "once/consumers/w";
+    let puts = (0..8).map(|_| consumer(addr, "PUT", path, b"{}"));
+    let mut statuses: Vec<u16> = futures_util::future::join_all(puts)
+        .await
+        .iter()
+        .map(|(st, _)| *st)
+        .collect();
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 200, 200, 200, 200, 200, 200, 201]);
+    for verb in ["pull", "settle"] {
+        let (st, refused) = consumer(addr, "POST", &format!("{path}:{verb}"), b"{}").await;
+        assert_eq!((st, code(&refused)), (405, "method_not_allowed"), "{verb}");
+    }
+    let project = state.deployment.deployment_tenant().as_str().to_owned();
+    let wait = format!("/v1/containers/{project}/live:wait");
+    let body = format!(
+        r#"{{"subs":[{{"id":"g","kind":"group","stream":"once","key":"{PRISMA_KEY}","group":"w"}}]}}"#
+    );
+    let (st, _, b) = preq(addr, "POST", &wait, &[], body.as_bytes()).await;
+    let refused: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!((st, code(&refused)), (400, "invalid_request"), "{refused}");
+    engine_shutdown(&state).await;
+}
+
+/// A deleted stream's consumers are not its replacement's: a stream made
+/// again under the name has none, though the old row is not purged yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_replaced_streams_consumer_is_not_the_replacements() {
+    let (state, addr) = http_rig(mem()).await;
+    create_json_stream(addr, "again").await;
+    let path = "again/consumers/w";
+    assert_eq!(consumer(addr, "PUT", path, b"{}").await.0, 201);
+    let (st, _, _) = preq(addr, "DELETE", "/v1/streams/again", &KEY, b"").await;
+    assert_eq!(st, 204);
+    create_json_stream(addr, "again").await;
+    let (st, missing) = consumer(addr, "GET", path, b"").await;
+    assert_eq!((st, code(&missing)), (404, "consumer_not_found"));
+    let (st, missing) = consumer(addr, "DELETE", path, b"").await;
+    assert_eq!((st, code(&missing)), (404, "consumer_not_found"));
+    assert_eq!(consumer(addr, "PUT", path, b"{}").await.0, 201);
+    engine_shutdown(&state).await;
+}
+
+/// A consumer reads each key across a split: its checkpoint names the
+/// segment it stopped in, stays in the root shard, and the next page
+/// continues in the successor, every record once and in key order. The row
+/// survives a restart of the cell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn product_consumer_drains_lineage_across_split() {
     let _l = gap_lock().lock().await;
     let store = mem();
-    let (state, addr) = http_rig(store).await;
+    let (state, addr) = http_rig(store.clone()).await;
     create_json_stream(addr, "cl").await;
-    create_consumer(addr, "cl", "w", b"{}").await;
-    for n in 0..3 {
-        for k in ["ga", "gb"] {
-            let body = format!("{{\"k\":\"{k}\",\"n\":{n}}}");
-            post_record(addr, "cl", Some(k), body.as_bytes()).await;
-        }
-    }
-    assert!(
-        crate::scaler3::execute_split(
-            &state,
-            &state.deployment.raw_adapter_sref("cl"),
-            0,
-            0x8000_0000_0000_0000
-        )
-        .await
-    );
+    numbered(addr, "cl", "ga", 3).await;
+    let path = "cl/consumers/w";
+    let (before, cursor) = page(addr, "cl", "ga", "beginning", 1 << 20).await;
+    let checkpoint = |cursor: &str| serde_json::json!({"cursor": cursor, "routingKey": "ga"});
+    let body = checkpoint(&cursor).to_string();
+    assert_eq!(consumer(addr, "PUT", path, body.as_bytes()).await.0, 201);
+    let sref = state.deployment.raw_adapter_sref("cl");
+    assert!(crate::scaler3::execute_split(&state, &sref, 0, 1 << 63).await);
     for n in 3..6 {
-        for k in ["ga", "gb"] {
-            let body = format!("{{\"k\":\"{k}\",\"n\":{n}}}");
-            post_record(addr, "cl", Some(k), body.as_bytes()).await;
-        }
+        let body = format!("{{\"n\":{n}}}");
+        post_record(addr, "cl", Some("ga"), body.as_bytes()).await;
     }
-    // Pull + ack until drained; record delivery order per key.
-    let mut per_key: std::collections::HashMap<String, Vec<i64>> = Default::default();
-    let mut total = 0usize;
-    for _round in 0..40 {
-        let (st, _, b) = preq(
-            addr,
-            "POST",
-            "/v1/streams/cl/consumers/w:pull",
-            &[("prisma-encryption-key", PRISMA_KEY)],
-            br#"{"max":10}"#,
-        )
-        .await;
-        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
-        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-        let msgs = v["messages"].as_array().unwrap().clone();
-        if msgs.is_empty() {
-            if v["backlog"].as_u64() == Some(0) && total == 12 {
-                break;
-            }
-            continue;
-        }
-        let mut acks = Vec::new();
-        for m in &msgs {
-            per_key
-                .entry(m["routingKey"].as_str().unwrap().to_string())
-                .or_default()
-                .push(m["value"]["n"].as_i64().unwrap());
-            total += 1;
-            acks.push(serde_json::json!({"leaseToken": m["leaseToken"]}));
-        }
-        let body = serde_json::json!({ "acks": acks }).to_string();
-        let (st, _, _) = preq(
-            addr,
-            "POST",
-            "/v1/streams/cl/consumers/w:settle",
-            &[("prisma-encryption-key", PRISMA_KEY)],
-            body.as_bytes(),
-        )
-        .await;
-        assert_eq!(st, 200);
+    let mut got = before;
+    for _ in 0..8 {
+        let (_, row) = consumer(addr, "GET", path, b"").await;
+        let (records, next) = page(addr, "cl", "ga", row["cursor"].as_str().unwrap(), 1).await;
+        got.extend(records);
+        let body = checkpoint(&next).to_string();
+        assert_eq!(consumer(addr, "PUT", path, body.as_bytes()).await.0, 200);
     }
-    assert_eq!(total, 12, "every record exactly once: {per_key:?}");
-    assert_eq!(
-        per_key["ga"],
-        vec![0, 1, 2, 3, 4, 5],
-        "ga in order across the split"
-    );
-    assert_eq!(
-        per_key["gb"],
-        vec![0, 1, 2, 3, 4, 5],
-        "gb in order across the split"
-    );
+    assert_eq!(got, [0, 1, 2, 3, 4, 5]);
+    let (_, last) = consumer(addr, "GET", path, b"").await;
     engine_shutdown(&state).await;
-}
-
-/// Dead-letter delivery writes with the SOURCE collection's key, so the
-/// link is only meaningful between collections that share one. The gate
-/// is at configuration time, where the caller can still act on it —
-/// otherwise the mismatch surfaces much later as a poisoned key that
-/// can never drain, with every DLQ append refused in silence.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn dead_letter_link_requires_a_shared_key() {
-    const OTHER_KEY: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
-    let store = mem();
     let (state, addr) = http_rig(store).await;
-    for (name, key) in [
-        ("dlq-src", PRISMA_KEY),
-        ("dlq-same", PRISMA_KEY),
-        ("dlq-other", OTHER_KEY),
-    ] {
-        let (st, _, b) = preq(
-            addr,
-            "PUT",
-            &format!("/v1/streams/{name}"),
-            &[("prisma-encryption-key", key)],
-            br#"{"format":{"kind":"json"}}"#,
-        )
-        .await;
-        assert_eq!(st, 201, "{name}: {}", String::from_utf8_lossy(&b));
-    }
-    let put_dlq = |target: &str| {
-        let body = format!(r#"{{"deadLetterStream":"{target}"}}"#);
-        async move {
-            preq(
-                addr,
-                "PUT",
-                "/v1/streams/dlq-src/consumers/w",
-                &[
-                    ("prisma-encryption-key", PRISMA_KEY),
-                    ("content-type", "application/json"),
-                ],
-                body.as_bytes(),
-            )
-            .await
-        }
-    };
-    let code = |b: &[u8]| -> String {
-        serde_json::from_slice::<serde_json::Value>(b)
-            .ok()
-            .and_then(|v| v["error"]["code"].as_str().map(str::to_string))
-            .unwrap_or_default()
-    };
-
-    let (st, _, b) = put_dlq("dlq-missing").await;
-    assert_eq!(st, 400);
-    assert_eq!(code(&b), "unknown_dead_letter_stream");
-
-    let (st, _, b) = put_dlq("dlq-src").await;
-    assert_eq!(st, 400, "self-DLQ is a delivery loop");
-    assert_eq!(code(&b), "invalid_config");
-
-    let (st, _, b) = put_dlq("dlq-other").await;
-    assert_eq!(st, 400, "{}", String::from_utf8_lossy(&b));
-    assert_eq!(code(&b), "dead_letter_key_mismatch");
-
-    let (st, _, b) = put_dlq("dlq-same").await;
-    assert!(st == 200 || st == 201, "{}", String::from_utf8_lossy(&b));
-
-    // Sealing the target closes the link for anyone configuring it next.
-    let (st, _, _) = preq(
-        addr,
-        "POST",
-        "/v1/streams/dlq-same:seal",
-        &[("prisma-encryption-key", PRISMA_KEY)],
-        b"",
-    )
-    .await;
-    assert!(st == 200 || st == 204);
-    let (st, _, b) = preq(
-        addr,
-        "PUT",
-        "/v1/streams/dlq-src/consumers/w2",
-        &[
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("content-type", "application/json"),
-        ],
-        br#"{"deadLetterStream":"dlq-same"}"#,
-    )
-    .await;
-    assert_eq!(st, 400);
-    assert_eq!(code(&b), "dead_letter_sealed");
-    engine_shutdown(&state).await;
-}
-
-/// One leased message of the paged-queue consumer: key, number, attempts, token.
-type Leased = (String, u64, u64, String);
-
-/// Pull up to `max` messages of `cpg`'s consumer `w` under `visibility` ms.
-async fn pull(addr: std::net::SocketAddr, max: u64, visibility: u64) -> Vec<Leased> {
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let body = format!(r#"{{"max":{max},"visibilityMs":{visibility}}}"#);
-    let path = "/v1/streams/cpg/consumers/w:pull";
-    let (st, _, b) = preq(addr, "POST", path, &key, body.as_bytes()).await;
-    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    let leased = |m: &serde_json::Value| {
-        let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
-        let number = |v: &serde_json::Value| v.as_u64().unwrap();
-        (
-            text(&m["value"]["k"]),
-            number(&m["value"]["n"]),
-            number(&m["attempts"]),
-            text(&m["leaseToken"]),
-        )
-    };
-    v["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(leased)
-        .collect()
-}
-
-/// Ack one lease token of `cpg`'s consumer `w`.
-async fn ack(addr: std::net::SocketAddr, token: &str) {
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let body = format!(r#"{{"acks":[{{"leaseToken":"{token}"}}]}}"#);
-    let path = "/v1/streams/cpg/consumers/w:settle";
-    let (st, _, b) = preq(addr, "POST", path, &key, body.as_bytes()).await;
-    assert_eq!(st, 200);
-    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["acked"], 1, "ack {token}");
-}
-
-/// Stream `cpg` with key a's 12 records in one `records:batch` page and key
-/// b's 5 in another, and its consumer `w`.
-async fn paged_queue(addr: std::net::SocketAddr) {
-    let key = [("prisma-encryption-key", PRISMA_KEY)];
-    let format = br#"{"format":{"kind":"json"}}"#;
-    let (st, _, _) = preq(addr, "PUT", "/v1/streams/cpg", &key, format).await;
-    assert_eq!(st, 201);
-    for (rk, n) in [("a", 12u64), ("b", 5)] {
-        let records: Vec<String> = (0..n)
-            .map(|i| format!(r#"{{"k":"{rk}","n":{i}}}"#))
-            .collect();
-        let body = format!("[{}]", records.join(","));
-        let headers = [
-            ("prisma-encryption-key", PRISMA_KEY),
-            ("prisma-routing-key", rk),
-        ];
-        let path = "/v1/streams/cpg/records:batch";
-        let (st, _, b) = preq(addr, "POST", path, &headers, body.as_bytes()).await;
-        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
-        assert!(
-            !b.is_empty(),
-            "batch append must return a JSON response body"
-        );
-    }
-    create_consumer(addr, "cpg", "w", b"{}").await;
-}
-
-/// Ack everything pulled until the queue is empty; every message is a
-/// first delivery except a/5, which must come back exactly once more.
-async fn drain(addr: std::net::SocketAddr, acked: &mut Vec<(String, u64)>) {
-    let mut redelivered = false;
-    for _ in 0..40 {
-        let got = pull(addr, 10, 30_000).await;
-        if got.is_empty() {
-            break;
-        }
-        for (k, n, attempts, token) in got {
-            let again = (k.as_str(), n) == ("a", 5);
-            assert_eq!(attempts, if again { 2 } else { 1 }, "{k}/{n}");
-            redelivered |= again;
-            ack(addr, &token).await;
-            acked.push((k, n));
-        }
-    }
-    assert!(redelivered, "a/5 was never delivered again");
-}
-
-/// A consumer works through records that
-/// share stored pages. Key a's 12 records are one page and key b's 5
-/// another. The consumer acks part of a's page (a pull of at most 5 leases
-/// the run a/0 to a/4), then leases a/5 alone (a pull of at most 1) and
-/// stops without acking it (a crash); after the lease expires a/5 is
-/// delivered again, and every record of both keys is acked exactly once, in
-/// offset order per key.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_consumer_settles_part_of_a_page_and_resumes_inside_it() {
-    let (state, addr) = http_rig(mem()).await;
-    paged_queue(addr).await;
-    let mut acked: Vec<(String, u64)> = Vec::new();
-    while acked.iter().filter(|(k, _)| k == "a").count() < 5 {
-        let got = pull(addr, 5, 30_000).await;
-        assert!(!got.is_empty(), "expected at least 5 records on key a");
-        for (k, n, attempts, token) in got {
-            assert_eq!(attempts, 1, "{k}/{n}");
-            ack(addr, &token).await;
-            acked.push((k, n));
-        }
-    }
-    let leased = pull(addr, 1, 1000).await;
-    let a: Vec<(u64, u64)> = leased
-        .iter()
-        .filter(|m| m.0 == "a")
-        .map(|m| (m.1, m.2))
-        .collect();
-    assert_eq!(a, [(5, 1)], "the consumer leases a/5, inside the page");
-    for (k, n, _, token) in leased.into_iter().filter(|m| m.0 == "b") {
-        ack(addr, &token).await;
-        acked.push((k, n));
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-    drain(addr, &mut acked).await;
-    for (rk, n) in [("a", 12u64), ("b", 5)] {
-        let got: Vec<u64> = acked
-            .iter()
-            .filter(|(k, _)| k == rk)
-            .map(|(_, n)| *n)
-            .collect();
-        assert_eq!(got, (0..n).collect::<Vec<_>>(), "key {rk}");
-    }
+    assert_eq!(consumer(addr, "GET", path, b"").await, (200, last));
     engine_shutdown(&state).await;
 }

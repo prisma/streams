@@ -6,7 +6,7 @@
 #   bench/fleet/ci-fanout.sh [out-dir]
 #
 # Covers, in one pass:
-#   cross-owner keyed read / scan / pull / settle / consumer deletion
+#   cross-owner keyed read / scan / consumer checkpoint / consumer deletion
 #   internal-API authorization (customer bearer refused, no-auth refused,
 #     fleet token refused on the product surface)
 #   incarnation binding (a stale target is refused, not rebound)

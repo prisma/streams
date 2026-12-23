@@ -436,12 +436,6 @@ mod tests {
             SENTINEL[..],
             "the sentinel is the last hash"
         );
-        assert_eq!(crate::queue::config_key(&[7; 16], "c")[16], STREAM);
-        assert_eq!(
-            crate::queue::state_prefix(&[7; 16], b'c', "c")[..17],
-            stream_row(&[7; 16], 0)[..],
-            "queue.rs builds its keys inline (a by-path include) in this order"
-        );
     }
 
     #[test]
@@ -452,7 +446,7 @@ mod tests {
         sentinel_tail.extend_from_slice(&[STREAM, b't']);
         let others = [
             crate::spill::pending::pending_key(&[7; 16]),
-            crate::queue::config_key(&[7; 16], "t"),
+            crate::consumer_cursor::key(&[7; 16], "t"),
             sentinel_tail,
             [&[7; 16][..], b"t"].concat(),
             [&tail[..], b"x"].concat(),

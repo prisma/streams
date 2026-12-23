@@ -4,7 +4,7 @@ use super::CommitTransaction;
 use crate::keyspace::EntityHash;
 
 impl CommitTransaction<'_> {
-    /// Leave every staged stream's consumer records and native queue hot rows
+    /// Leave every staged stream's native queue hot rows
     /// on its handle (its billing meta rides its applied tail, layout 6 f3),
     /// note what each took for the next heartbeat (`resident::growth`), and
     /// settle staged queue gauge moves in memory. Called once the group
@@ -47,10 +47,8 @@ fn keep_stream_hot(
     local: &mut super::overlay::StreamOverlay,
     debt: &mut crate::shard::layout::queue_debt::DebtBatch,
 ) {
-    let configs = &local.queue.configs;
     let native = local.queue.native.take();
     local.handle.hot(|hot| {
-        hot.keep(configs);
         if let Some(st) = native {
             if st.exists {
                 let prev = hot.native().map_or(0, |n| n.state.debt_bytes);

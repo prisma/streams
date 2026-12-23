@@ -1,5 +1,5 @@
 //! A parked wait holds no stream handle (Wave 2, W2.1). A read long-poll, a
-//! fork's, a multiplexed wait's tails and groups and a consumer pull wait on
+//! fork's and a multiplexed wait's tails wait on
 //! their streams' waiters (`shard::waiters`), so an idle stream's handle can
 //! be evicted while clients wait on it, and the next append, which loads the
 //! stream again, and a close of its engine still wake them.
@@ -171,72 +171,6 @@ async fn a_long_poll_holds_no_handle_and_an_append_wakes_it() {
     engine_shutdown(&state).await;
 }
 
-async fn consumer(addr: SocketAddr, name: &str) {
-    create(addr, name).await;
-    let path = format!("/v1/streams/{name}/consumers/g");
-    assert_eq!(preq(addr, "PUT", &path, &[KEY], b"{}").await.0, 201);
-}
-
-/// Commands this runtime's shard engines queued for their committers: every
-/// walk of a pull or a group is one receive.
-fn commits(state: &State) -> u64 {
-    let engines = state.shards.engines();
-    engines.iter().map(|engine| engine.appends_enqueued()).sum()
-}
-
-/// **A waiting pull and a waiting group hold no handle**: their streams are
-/// evicted, which walks neither again, and an append to each is leased.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_waiting_pull_and_a_waiting_group_hold_no_handle_and_an_append_is_leased() {
-    let (state, addr) = http_rig(mem()).await;
-    let names = ["pw-pull", "pw-group"].map(String::from);
-    for name in &names {
-        consumer(addr, name).await;
-    }
-    let pull = br#"{"waitMs":20000}"#;
-    let pulling = preq(
-        addr,
-        "POST",
-        "/v1/streams/pw-pull/consumers/g:pull",
-        &[KEY],
-        pull,
-    );
-    let group = [
-        json!({"id": "g", "kind": "group", "stream": "pw-group", "key": PRISMA_KEY, "group": "g"}),
-    ];
-    let waiting = live_wait(&state, addr, &group);
-    let evicting = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let walked = commits(&state);
-        let left = left_resident(&state, 2, &names).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let walked = commits(&state) - walked;
-        for name in &names {
-            append(addr, name, r#"{"n":1}"#).await;
-        }
-        (left, walked)
-    };
-    let started = Instant::now();
-    let (pulled, waited, evicted) = futures_util::future::join3(pulling, waiting, evicting).await;
-    assert_eq!(
-        evicted,
-        (0, 0),
-        "(handles the waits hold, walks an eviction took)"
-    );
-    let pulled: Value = serde_json::from_slice(&pulled.2).unwrap();
-    for answer in [&pulled, &waited.0[0]] {
-        let messages = answer["messages"].as_array().unwrap();
-        let values: Vec<_> = messages.iter().map(|m| &m["value"]).collect();
-        assert_eq!(values, [&json!({"n": 1})], "{answer}");
-    }
-    assert!(
-        started.elapsed() < WOKEN,
-        "woken after {:?}",
-        started.elapsed()
-    );
-    engine_shutdown(&state).await;
-}
-
 /// **An engine that closes still wakes a wait whose stream it evicted.** The
 /// tail answers at once with its read's own retryable refusal, as one whose
 /// handle was resident does; a long-poll, which a close does not end, answers
@@ -280,7 +214,7 @@ async fn a_close_wakes_the_wait_of_an_evicted_stream() {
 /// memory budget is full and a wake past `start` would time out.
 #[tokio::test(crate = "crate::test_rt")]
 async fn a_close_at_start_resumes_without_taking_read_memory() {
-    use crate::admission::park::{ReadReservation, park, reserve_read, try_reserve_read};
+    use crate::admission::park::{ReadReservation, park, reserve_read, reserve_read_until};
     use crate::admission::{AdmissionController, AdmissionKnobs, SubscriptionCapacity};
     use axum::response::IntoResponse;
 
@@ -301,9 +235,9 @@ async fn a_close_at_start_resumes_without_taking_read_memory() {
         .serve(false, async {
             reserve_read(16 * 1024).await.unwrap();
             let _parked = park();
-            let full = try_reserve_read(256 * 1024);
-            assert!(matches!(full, ReadReservation::Reserved(_)));
             let now = tokio::time::Instant::now();
+            let full = reserve_read_until(256 * 1024, now).await;
+            assert!(matches!(full, ReadReservation::Reserved(_)));
             assert_eq!(
                 crate::application::resumed_for_test((6, true, 6), 5, now, || Some(4096)).await,
                 (5, false, 5),

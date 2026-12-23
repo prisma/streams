@@ -35,61 +35,54 @@ function fixture(mode) {
       fetches++;
       authorizations.push(init.headers.authorization);
       if (init.headers.authorization === "Bearer old") return new Response("", { status: 401 });
-      return new Response('{"version":"v1","messages":[],"backlog":0}');
+      return new Response('{"name":"workers","cursor":"beginning","routingKey":null,"updatedAt":1}');
     },
   };
-  const consumer = new Consumer(ctx, new Stream(ctx, "orders", "A".repeat(43)), "workers", "v1");
+  const consumer = new Consumer(ctx, new Stream(ctx, "orders", "A".repeat(43)), "workers");
   return { consumer, provider, entered, authorizations, counts: () => ({ providerCalls, fetches }) };
 }
 
 for (const mode of ["initial", "refresh"]) {
-  test(`iterator return ends ${mode} credential wait while a second caller keeps shared acquisition`, async () => {
+  test(`an abort ends a loop's ${mode} credential wait while a second caller keeps shared acquisition`, async () => {
     const f = fixture(mode);
-    const iterator = f.consumer.messages();
-    const next = observed(iterator.next());
+    const controller = new AbortController();
+    const next = observed(f.consumer.subscribe({ signal: controller.signal })[Symbol.asyncIterator]().next());
     await f.entered.promise;
-    const other = observed(f.consumer.config());
-    const returned = observed(iterator.return());
-    const closed = observed(iterator.closed);
+    const other = observed(f.consumer.get());
+    controller.abort();
     try {
       await drain();
-      assert.equal(returned.settled, true, "return must settle before provider release");
-      assert.equal(next.settled, true);
-      assert.equal(closed.settled, true);
+      assert.equal(next.settled, true, "the abort must end the loop before provider release");
       assert.equal(other.settled, false, "cancellation belongs only to this request");
-      assert.deepEqual(await returned.promise, { value: undefined, done: true });
-      assert.deepEqual(await closed.promise, { status: "closed" });
+      assert.deepEqual(await next.promise, { value: undefined, done: true });
       assert.deepEqual(f.counts(), { providerCalls: mode === "initial" ? 1 : 2, fetches: mode === "initial" ? 0 : 1 });
     } finally {
       f.provider.resolve("new");
-      await Promise.allSettled([next.promise, returned.promise, closed.promise, other.promise]);
+      await Promise.allSettled([next.promise, other.promise]);
     }
     assert.equal(f.authorizations.at(-1), "Bearer new");
-    await f.consumer.config();
+    await f.consumer.get();
     assert.equal(f.counts().providerCalls, mode === "initial" ? 1 : 2);
   });
 }
 
 test("external abort leaves another caller's held refresh and generation intact", async () => {
   const f = fixture("refresh");
-  const other = observed(f.consumer.config());
+  const other = observed(f.consumer.get());
   await f.entered.promise;
   const controller = new AbortController();
-  const iterator = f.consumer.messages({ signal: controller.signal });
-  const next = observed(iterator.next());
-  const closed = observed(iterator.closed);
+  const next = observed(f.consumer.get({ signal: controller.signal }).catch(error => error));
   const reason = new Error("request cancelled");
   controller.abort(reason);
   try {
     await drain();
     assert.equal(next.settled, true);
-    assert.equal(closed.settled, true);
     assert.equal(other.settled, false);
-    assert.deepEqual(await closed.promise, { status: "closed" });
+    assert.equal(await next.promise, reason);
     assert.deepEqual(f.counts(), { providerCalls: 2, fetches: 1 });
   } finally {
     f.provider.resolve("new");
-    await Promise.allSettled([next.promise, closed.promise, other.promise]);
+    await Promise.allSettled([next.promise, other.promise]);
   }
   assert.equal(f.authorizations.at(-1), "Bearer new");
   assert.equal(f.counts().providerCalls, 2);
@@ -103,9 +96,9 @@ test("late provider rejection is observed after cancelled waits and releases abo
   const remove = controller.signal.removeEventListener.bind(controller.signal);
   controller.signal.addEventListener = (...args) => { if (args[0] === "abort") listeners++; return add(...args); };
   controller.signal.removeEventListener = (...args) => { if (args[0] === "abort") listeners--; return remove(...args); };
-  const cancelled = observed(f.consumer.pull({ signal: controller.signal }).catch(error => error));
+  const cancelled = observed(f.consumer.get({ signal: controller.signal }).catch(error => error));
   await f.entered.promise;
-  const other = f.consumer.config().catch(error => error);
+  const other = f.consumer.get().catch(error => error);
   const reason = new Error("only this request stops");
   controller.abort(reason);
   try {

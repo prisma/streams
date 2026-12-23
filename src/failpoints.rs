@@ -60,8 +60,6 @@ pub(crate) enum Fp {
     InitBeforeSeed,
     ForkAfterSourceRef,
     ReleaseAfterEpochCheck,
-    PullBeforeReceive,
-    ConsumerSagaBeforeRefresh,
     DeleteBeforeDecision,
     ScalerBeforePublish,
     SseBeforeLeaseGate,
@@ -78,7 +76,7 @@ pub(crate) enum Fp {
 }
 
 impl Fp {
-    pub(crate) const ALL: [Fp; 28] = [
+    pub(crate) const ALL: [Fp; 26] = [
         Fp::StopAfterTombstone,
         Fp::StopBeforeMarkCommitted,
         Fp::StopAfterSealIntent,
@@ -94,8 +92,6 @@ impl Fp {
         Fp::InitBeforeSeed,
         Fp::ForkAfterSourceRef,
         Fp::ReleaseAfterEpochCheck,
-        Fp::PullBeforeReceive,
-        Fp::ConsumerSagaBeforeRefresh,
         Fp::DeleteBeforeDecision,
         Fp::ScalerBeforePublish,
         Fp::SseBeforeLeaseGate,
@@ -121,7 +117,7 @@ impl Fp {
     }
 
     /// The write, lifecycle and seal points: creation, append, close,
-    /// seal, fork, delete, consumer and scaler windows.
+    /// seal, fork, delete and scaler windows.
     fn write_site(self) -> Option<&'static str> {
         Some(match self {
             Fp::StopAfterTombstone => {
@@ -167,14 +163,6 @@ impl Fp {
             Fp::ReleaseAfterEpochCheck => {
                 "fork-ref release: after the incarnation epoch check, \
                  before the release write"
-            }
-            Fp::PullBeforeReceive => {
-                "consumer pull: after config load, before the Receive \
-                 submits"
-            }
-            Fp::ConsumerSagaBeforeRefresh => {
-                "consumer deletion saga: before a fan-out round's \
-                 descriptor refresh"
             }
             Fp::DeleteBeforeDecision => "stream delete: before the soft-versus-hard decision",
             Fp::ScalerBeforePublish => {
@@ -568,26 +556,6 @@ pub(crate) async fn pause_release_after_epoch_check(name: &str) {
     pause(Fp::ReleaseAfterEpochCheck, name).await;
 }
 
-pub(crate) fn park_pull_before_receive(name: &str) {
-    arm(Fp::PullBeforeReceive, name);
-}
-pub(crate) fn release_pull_before_receive(name: &str) {
-    release(Fp::PullBeforeReceive, name);
-}
-pub(crate) async fn pause_pull_before_receive(name: &str) {
-    pause(Fp::PullBeforeReceive, name).await;
-}
-
-pub(crate) fn park_consumer_saga_before_refresh(name: &str) {
-    arm(Fp::ConsumerSagaBeforeRefresh, name);
-}
-pub(crate) fn release_consumer_saga_before_refresh(name: &str) {
-    release(Fp::ConsumerSagaBeforeRefresh, name);
-}
-pub(crate) async fn pause_consumer_saga_before_refresh(name: &str) {
-    pause(Fp::ConsumerSagaBeforeRefresh, name).await;
-}
-
 pub(crate) fn park_delete_before_decision(name: &str) {
     arm(Fp::DeleteBeforeDecision, name);
 }
@@ -650,4 +618,24 @@ fn a_point_armed_for_one_name_never_reaches_another() {
     assert!(pause(fp, b).now_or_never().is_none(), "{b} must park");
     assert_eq!(parked(fp, b), 1, "{b} counts its own arrival once");
     release(fp, b);
+}
+
+/// #108: the failpoint registry is ENUMERABLE — every variant carries
+/// its site contract, and the count is pinned so adding a failpoint
+/// without registering it (or registering without describing it) is a
+/// red test, not a silent drift.
+#[test]
+fn failpoint_registry_is_enumerable_and_described() {
+    assert_eq!(Fp::ALL.len(), 26);
+    for fp in Fp::ALL {
+        assert!(!fp.site().is_empty(), "{fp:?} has no site contract");
+    }
+    // Per-name isolation: arrivals for one name are invisible to
+    // another — the property whose absence was the parallel-flake
+    // family.
+    let point = Fp::DeleteBeforeDecision;
+    assert_eq!(parked(point, "fp-enum-a"), 0);
+    arm(point, "fp-enum-a");
+    assert_eq!(parked(point, "fp-enum-b"), 0);
+    release(point, "fp-enum-a");
 }

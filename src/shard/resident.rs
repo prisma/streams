@@ -1,13 +1,13 @@
 //! A resident stream handle and the rows it keeps hot.
 //!
-//! The committer is the only writer of a stream's consumer records, so once
-//! one is read or written through a resident handle the handle can hold it:
-//! later commit groups take it from there instead of a store read on the
-//! shard's one serial commit path. A group leaves its records on the handle
-//! just before its write (`keep_hot_rows`); a group refused before the write
-//! leaves nothing, and a failed write retires the engine and every handle it
-//! holds (TLA-005-F5). An evicted handle takes its records with it, and the
-//! next one reloads them. A billed stream's billing meta is resident the same
+//! The committer is the only writer of a native queue's rows, so once one is
+//! read or written through a resident handle the handle can hold it: later
+//! commit groups take it from there instead of a store read on the shard's
+//! one serial commit path. A group leaves its rows on the handle just before
+//! its write (`keep_hot_rows`); a group refused before the write leaves
+//! nothing, and a failed write retires the engine and every handle it holds
+//! (TLA-005-F5). An evicted handle takes its rows with it, and the next one
+//! reloads them. A billed stream's billing meta is resident the same
 //! way, on the handle's applied tail (layout 6, f3: `billing_for_commit`).
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,6 @@ pub(super) mod evict;
 pub(super) mod growth;
 /// The most handles a shard held between two beats (`peak`, the lead's ruling L3).
 pub(super) mod peak;
-use crate::queue::{ConsumerLifecycle, ConsumerRecord};
 
 /// Maximum resident delivery rows kept per hot native queue handle.
 const MAX_HOT_DELIVERIES: usize = 256;
@@ -128,11 +127,6 @@ pub(in crate::shard) fn parse_native_offset_key(key: &[u8]) -> Option<(u8, u64)>
 /// The rows a resident handle holds for the committer.
 #[derive(Default)]
 pub(crate) struct HotRows {
-    /// Consumer records by name as the last staged group left them. A
-    /// consumer with no record, or a deleted one, is never held and reads
-    /// the store again, so names a stream churns through do not pile up.
-    // mt-lint: allow(name-keyed-map): consumer names are scoped by the handle's tenant-qualified stream hash
-    configs: HashMap<String, ConsumerRecord>,
     /// Native queue committed state, active deliveries, and range rows.
     /// Boxed so ordinary stream handles do not pay for `NativeHot` inline.
     native: HotRow<Box<NativeHot>>,
@@ -142,17 +136,6 @@ pub(crate) struct HotRows {
 }
 
 impl HotRows {
-    /// Hold every consumer record a group read or wrote.
-    pub(super) fn keep(
-        &mut self,
-        // mt-lint: allow(name-keyed-map): a group's consumer records of the one stream this handle is
-        configs: &HashMap<String, ConsumerRecord>,
-    ) {
-        for (consumer, record) in configs {
-            self.keep_config(consumer, record);
-        }
-    }
-
     /// Hold a committed native queue stage on this resident handle; clears
     /// when the queue no longer exists.
     pub(super) fn keep_native(
@@ -236,20 +219,6 @@ impl HotRows {
             HotRow::Miss
         }
     }
-
-    /// The resident record of `consumer`, if any.
-    pub(super) fn config(&self, consumer: &str) -> Option<&ConsumerRecord> {
-        self.configs.get(consumer)
-    }
-
-    /// Hold `record` as `consumer`'s record; a deleted one lets go of it.
-    pub(super) fn keep_config(&mut self, consumer: &str, record: &ConsumerRecord) {
-        if record.state == ConsumerLifecycle::Deleted {
-            self.configs.remove(consumer);
-        } else {
-            self.configs.insert(consumer.to_owned(), record.clone());
-        }
-    }
 }
 
 impl ShardEngine {
@@ -270,7 +239,6 @@ impl ShardEngine {
                 applied: tail,
                 producers: HashMap::new(),
                 seqs: HashMap::new(),
-                queue: crate::queue::QueueState::default(),
                 hot: HotRows::default(),
                 pending,
             }),
@@ -451,7 +419,7 @@ mod tests {
     fn hot_rows_boxes_native_state_so_streams_do_not_pay_for_it_inline() {
         let size = std::mem::size_of::<HotRows>();
         assert!(
-            size <= 72,
+            size <= 24,
             "HotRows is {size} bytes; NativeHot should be boxed"
         );
     }

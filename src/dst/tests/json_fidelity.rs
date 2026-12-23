@@ -22,10 +22,6 @@ const STORED: &str = r#"{"f":1.7802719962921167e-19,"big":1234567890123456789012
 struct Valued {
     value: Box<RawValue>,
 }
-#[derive(serde::Deserialize)]
-struct Pulled {
-    messages: Vec<Valued>,
-}
 
 async fn create(addr: std::net::SocketAddr, name: &str) {
     let (status, _, body) = preq(addr, "PUT", &format!("/v1/streams/{name}"), &KEY, JSON).await;
@@ -193,16 +189,14 @@ async fn json_request_identities_cover_the_client_bytes() {
 
 /// One pretty-printed record, byte-identical to its minified client text on
 /// every read surface: a product read, a raw read, a scan, SSE (one event on
-/// one `data:` line), the peer segment-scan wire a cross-node read decodes,
-/// a consumer Receive's `value`, and the dead-letter copy's `value`.
+/// one `data:` line), and the peer segment-scan wire a cross-node read
+/// decodes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn every_read_surface_serves_the_minified_client_text() {
     let rig = http_rig_build(mem(), RigRuntime::first(), HttpRigOptions::default()).await;
     let (state, addr) = (rig.state.clone(), rig.addr);
     let wrapped = format!("[{STORED}]");
-    for name in ["fid", "fid-dlq"] {
-        create(addr, name).await;
-    }
+    create(addr, "fid").await;
     let (status, answer) = append(addr, "fid", &KEY, CLIENT).await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&answer));
 
@@ -262,23 +256,5 @@ async fn every_read_surface_serves_the_minified_client_text() {
         .decode(wire)
         .unwrap();
     assert_eq!(String::from_utf8(decoded).unwrap(), STORED, "peer wire");
-
-    let config = br#"{"maxAttempts":1,"deadLetterStream":"fid-dlq"}"#;
-    let path = "/v1/streams/fid/consumers/work";
-    assert_eq!(preq(addr, "PUT", path, &KEY, config).await.0, 201);
-    let pull = "/v1/streams/fid/consumers/work:pull";
-    let (status, _, body) = preq(addr, "POST", pull, &KEY, br#"{"visibilityMs":1000}"#).await;
-    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-    let pulled: Pulled = serde_json::from_slice(&body).unwrap();
-    assert_eq!(pulled.messages.len(), 1);
-    assert_eq!(pulled.messages[0].value.get(), STORED, "consumer Receive");
-
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-    let (status, _, body) = preq(addr, "POST", pull, &KEY, br#"{"waitMs":200}"#).await;
-    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-    let (_, _, body) = preq(addr, "GET", "/v1/streams/fid-dlq/records", &KEY, b"").await;
-    let copies: Vec<Valued> = serde_json::from_slice(&body).unwrap();
-    assert_eq!(copies.len(), 1, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(copies[0].value.get(), STORED, "dead-letter copy");
     engine_shutdown(&state).await;
 }

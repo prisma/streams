@@ -46,16 +46,6 @@ mod quota_bucket;
 #[path = "../../../src/product_cursor.rs"]
 mod product_cursor;
 
-#[cfg(test)]
-mod layout8_queue;
-#[allow(
-    dead_code,
-    unreachable_pub,
-    reason = "invariant harness; compile the actual queue key codec and generation tests; unrelated service state and commands remain internal"
-)]
-#[path = "../../../src/queue.rs"]
-mod queue;
-
 #[allow(
     dead_code,
     reason = "invariant harness; compile the exact production month-allocation owner; the library target has no service caller"

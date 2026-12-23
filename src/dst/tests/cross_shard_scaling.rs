@@ -4,7 +4,7 @@
 //!    the autonomous scaler controller (now ungated on a fleet ring), separates
 //!    its children across bit 0, clears `Hold::HotEntity` so S4 splits `""`
 //!    into `"0"` and `"1"`, and serves across two instances with exact A1
-//!    producer-lane dedup + origin cursor, A2 consumer-group delivery, and
+//!    producer-lane dedup + origin cursor, durable-cursor consumers, and
 //!    `live:wait` tail ancestor proxying.
 //! 2. On two instances over a traced store with Layout 9 checked postings and
 //!    entity-scoped run locators, a historic routing-key lookup spans both
@@ -13,7 +13,7 @@
 
 use super::fixture_failpoints::gap_lock;
 use super::fixture_http::{HttpRig, HttpRigOptions, cold_sealer, engine_shutdown, http_rig_build};
-use super::fixture_requests::{PRISMA_KEY, create_consumer, create_json_stream, post_record, preq};
+use super::fixture_requests::{PRISMA_KEY, create_json_stream, post_record, preq};
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::{mem, skey};
 use super::topology_policy::{
@@ -121,31 +121,40 @@ async fn wait_s4_split(
     last
 }
 
-async fn drain_group(addr: SocketAddr, name: &str) -> Vec<(String, i64)> {
-    let mut out = Vec::new();
-    for _ in 0..200 {
-        let path = format!("/v1/streams/{name}/consumers/g:pull");
-        let (st, _, raw) = preq(addr, "POST", &path, &KEY, br#"{"max":32}"#).await;
+/// `method` on `consumer` of the split stream, at `addr`: the server that
+/// owns the stream's root shard answers, forwarded to when `addr` does not.
+async fn on_consumer(addr: SocketAddr, method: &str, consumer: &str, body: &[u8]) -> (u16, Value) {
+    let path = format!("/v1/streams/scale-e2e/consumers/{consumer}");
+    let (st, _, raw) = preq(addr, method, &path, &KEY, body).await;
+    (st, serde_json::from_slice(&raw).unwrap())
+}
+
+/// Every record of `rk`, read at `owner` one small page at a time, each page
+/// from the cursor its consumer checkpointed there, as `other` returns it.
+async fn consumed([owner, other]: [SocketAddr; 2], rk: &str) -> Vec<i64> {
+    let start = serde_json::json!({"routingKey": rk}).to_string();
+    let (st, mut row) = on_consumer(owner, "PUT", rk, start.as_bytes()).await;
+    assert_eq!(st, 201, "{row}");
+    let mut got = Vec::new();
+    for _ in 0..500 {
+        let cursor = row["cursor"].as_str().unwrap();
+        let path =
+            format!("/v1/streams/scale-e2e/records?routingKey={rk}&cursor={cursor}&maxBytes=4096");
+        let (st, h, raw) = preq(owner, "GET", &path, &KEY, b"").await;
         assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
-        let ans: Value = serde_json::from_slice(&raw).unwrap();
-        let msgs = ans["messages"].as_array().cloned().unwrap_or_default();
-        if msgs.is_empty() {
-            return out;
+        let page: Vec<Value> = serde_json::from_slice(&raw).unwrap();
+        got.extend(page.iter().map(|r| r["n"].as_i64().unwrap()));
+        let checkpoint = serde_json::json!({"cursor": h["prisma-next-cursor"]}).to_string();
+        let put = on_consumer(owner, "PUT", rk, checkpoint.as_bytes()).await;
+        assert_eq!(put.0, 200, "{}", put.1);
+        let (st, stored) = on_consumer(other, "GET", rk, b"").await;
+        assert_eq!((st, &stored), (200, &put.1));
+        row = stored;
+        if h.get("prisma-up-to-date").map(String::as_str) == Some("true") {
+            return got;
         }
-        let mut tokens = Vec::with_capacity(msgs.len());
-        for m in &msgs {
-            let rk = m["routingKey"].as_str().unwrap().to_string();
-            let n = m["value"]["n"].as_i64().unwrap();
-            out.push((rk, n));
-            let tok = m["leaseToken"].as_str().unwrap();
-            tokens.push(format!(r#"{{"leaseToken":"{tok}"}}"#));
-        }
-        let settle = format!(r#"{{"acks":[{}]}}"#, tokens.join(","));
-        let settle_path = format!("/v1/streams/{name}/consumers/g:settle");
-        let (sst, _, sb) = preq(addr, "POST", &settle_path, &KEY, settle.as_bytes()).await;
-        assert_eq!(sst, 200, "{}", String::from_utf8_lossy(&sb));
     }
-    panic!("consumer group never drained");
+    panic!("the consumer never caught up");
 }
 
 async fn drain_live_wait_tail(addr: SocketAddr, project: &str, name: &str, rk: &str) -> Vec<i64> {
@@ -330,7 +339,7 @@ async fn run_one_shard_stream_and_s4_split(
 /// a live fleet ring -> bit-0 child separation -> `HotEntity` clears -> S4 root
 /// shard splits `"" -> "0", "1"` -> two servers take `"0"` and `"1"` -> A1
 /// cross-server producer retry (duplicate returning parent `seg_id` + zero gap
-/// on next seq), A2 cross-server consumer group delivery, and `live:wait` tail
+/// on next seq), a durable-cursor consumer, and `live:wait` tail
 /// proxy across servers all preserve exact state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn single_stream_on_one_shard_scales_across_two_servers_with_lanes_consumers_and_tails() {
@@ -382,24 +391,13 @@ async fn single_stream_on_one_shard_scales_across_two_servers_with_lanes_consume
     assert_eq!(want_high.first().copied(), Some(0));
     assert_eq!(want_high.last().copied(), Some(999));
 
-    // A2: cross-server consumer group delivers every record in exact key order.
-    create_consumer(a.addr, "scale-e2e", "g", b"{}").await;
-    let delivered = drain_group(a.addr, "scale-e2e").await;
-    let got_low: Vec<i64> = delivered
-        .iter()
-        .filter(|(k, _)| k == &low_rk)
-        .map(|(_, n)| *n)
-        .collect();
-    let got_high: Vec<i64> = delivered
-        .iter()
-        .filter(|(k, _)| k == &high_rk)
-        .map(|(_, n)| *n)
-        .collect();
+    // A consumer of each key resumes from its durable cursor after every page,
+    // whichever server owns the key: its row is the root shard's.
+    let got_low = consumed([a.addr, b.addr], &low_rk).await;
     assert_eq!(got_low, want_low, "low key consumer order across servers");
-    assert_eq!(
-        got_high, want_high,
-        "high key consumer order across servers"
-    );
+    let got_high = consumed([b.addr, a.addr], &high_rk).await;
+    let order = "high key consumer order across servers";
+    assert_eq!(got_high, want_high, "{order}");
 
     // live:wait tail on high child's owner proxies sealed parent on inst-a.
     let project = b.state.deployment.deployment_tenant().as_str().to_string();

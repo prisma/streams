@@ -28,14 +28,12 @@ const pathOf = call => new URL(call.url).pathname;
 function serve(call) {
   const path = pathOf(call);
   if (path === "/v1/streams") return json({ streams: [] });
-  if (path.endsWith(":pull")) return json({ messages: [MESSAGE], backlog: 0 });
-  if (path.endsWith(":settle")) return json({ acked: 1, retried: 0, extended: 0, dlq: 0, stale: 0, backlog: 0 });
   if (path.endsWith(":scan")) return json([], { "prisma-scan-complete": "true" });
   if (path.endsWith("/records") || path.endsWith("/records:batch")) {
     return call.method === "POST" ? json(APPENDED) : json([], { "prisma-next-cursor": "c1", "prisma-up-to-date": "true" });
   }
   if (call.method === "DELETE") return new Response(null, { status: 204 });
-  if (path.includes("/consumers/")) return json({ name: "workers" }, { "prisma-consumer-version": "v1" });
+  if (path.includes("/consumers/")) return json({ name: "workers", cursor: "beginning", routingKey: null, updatedAt: 1 });
   return json({ name: "orders", contentType: "application/json", sealed: false, epoch: EPOCH });
 }
 
@@ -55,7 +53,7 @@ function fixture({ match = () => true, answers = [], options = {} } = {}) {
 }
 
 const route = (method, path) => call => call.method === method && pathOf(call) === path;
-const pulls = route("POST", "/v1/streams/orders/consumers/workers:pull");
+const gets = route("GET", "/v1/streams/orders/consumers/workers");
 
 // Every backoff runs at once; the delays the SDK asked for are recorded.
 async function fastTimers(run) {
@@ -139,12 +137,11 @@ test("retry: { transport: false } sends metadata once and rejects with StreamsTr
   assert.deepEqual(delays, []);
 });
 
-test("retry: { transport: false } sends a settle once and rejects with StreamsTransportError", async () => {
-  const f = fixture({ match: route("POST", "/v1/streams/orders/consumers/workers:settle"), answers: [thrown()],
-    options: { retry: { transport: false } } });
-  const batch = await (await f.stream.consumer("workers")).pull();
-  batch.messages[0].ack();
-  const { value: error, delays } = await fastTimers(() => rejection(batch.settle()));
+test("retry: { transport: false } sends a commit once and rejects with StreamsTransportError", async () => {
+  const commit = call => call.method === "PUT" && call.body === '{"cursor":"c1"}';
+  const f = fixture({ match: commit, answers: [thrown()], options: { retry: { transport: false } } });
+  const workers = await f.stream.consumer("workers");
+  const { value: error, delays } = await fastTimers(() => rejection(workers.commit("c1")));
   assert.equal(f.matched.length, 1);
   assert.ok(error instanceof StreamsTransportError);
   assert.equal(error.code, "transport_error");
@@ -224,20 +221,14 @@ const replayed = [
     run: async f => { const out = []; for await (const r of f.stream.scan()) out.push(r); return out; } },
   { name: "seal", method: "POST", path: "/v1/streams/orders:seal", run: f => f.stream.seal() },
   { name: "consumer()", method: "PUT", path: "/v1/streams/orders/consumers/workers", run: consumer },
-  { name: "consumer config", method: "GET", path: "/v1/streams/orders/consumers/workers",
-    run: async f => (await consumer(f)).config() },
-  { name: "consumer delete", method: "DELETE", path: "/v1/streams/orders/consumers/workers",
-    run: async f => (await consumer(f)).delete() },
-  { name: "pull", method: "POST", path: "/v1/streams/orders/consumers/workers:pull",
-    run: async f => (await consumer(f)).pull({ max: 1 }) },
+  { name: "consumer get", method: "GET", path: "/v1/streams/orders/consumers/workers",
+    run: async f => (await consumer(f)).get() },
+  { name: "consumer commit", match: call => call.method === "PUT" && call.body === '{"cursor":"c1"}',
+    run: async f => (await consumer(f)).commit("c1") },
+  { name: "consumer read", method: "GET", path: "/v1/streams/orders/records",
+    run: async f => (await consumer(f)).read() },
   { name: "a producer append", method: "POST", path: "/v1/streams/orders/records",
     run: f => f.stream.producer("p", { ephemeral: true }).append({ n: 1 }) },
-  { name: "settle", method: "POST", path: "/v1/streams/orders/consumers/workers:settle",
-    run: async f => {
-      const batch = await (await consumer(f)).pull();
-      batch.messages[0].ack();
-      return batch.settle();
-    } },
 ];
 
 for (const op of replayed) {
@@ -263,6 +254,8 @@ const sentOnce = [
     error: "AppendOutcomeUnknownError" },
   { name: "stream delete", method: "DELETE", path: "/v1/streams/orders", run: f => f.stream.delete(),
     error: "StreamsTransportError" },
+  { name: "consumer delete", method: "DELETE", path: "/v1/streams/orders/consumers/workers",
+    run: async f => (await consumer(f)).delete(), error: "StreamsTransportError" },
 ];
 
 for (const op of sentOnce) {
@@ -277,89 +270,21 @@ for (const op of sentOnce) {
 }
 
 test("abort during a transport backoff ends the request at once, with no further request", async () => {
-  const f = fixture({ match: pulls, answers: [thrown()] });
+  const f = fixture({ match: gets, answers: [thrown()] });
   const workers = await consumer(f);
   const controller = new AbortController();
   const timer = holdTimer(1000);
-  const outcome = observe(workers.pull({ signal: controller.signal }));
+  const outcome = observe(workers.get({ signal: controller.signal }));
   try {
     assert.equal(await Promise.race([timer.entered.then(() => "backoff"), outcome.promise.then(() => "settled")]), "backoff");
     await drain();
-    assert.equal(outcome.settled, false, "the pull waits in the withheld backoff");
+    assert.equal(outcome.settled, false, "the get waits in the withheld backoff");
     controller.abort(new Error("caller stopped"));
     await drain();
     assert.equal(outcome.settled, true, "the abort ends the wait before its timer fires");
     assert.equal(timer.cleared(), true);
     assert.equal((await outcome.promise).error.message, "caller stopped");
     assert.equal(f.matched.length, 1);
-  } finally {
-    timer.restore();
-    await outcome.promise;
-  }
-});
-
-// ---- consumer loop ------------------------------------------------------
-
-test("consumer.messages() reconnects through transport failures and a 503 burst, then yields", async () => {
-  const f = fixture({ match: pulls, answers: [
-    thrown(), thrown(), thrown(), thrown(), busy(), busy(), busy(), busyBare(), ok({ messages: [MESSAGE], backlog: 0 }),
-  ] });
-  const workers = await consumer(f);
-  const iterator = workers.messages();
-  const { value: first, delays } = await fastTimers(() => iterator.next());
-  assert.equal(first.done, false);
-  assert.equal(first.value.id, "m1");
-  assert.equal(f.matched.length, 9);
-  assert.deepEqual(delays, [1000, 2000, 4000, 1000, 0, 0, 0, 2000],
-    "the request's budget, then the loop's backoff, twice");
-  assert.deepEqual(await iterator.return(), { value: undefined, done: true });
-  assert.deepEqual(await iterator.closed, { status: "closed" });
-});
-
-test("the consumer loop's backoff doubles to 5 s, resets after a pull, and ignores retry.transport", async () => {
-  const f = fixture({ match: pulls, options: { retry: { transport: false } }, answers: [
-    thrown(), thrown(), thrown(), thrown(), thrown(), ok({ messages: [], backlog: 0 }), thrown(),
-    ok({ messages: [MESSAGE], backlog: 0 }),
-  ] });
-  const iterator = (await consumer(f)).messages();
-  const { value: first, delays } = await fastTimers(() => iterator.next());
-  assert.equal(first.value.id, "m1");
-  assert.equal(f.matched.length, 8);
-  assert.deepEqual(delays, [1000, 2000, 4000, 5000, 5000, 1000]);
-  await iterator.return();
-});
-
-for (const [label, refusal] of [
-  ["a 404", answer(404, '{"error":{"code":"consumer_not_found","message":"no such consumer","retryable":false}}')],
-  ["a permanent 503", answer(503, '{"error":{"code":"configuration_invalid","message":"bad","retryable":false}}')],
-  ["a 421 wrong cell", answer(421, "")],
-]) {
-  test(`consumer.messages() ends at ${label} after one pull`, async () => {
-    const f = fixture({ match: pulls, answers: [refusal] });
-    const iterator = (await consumer(f)).messages();
-    const { value: error } = await fastTimers(() => rejection(iterator.next()));
-    assert.ok(error instanceof StreamsError);
-    assert.equal(error.retryable, false);
-    assert.equal(f.matched.length, 1);
-    assert.equal((await iterator.closed).status, "failed");
-  });
-}
-
-test("abort during the consumer loop's backoff ends the iterator at once", async () => {
-  const f = fixture({ match: pulls, answers: [thrown()], options: { retry: { transport: false } } });
-  const controller = new AbortController();
-  const iterator = (await consumer(f)).messages({ signal: controller.signal });
-  const timer = holdTimer(1000);
-  const outcome = observe(iterator.next());
-  try {
-    assert.equal(await Promise.race([timer.entered.then(() => "backoff"), outcome.promise.then(() => "settled")]), "backoff");
-    controller.abort();
-    await drain();
-    assert.equal(outcome.settled, true);
-    assert.equal(timer.cleared(), true);
-    assert.deepEqual(await outcome.promise, { value: { value: undefined, done: true } });
-    assert.equal(f.matched.length, 1);
-    assert.deepEqual(await iterator.closed, { status: "closed" });
   } finally {
     timer.restore();
     await outcome.promise;

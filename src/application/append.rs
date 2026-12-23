@@ -5,7 +5,6 @@ mod close;
 mod content;
 mod contract;
 mod predecessor;
-mod relay;
 mod route;
 mod submit;
 use crate::application::read_keys::{cached_subkey, fingerprint_matches};
@@ -18,7 +17,6 @@ pub(crate) use contract::{
     AuthorizedAppend, FailureClass, parse_producer, product_request_hash,
 };
 pub(crate) use predecessor::WireLanes;
-pub(crate) use relay::{InternalAppend, WireAppend, WireAppended};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 const APPEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -149,6 +147,7 @@ impl AppendService {
     pub(crate) async fn check_memory(&self) -> Result<(), AppendFailure> {
         memory_gate(&self.admission).await
     }
+    #[cfg(test)]
     pub(crate) async fn execute(&self, command: AppendCommand) -> AppendResult {
         let prepared = self
             .prepare(&command.sref, AppendKey::Provided(command.key.clone()))

@@ -46,9 +46,9 @@ imports the entry point directly instead.
 All six are the OPTIONAL reserved webhook-subscription API
 (`__ds/subscriptions/*`). The suite runs them only when the harness
 passes `subscriptions: true`; this server does not implement them, so
-the harness does not. The product consumer API
-(`/v1/streams/{name}/consumers/…`) covers the same need with leases and
-settlement, and it is the surface the product SDK exposes.
+the harness does not. A product reader keeps its place in a durable
+consumer (`/v1/streams/{name}/consumers/…`), and competing workers use
+native queues (`/v1/queues/…`); the product SDK exposes both.
 
 | # | test |
 |---|---|

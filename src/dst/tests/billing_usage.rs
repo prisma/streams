@@ -139,35 +139,9 @@ async fn read_meter_covers_the_matrix_exactly() {
     assert_eq!(m2.read_operations, 2);
     assert_eq!(m2.read_records, 3);
 
-    // Consumer pull delivers both payloads and counts ONE queue op.
-    create_consumer(
-        addr,
-        "meter1",
-        "c1",
-        br#"{"visibilityTimeoutMs":30000,"maxAttempts":3}"#,
-    )
-    .await;
-    let (st, _, b) = preq(
-        addr,
-        "POST",
-        "/v1/streams/meter1/consumers/c1:pull",
-        &key,
-        br#"{"max":10}"#,
-    )
-    .await;
-    assert_eq!(st, 200);
-    let msgs = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["messages"]
-        .as_array()
-        .unwrap()
-        .len();
-    assert_eq!(msgs, 2);
-    let m3 = row(&state, "meter1");
-    assert_eq!(m3.queue_operations, 1, "pull is one queue operation");
-    assert_eq!(
-        m3.read_payload_bytes,
-        m2.read_payload_bytes + (p1.len() + p2.len()) as u64,
-        "pull delivers both payloads at exact size"
-    );
+    // A consumer's checkpoint serves no record: it meters nothing.
+    create_consumer(addr, "meter1", "c1", b"{}").await;
+    assert_eq!(row(&state, "meter1"), m2, "a checkpoint is unmetered");
 
     // Raw HEAD: one read operation, zero data bytes.
     let bytes_before_head = row(&state, "meter1").read_payload_bytes;
@@ -186,7 +160,7 @@ async fn read_meter_covers_the_matrix_exactly() {
         .await
         .unwrap()
         .unwrap();
-    let target = crate::product::InternalTarget::of(&desc, 0).unwrap();
+    let target = crate::application::read_remote::InternalTarget::of(&desc, 0).unwrap();
     let mut hdrs: Vec<(String, String)> = vec![
         (
             "authorization".into(),

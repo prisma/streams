@@ -13,30 +13,6 @@
       "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
     },
     {
-      "path": "src/application/consumer/delivery.rs",
-      "owner": "crate::dlq_and_settle",
-      "scope": "function",
-      "lint": "clippy::too_many_arguments",
-      "metrics": {
-        "scope_lines": 134,
-        "syntax_facts": 194
-      },
-      "rationale": "Dead-letter copies keep the record as the client's validated JSON text (1eaf5a5b), so a DLQ read returns the stored bytes.",
-      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
-    },
-    {
-      "path": "src/application/consumer/delivery.rs",
-      "owner": "crate::dlq_and_settle",
-      "scope": "function",
-      "lint": "clippy::too_many_lines",
-      "metrics": {
-        "scope_lines": 134,
-        "syntax_facts": 194
-      },
-      "rationale": "Dead-letter copies keep the record as the client's validated JSON text (1eaf5a5b), so a DLQ read returns the stored bytes.",
-      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
-    },
-    {
       "path": "src/application/read.rs",
       "owner": "crate::execute_segment",
       "scope": "function",
@@ -340,18 +316,6 @@
       "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge; the read_payload fingerprint (ordinary-call::fb6a7c7d7610ac40) decided under the owner's delegation of 2026-10-11 to Fable 5.1 (question G2), implementing landing call C10 (c) of 2026-10-08 (read_payload's dead compress parameter is removed with a growth row on a render function); Fable 5.1 judged this second row clear: a fingerprint-only change identical in kind to the render_raw_read row the owner approved under L4"
     },
     {
-      "path": "src/product/consumer_pull.rs",
-      "owner": "crate::product_consumer_pull",
-      "scope": "function",
-      "lint": "clippy::too_many_arguments",
-      "metrics": {
-        "scope_lines": 93,
-        "syntax_facts": 129
-      },
-      "rationale": "Pull delivery serves records as the client's stored JSON text (1eaf5a5b).",
-      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
-    },
-    {
       "path": "src/shard/transaction/append.rs",
       "owner": "crate::CommitTransaction < '_ >::append",
       "scope": "function",
@@ -402,40 +366,24 @@
       "scope": "function",
       "lint": "clippy::unwrap_used",
       "metrics": {
-        "syntax_facts": 76,
+        "syntax_facts": 48,
         "unwrap_site::be84b1623ff366ad": 2,
-        "unwrap_site:ordinary-call::0a812afb564ed2bd": 1,
-        "unwrap_site:ordinary-call::0b71d0be929a95c4": 1,
-        "unwrap_site:ordinary-call::5a1888a82a85507e": 1,
         "unwrap_site:ordinary-call::8aee46217d7caf85": 1,
         "unwrap_site:ordinary-call::a495a9d893c6c9b0": 1,
-        "unwrap_site:ordinary-call::b28dcfcb3b23a6ab": 1,
         "unwrap_site:ordinary-call::c351a53484abb1ce": 1,
-        "unwrap_site:ordinary-call::cbb688a38263a5ad": 1,
-        "unwrap_site:ordinary-call::d16829374e73356a": 1,
-        "unwrap_site:path::04f862a1ecfaea81": 1,
-        "unwrap_site:path::1cfba7e5241c9c32": 1,
         "unwrap_site:path::2679e427ea83675d": 2,
-        "unwrap_site:path::2824a7ccda2caa72": 1,
-        "unwrap_site:path::3186235c5e309c88": 2,
         "unwrap_site:path::33d0532e5be52818": 1,
-        "unwrap_site:path::56e356e0cbfff92b": 1,
         "unwrap_site:path::58b38fc01db34a42": 1,
         "unwrap_site:path::600bc671ea2506ca": 1,
         "unwrap_site:path::6162591f71d8fe40": 2,
         "unwrap_site:path::6ca6ecb8786092f2": 3,
-        "unwrap_site:path::7af5456c96eb9dae": 1,
-        "unwrap_site:path::932b6f5bb6795de5": 2,
-        "unwrap_site:path::95c8a5710d194a76": 1,
         "unwrap_site:path::a3a3439e11de0b0b": 4,
-        "unwrap_site:path::acea5464b965a836": 5,
-        "unwrap_site:path::ca6ed938664b68f4": 1,
-        "unwrap_site:path::f472b30691ef0832": 1,
+        "unwrap_site:path::acea5464b965a836": 3,
         "unwrap_site:path::f6f6e825b5eb244c": 1,
         "unwrap_sites": 2
       },
       "rationale": "Seal-fence lookup reads the persisted fence row when the cached fence is absent after an engine replacement (TLA-002-F1).",
-      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
+      "approver": "Søren Bramer Schmidt (repository owner), pre-approved 2026-12-23 with the Wave 3 sign-offs: delete the removed rows, re-pin the shrunk-only ones; Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
     },
     {
       "path": "src/shard/transaction/mod.rs",
@@ -548,12 +496,12 @@
       "scope": "enum",
       "lint": "clippy::large_enum_variant",
       "metrics": {
-        "nested_items": 29,
-        "scope_lines": 31,
-        "syntax_facts": 47
+        "nested_items": 27,
+        "scope_lines": 27,
+        "syntax_facts": 40
       },
       "rationale": "The committer gains the native-queue operation (docs/QUEUES-DESIGN.md §5-§8): one variant carrying the queue op and its reply, serialized with appends so queue writes share the group's WriteBatch and WAL upload. The enum moved to src/shard/commit_op.rs to give src/shard.rs the headroom.",
-      "approver": "the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement ... Bring 6A to completion.\"), layout 6A package 4 step-3 batch 1, S1: the scope shrank with the absorber, history2 and trim retirement, so the row takes the gate's after values; the row was approved by Lead (Claude Opus 5.5), under the owner's delegation of 2026-10-23 (\"implement this full feature ... in the next 24 hours. Don't wait for my input\"), recorded for the owner's review in docs/reviews/2026-09-hardening/README.md Owner decisions"
+      "approver": "Søren Bramer Schmidt (repository owner), pre-approved 2026-12-23 with the Wave 3 sign-offs: delete the removed rows, re-pin the shrunk-only ones; the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement ... Bring 6A to completion.\"), layout 6A package 4 step-3 batch 1, S1: the scope shrank with the absorber, history2 and trim retirement, so the row takes the gate's after values; the row was approved by Lead (Claude Opus 5.5), under the owner's delegation of 2026-10-23 (\"implement this full feature ... in the next 24 hours. Don't wait for my input\"), recorded for the owner's review in docs/reviews/2026-09-hardening/README.md Owner decisions"
     },
     {
       "path": "src/shard/commit_plan.rs",
@@ -597,12 +545,12 @@
       "scope": "function",
       "lint": "clippy::match_same_arms",
       "metrics": {
-        "scope_lines": 50,
+        "scope_lines": 49,
         "nested_items": 1,
-        "syntax_facts": 123
+        "syntax_facts": 120
       },
       "rationale": "The stage dispatch routes the native-queue operation to its handler, beside the consumer-queue arm.",
-      "approver": "the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement ... Bring 6A to completion.\"), layout 6A package 4 step-3 batch 1, S1: the scope shrank with the absorber, history2 and trim retirement, so the row takes the gate's after values; the row was approved by Lead (Claude Opus 5.5), under the owner's delegation of 2026-10-23 (\"implement this full feature ... in the next 24 hours. Don't wait for my input\"), recorded for the owner's review in docs/reviews/2026-09-hardening/README.md Owner decisions"
+      "approver": "Søren Bramer Schmidt (repository owner), pre-approved 2026-12-23 with the Wave 3 sign-offs: delete the removed rows, re-pin the shrunk-only ones; the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement ... Bring 6A to completion.\"), layout 6A package 4 step-3 batch 1, S1: the scope shrank with the absorber, history2 and trim retirement, so the row takes the gate's after values; the row was approved by Lead (Claude Opus 5.5), under the owner's delegation of 2026-10-23 (\"implement this full feature ... in the next 24 hours. Don't wait for my input\"), recorded for the owner's review in docs/reviews/2026-09-hardening/README.md Owner decisions"
     },
     {
       "path": "src/dst/tests/admission_memory.rs",
@@ -1684,46 +1632,6 @@
       },
       "rationale": "S16: Layout 6A package 4 D7 port of a pinned or retargeted test to the sealer (approved D7 classification, step-3 batch 1 S8).",
       "approver": "the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement, and ask Fable 5.1 if you are uncertain. Bring 6A to completion.\"), layout 6A package 4 batch 5, S16, approved 2026-10-28"
-    },
-    {
-      "path": "src/application/consumer.rs",
-      "owner": "crate::ConsumerService::queue_position",
-      "scope": "function",
-      "lint": "clippy::unwrap_used",
-      "metrics": {
-        "scope_lines": 35,
-        "nested_items": 1,
-        "syntax_facts": 53,
-        "unwrap_sites": 1,
-        "unwrap_site::d29e189f563c7533": 1,
-        "unwrap_site:ordinary-call::814ba860c19e630c": 2,
-        "unwrap_site:ordinary-call::7307e06cad2b7e72": 1,
-        "unwrap_site:path::a5b4babc90a306e1": 1,
-        "unwrap_site:path::d3ad282b64718d61": 1,
-        "unwrap_site:path::ae27a34d7548ab88": 1,
-        "unwrap_site:path::efa5a785196cd0b3": 1,
-        "unwrap_site:path::f1068910294abcc0": 1,
-        "unwrap_site:path::33d0532e5be52818": 1,
-        "unwrap_site:path::58b38fc01db34a42": 1,
-        "unwrap_site:path::d4c7b78b114a87bd": 2,
-        "unwrap_site:path::105a9943c3aff03c": 1,
-        "unwrap_site:path::95270985d1d4b887": 1,
-        "unwrap_site:path::cdd5f90bbb527f26": 1,
-        "unwrap_site:path::21ab7880064beb61": 2,
-        "unwrap_site:path::40f70298e9067dd5": 2,
-        "unwrap_site:path::0dd7946edce13dc0": 1,
-        "unwrap_site:path::3502da8c62972d18": 1,
-        "unwrap_site:path::9ce252f97cb1af1d": 2,
-        "unwrap_site:path::b2665972495a4761": 2,
-        "unwrap_site:path::2824a7ccda2caa72": 2,
-        "unwrap_site:path::7f34e5ba4975f4ed": 2,
-        "unwrap_site:path::c1a240ffcdea4dd7": 1,
-        "unwrap_site:path::acea5464b965a836": 1,
-        "unwrap_site:path::1e804dd175254bed": 1,
-        "unwrap_site:path::a0844dd743c82414": 1
-      },
-      "rationale": "S16b: Layout 6A package 4 retirement: the queue position no longer awaits the retired absorber's durable_absorbed and returns the handle's durable next, so its Ok(QueuePosition { .. }) call's argument text changed (one new call-site fingerprint); the scope shrinks.",
-      "approver": "the lead under the owner's delegation of 2026-10-27 (\"Please make your own judgement, and ask Fable 5.1 if you are uncertain. Bring 6A to completion.\"), layout 6A package 4 batch 5, S16b, approved 2026-10-28"
     },
     {
       "path": "fuzz/fuzz_targets/run_index.rs",

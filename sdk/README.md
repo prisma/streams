@@ -1,7 +1,7 @@
 # @prisma/streams
 
 The Prisma Streams SDK: encrypted, append-only collections with routing
-keys, producer sessions and consumer groups. Zero dependencies.
+keys, producer sessions and durable consumers. Zero dependencies.
 
 Prisma Streams is in public beta for Prisma Console accounts admitted to
 it. The beta is metered, not charged (see "Usage" and "Beta terms and
@@ -127,16 +127,15 @@ WebCrypto, as 43 characters of unpadded base64url) and keep it in your
 secret store. The service never stores it: if you lose it, the stream's
 data cannot be read by anyone.
 
-The SDK sends the key in the `Streams-Encryption-Key` request header, a
-routing key in `Streams-Routing-Key` and a consumer's version in
-`Streams-Consumer-Version`. The server also accepts each under its
+The SDK sends the key in the `Streams-Encryption-Key` request header and a
+routing key in `Streams-Routing-Key`. The server also accepts each under its
 `Prisma-` name, but the Prisma Compute edge in front of `*.prisma.build`
 strips every request header named `Prisma-*`, so code that calls the HTTP
 API itself should send the `Streams-` form too. The edge strips
 `Prisma-*` response headers as well, so the server sends each response
 header both as `Prisma-<Name>` and as `Streams-<Name>` with the same value
 (`Streams-Next-Cursor`, `Streams-Up-To-Date`, `Streams-Sealed`,
-`Streams-Consumer-Version`, …), and the SDK reads the `Streams-` name
+`Streams-Next-Scan-Cursor`, …), and the SDK reads the `Streams-` name
 first. Code that reads the HTTP API itself should do the same.
 
 `client.stream()` and `client.createStream()` trim the whitespace around a
@@ -177,9 +176,9 @@ nor its fields show the value.
 
 A client with a `container` and a token waits for all its subscriptions
 through one multiplexed long-poll (`POST /v1/containers/{container}/live:wait`):
-every `subscribe()` past its catch-up and every consumer iterator share one
-connection, and each iterator still receives exactly its own records or
-messages. A subscription takes part in
+every `subscribe()` past its catch-up, a consumer's included, shares one
+connection, and each iterator still receives exactly its own records. A
+subscription takes part in
 the wait only while its iterator asks for more, so a slow handler is never
 answered over. `new StreamsClient({ ..., liveMux: false })` waits per
 stream instead, as the client does by itself on a cell without the route.
@@ -250,9 +249,9 @@ In plain words:
   message names the recovery for that refusal, and "Producer state
   ownership" gives each: read the stream after a fence or a seal, and
   send the same value through the same producer after anything else.
-- Consumer and subscription loops reconnect after transport
+- Subscription loops, a consumer's included, reconnect after transport
   failures and retryable `429`/`503` answers until you abort them; any
-  other error ends them, and so does a consumer loop's failed settlement.
+  other error ends them, and so does a consumer loop's refused commit.
 
 `WrongCellError` is never retried at the current endpoint, including the
 503 fallback form. Resolve the container's new endpoint and create a client
@@ -281,19 +280,15 @@ server deduplicates a replay of an append that landed (`duplicate: true`; a
 replay it refuses before that check rejects with `AppendOutcomeUnknownError`,
 see "Producer state ownership"), and the producer's later operations on
 that routing key wait for it. A
-batch settlement is sent again with the same decisions: an ack is applied
-once, a retry or an extend may be applied again (see "Consumer cleanup and
-cancellation"). Plain appends and
-stream deletion are not sent again after a transport failure and reject at
+consumer's commit is sent again too: it leaves what one leaves. Plain
+appends, stream deletion and consumer deletion are not sent again after a transport failure and reject at
 once; a subscription's request
 is not replayed either, because the subscription reconnects itself. `retry: { transport: false }` turns the
 replay off, for callers whose `fetch` failures are configuration (a wrong
-URL, a blocked origin), not a restart. Consumer (`for await`,
-`messages()`) and subscription loops reconnect after a transport
-failure or a retryable 429/503 until aborted, whatever `retry` says:
-consumer loops after 1 s, doubling to at most 5 s and back to
-1 s after a success, subscriptions after 1 s. They surface any other error,
-and a consumer loop also surfaces a failed settlement. Credential-provider
+URL, a blocked origin), not a restart. Subscription loops reconnect after a
+transport failure or a retryable 429/503 until aborted, after 1 s, whatever
+`retry` says. They surface any other error, and a consumer's loop also
+surfaces a commit that failed after its retries. Credential-provider
 failures propagate unchanged. Concurrent 401 responses for the same cached
 credential share one refresh, and late responses cannot invalidate its
 successor.
@@ -394,75 +389,39 @@ have persisted, depending on the store's contract; recover the store's outcome
 before continuing. `bumpEpoch()` intentionally starts a fresh sequence and
 cannot determine whether an earlier uncertain append committed.
 
-## Consumer batches and per-key order
+## Consumers
 
-A pull (`consumer.pull({ max })`, or each batch of `for await (const message
-of consumer)`, which pulls the consumer's `maxBatchRecords`) can hold several
-consecutive records of one routing key, a run, each with its own lease. While
-any of them is leased, no other pull receives that key. To keep a key's
-order, handle its messages in batch order and one at a time: processing one
-batch's messages concurrently processes a key's records concurrently, and
-acknowledging a key's later message after retrying an earlier one has
-processed them out of order, because the retried message returns after them.
-A consumer that keeps order stops at a failed message and leaves the key's
-later messages of the batch undecided; they come back with the failed one.
-A record that has been delivered twice is leased alone, so a failing record
-takes at most two attempts from each record of its run: with `maxAttempts`
-of 3 or more (the default is 5) its successors are not dead-lettered for
-its failure.
-
-## Consumer cleanup and cancellation
-
-`for await (const message of consumer)` submits recorded `ack`, `retry` and
-`extend` decisions when a batch finishes, the loop breaks, or the iterator
-closes. Unseen and undecided messages are never acknowledged. Each batch's
-`settle()` submits once and retains its result, including failure; decisions
-cannot change after settlement starts. Failed or uncertain settlement is
-surfaced to the caller; leases without a successful acknowledgement remain
-subject to server expiry/redelivery. A settle whose `fetch` fails is sent
-again with the same decisions after 1, 2 and 4 s, as other requests are, so
-on a dead network a cleanup's settlement takes about 7 s before it rejects.
-A transport failure can occur after the server applied a settlement, so an
-error is not proof of non-application. A settle the SDK replays (after a
-transport failure, or a retryable 429 or 503) reports an ack the first
-attempt applied as `stale` and never acknowledges a record twice (the server
-checks each lease's generation). A retry or an extend the first attempt
-applied keeps its lease, so the replay applies it again: it counts as
-`retried` or `extended`, and the retry's delay or the extension's
-visibility runs again from the replay, so it ends later by the time between
-the two attempts, unless the message was delivered again in between (then
-it counts as `stale`).
-
-Use `consumer.messages({ signal })` to cancel a parked pull, or call the
-iterator's `return()`; both abort the pull immediately. Cleanup still submits
-decisions already recorded, using a separate request from the cancelled pull.
-
-JavaScript keeps an exception thrown by a `for await` loop body even if
-iterator cleanup also fails. Keep the iterator when both outcomes matter:
+A consumer is a reader's durable place in a stream: one cursor the server
+keeps under the consumer's name, so a process that stops resumes where it
+last committed.
 
 ```ts
-const messages = consumer.messages({ signal });
-try {
-  for await (const message of messages) {
-    await process(message);
-    message.ack();
-  }
-} finally {
-  const outcome = await messages.closed;
-  if (outcome.status === "failed") reportCleanupFailure(outcome.error);
-}
+const billing = await stream.consumer("billing", { routingKey: "customer-1" });
+for await (const order of billing.subscribe({ signal })) await charge(order);
 ```
 
-`closed` always resolves to `{status:"closed"}` or `{status:"failed",error}`;
-normal `next()`/`return()` calls also reject on settlement failure. Passing a
-processing exception explicitly with `iterator.throw(error)` combines it and
-any settlement failure in an `AggregateError`.
+`stream.consumer(name)` creates the consumer at `"beginning"` or keeps the
+checkpoint an existing one has; `{ cursor }` moves it there, `{ routingKey }`
+names the lane it reads (the stream's default one when it names none).
+`subscribe()` starts after the checkpoint and commits each page's cursor once
+your loop has taken all of the page's records. A loop that stops part way (a
+break, an exception, a crash) leaves its page uncommitted, so those records
+are delivered again: handle a record as one that may repeat.
 
-## Dead-letter queues
+To decide yourself when a page is done, read and commit:
 
-`deadLetterStream` must be a different collection under the same
-encryption key: dead-letter records are written with the source
-collection's key. The link is checked when the consumer is configured.
+```ts
+const page = await billing.read();
+await store(page.records);
+await billing.commit(page.cursor);
+```
+
+`get()` returns `{ name, cursor, routingKey, updatedAt }`, `commit("beginning")`
+replays the lane, and `delete()` removes the checkpoint. A consumer belongs to
+one incarnation of its stream: a stream deleted and created again under the
+name has none of its consumers. The last commit wins, whoever made it, so run
+one reader per consumer. To share work between competing workers, with leases,
+retries and dead letters, use a [native queue](#native-queues).
 
 ## Native queues
 
@@ -557,15 +516,14 @@ The beta's limits (per container and per request) are listed at
 
 Plan your request rate against the free tier's 10 requests a second per
 container. Every request counts one: an append (an `appendMany` of up to
-10,000 records is one request), a read, a consumer pull, a settlement, a
+10,000 records is one request), a read, a consumer's commit, a
 subscription's long poll, a create. A container quiet for 5 s
 can send 50 requests at once, and then 10 a second. An append that is
-read as it arrives costs 1, plus 2 for each consumer group (its pull and
-its settlement), plus 1 for each subscription waiting on the stream, all
+read as it arrives costs 1, plus 2 for each consumer (its read and its
+commit), plus 1 for each other subscription waiting on the stream, all
 within a few tens of milliseconds. Keep the container's average near 5
-requests a second: there one or two consumer groups are rarely if ever
-refused (one group stays clear up to about 7 a second; a third group at
-5 meets about one refusal an hour, which the SDK replays). 10 a
+requests a second: there one or two consumers are rarely if ever
+refused. 10 a
 second is a ceiling, not a working rate: a producer whose appends arrive
 at random around an average of 10 a second has some refused even after
 the SDK's replays, so batch records with `appendMany` rather than

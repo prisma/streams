@@ -17,7 +17,6 @@ const K: [u8; 16] = [0x22; 16]; // routing-key hash
 /// Big-endian offsets use asymmetric patterns so an endianness flip or
 /// a field-order swap changes the literal.
 const OFF: u64 = 0x0102_0304_0506_0708;
-const OFF2: u64 = 0x1112_1314_1516_1718;
 
 fn hex(b: &[u8]) -> String {
     crate::crypto::hex(b)
@@ -230,85 +229,43 @@ mod tail_codec {
     }
 }
 
-mod queue_keys {
-    use super::*;
-    use crate::queue::{ack_key, config_key, cursor_key, fence_key, lease_key};
+mod consumer_rows {
+    use super::{H, OFF, hex};
+    use crate::consumer_cursor::{ConsumerCursor, key};
 
-    // <hash16> <tag> <consumer UTF-8> 0x00 <cgen u64 BE> [<off u64 BE>]
-    // cgen = OFF, off = OFF2.
-
+    /// <hash16> 'S' 'c' <consumer UTF-8>: no separator, no generation.
     #[test]
-    fn golden_layout4_cursor_key_bytes() {
+    fn golden_layout10_consumer_key_bytes() {
         assert_eq!(
-            hex(&cursor_key(&H, "c1", OFF)),
+            hex(&key(&H, "c1")),
             concat!(
                 "11111111111111111111111111111111",
-                "53",               // layout 8 stream family byte
-                "63",               // 'c'
-                "6331",             // "c1"
-                "00",               // name/generation separator
-                "0102030405060708"  // cgen BE
+                "53",   // layout 8 stream family byte
+                "63",   // 'c'
+                "6331"  // "c1"
             )
         );
     }
 
     #[test]
-    fn golden_layout4_lease_key_bytes() {
-        assert_eq!(
-            hex(&lease_key(&H, "c1", OFF, OFF2)),
-            concat!(
-                "11111111111111111111111111111111",
-                "53", // layout 8 stream family byte
-                "6c", // 'l'
-                "6331",
-                "00",
-                "0102030405060708", // cgen BE
-                "1112131415161718"  // off BE
-            )
+    fn golden_layout10_consumer_row_bytes() {
+        let row = ConsumerCursor {
+            epoch: H,
+            updated_at_ms: OFF as i64,
+            routing_key: Some("k".into()),
+            cursor: "beginning".into(),
+        };
+        let stored = concat!(
+            "0a",                               // layout 10
+            "11111111111111111111111111111111", // stream epoch
+            "0807060504030201",                 // updated at, ms LE
+            "01",                               // flags: names a routing key
+            "0100",                             // routing key length LE
+            "6b",                               // "k"
+            "626567696e6e696e67"                // "beginning"
         );
-    }
-
-    #[test]
-    fn golden_layout4_ack_key_bytes() {
-        assert_eq!(
-            hex(&ack_key(&H, "c1", OFF, OFF2)),
-            concat!(
-                "11111111111111111111111111111111",
-                "53", // layout 8 stream family byte
-                "78", // 'x'
-                "6331",
-                "00",
-                "0102030405060708",
-                "1112131415161718"
-            )
-        );
-    }
-
-    #[test]
-    fn golden_layout4_config_key_bytes() {
-        // Parent-identity row: no NUL separator, no generation.
-        assert_eq!(
-            hex(&config_key(&H, "c1")),
-            concat!(
-                "11111111111111111111111111111111",
-                "53", // layout 8 stream family byte
-                "43", // 'C'
-                "6331"
-            )
-        );
-    }
-
-    #[test]
-    fn golden_layout4_fence_key_bytes() {
-        assert_eq!(
-            hex(&fence_key(&H, "c1")),
-            concat!(
-                "11111111111111111111111111111111",
-                "53", // layout 8 stream family byte
-                "46", // 'F'
-                "6331"
-            )
-        );
+        assert_eq!(hex(&row.encode()), stored);
+        assert_eq!(ConsumerCursor::decode(&row.encode()), Some(row));
     }
 }
 
@@ -508,7 +465,7 @@ mod descriptor_json {
         }
     }
 
-    const FULL_JSON: &str = r#"{"name":"orders","container_id":"proj-test","stream_epoch":"00112233445566778899aabbccddeeff","key_fingerprint":"fp-abc","created_ms":1700000000123,"expires_at_ms":1800000000000,"deleted":true,"soft_deleted":true,"logical_close_ms":1700100000000,"forked_from":{"source":"parent","source_epoch":"ffeeddccbbaa99887766554433221100","fork_offset":42,"fork_sub":3,"fork_id":"fork-1"},"fork_children":["child-1","child-2"],"init":{"request_hash":"rh-1","key_fingerprint":"kfp-1","claimed_ms":5},"content_type":"application/json","ttl_secs":3600,"segments":{"version":1,"next_seg_id":1,"segments":[{"seg_id":0,"lo":0,"hi":18446744073709551615,"shard_prefix":"shard-0","route_hash":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"created_ms":1700000000000,"predecessors":[],"sealed_ms":null,"sealed_next_offset":null}]},"sealed":true,"seal_gen_counter":7,"sealing":{"operation_id":"op-1","intent":{"kind":"final","routing_key":"rk","request_hash":"rq","final_committed":true},"claimed_ms":9,"claim_generation":2},"seal_op":"op-0","watch_definitions":[{"name":"w1","fields":["/a","/b"]}],"parent_ref_pending":true,"watch_sig_key":"wsk-1","layout_version":9}"#;
+    const FULL_JSON: &str = r#"{"name":"orders","container_id":"proj-test","stream_epoch":"00112233445566778899aabbccddeeff","key_fingerprint":"fp-abc","created_ms":1700000000123,"expires_at_ms":1800000000000,"deleted":true,"soft_deleted":true,"logical_close_ms":1700100000000,"forked_from":{"source":"parent","source_epoch":"ffeeddccbbaa99887766554433221100","fork_offset":42,"fork_sub":3,"fork_id":"fork-1"},"fork_children":["child-1","child-2"],"init":{"request_hash":"rh-1","key_fingerprint":"kfp-1","claimed_ms":5},"content_type":"application/json","ttl_secs":3600,"segments":{"version":1,"next_seg_id":1,"segments":[{"seg_id":0,"lo":0,"hi":18446744073709551615,"shard_prefix":"shard-0","route_hash":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"created_ms":1700000000000,"predecessors":[],"sealed_ms":null,"sealed_next_offset":null}]},"sealed":true,"seal_gen_counter":7,"sealing":{"operation_id":"op-1","intent":{"kind":"final","routing_key":"rk","request_hash":"rq","final_committed":true},"claimed_ms":9,"claim_generation":2},"seal_op":"op-0","watch_definitions":[{"name":"w1","fields":["/a","/b"]}],"parent_ref_pending":true,"watch_sig_key":"wsk-1","layout_version":10}"#;
 
     /// All optional/empty/defaultable fields at their defaults.
     fn minimal_desc() -> crate::registry::PersistedDescriptor {
@@ -547,7 +504,7 @@ mod descriptor_json {
     /// logical_close_ms, forked_from, fork_children, init,
     /// segments, sealing, seal_op, watch_definitions, parent_ref_pending,
     /// watch_sig_key.
-    const MINIMAL_JSON: &str = r#"{"name":"min","container_id":"proj-test","stream_epoch":"00000000000000000000000000000001","key_fingerprint":"fp","created_ms":1,"expires_at_ms":null,"deleted":false,"content_type":"application/octet-stream","ttl_secs":null,"sealed":false,"seal_gen_counter":0,"layout_version":9}"#;
+    const MINIMAL_JSON: &str = r#"{"name":"min","container_id":"proj-test","stream_epoch":"00000000000000000000000000000001","key_fingerprint":"fp","created_ms":1,"expires_at_ms":null,"deleted":false,"content_type":"application/octet-stream","ttl_secs":null,"sealed":false,"seal_gen_counter":0,"layout_version":10}"#;
 
     #[test]
     fn golden_layout8_descriptor_full_json() {
@@ -609,8 +566,8 @@ mod descriptor_json {
     #[test]
     fn golden_layout8_descriptor_foreign_layout_rejected() {
         // The production fail-closed path (registry::decode_desc): any
-        // layout_version != 9 is refused as unsupported_storage_layout,
-        // layout 8 (before posting seeds) included.
+        // layout_version != 10 is refused as unsupported_storage_layout,
+        // layout 9 (leased consumer groups) included.
         let with_layout = |layout: &str| {
             format!(
                 r#"{{"name":"min","container_id":"proj-test","stream_epoch":"00000000000000000000000000000001","key_fingerprint":"fp","created_ms":1{layout}}}"#
@@ -623,6 +580,7 @@ mod descriptor_json {
             with_layout(r#","layout_version":6"#),
             with_layout(r#","layout_version":7"#),
             with_layout(r#","layout_version":8"#),
+            with_layout(r#","layout_version":9"#),
             // No layout_version at all: serde default 0, also refused.
             with_layout(""),
         ] {
@@ -633,12 +591,12 @@ mod descriptor_json {
                 "wrong refusal: {msg}"
             );
         }
-        // The precise operator-facing text for the layout before 9.
-        let err = decode_desc(with_layout(r#","layout_version":8"#).as_bytes(), None)
-            .expect_err("layout 8 refused");
+        // The precise operator-facing text for the layout before 10.
+        let err = decode_desc(with_layout(r#","layout_version":9"#).as_bytes(), None)
+            .expect_err("layout 9 refused");
         assert!(
             err.to_string()
-                .contains("has layout 8 (this binary reads only 9)"),
+                .contains("has layout 9 (this binary reads only 10)"),
             "wrong refusal: {err}"
         );
     }

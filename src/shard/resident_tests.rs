@@ -1,11 +1,9 @@
-//! A stream's billing meta and consumer records stay on its resident
-//! handle once a commit group read or staged them: the next group takes
-//! them from there, not from the store (the billing meta on the applied
-//! tail, layout 6 f3; the records in `HotRows`). A group refused before its
-//! write leaves nothing behind.
+//! A stream's billing meta stays on its resident handle once a commit group
+//! read or staged it: the next group takes it from there, not from the store
+//! (on the applied tail, layout 6 f3), and so a native queue's hot rows
+//! (`HotRows`). A group refused before its write leaves nothing behind.
 #![cfg(test)]
 use super::*;
-use crate::queue::{ConsumerConfig, ConsumerLifecycle, ConsumerRecord, QueueOp, QueueOut};
 
 const SEGMENT: [u8; 16] = [0x5e; 16];
 
@@ -55,27 +53,11 @@ impl Rig {
             .unwrap()
     }
 
-    /// One queue op on `SEGMENT` as its own group; its reply.
-    async fn queue(&self, op: QueueOp) -> Result<QueueOut, String> {
-        let (op, reply) = queue_op(op);
-        self.engine.commit_group(vec![op]).await;
-        tokio::time::timeout(std::time::Duration::from_secs(5), reply)
-            .await
-            .unwrap()
-            .unwrap()
-    }
-
-    /// `consumer`'s record as a config read answers it.
-    async fn config(&self, consumer: &str) -> Option<ConsumerRecord> {
-        match self
-            .queue(QueueOp::ConfigGet {
-                consumer: consumer.into(),
-            })
-            .await
-        {
-            Ok(QueueOut::Config { rec, .. }) => rec,
-            other => panic!("a config read answers its record: {other:?}"),
-        }
+    /// A group that loads `SEGMENT`'s handle and bills nothing.
+    async fn unbilled(&self) {
+        let (fence, reply) = fence_op();
+        self.engine.commit_group(vec![fence]).await;
+        reply.await.unwrap().unwrap();
     }
 
     /// The stored billing meta of `hash`: its static row with the usage
@@ -158,17 +140,15 @@ fn append_op_to(hash: [u8; 16], payload: &'static [u8]) -> (CommitOp, AppendRepl
     (CommitOp::Append(request), reply)
 }
 
-/// A queue op on `SEGMENT`, and its reply.
-fn queue_op(op: QueueOp) -> (CommitOp, oneshot::Receiver<Result<QueueOut, String>>) {
+/// A seal fence on `SEGMENT`, which bills nothing, and its reply.
+fn fence_op() -> (CommitOp, AppendReply) {
     let (resp, reply) = oneshot::channel();
-    (
-        CommitOp::Queue {
-            hash: SEGMENT,
-            op,
-            resp,
-        },
-        reply,
-    )
+    let fence = SealFenceReq {
+        hash: SEGMENT,
+        generation: 1,
+        resp,
+    };
+    (CommitOp::SealFence(fence), reply)
 }
 
 /// A valid stored billing row of `SEGMENT`: five records, version 8.
@@ -182,16 +162,6 @@ fn planted_row() -> crate::billing::SegmentBillingMetaV1 {
         ingest_payload_bytes_total: 35,
         ingest_records_total: 5,
         ..Default::default()
-    }
-}
-
-fn config() -> ConsumerConfig {
-    ConsumerConfig {
-        visibility_timeout_ms: 30_000,
-        max_attempts: 5,
-        dead_letter_stream: None,
-        dead_letter_epoch: None,
-        max_batch_records: 10,
     }
 }
 
@@ -213,7 +183,7 @@ async fn a_group_bills_on_the_row_its_predecessor_left_on_the_handle() {
         "the first group staged the row"
     );
     let reads = rig.static_reads();
-    assert_eq!(rig.config("x").await, None, "a group that bills nothing");
+    rig.unbilled().await;
     assert_eq!(rig.append(b"payload").await.unwrap().next_offset, 2);
     assert_eq!(rig.static_reads(), reads, "the second group read no row");
     let second = rig.billing_row().await;
@@ -231,8 +201,7 @@ async fn a_group_bills_on_the_row_its_predecessor_left_on_the_handle() {
 }
 
 /// A group refused before its write leaves the handle's rows as the last
-/// written group left them: the next group bills two appends, not three,
-/// and the consumer the refused group created does not exist.
+/// written group left them: the next group bills two appends, not three.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_refused_group_leaves_no_billing_row_on_the_handle() {
     let rig = Rig::start("resident-billing-refused").await;
@@ -246,113 +215,14 @@ async fn a_refused_group_leaves_no_billing_row_on_the_handle() {
     assert_eq!(rig.engine.resident_streams(), 1);
     rig.engine.fail_next_group_for(SEGMENT);
     let (append, appended) = append_op(b"payload");
-    let (put, created) = queue_op(QueueOp::ConfigPut {
-        consumer: "c".into(),
-        cfg: config(),
-    });
-    rig.engine.commit_group(vec![append, put]).await;
+    let (fence, fenced) = fence_op();
+    rig.engine.commit_group(vec![append, fence]).await;
     assert!(appended.await.unwrap().is_err(), "the group is refused");
-    assert!(created.await.unwrap().is_err(), "with all its ops");
+    assert!(fenced.await.unwrap().is_err(), "with all its ops");
     assert_eq!(rig.billing_row().await.ingest_records_total, 1);
-    assert_eq!(rig.config("c").await, None, "the refused put is not held");
     assert_eq!(rig.append(b"payload").await.unwrap().next_offset, 2);
     let row = rig.billing_row().await;
     assert_eq!((row.ingest_records_total, row.usage_version), (2, 2));
-    rig.stop().await;
-}
-
-/// A record a config read loaded, and one a group wrote, are answered from
-/// the handle afterwards; a lifecycle change replaces the held record, and
-/// a deleted one is let go of.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_consumer_record_stays_on_the_handle_after_its_group() {
-    let rig = Rig::start("resident-config").await;
-    let stored = ConsumerRecord {
-        generation: 3,
-        state: ConsumerLifecycle::Active,
-        config: config(),
-    };
-    let key = crate::queue::config_key(&SEGMENT, "loaded");
-    rig.db
-        .put(&key, serde_json::to_vec(&stored).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(rig.config("loaded").await, Some(stored.clone()));
-    rig.db.delete(&key).await.unwrap();
-    assert_eq!(
-        rig.config("loaded").await,
-        Some(stored),
-        "the loaded record is held"
-    );
-    let created = match rig
-        .queue(QueueOp::ConfigPut {
-            consumer: "c".into(),
-            cfg: config(),
-        })
-        .await
-    {
-        Ok(QueueOut::Config {
-            rec: Some(rec),
-            created: true,
-            ..
-        }) => rec,
-        other => panic!("the put creates generation 1: {other:?}"),
-    };
-    let key = crate::queue::config_key(&SEGMENT, "c");
-    rig.db.delete(&key).await.unwrap();
-    assert_eq!(
-        rig.config("c").await,
-        Some(created.clone()),
-        "written, held"
-    );
-    rig.queue(QueueOp::ConfigLifecycle {
-        consumer: "c".into(),
-        expect_gen: 1,
-        deleting: true,
-    })
-    .await
-    .unwrap();
-    let deleting = ConsumerRecord {
-        state: ConsumerLifecycle::Deleting,
-        ..created
-    };
-    assert_eq!(rig.config("c").await, Some(deleting.clone()));
-    let raw = rig.db.get(&key).await.unwrap().unwrap();
-    assert_eq!(
-        serde_json::from_slice::<ConsumerRecord>(&raw).unwrap(),
-        deleting
-    );
-    rig.queue(QueueOp::ConfigLifecycle {
-        consumer: "c".into(),
-        expect_gen: 1,
-        deleting: false,
-    })
-    .await
-    .unwrap();
-    rig.db.delete(&key).await.unwrap();
-    assert_eq!(rig.config("c").await, None, "a deleted record is not held");
-    rig.stop().await;
-}
-
-/// A consumer with no record is not held: a record that appears in the store
-/// afterwards is read.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_consumer_without_a_record_is_read_again() {
-    let rig = Rig::start("resident-config-absent").await;
-    assert_eq!(rig.config("c").await, None);
-    let stored = ConsumerRecord {
-        generation: 1,
-        state: ConsumerLifecycle::Active,
-        config: config(),
-    };
-    rig.db
-        .put(
-            crate::queue::config_key(&SEGMENT, "c"),
-            serde_json::to_vec(&stored).unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(rig.config("c").await, Some(stored));
     rig.stop().await;
 }
 
@@ -386,9 +256,9 @@ async fn a_group_that_writes_nothing_leaves_its_billing_row_on_the_handle() {
 async fn a_resident_handle_without_a_billing_row_reads_the_store() {
     let rig = Rig::start("resident-billing-unheld").await;
     rig.plant(&SEGMENT).await;
-    assert_eq!(rig.config("c").await, None);
+    rig.unbilled().await;
     assert_eq!(rig.engine.resident_streams(), 1);
-    assert_eq!(rig.static_reads(), 0, "the config read read no billing row");
+    assert_eq!(rig.static_reads(), 0, "the fence read no billing row");
     rig.append(b"payload").await.unwrap();
     rig.append(b"payload").await.unwrap();
     assert_eq!(rig.static_reads(), 1, "read once, then held");
@@ -494,7 +364,7 @@ async fn a_cold_streams_failed_billing_read_refuses_its_group() {
 }
 
 /// A group reads no billing row for a stream it does not bill: with every
-/// read held open, an unbilled append and a config read still complete.
+/// read held open, an unbilled append and a fence still complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_group_reads_no_billing_row_for_a_stream_it_does_not_bill() {
     let rig = Rig::start("resident-unbilled").await;
@@ -503,18 +373,13 @@ async fn a_group_reads_no_billing_row_for_a_stream_it_does_not_bill() {
     if let CommitOp::Append(request) = &mut append {
         request.billing = None;
     }
-    let (get, got) = queue_op(QueueOp::ConfigGet {
-        consumer: "c".into(),
-    });
-    let group = rig.engine.commit_group(vec![append, get]);
+    let (fence, fenced) = fence_op();
+    let group = rig.engine.commit_group(vec![append, fence]);
     tokio::time::timeout(std::time::Duration::from_secs(2), group)
         .await
         .expect("no billing read held the group");
     assert_eq!(appended.await.unwrap().unwrap().next_offset, 1);
-    assert!(matches!(
-        got.await.unwrap(),
-        Ok(QueueOut::Config { rec: None, .. })
-    ));
+    assert!(fenced.await.unwrap().is_ok());
     assert_eq!(held.most_in_flight(), 0);
     held.release();
     rig.stop().await;
@@ -544,80 +409,10 @@ async fn a_group_notes_the_records_it_adds_to_each_stream() {
         reply.await.unwrap().unwrap();
     }
     assert_eq!(taken(), Some([Some(2), Some(1)]), "one group");
-    assert!(rig.config("c").await.is_none());
+    rig.unbilled().await;
     rig.engine.fail_next_group_for(SEGMENT);
     assert!(rig.append(b"refused").await.is_err());
     assert_eq!(taken(), Some([None, None]), "a read and a refused group");
-    rig.stop().await;
-}
-
-/// A group's cold consumer-group streams load their queue state and the
-/// records of the consumers their ops name together, each once: with every
-/// queue scan and record read held open, all eight streams' are in flight
-/// at once, two config reads of one consumer on a stream read its record
-/// once, and each answers the stored record.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_group_loads_its_cold_streams_queue_state_together() {
-    const STREAMS: u8 = 8;
-    let rig = Rig::start("resident-cold-queue").await;
-    let hashes: Vec<[u8; 16]> = (0..STREAMS).map(|n| [0x70 + n; 16]).collect();
-    let stored = ConsumerRecord {
-        generation: 1,
-        state: crate::queue::ConsumerLifecycle::Active,
-        config: config(),
-    };
-    for hash in &hashes {
-        rig.db
-            .put(
-                crate::queue::config_key(hash, "c"),
-                serde_json::to_vec(&stored).unwrap(),
-            )
-            .await
-            .unwrap();
-    }
-    let scans = super::test_support::hold_queue_reads("resident-cold-queue");
-    let records = super::test_support::hold_config_reads("resident-cold-queue");
-    let (ops, replies): (Vec<_>, Vec<_>) = hashes
-        .iter()
-        .flat_map(|hash| [*hash, *hash])
-        .map(|hash| {
-            let (resp, reply) = oneshot::channel();
-            let op = CommitOp::Queue {
-                hash,
-                op: QueueOp::ConfigGet {
-                    consumer: "c".into(),
-                },
-                resp,
-            };
-            (op, reply)
-        })
-        .unzip();
-    let group = rig.engine.commit_group(ops);
-    let watch = async {
-        let mut together = Vec::new();
-        for held in [&scans, &records] {
-            together.push(released_at(held, usize::from(STREAMS)).await);
-        }
-        together
-    };
-    let ((), together) = tokio::join!(group, watch);
-    let streams = usize::from(STREAMS);
-    assert_eq!(
-        together,
-        [streams, streams],
-        "every cold stream's reads in flight at once"
-    );
-    assert_eq!(
-        (scans.total(), records.total()),
-        (3 * streams, streams),
-        "three scans and one record read a stream"
-    );
-    for reply in replies {
-        assert!(matches!(
-            reply.await.unwrap(),
-            Ok(QueueOut::Config { rec: Some(rec), .. }) if rec == stored
-        ));
-    }
     rig.stop().await;
 }
 

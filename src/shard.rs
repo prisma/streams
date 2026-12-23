@@ -36,10 +36,11 @@ mod storage_close;
 mod tail_ring;
 mod transaction;
 pub(crate) mod waiters;
+use commit_plan::CursorReq;
 pub(crate) use commit_plan::{AppendFinish, CloseReq, EnqueueError, SealFenceReq, UsageAckScope};
 use commit_plan::{
-    BillingAckDecision, ConsumerGeneration, DurableEffects, ProducerDecision, decide_billing_ack,
-    decide_consumer_generation, decide_producer, seal_authorized,
+    BillingAckDecision, DurableEffects, ProducerDecision, decide_billing_ack, decide_producer,
+    seal_authorized,
 };
 use lane_rows::{decode_producer_row, decode_seq_row, encode_producer_row};
 pub(crate) use lifecycle::EngineShutdown;
@@ -123,8 +124,6 @@ pub(crate) struct StreamState {
     /// Per-routing-key Stream-Seq lanes (ROUTING-V3 §3.6), loaded
     /// lazily from the durable `s` rows and applied by the committer.
     pub seqs: HashMap<[u8; 16], String>,
-    /// Queue-profile consumer state (loaded lazily by the committer).
-    pub queue: crate::queue::QueueState,
     /// Rows the committer keeps resident (`resident::HotRows`).
     pub hot: resident::HotRows,
     /// The stream's applied unsealed pages (layout 6): every page in
@@ -389,8 +388,6 @@ pub(crate) enum AppendErr {
 
 /// Producer rows keyed by (key hash, producer id): epoch, sequence, offset and request hash.
 pub(crate) type ProducerRows = HashMap<([u8; 16], String), (u64, u64, u64, [u8; 16])>;
-/// The lowest live consumer generation per (stream, consumer).
-type ConsumerFences = Mutex<HashMap<([u8; 16], String), u64>>;
 
 mod commit_op;
 pub(crate) use commit_op::CommitOp;
@@ -564,17 +561,6 @@ pub(crate) struct ShardEngine {
     #[cfg(test)]
     fail_group_for: Mutex<Option<std::collections::HashSet<[u8; 16]>>>,
     #[cfg(test)]
-    fail_config_scan: std::sync::atomic::AtomicBool,
-    /// Consumer-generation fences (round 16): (identity, consumer) ->
-    /// first LIVE generation. Installed by the deletion saga's segment
-    /// op BEFORE its cleanup stages, so a Receive/Settle for a dead
-    /// generation that is still in this committer's queue can never
-    /// re-stage rows the cleanup ran too early to see. Engine-resident
-    /// like the seal fences: it only has to outlive the queue that
-    /// could contain stale ops; durably, dead generations are already
-    /// harmless because generations live in the row keys.
-    consumer_fences: ConsumerFences,
-    #[cfg(test)]
     fail_group_tripped: std::sync::atomic::AtomicUsize,
     /// Pump telemetry: flushes issued, requests acked at the pump's own
     /// barrier, gather windows taken. acked/flushes is the requests-per-
@@ -709,9 +695,6 @@ impl ShardEngine {
             appends_enqueued: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             fail_group_for: Mutex::new(None),
-            #[cfg(test)]
-            fail_config_scan: std::sync::atomic::AtomicBool::new(false),
-            consumer_fences: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fail_group_tripped: std::sync::atomic::AtomicUsize::new(0),
             tx,
@@ -1084,31 +1067,25 @@ impl ShardEngine {
             .map(|_| ())
     }
 
-    pub(crate) async fn queue_cursor(
+    /// Checkpoint or delete `consumer` of the stream stored as `hash`,
+    /// answered once the operation is durable.
+    pub(crate) async fn submit_cursor(
         &self,
         hash: [u8; 16],
-        consumer: &str,
-        cgen: u64,
-    ) -> Result<u64, slatedb::Error> {
-        Ok(self
-            .db
-            .get(crate::queue::cursor_key(&hash, consumer, cgen))
-            .await?
-            .map(|v| decode_cursor(&v))
-            .transpose()?
-            .unwrap_or(0))
-    }
-
-    pub(crate) async fn submit_queue(
-        &self,
-        hash: [u8; 16],
-        op: crate::queue::QueueOp,
-    ) -> Result<crate::queue::QueueOut, String> {
-        let (tx, rx) = oneshot::channel();
+        consumer: String,
+        op: crate::consumer_cursor::CursorOp,
+    ) -> Result<crate::consumer_cursor::CursorOut, AppendErr> {
+        let (resp, rx) = oneshot::channel();
+        let req = CursorReq {
+            hash,
+            consumer,
+            op,
+            resp,
+        };
         self.tx
-            .send(CommitOp::Queue { hash, op, resp: tx })
+            .send(CommitOp::Cursor(req))
             .await
-            .map_err(|_| "committer gone".to_string())?;
+            .map_err(|_| AppendErr::Moved)?;
         // Entered-proof AFTER the send: the counter's contract is
         // "made the queue". Incrementing before the ASYNC send let a
         // test's ordering guard pass while this task was still
@@ -1118,8 +1095,26 @@ impl ShardEngine {
         #[cfg(test)]
         self.appends_enqueued
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        rx.await
-            .map_err(|_| "committer dropped request".to_string())?
+        rx.await.map_err(|_| AppendErr::Moved)?
+    }
+
+    /// `consumer`'s durable row, whatever incarnation wrote it.
+    pub(crate) async fn durable_cursor(
+        &self,
+        hash: &[u8; 16],
+        consumer: &str,
+    ) -> Result<Option<crate::consumer_cursor::ConsumerCursor>, slatedb::Error> {
+        let options = slatedb::config::ReadOptions {
+            durability_filter: slatedb::config::DurabilityLevel::Remote,
+            ..Default::default()
+        };
+        let key = crate::consumer_cursor::key(hash, consumer);
+        let Some(raw) = self.db.get_with_options(key, &options).await? else {
+            return Ok(None);
+        };
+        crate::consumer_cursor::ConsumerCursor::decode(&raw)
+            .map(Some)
+            .ok_or_else(|| slatedb::Error::data("corrupt consumer row".into()))
     }
 
     #[expect(
@@ -1244,81 +1239,6 @@ impl ShardEngine {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Test-only residue factory: durable lease rows under an OLD
-    /// consumer generation, modeling the multi-generation residue a
-    /// crashed/raced deletion leaves behind (round-17 stress gate).
-    #[cfg(test)]
-    pub(crate) async fn seed_consumer_residue_rows(
-        &self,
-        hash: [u8; 16],
-        consumer: &str,
-        cgen: u64,
-        n: u64,
-    ) -> Result<(), String> {
-        let mut wb = WriteBatch::new();
-        for off in 0..n {
-            wb.put(
-                crate::queue::lease_key(&hash, consumer, cgen, off),
-                crate::queue::encode_lease(&crate::queue::Lease {
-                    deadline_ms: 0,
-                    delivery_count: 1,
-                    lease_gen: 1,
-                    key_hash: [0u8; 16],
-                }),
-            );
-        }
-        self.db
-            .write_with_options(wb, &slatedb::config::WriteOptions::default())
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-
-    /// Test-only ground truth for deletion tests: the DURABLE state rows (cursor/lease/ack,
-    /// every generation) this consumer still has under this identity. The generation model makes
-    /// leaked residue invisible to behavioral asserts (a recreated consumer ignores dead
-    /// generations by design), so burial is proven by counting rows, not by pulling.
-    #[cfg(test)]
-    pub(crate) async fn count_consumer_state_rows(
-        &self,
-        hash: [u8; 16],
-        consumer: &str,
-    ) -> Result<usize, String> {
-        let mut n = 0usize;
-        for tag in *b"clx" {
-            let pfx = crate::queue::state_prefix(&hash, tag, consumer);
-            let mut iter = self
-                .db
-                .scan_prefix(&pfx[..], ..)
-                .await
-                .map_err(|e| e.to_string())?;
-            loop {
-                match iter.next().await {
-                    Ok(Some(_)) => n += 1,
-                    Ok(None) => break,
-                    Err(e) => return Err(e.to_string()),
-                }
-            }
-        }
-        Ok(n)
-    }
-
-    /// One-shot: the next ConfigDelete's state-row scan reports a
-    /// failure at the scan boundary — the deterministic stand-in for a
-    /// store error mid-enumeration. The contract under test: a failed
-    /// scan stages NOTHING and the consumer is untouched.
-    #[cfg(test)]
-    pub(crate) fn fail_next_config_scan(&self) {
-        self.fail_config_scan
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    fn take_config_scan_failure(&self) -> bool {
-        self.fail_config_scan
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-    }
-
     /// Arm a one-shot failure for the next commit group that stages a
     /// seal (R25-D, layout 6): proves the seal's retirement of unsealed
     /// bytes is atomic with its boundary move.
@@ -1384,46 +1304,6 @@ impl ShardEngine {
             scope: UsageAckScope::FinalRowsOnly,
             month_final_keys,
         });
-    }
-
-    /// Consumer-fence cardinality (round 17): one non-expiring entry
-    /// per (segment identity, deleted consumer name) — correct for
-    /// safety, so its growth is surfaced instead of hidden. Any future
-    /// cleanup must be proved by committer-queue progress, exactly like
-    /// the seal fences; never wall-clock expiry.
-    #[expect(
-        clippy::unwrap_used,
-        reason = "ShardEngine::consumer_fence_stats; a poisoned shard state may hold a partially applied tail, ring, fence, debt or maintenance update; recovering it could publish an offset or boundary that was never committed"
-    )]
-    pub(crate) fn consumer_fence_stats(&self) -> (usize, u64) {
-        let f = self.consumer_fences.lock().unwrap();
-        let max = f.values().copied().max().unwrap_or(0);
-        (f.len(), max)
-    }
-
-    /// Test hook: empty the engine-resident fence map WITHOUT touching
-    /// the durable rows — the deterministic stand-in for "this shard
-    /// just moved to another instance, which opened a fresh engine".
-    /// The durable fence must still refuse dead generations.
-    #[cfg(test)]
-    pub(crate) fn forget_consumer_fences_for_test(&self) {
-        self.consumer_fences.lock().unwrap().clear();
-    }
-
-    /// Test view of the DURABLE fence row (None = no row).
-    #[cfg(test)]
-    pub(crate) async fn durable_consumer_fence(
-        &self,
-        hash: [u8; 16],
-        consumer: &str,
-    ) -> Option<u64> {
-        let k = crate::queue::fence_key(&hash, consumer);
-        self.db
-            .get(&k[..])
-            .await
-            .ok()
-            .flatten()
-            .map(|v| u64::from_le_bytes(v[..8].try_into().unwrap_or([0; 8])))
     }
 
     #[cfg(test)]
@@ -1512,7 +1392,7 @@ impl ShardEngine {
             for (resp, res) in group.effects.acks {
                 let _ = resp.send(res);
             }
-            for (resp, out) in group.effects.queue_acks {
+            for (resp, out) in group.effects.cursor_acks {
                 let _ = resp.send(out);
             }
             for (resp, out) in group.effects.native_acks {
@@ -1577,14 +1457,11 @@ mod commit_command_tests;
 mod bounded_outbox_tests;
 
 #[cfg(test)]
-mod queue_publication_tests;
-
-#[cfg(test)]
 #[path = "shard/durability_frontier_tests.rs"]
 mod durability_frontier_tests;
 
 #[cfg(test)]
-mod queue_codec_tests;
+mod consumer_cursor_tests;
 
 #[cfg(test)]
 mod record_scan_tests;

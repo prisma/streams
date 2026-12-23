@@ -52,9 +52,7 @@ async fn a_single_stream_container_holds_only_its_default_stream() {
     let (svc, state, addr) = auth_rig("ct-one", &["c1"], None).await;
     let streams = crate::project_policy::ContainerKind::Streams;
     rig_publish_policy(&svc, single("ct-one", streams), 2).unwrap();
-    let scopes = format!(
-        "{RIG_SCOPES} streams.lifecycle.manage streams.consumers.configure streams.dlq.configure"
-    );
+    let scopes = format!("{RIG_SCOPES} streams.lifecycle.manage");
     let bearer = rig_scoped_bearer(&svc, "ct-one", "c1", &scopes, 2);
     let refused = (409, "container_single_stream".to_string());
     assert_eq!(
@@ -67,21 +65,6 @@ async fn a_single_stream_container_holds_only_its_default_stream() {
             .0,
         201
     );
-    // A dead-letter stream would be a second stream: none can exist.
-    assert_eq!(
-        call(addr, "PUT", "/v1/streams/dlq", &bearer, JSON).await,
-        refused
-    );
-    let config = r#"{"maxAttempts":1,"deadLetterStream":"dlq"}"#;
-    let dlq = call(
-        addr,
-        "PUT",
-        "/v1/streams/default/consumers/w",
-        &bearer,
-        config,
-    )
-    .await;
-    assert_eq!(dlq, (400, "unknown_dead_letter_stream".to_string()));
     // Deleted, the stream's name is recreated at once.
     assert_eq!(
         call(addr, "DELETE", "/v1/streams/default", &bearer, "")

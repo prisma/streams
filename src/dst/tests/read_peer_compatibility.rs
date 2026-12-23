@@ -328,36 +328,10 @@ async fn o2c_registry_store_error_on_a_receiver_is_retryable_not_gone() {
     .await;
     let desc = seed(&rig).await;
     let target = InternalTarget::of(&desc, 0).unwrap();
-    let mut answers = Vec::new();
     rig.state.registry.fail_next_get("compat");
-    answers.push(("segment-scan", answer(request(&rig, &target)).await));
-    rig.state.registry.fail_next_get("compat");
-    answers.push((
-        "queue-cursor",
-        answer(
-            internal(&rig, &target, reqwest::Method::GET, "queue-cursor/compat")
-                .header("streams-internal-consumer", "c")
-                .header("streams-internal-gen", "1"),
-        )
-        .await,
-    ));
-    rig.state.registry.fail_next_get("compat");
-    answers.push((
-        "sweep-segment",
-        answer(
-            internal(&rig, &target, reqwest::Method::POST, "sweep-segment/compat")
-                .body(r#"{"consumer":"c","segId":0,"fenceBelow":0,"maxSteps":1}"#),
-        )
-        .await,
-    ));
-    let unavailable = (503, "temporarily_unavailable".to_string(), Some(true));
     assert_eq!(
-        answers,
-        [
-            ("segment-scan", unavailable.clone()),
-            ("queue-cursor", unavailable.clone()),
-            ("sweep-segment", unavailable),
-        ],
+        answer(request(&rig, &target)).await,
+        (503, "temporarily_unavailable".to_string(), Some(true)),
         "a registry the receiver cannot read is not a stream that is gone"
     );
     // The store error was transient: the same scan then serves its page ...

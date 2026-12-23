@@ -1,178 +1,116 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { StreamsClient } from "../dist/index.js";
+import { StreamsClient, StreamsError } from "../dist/index.js";
 
-function deferred() {
-  let resolve;
-  const promise = new Promise(yes => { resolve = yes; });
-  return { promise, resolve };
-}
+const KEY = "A".repeat(43);
+const CONSUMER = "/v1/streams/orders/consumers/workers";
 
-// `settle` answers each settle request (or throws, a transport failure) and
-// receives its decisions.
-async function fixture(settle = () => new Response('{"acked":1}')) {
-  const decisions = [];
-  const consumer = await new StreamsClient({ url: "https://cell.example", fetch: async (url, init) => {
-    if (String(url).endsWith(":settle")) {
-      decisions.push(JSON.parse(init.body));
-      return settle(decisions.at(-1));
+/** A stream of the numbers 1 to `last`, two a page, `c<n>` the cursor after
+ * record n; a tail at its end is held open until the request is aborted.
+ * `row` is the consumer's stored checkpoint, `put` may refuse a commit. */
+function fixture({ last = 5, row = null, put = () => undefined } = {}) {
+  const f = { row, requests: [], commits: [], waiting: undefined };
+  const waiting = new Promise(resolve => { f.entered = resolve; });
+  f.waiting = waiting;
+  const json = (body, status = 200, headers = {}) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+  const fetch = async (url, init) => {
+    const at = new URL(String(url));
+    f.requests.push(`${init.method} ${at.pathname}`);
+    if (at.pathname === CONSUMER) {
+      if (init.method === "DELETE") { f.row = null; return new Response(null, { status: 204 }); }
+      if (init.method === "GET") {
+        return f.row === null
+          ? json({ error: { code: "consumer_not_found", message: "none", retryable: false } }, 404)
+          : json(f.row);
+      }
+      const body = JSON.parse(init.body);
+      const refused = put(body);
+      if (refused !== undefined) return refused;
+      if (body.cursor !== undefined) f.commits.push(body.cursor);
+      const created = f.row === null;
+      f.row = { name: "workers", cursor: "beginning", routingKey: null, updatedAt: 1, ...f.row, ...body };
+      return json(f.row, created ? 201 : 200);
     }
-    if (String(url).endsWith(":pull")) return new Response(JSON.stringify({ backlog: 2, messages: [1, 2, 3].map(n => ({
-      id: String(n), routingKey: "a", attempts: 1, leaseToken: `lease-${n}`, value: n,
-    })) }));
-    return new Response('{"version":"v1"}');
-  } }).stream("orders", { encryptionKey: "A".repeat(43) }).consumer("workers");
-  return { consumer, decisions };
+    const cursor = at.searchParams.get("cursor") ?? "beginning";
+    const from = cursor === "beginning" ? 0 : Number(cursor.slice(1));
+    if (at.pathname.endsWith(":long-poll") && from === last) {
+      f.entered();
+      return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+    }
+    const records = [from + 1, from + 2].filter(n => n <= last);
+    const next = from + records.length;
+    return json(records, 200, { "streams-next-cursor": `c${next}`, "streams-up-to-date": String(next === last) });
+  };
+  const client = new StreamsClient({ url: "https://cell.example", fetch, liveMux: false });
+  f.stream = client.stream("orders", { encryptionKey: KEY });
+  return f;
 }
 
-// Every backoff runs at once; the delays the SDK asked for are recorded.
-async function fastTimers(run) {
-  const native = globalThis.setTimeout;
-  const delays = [];
-  globalThis.setTimeout = (callback, delay, ...args) => { delays.push(delay); return native(callback, 0, ...args); };
-  try {
-    return { value: await run(), delays };
-  } finally {
-    globalThis.setTimeout = native;
+test("a page's cursor is committed once the loop has taken all of its records", async () => {
+  const f = fixture();
+  const consumer = await f.stream.consumer("workers");
+  const seen = [];
+  for await (const n of consumer.subscribe()) {
+    seen.push([n, [...f.commits]]);
+    if (n === 5) break;
   }
-}
-
-test("ack then break submits only the yielded message's decision", async () => {
-  const f = await fixture();
-  for await (const message of f.consumer) { message.ack(); break; }
-  assert.deepEqual(f.decisions, [{ acks: [{ leaseToken: "lease-1" }], retries: [], extends: [] }]);
+  assert.deepEqual(seen, [[1, []], [2, []], [3, ["c2"]], [4, ["c2"]], [5, ["c2", "c4"]]]);
+  assert.deepEqual(f.commits, ["c2", "c4"], "the page the loop left part way is not committed");
+  const again = [];
+  for await (const n of consumer.subscribe()) { again.push(n); break; }
+  assert.deepEqual(again, [5], "the next loop starts at the checkpoint");
 });
 
-test("handler throw settles recorded decisions and retains the handler exception", async () => {
-  const f = await fixture();
+test("a handler's exception ends the loop and commits nothing of its page", async () => {
+  const f = fixture();
+  const consumer = await f.stream.consumer("workers");
   const failure = new Error("handler failed");
   await assert.rejects(async () => {
-    for await (const message of f.consumer) { message.ack(); throw failure; }
-  }, e => e === failure);
-  assert.equal(f.decisions.length, 1);
+    for await (const n of consumer.subscribe()) if (n === 4) throw failure;
+  }, error => error === failure);
+  assert.deepEqual(f.commits, ["c2"]);
 });
 
-test("return settles retry/extend once; undecided messages produce no settlement", async () => {
-  const f = await fixture();
-  const iterator = f.consumer[Symbol.asyncIterator]();
-  (await iterator.next()).value.retry({ delayMs: 5 });
-  (await iterator.next()).value.extend({ visibilityMs: 100 });
-  await iterator.return();
-  await iterator.return();
-  assert.deepEqual(f.decisions, [{ acks: [], retries: [{ leaseToken: "lease-1", delayMs: 5 }], extends: [{ leaseToken: "lease-2", visibilityMs: 100 }] }]);
-  const undecided = f.consumer[Symbol.asyncIterator]();
-  await undecided.next();
-  await undecided.return();
-  assert.equal(f.decisions.length, 1);
+test("a commit the server refuses ends the loop with its error", async () => {
+  const refusal = () => new Response(
+    '{"error":{"code":"consumer_not_found","message":"no such consumer","retryable":false}}', { status: 404 });
+  const f = fixture({ put: body => (body.cursor === "c4" ? refusal() : undefined) });
+  const consumer = await f.stream.consumer("workers");
+  const seen = [];
+  await assert.rejects(async () => {
+    for await (const n of consumer.subscribe()) seen.push(n);
+  }, error => error instanceof StreamsError && error.code === "consumer_not_found");
+  assert.deepEqual([seen, f.commits], [[1, 2, 3, 4], ["c2"]]);
 });
 
-test("settlement failure surfaces on break and remains visible beside handler failure", async () => {
-  const failure = new Error("settlement transport failed");
-  const f = await fixture(() => { throw failure; });
-  const { delays } = await fastTimers(async () => {
-    await assert.rejects(async () => {
-      for await (const message of f.consumer) { message.ack(); break; }
-    }, e => e.cause === failure);
-    const iterator = f.consumer[Symbol.asyncIterator]();
-    const handler = new Error("handler failed too");
-    await assert.rejects(async () => {
-      for await (const message of iterator) { message.ack(); throw handler; }
-    }, e => e === handler);
-    const outcome = await iterator.closed;
-    assert.equal(outcome.status, "failed");
-    assert.equal(outcome.error.cause, failure);
-  });
-  assert.deepEqual(delays, [1000, 2000, 4000, 1000, 2000, 4000], "each settlement fails after its three replays");
-  assert.equal(f.decisions.length, 8);
+test("an abort ends a loop waiting at the tail, every page it took committed", async () => {
+  const f = fixture({ last: 2 });
+  const consumer = await f.stream.consumer("workers");
+  const controller = new AbortController();
+  const seen = [];
+  const loop = (async () => {
+    for await (const n of consumer.subscribe({ signal: controller.signal })) seen.push(n);
+  })();
+  await f.waiting;
+  controller.abort(new Error("stop"));
+  await loop;
+  assert.deepEqual([seen, f.commits], [[1, 2], ["c2"]]);
 });
 
-test("explicit throw retains both processing and settlement failures", async () => {
-  const settlement = new Error("settle failed");
-  const handler = new Error("handler failed");
-  const f = await fixture(() => { throw settlement; });
-  const iterator = f.consumer[Symbol.asyncIterator]();
-  (await iterator.next()).value.ack();
-  const { delays } = await fastTimers(() => assert.rejects(iterator.throw(handler),
-    e => e instanceof AggregateError && e.errors[0] === handler && e.errors[1].cause === settlement));
-  assert.deepEqual(delays, [1000, 2000, 4000]);
-});
-
-test("iterator return cancels an in-flight parked pull", async () => {
-  const entered = deferred();
-  let aborted = false;
-  const consumer = await new StreamsClient({ url: "https://cell.example", fetch: async (url, init) => {
-    if (!String(url).endsWith(":pull")) return new Response('{"version":"v1"}');
-    entered.resolve();
-    return new Promise((_resolve, reject) => {
-      init.signal.addEventListener("abort", () => { aborted = true; reject(init.signal.reason); }, { once: true });
-    });
-  } }).stream("orders", { encryptionKey: "A".repeat(43) }).consumer("workers");
-  const iterator = consumer[Symbol.asyncIterator]();
-  const next = iterator.next();
-  await entered.promise;
-  const returned = iterator.return();
-  assert.deepEqual(await next, { value: undefined, done: true });
-  assert.deepEqual(await returned, { value: undefined, done: true });
-  assert.equal(aborted, true);
-  assert.deepEqual(await iterator.closed, { status: "closed" });
-});
-
-test("batch settlement is idempotent and failed decisions are never reported acked", async () => {
-  // The server as the committer's settle (settle.rs): a decision applies to
-  // a lease whose generation it names, else it counts stale. An ack removes
-  // the lease, so its replay counts stale; a retry or an extend keeps the
-  // lease and its generation and rewrites its deadline from the time it is
-  // applied, so its replay is applied again (only a pull that delivers the
-  // message again changes the generation). The first settle's answer is
-  // lost after the server applied it.
-  const leases = new Map(["lease-1", "lease-2", "lease-3"].map(token => [token, []]));
-  const acked = [];
-  let requests = 0;
-  const f = await fixture(body => {
-    const result = { acked: 0, retried: 0, extended: 0, dlq: 0, stale: 0, backlog: 0 };
-    requests++;
-    for (const { leaseToken } of body.acks) {
-      if (!leases.delete(leaseToken)) { result.stale++; continue; }
-      acked.push(leaseToken);
-      result.acked++;
-    }
-    for (const [decisions, counted] of [[body.retries, "retried"], [body.extends, "extended"]]) {
-      for (const { leaseToken } of decisions) {
-        if (!leases.has(leaseToken)) { result.stale++; continue; }
-        leases.get(leaseToken).push(`deadline set by request ${requests}`);
-        result[counted]++;
-      }
-    }
-    if (requests === 1) throw new Error("settle answer lost after the server applied it");
-    return new Response(JSON.stringify(result));
-  });
-  const batch = await f.consumer.pull();
-  batch.messages[0].ack();
-  batch.messages[1].retry({ delayMs: 5 });
-  batch.messages[2].extend({ visibilityMs: 100 });
-  const { value: results, delays } = await fastTimers(() => Promise.all([batch.settle(), batch.settle()]));
-  assert.equal(results[0], results[1], "both calls share one settlement");
-  assert.deepEqual(results[0], { acked: 0, retried: 1, extended: 1, dlq: 0, stale: 1, backlog: 0 },
-    "the replay counts the ack its lost first attempt applied stale and applies the retry and the extend again");
-  const decisions = {
-    acks: [{ leaseToken: "lease-1" }],
-    retries: [{ leaseToken: "lease-2", delayMs: 5 }],
-    extends: [{ leaseToken: "lease-3", visibilityMs: 100 }],
-  };
-  assert.deepEqual(f.decisions, [decisions, decisions], "the settlement and its one replay, with the same decisions");
-  assert.deepEqual(acked, ["lease-1"], "the record is acknowledged once");
-  assert.deepEqual([...leases], [
-    ["lease-2", ["deadline set by request 1", "deadline set by request 2"]],
-    ["lease-3", ["deadline set by request 1", "deadline set by request 2"]],
-  ], "the retried and the extended lease stay held, their deadlines set again by the replay");
-  assert.deepEqual(delays, [1000]);
-
-  // A settlement whose every attempt fails rejects for every caller.
-  const failure = new Error("settle failed");
-  const g = await fixture(() => { throw failure; });
-  const failed = await g.consumer.pull();
-  failed.messages[0].ack();
-  const { value: outcomes } = await fastTimers(() => Promise.allSettled([failed.settle(), failed.settle()]));
-  assert.ok(outcomes.every(r => r.status === "rejected" && r.reason.cause === failure));
-  assert.equal(g.decisions.length, 4, "one settlement: its four attempts");
+test("consumer() keeps a stored checkpoint, and each operation is one request on it", async () => {
+  const f = fixture({ row: { name: "workers", cursor: "c3", routingKey: "eu", updatedAt: 7 } });
+  const consumer = await f.stream.consumer("workers");
+  assert.deepEqual(await consumer.get(), { name: "workers", cursor: "c3", routingKey: "eu", updatedAt: 7 });
+  const page = await consumer.read({ maxBytes: 4096 });
+  assert.deepEqual([page.records, page.cursor, page.upToDate], [[4, 5], "c5", true]);
+  assert.deepEqual(f.commits, [], "a read commits nothing");
+  assert.equal((await consumer.commit(page.cursor, { routingKey: "us" })).routingKey, "us");
+  assert.deepEqual([f.commits, f.row.cursor], [["c5"], "c5"]);
+  await consumer.delete();
+  await assert.rejects(consumer.get(), error => error.code === "consumer_not_found");
+  assert.deepEqual(f.requests, [
+    `PUT ${CONSUMER}`, `GET ${CONSUMER}`, `GET ${CONSUMER}`, "GET /v1/streams/orders/records",
+    `PUT ${CONSUMER}`, `DELETE ${CONSUMER}`, `GET ${CONSUMER}`,
+  ]);
 });
