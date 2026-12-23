@@ -13,6 +13,7 @@
 //! loads again.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use tokio::sync::Notify;
@@ -33,9 +34,24 @@ pub(crate) struct StreamWaiter {
     /// waiters wait on `durable`; the separate wake keeps the pinned durable
     /// read path free of spurious wakeups.
     pub(crate) applied: Notify,
+    moves: AtomicU64,
 }
 
 impl StreamWaiter {
+    /// How many groups' effects on the stream this waiter saw published. A
+    /// reader takes it before it looks at the stream's state: while it is the
+    /// same, the stream stands as the reader saw it, whether or not its handle
+    /// is still resident.
+    pub(crate) fn moves(&self) -> u64 {
+        self.moves.load(Ordering::Acquire)
+    }
+
+    /// Count a published group and wake those waiting on `wake`.
+    fn moved(&self, wake: &Notify) {
+        self.moves.fetch_add(1, Ordering::Release);
+        wake.notify_waiters();
+    }
+
     fn wake(&self) {
         self.durable.notify_waiters();
         self.applied.notify_waiters();
@@ -123,14 +139,14 @@ impl StreamHandle {
     /// A group with more than a seal of this stream is durable.
     pub(super) fn wake_durable(&self) {
         if let Some(waiter) = self.waiter.held.get() {
-            waiter.durable.notify_waiters();
+            waiter.moved(&waiter.durable);
         }
     }
 
     /// The same group is applied.
     pub(super) fn wake_applied(&self) {
         if let Some(waiter) = self.waiter.held.get() {
-            waiter.applied.notify_waiters();
+            waiter.moved(&waiter.applied);
         }
     }
 }

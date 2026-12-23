@@ -302,6 +302,9 @@ mod live_wait;
 #[path = "tests/parked_waits.rs"]
 mod parked_waits;
 
+#[path = "tests/parked_handles.rs"]
+mod parked_handles;
+
 #[path = "tests/persistence_faults.rs"]
 mod persistence_faults;
 

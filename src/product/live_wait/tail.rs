@@ -22,6 +22,7 @@ use super::wire::TailSpec;
 use crate::application::read::{ReadCommand, ReadMode, ReadOutcome, ReadPosition, ReadStart};
 use crate::crypto::StreamKey;
 use crate::registry::StreamDesc;
+use crate::shard::waiters::StreamWaiter;
 use crate::shard::{Deliver, ShardEngine, StreamHandle};
 use axum::http::StatusCode;
 
@@ -45,7 +46,7 @@ pub(super) struct Tail {
 enum Wait {
     /// Read at once (no position yet, or not armed since its last read).
     Read,
-    /// On the live handle.
+    /// On the live segment.
     Armed(Armed),
     /// Its stream's live span is closed or sealed (a split between its
     /// fence and its successors' placement) or its shard is opening: read
@@ -59,16 +60,38 @@ enum Wait {
 /// again, as a pull with no local notification walks (`pull_wait`).
 const UNPLACED_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// What a tail watches while the request waits.
+/// What a tail watches while the request waits: its live segment's waiter,
+/// not its handle, which may be evicted meanwhile.
 struct Armed {
     engine: Arc<ShardEngine>,
-    handle: Arc<StreamHandle>,
+    segment: [u8; 16],
+    waiter: Arc<StreamWaiter>,
+    /// The groups the waiter had seen before the segment's tail was looked at.
+    moves: u64,
+    /// Whether that tail had passed `after` already.
+    behind: bool,
     /// The position the tail waits past: its cursor in the live segment,
     /// or the tail it saw when its cursor is in another segment.
     after: u64,
     /// The payload bytes before `after` when it was armed, the measure of
     /// what a woken read may render.
     payload: u64,
+}
+
+impl Armed {
+    /// Whether the segment's durable tail passed `after` or closed. A segment
+    /// a group moved and whose handle is gone again counts as moved: the read
+    /// loads it.
+    fn moved(&self) -> bool {
+        if self.behind || self.waiter.moves() == self.moves {
+            return self.behind;
+        }
+        let Some(handle) = self.engine.resident_handle(&self.segment) else {
+            return true;
+        };
+        let state = handle.state.lock();
+        state.map_or(true, |s| s.durable.next > self.after || s.durable.closed)
+    }
 }
 
 /// A rendered tail answer.
@@ -158,13 +181,15 @@ impl Tail {
     /// answered `not_owner`; a tail with no position is read at once.
     pub(super) async fn arm(&mut self, state: &Arc<AppState>) {
         self.wait = match live_handle(state, &self.desc, &self.routing_key).await {
-            Placed::Here(engine, handle, segment) => self.armed(engine, handle, segment),
+            Placed::Here(engine, handle, segment) => self.armed(engine, &handle, segment),
             Placed::Unplaced => Wait::Poll(tokio::time::Instant::now() + UNPLACED_POLL),
             Placed::Elsewhere => Wait::Elsewhere,
         };
     }
 
-    fn armed(&self, engine: Arc<ShardEngine>, handle: Arc<StreamHandle>, segment: u32) -> Wait {
+    fn armed(&self, engine: Arc<ShardEngine>, handle: &StreamHandle, segment: u32) -> Wait {
+        let waiter = handle.waiter().clone();
+        let moves = waiter.moves();
         let (tail, payload, closed) = handle.state.lock().map_or((0, 0, true), |state| {
             (
                 state.durable.next,
@@ -186,16 +211,19 @@ impl Tail {
         };
         Wait::Armed(Armed {
             engine,
-            handle,
+            segment: handle.hash,
+            waiter,
+            moves,
+            behind: tail > after,
             after,
             payload: if after == tail { payload } else { 0 },
         })
     }
 
-    /// The handle a waiting request listens on, if armed.
-    pub(super) fn handle(&self) -> Option<&Arc<StreamHandle>> {
+    /// What a waiting request listens on, if armed.
+    pub(super) fn waiter(&self) -> Option<&StreamWaiter> {
         match &self.wait {
-            Wait::Armed(armed) => Some(&armed.handle),
+            Wait::Armed(armed) => Some(&armed.waiter),
             Wait::Read | Wait::Poll(_) | Wait::Elsewhere => None,
         }
     }
@@ -223,18 +251,12 @@ impl Tail {
             Wait::Elsewhere => return false,
             Wait::Armed(armed) => armed,
         };
-        if armed.engine.is_closed() {
-            return true;
-        }
-        let Ok(state) = armed.handle.state.lock() else {
-            return true;
-        };
-        state.durable.next > armed.after || state.durable.closed
+        armed.engine.is_closed() || armed.moved()
     }
 
     /// What a woken read may render: the payload appended since it armed
     /// and its framing (as a woken long-poll measures, `read_request.rs`),
-    /// or `None`, the whole share, for an unarmed tail.
+    /// or `None`, the whole share, for an unarmed tail or an evicted one.
     pub(super) fn appended(&self) -> Option<u64> {
         let Wait::Armed(armed) = &self.wait else {
             return None;
@@ -242,7 +264,8 @@ impl Tail {
         if armed.payload == 0 {
             return None;
         }
-        let (tail, payload) = tail_payload(&armed.handle);
+        let handle = armed.engine.resident_handle(&armed.segment)?;
+        let (tail, payload) = tail_payload(&handle);
         Some(payload.saturating_sub(armed.payload) + 64 * tail.saturating_sub(armed.after) + 4096)
     }
 

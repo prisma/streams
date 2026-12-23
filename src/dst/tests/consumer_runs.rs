@@ -242,7 +242,7 @@ async fn lineage_watch_tracks_archive_open_and_retain_waiting() {
     // Run one empty pull so queue state is loaded on segment 0.
     assert!(pull(addr, "lw-arc", r#"{"max":1}"#).await.is_empty());
     let svc = state.consumer_service();
-    let mut watch = LineageWatch::of(&svc, &desc).await.unwrap();
+    let mut watch = LineageWatch::of(&svc, &desc, "w").await.unwrap();
 
     let empty = PullOutcome {
         messages: Vec::new(),
@@ -264,12 +264,12 @@ async fn lineage_watch_tracks_archive_open_and_retain_waiting() {
         name: "w".into(),
     };
     // 0 < 2: archive open.
-    assert!(!watch.drained("w"), "0 of 2 archive pages drained");
+    assert!(!watch.drained(), "0 of 2 archive pages drained");
     // 1 < 2: still open.
     crate::application::consumer::frontier::memo().remember(&who, &[], 1);
-    assert!(!watch.drained("w"), "1 of 2 archive pages drained");
+    assert!(!watch.drained(), "1 of 2 archive pages drained");
     // 2 == 2: archive closed -> drained.
     crate::application::consumer::frontier::memo().remember(&who, &[], 2);
-    assert!(watch.drained("w"), "all 2 archive pages drained");
+    assert!(watch.drained(), "all 2 archive pages drained");
     engine_shutdown(&state).await;
 }

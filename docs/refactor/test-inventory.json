@@ -611,6 +611,17 @@
     "scenarios": []
   },
   {
+    "name": "a_close_wakes_the_wait_of_an_evicted_stream",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "04bab67a9db5d8b840ae76ed5ad2e5fdab000f167495120cc9b7ed0522b8b7b8",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/parked_handles.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_co_location_hand_holds_override_recent_only_when_it_moved",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -2558,6 +2569,17 @@
     "scenarios": []
   },
   {
+    "name": "a_live_wait_on_256_streams_holds_no_handle_and_an_append_wakes_its_tail",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "f77498e7fd3ecd32fc83d9c69cfa0d2458742246072d299f722f03c6fec47273",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/parked_handles.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_live_wait_tail_reads_archived_lineage_from_beginning_and_from_archived_cursor",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -2621,6 +2643,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_record.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_long_poll_holds_no_handle_and_an_append_wakes_it",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "d191dd4457eaa40483fc90d61f886679887ce37be558977624f475614099e89a",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/parked_handles.rs",
     "scenarios": []
   },
   {
@@ -6724,6 +6757,17 @@
     "scenarios": []
   },
   {
+    "name": "a_waiting_pull_and_a_waiting_group_hold_no_handle_and_an_append_is_leased",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "042d7152a55c8501c8f0d1adfd1c2f828e56e1972800fddd75bc78e57805af56",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/parked_handles.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_waiting_pull_is_woken_by_a_commit_on_another_server",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -9720,7 +9764,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "a6cc1183a2223fe9a28d1789ae0b557cdb1fdca03929012aa5f1ebd22ccb5c36",
+    "function_sha256": "52cb8ca70ced32458376129c54dfcd105d1610a4b91800eb795f91b04da04184",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_runs.rs",
@@ -9744,7 +9788,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "391a5f9a46f5527d50a0f84bc268e75390be691b4f69dbac951d0cb7a03abe6f",
+    "function_sha256": "3ec8aa3cd22882c477173f90aded3f193fac980052e051ae9d8a528e9a90acec",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_owners.rs",
@@ -11967,7 +12011,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "19c7719108a8f008fe36e9626c83b0e1385a62d4087089c64904a7bc0813608b",
+    "function_sha256": "83b9b2adcebb7d91e69ab05e1847cc22c33fd9a8ee1f632b6f3f3fe842420302",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_owners.rs",

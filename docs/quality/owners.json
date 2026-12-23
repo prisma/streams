@@ -563,6 +563,38 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::parked_handles",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "Parked waits without handles (Wave 2, W2.1): a long-poll, a fork's, a multiplexed wait's tails and groups and a consumer pull keep no stream handle resident, and an append to the evicted stream or a close of its engine still wakes them; the compiler and the DST suite exercise the module.",
+      "syntax": "path = \"tests/parked_handles.rs\""
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::live_wait",
+      "path": "src/dst/tests/parked_handles.rs",
+      "reason": "The multiplexed wait's request body as a client sends it (WIRE-MATRIX §2.24); serde macro output is compiled and the server parses it.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::tail",
+      "path": "src/dst/tests/parked_handles.rs",
+      "reason": "A tail subscription as a client sends it (WIRE-MATRIX §2.24); serde macro output is compiled and the server parses it.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::a_waiting_pull_and_a_waiting_group_hold_no_handle_and_an_append_is_leased",
+      "path": "src/dst/tests/parked_handles.rs",
+      "reason": "The group subscription as a client sends it (WIRE-MATRIX §2.24); serde macro output is compiled and the server parses it.",
+      "syntax": "serde_json::json"
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::read_memory",
       "path": "src/dst/dst_tests.rs",
       "reason": "Read-memory DSTs (shared-cells PLAN step 6, H3): a page read reserves its page budget, its body holds the rendered page in its project's read bytes and the instance's read memory until the client reads it or leaves, a project at its memory line is refused reads while its neighbour reads, the instance's read memory is waited for and then refused, waiting long-polls hold nothing and parked waits weigh in their project's pressure; the compiler and the DST suite exercise the module.",
@@ -4395,10 +4427,10 @@
     {
       "category": "macro-dsl",
       "count": 2,
-      "owner": "crate::wait_tail_measuring",
-      "path": "src/application/read_request.rs",
-      "reason": "A long-poll's parked wait selects between its stream's durable notification (and, for an applied read, its applied one) and its deadline; moved from wait_tail when the fork long-poll's variant came to share it (the owner's round-3 call 3 of 2026-10-13); compiler checks expansion, and the read_memory_wakes and reads_applied DSTs exercise both arms.",
-      "syntax": "tokio::select"
+      "owner": "crate::TailWait < 'a >::woken",
+      "path": "src/application/read_wait.rs",
+      "reason": "An applied long-poll parks on its stream's durable and applied notifications together, each pinned in place for the select of the two; moved from wait_tail_measuring's select when the parked wait let go of its handle (Wave 2, W2.1); the compiler checks both pins, and the reads_applied, read_memory_wakes and parked_handles DSTs wake each arm.",
+      "syntax": "std::pin::pin"
     },
     {
       "category": "effect",

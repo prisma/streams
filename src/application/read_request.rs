@@ -2,6 +2,7 @@
 //! own cursors and render these typed positions; neither surface invokes the
 //! other surface's HTTP handler.
 use super::{Continuation, ObservationKey, ReadPosition, ReadService, ReadTopology, WriterHistory};
+use crate::application::read_wait::{wait_fork_tail, wait_tail};
 use crate::crypto::StreamKey;
 use crate::registry::StreamDesc;
 use crate::shard::{Deliver, StreamHandle};
@@ -193,6 +194,12 @@ impl ReadOutcome {
     }
 }
 
+/// Whether `desc` has, or is getting, more than its one first segment.
+fn is_segmented(desc: &StreamDesc) -> bool {
+    let map = desc.segments.as_ref();
+    map.is_some_and(|m| m.segments.len() > 1 || m.pending.is_some())
+}
+
 impl ReadService {
     /// Authenticate the immutable incarnation before any shard/history work.
     pub(crate) fn authorize_read(command: &ReadCommand) -> Result<(), ReadFailure> {
@@ -207,10 +214,7 @@ impl ReadService {
         if desc.init.is_some() {
             return Err(ReadFailure::Creating);
         }
-        let segmented = desc
-            .segments
-            .as_ref()
-            .is_some_and(|m| m.segments.len() > 1 || m.pending.is_some());
+        let segmented = is_segmented(desc);
         if !matches!(command.mode, ReadMode::Head) || segmented || desc.forked_from.is_some() {
             let key = command.key.as_ref().ok_or(ReadFailure::MissingKey)?;
             if !crate::application::read_keys::fingerprint_matches(
@@ -319,11 +323,8 @@ impl ReadService {
         if command.descriptor.forked_from.is_some() {
             return self.execute_fork_read(command).await;
         }
+        let segmented = is_segmented(&command.descriptor);
         let desc = &command.descriptor;
-        let segmented = desc
-            .segments
-            .as_ref()
-            .is_some_and(|m| m.segments.len() > 1 || m.pending.is_some());
         let topology = ReadTopology::new(desc, command.selector.as_deref());
         let desc = &topology.descriptor;
         let spans = &topology.spans;
@@ -370,10 +371,8 @@ impl ReadService {
                     return Err(ReadFailure::Resolve(error));
                 }
             };
-            let handle = engine
-                .stream_handle(identity)
-                .await
-                .map_err(|e| ReadFailure::Storage(e.into()))?;
+            let handle = engine.read_handle(identity).await;
+            let handle = handle.map_err(ReadFailure::Storage)?;
             if let Some(key) = &command.key {
                 self.keys.put(identity, key.clone(), desc.epoch());
             }
@@ -444,7 +443,8 @@ impl ReadService {
                 && start >= end
                 && !closed
             {
-                (end, closed, durable) = wait_tail(&handle, command.visibility, start, wait).await;
+                let tail = wait_tail(&engine, handle, command.visibility, start, wait);
+                (end, closed, durable) = tail.await?;
                 waited = end > start;
                 if closed && command.refresh {
                     let _ = self.topology.schedule(desc);
@@ -479,6 +479,8 @@ impl ReadService {
                 out.wait_micros = wait_micros;
                 return Ok(out);
             }
+            let handle = engine.read_handle(identity).await;
+            let handle = handle.map_err(ReadFailure::Storage)?;
             return ResolvedRead {
                 command: &command,
                 topology: &topology,
@@ -499,65 +501,54 @@ impl ReadService {
 
     async fn execute_fork_read(&self, command: ReadCommand) -> Result<ReadOutcome, ReadFailure> {
         let desc = &command.descriptor;
-        let (_, handle) = self.handle_of(desc).await.map_err(ReadFailure::Storage)?;
+        let (engine, handle) = self.handle_of(desc).await.map_err(ReadFailure::Storage)?;
+        let identity = handle.hash;
         let key = command.key.as_ref().ok_or(ReadFailure::MissingKey)?;
-        self.keys.put(handle.hash, key.clone(), desc.epoch());
-        let (mut end, mut closed, mut durable) = tail_state(&handle, Deliver::Durable);
+        self.keys.put(identity, key.clone(), desc.epoch());
+        let mut tail = tail_state(&handle, Deliver::Durable);
         let segment = desc.resolve_segment("").seg_id;
         let start = match command.start {
             ReadStart::Beginning => 0,
-            ReadStart::Now => end,
+            ReadStart::Now => tail.0,
             ReadStart::Position(p) if p.segment == segment => p.after,
             _ => return Err(ReadFailure::InvalidCursor),
         };
-        let position = ReadPosition {
-            segment,
-            after: start,
+        let nothing = |(end, closed, durable), kind| {
+            ReadOutcome::empty(
+                &command,
+                ReadPosition {
+                    segment,
+                    after: end,
+                },
+                end,
+                durable,
+                WriterHistory::UNKNOWN,
+                closed,
+                kind,
+                identity,
+            )
         };
         if matches!(command.mode, ReadMode::Head) {
-            return Ok(ReadOutcome::empty(
-                &command,
-                ReadPosition {
-                    after: end,
-                    ..position
-                },
-                end,
-                durable,
-                WriterHistory::UNKNOWN,
-                closed,
-                ReadResultKind::Head,
-                handle.hash,
-            ));
+            return Ok(nothing(tail, ReadResultKind::Head));
         }
         if let ReadMode::LongPoll(wait) = command.mode
-            && start >= end
-            && !closed
+            && start >= tail.0
+            && !tail.1
         {
-            (end, closed, durable) = wait_fork_tail(&handle, start, wait).await;
+            tail = wait_fork_tail(&engine, handle, start, wait).await?;
         }
-        if matches!(command.mode, ReadMode::LongPoll(_)) && start >= end {
-            return Ok(ReadOutcome::empty(
-                &command,
-                ReadPosition {
-                    after: end,
-                    ..position
-                },
-                end,
-                durable,
-                WriterHistory::UNKNOWN,
-                closed,
-                ReadResultKind::Timeout,
-                handle.hash,
-            ));
+        if matches!(command.mode, ReadMode::LongPoll(_)) && start >= tail.0 {
+            return Ok(nothing(tail, ReadResultKind::Timeout));
         }
+        let handle = engine
+            .read_handle(identity)
+            .await
+            .map_err(ReadFailure::Storage)?;
         let page = self
             .read_stitched(desc, key, super::ReadRange::open(start), command.max_bytes)
             .await
             .map_err(ReadFailure::Storage)?;
-        let next = ReadPosition {
-            segment,
-            after: page.scanned_through(start),
-        };
+        let after = page.scanned_through(start);
         #[expect(
             clippy::unwrap_used,
             reason = "ReadService::execute_fork_read; the closure flag read after the page: a poisoned handle state may hold a partially advanced boundary; recovering it could report a closure that was never committed"
@@ -566,7 +557,7 @@ impl ReadService {
         Ok(ReadOutcome {
             descriptor: desc.clone(),
             records: page.recs,
-            next,
+            next: ReadPosition { segment, after },
             durable: None,
             continuation: None,
             pending_from: None,
@@ -574,7 +565,7 @@ impl ReadService {
             closed: closed && page.completed,
             kind: ReadResultKind::Data,
             segmented: false,
-            identity: handle.hash,
+            identity,
             scan_from: start,
             end: page.end,
             waited: false,
@@ -600,127 +591,6 @@ fn tail_state(handle: &StreamHandle, visibility: Deliver) -> (u64, bool, u64) {
         durable,
     )
 }
-/// What a woken long-poll's page may render beside the payload appended
-/// while it waited (public-beta phase B item B8): a JSON page frames each
-/// record with one delimiter and itself with two, so 64 B a record and
-/// 4 KiB a page are slack.
-const WOKEN_RECORD_FRAMING: u64 = 64;
-const WOKEN_PAGE_FRAMING: u64 = 4096;
-
-/// A long-poll's wait for the tail to pass `start`, parked (M1). A wait
-/// that ends with records to read takes its page's read reservation again
-/// first (`resumed`), at most what was appended since it saw the tail at
-/// most `start` (`parked_at`, the payload bytes before the tail then).
-/// It leaves in `wait` what its deadline had left, so a read refreshed
-/// across a split waits only that on the successor: no long-poll waits
-/// more than 25 s in all (the owner's round-3 call 11 of 2026-10-13).
-async fn wait_tail(
-    handle: &StreamHandle,
-    visibility: Deliver,
-    start: u64,
-    wait: &mut Duration,
-) -> (u64, bool, u64) {
-    wait_tail_measuring(handle, visibility, start, wait, true).await
-}
-
-/// A fork's long-poll wait for its durable tail to pass `start`: one that
-/// ends with records to read takes its whole page budget again, as
-/// `park::resume` does (the owner's round-3 call 3 of 2026-10-13). A
-/// fork's page is read from the tail once its fork chain is resolved,
-/// after awaits on its ancestors' descriptors (`read_stitched`), so what
-/// was appended while it waited cannot bound it.
-async fn wait_fork_tail(handle: &StreamHandle, start: u64, mut wait: Duration) -> (u64, bool, u64) {
-    wait_tail_measuring(handle, Deliver::Durable, start, &mut wait, false).await
-}
-
-/// The parked wait of both, at most 25 s: a `measured` one records
-/// `parked_at`, so its take is at most what was appended while it waited;
-/// any other never does, so `appended_since` measures nothing and the take
-/// is the whole page budget. It ends leaving in `wait` what its deadline
-/// had left.
-async fn wait_tail_measuring(
-    handle: &StreamHandle,
-    visibility: Deliver,
-    start: u64,
-    wait: &mut Duration,
-    measured: bool,
-) -> (u64, bool, u64) {
-    let deadline = tokio::time::Instant::now() + (*wait).min(Duration::from_secs(25));
-    let _parked = crate::admission::park::park();
-    let mut parked_at = None;
-    let appended = |parked_at| move || appended_since(handle, visibility, start, parked_at);
-    let tail = loop {
-        let durable = handle.waiter().durable.notified();
-        let applied = handle.waiter().applied.notified();
-        // Read before the tail is checked, so a tail found at most `start`
-        // proves nothing past `start` is counted in it.
-        let before = measured.then(|| tail_payload(handle, visibility)).flatten();
-        let state = tail_state(handle, visibility);
-        if state.0 > start || state.1 {
-            break resumed(state, start, deadline, appended(parked_at)).await;
-        }
-        parked_at = parked_at.or(before.map(|(_, payload)| payload));
-        if visibility == Deliver::Applied {
-            tokio::select! {_=durable=>{},_=applied=>{},_=tokio::time::sleep_until(deadline)=>break resumed(tail_state(handle,visibility),start,deadline,appended(parked_at)).await}
-        } else {
-            tokio::select! {_=durable=>{},_=tokio::time::sleep_until(deadline)=>break resumed(tail_state(handle,visibility),start,deadline,appended(parked_at)).await}
-        }
-    };
-    *wait = deadline.saturating_duration_since(tokio::time::Instant::now());
-    tail
-}
-
-/// The tail a wait at `visibility` sees and the payload bytes before it
-/// (`TailFields.logical`); `None` from a poisoned handle.
-fn tail_payload(handle: &StreamHandle, visibility: Deliver) -> Option<(u64, u64)> {
-    let state = handle.state.lock().ok()?;
-    let durable = (state.durable.next, state.durable.logical);
-    Some(match visibility {
-        Deliver::Durable => durable,
-        Deliver::Applied => (
-            state.applied.next.max(durable.0),
-            state.applied.logical.max(durable.1),
-        ),
-    })
-}
-
-/// What a woken long-poll's page may render: the payload appended since
-/// its wait saw the tail at most `start` (`parked_at`, the payload bytes
-/// before that tail) and its framing. `None`, its whole reservation, when
-/// its wait never saw the tail there or the handle is poisoned.
-fn appended_since(
-    handle: &StreamHandle,
-    visibility: Deliver,
-    start: u64,
-    parked_at: Option<u64>,
-) -> Option<u64> {
-    let parked_at = parked_at?;
-    let (next, payload) = tail_payload(handle, visibility)?;
-    Some(
-        payload.saturating_sub(parked_at)
-            + WOKEN_RECORD_FRAMING * next.saturating_sub(start)
-            + WOKEN_PAGE_FRAMING,
-    )
-}
-
-/// The tail `state` a long-poll's wait ended with. With records past
-/// `start` to read, the request's read reservation (H3: released while it
-/// waited) is taken again first, at most what `appended` measures when
-/// room comes, waiting, still parked, until `deadline`; when no room comes
-/// the wait ends as if nothing had arrived, holding the cursor, and the
-/// client's next read is admitted under its own reservation.
-async fn resumed(
-    state: (u64, bool, u64),
-    start: u64,
-    deadline: tokio::time::Instant,
-    appended: impl Fn() -> Option<u64>,
-) -> (u64, bool, u64) {
-    if state.0 > start && !crate::admission::park::resume_at_most(deadline, appended).await {
-        return (start, false, state.2.min(start));
-    }
-    state
-}
-
 /// A resolved local physical span carries all inputs that may cross the async
 /// history read. Completion derives scanned and durable cursors from one page.
 #[expect(

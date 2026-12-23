@@ -380,7 +380,7 @@ impl ConsumerService {
         let engine = engine_here(self, &segment).await?;
         let handle = engine.stream_handle(segment.identity).await;
         let handle = handle.map_err(|error| remote::unavailable(&error.to_string()))?;
-        let shown = super::pull_wait::shown(&engine, &handle, &request).await;
+        let shown = super::pull_wait::shown(engine, handle, &request).await;
         shown.ok_or_else(|| remote::unavailable("the segment's engine closed"))
     }
 }

@@ -621,19 +621,16 @@ pub(crate) async fn serve_read_sse(
         let start = match command.start {
             ReadStart::Beginning => StartPos::At(0),
             ReadStart::Now => StartPos::Now,
-            ReadStart::Position(position)
-                if position.segment
-                    == desc
-                        .resolve_segment(command.selector.as_deref().unwrap_or(""))
-                        .seg_id =>
-            {
+            ReadStart::Position(position) if position.segment == route.seg_id => {
                 StartPos::At(position.after)
             }
             _ => return failure(ReadFailure::InvalidCursor),
         };
-        return sse_response(
+        // Boxed, here and below: a paged read's future holds room for this
+        // one, a parked long-poll's included.
+        return Box::pin(sse_response(
             state, desc, key, epoch, engine, handle, start, params, surface,
-        )
+        ))
         .await;
     }
     if command.selector.is_none() {
@@ -697,9 +694,9 @@ pub(crate) async fn serve_read_sse(
         Ok(slot) => slot,
         Err(response) => return *response,
     };
-    crate::sse::session::serve(
+    Box::pin(crate::sse::session::serve(
         state, desc, key, epoch, source, start, params, selector, surface, slot,
-    )
+    ))
     .await
 }
 

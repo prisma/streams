@@ -785,7 +785,7 @@ async fn pull_wait_ready_pause_and_lineage_watch_error() {
         .await
         .unwrap();
     root_engine.begin_close();
-    assert!(LineageWatch::of(&svc_a, &desc).await.is_none());
+    assert!(LineageWatch::of(&svc_a, &desc, "w").await.is_none());
 
     pair.a.shutdown().await;
     pair.b.shutdown().await;
@@ -898,12 +898,12 @@ async fn live_wait_group_delivers_archived_backlog_and_wakes_on_local_archived_s
     assert_eq!(ack(addr, "arclw", &delivered(&p1).1).await, 1);
 
     let svc = state.consumer_service();
-    let watch = crate::application::consumer::LineageWatch::of(&svc, &desc)
+    let watch = crate::application::consumer::LineageWatch::of(&svc, &desc, "w")
         .await
         .unwrap();
-    assert!(!watch.drained("w"), "open archive must not appear drained");
+    assert!(!watch.drained(), "open archive must not appear drained");
     let whole = crate::application::consumer::PULL_COVERAGE_BYTES as u64;
-    assert_eq!(watch.coverage("w", whole), whole);
+    assert_eq!(watch.coverage(whole), whole);
 
     let project = state.deployment.deployment_tenant().as_str().to_string();
     let path = format!("/v1/containers/{project}/live:wait");

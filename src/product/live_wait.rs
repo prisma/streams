@@ -528,7 +528,7 @@ fn wakes_of<'w>(wakes: &mut FuturesUnordered<Wake<'w>>, slot: &'w Slot, deadline
     };
     match &slot.kind {
         Kind::Tail(t) => {
-            wakes.extend(t.handle().map(|h| signal(h.waiter().durable.notified())));
+            wakes.extend(t.waiter().map(|w| signal(w.durable.notified())));
             if let Some(at) = t.poll_at() {
                 wakes.push(Box::pin(async move {
                     tokio::time::sleep_until(at.min(deadline)).await;

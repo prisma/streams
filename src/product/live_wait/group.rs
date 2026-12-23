@@ -144,7 +144,8 @@ impl Group {
             .authorize(&sref, consumer.clone(), &key, access, Scope::ConsumersPull)
             .await
             .map_err(refused)?;
-        let Some(lineage) = LineageWatch::of(&service, context.descriptor()).await else {
+        let Some(lineage) = LineageWatch::of(&service, context.descriptor(), &consumer).await
+        else {
             return Err(Box::new(super::not_owner()));
         };
         Ok(Self {
@@ -161,7 +162,7 @@ impl Group {
 
     /// Whether a walk may lease now.
     pub(super) fn ready(&self) -> bool {
-        if self.lineage.drained(&self.consumer) {
+        if self.lineage.drained() {
             return false;
         }
         let Some((seen, lease)) = &self.walked else {
@@ -174,9 +175,7 @@ impl Group {
         if self.remote.as_ref().is_some_and(moved) {
             return true;
         }
-        self.lineage
-            .seen(&self.consumer)
-            .is_none_or(|(now, _)| &now != seen)
+        self.lineage.seen().is_none_or(|(now, _)| &now != seen)
     }
 
     /// The earliest live lease deadline the last empty walk saw.
@@ -209,8 +208,7 @@ impl Group {
     /// at their segments' mean payload, with framing, at most one whole
     /// coverage (`LineageWatch::coverage`).
     pub(super) fn coverage(&self) -> u64 {
-        self.lineage
-            .coverage(&self.consumer, PULL_COVERAGE_BYTES as u64)
+        self.lineage.coverage(PULL_COVERAGE_BYTES as u64)
     }
 
     /// One walk: `Ok(None)` when it leased nothing (the group re-arms on the
@@ -220,7 +218,7 @@ impl Group {
         state: &Arc<AppState>,
         access: &ConsumerAccess<'_>,
     ) -> Result<Option<GroupAnswer>, Refusal> {
-        let seen = self.lineage.seen(&self.consumer);
+        let seen = self.lineage.seen();
         let service: Arc<ConsumerService> = state.consumer_service();
         let context = service
             .authorize(

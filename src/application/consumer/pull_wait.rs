@@ -40,6 +40,9 @@
 //! another server wakes the pull as a local one does. Only a pull whose
 //! engine closed, or whose segment's owner does not answer, walks again
 //! after a pause instead.
+//!
+//! No wait holds a stream's handle: an idle segment's can be evicted, and
+//! what it last showed stands until a commit moves it (`Watched`).
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -50,7 +53,11 @@ use tokio::time::Instant;
 use super::ConsumerService;
 use super::frontier::Segment;
 use crate::application::consumer_remote::{ReadyReply, ReadyRequest, relay_ready};
-use crate::shard::{ShardEngine, StreamHandle};
+use crate::shard::waiters::StreamWaiter;
+use crate::shard::{ShardEngine, StreamHandle, StreamState};
+
+#[cfg(test)]
+mod tests;
 
 /// The pause before a pull walks again when it has nothing to wait on: its
 /// engine closed, or a segment's owner did not answer.
@@ -127,10 +134,89 @@ impl View {
     }
 }
 
-/// A lineage segment this instance serves, held for the length of a wait.
+/// A lineage segment this instance serves, watched for the length of a wait
+/// on one consumer's behalf. It holds the segment's waiter and not its handle,
+/// which may be evicted meanwhile.
 struct Watched {
     engine: Arc<ShardEngine>,
-    handle: Arc<StreamHandle>,
+    segment: [u8; 16],
+    waiter: Arc<StreamWaiter>,
+    /// What the segment showed the consumer when it was last looked at.
+    last: Mutex<Option<Look>>,
+}
+
+/// What a segment's state holds for a consumer.
+#[derive(Clone, Copy)]
+struct Look {
+    /// The groups the segment's waiter had seen before the look.
+    moves: u64,
+    view: View,
+    /// Whether the segment's queue state was loaded: without it `cursor` and
+    /// the view's digest are a consumer's with no rows.
+    loaded: bool,
+    cursor: u64,
+    /// The mean payload of the segment's records.
+    mean: u64,
+    /// The earliest deadline among the consumer's leases in flight.
+    lease: Option<i64>,
+}
+
+impl Look {
+    fn at(state: &StreamState, consumer: &str, moves: u64, now_ms: i64) -> Self {
+        let held = state.queue.consumers.get(consumer);
+        let (digest, lease) = held.map_or((0, None), |cs| consumer_digest(cs, now_ms));
+        Look {
+            moves,
+            view: View {
+                durable: state.durable.next,
+                consumer: digest,
+            },
+            loaded: state.queue.loaded,
+            cursor: held.map_or(0, |cs| cs.cursor),
+            mean: state.durable.logical / state.durable.next.max(1),
+            lease,
+        }
+    }
+
+    /// Whether it still holds with the segment's waiter at `moves`: no group
+    /// moved the segment and none of the leases ended since.
+    fn stands(&self, moves: u64, now_ms: i64) -> bool {
+        self.moves == moves && self.lease.is_none_or(|at| at > now_ms)
+    }
+}
+
+impl Watched {
+    /// Watch the segment of `handle` for `consumer`.
+    fn of(engine: Arc<ShardEngine>, handle: &StreamHandle, consumer: &str) -> Self {
+        let watched = Watched {
+            engine,
+            segment: handle.hash,
+            waiter: handle.waiter().clone(),
+            last: Mutex::default(),
+        };
+        watched.look(consumer);
+        watched
+    }
+
+    /// What the segment shows the consumer now, from its resident handle. With
+    /// the handle evicted, or loaded again without the queue state only a
+    /// group loads, what it showed last if that stands. `None` when neither is
+    /// known, or the state is poisoned: only a walk can tell.
+    fn look(&self, consumer: &str) -> Option<Look> {
+        let now_ms = crate::shard::now_ms();
+        let moves = self.waiter.moves();
+        let mut last = self.last.lock().ok()?;
+        let stands = last.filter(|look| look.stands(moves, now_ms));
+        let look = match self.engine.resident_handle(&self.segment) {
+            Some(handle) => {
+                let look = Look::at(&*handle.state.lock().ok()?, consumer, moves, now_ms);
+                stands.filter(|_| !look.loaded).unwrap_or(look)
+            }
+            None => stands?,
+        };
+        *last = Some(look);
+        Some(look)
+    }
 }
 
 /// What woke a wait.
@@ -160,7 +246,7 @@ impl PullPark {
         if Instant::now() >= deadline {
             return false;
         }
-        let watched = watch_local(service, waits.segments).await;
+        let watched = watch_local(service, waits).await;
         let _parked = crate::admission::park::park();
         let walk = match watched {
             Some(watched) => self.until_moved(service, &watched, waits, deadline).await,
@@ -196,7 +282,7 @@ impl PullPark {
             // read goes unnoticed.
             let notified: Vec<_> = watched
                 .iter()
-                .map(|w| Box::pin(w.handle.waiter().durable.notified()))
+                .map(|w| Box::pin(w.waiter.durable.notified()))
                 .collect();
             let Some((mut views, lease)) = observe(watched, waits.consumer) else {
                 return pause(deadline).await;
@@ -265,18 +351,17 @@ fn foreign_wake<'a>(
 /// its wait passes. `None` when the engine closed or the state is
 /// poisoned.
 pub(super) async fn shown(
-    engine: &Arc<ShardEngine>,
-    handle: &Arc<StreamHandle>,
+    engine: Arc<ShardEngine>,
+    handle: Arc<StreamHandle>,
     request: &ReadyRequest,
 ) -> Option<ReadyReply> {
-    let watched = [Watched {
-        engine: engine.clone(),
-        handle: handle.clone(),
-    }];
+    let watched = [Watched::of(engine, &handle, &request.consumer)];
+    let waiter = handle.waiter().clone();
+    drop(handle);
     let deadline = Instant::now() + Duration::from_millis(request.wait_ms.min(25_000));
     let seen = request.seen.map(View::of);
     loop {
-        let notified = handle.waiter().durable.notified();
+        let notified = waiter.durable.notified();
         let (views, lease) = observe(&watched, &request.consumer)?;
         let view = *views.first()?;
         if seen != Some(view) || Instant::now() >= deadline {
@@ -302,6 +387,7 @@ pub(super) async fn shown(
 /// consumer has nothing to deliver or lease needs no walk at all: no
 /// configuration read and no Receive through the committer.
 pub(crate) struct LineageWatch {
+    consumer: String,
     watched: Vec<Watched>,
     /// Each watched segment's sealed end; `None` for a live one.
     ends: Vec<Option<u64>>,
@@ -329,9 +415,11 @@ impl LineageWatch {
     pub(crate) async fn of(
         service: &Arc<ConsumerService>,
         desc: &crate::registry::StreamDesc,
+        consumer: &str,
     ) -> Option<Self> {
         let lineage = super::consumer_segments(desc);
         let mut watch = Self {
+            consumer: consumer.to_owned(),
             watched: Vec::with_capacity(lineage.len()),
             ends: Vec::with_capacity(lineage.len()),
             seg_ids: Vec::with_capacity(lineage.len()),
@@ -345,7 +433,8 @@ impl LineageWatch {
             match service.engine_for(&route).await {
                 Ok(engine) => {
                     let handle = engine.stream_handle(identity).await.ok()?;
-                    watch.watched.push(Watched { engine, handle });
+                    let watched = Watched::of(engine, &handle, consumer);
+                    watch.watched.push(watched);
                     watch.ends.push(end);
                     watch.seg_ids.push(seg_id);
                 }
@@ -357,8 +446,8 @@ impl LineageWatch {
     }
 
     /// Whether archived lineage pages may still hold undrained records for
-    /// `consumer`.
-    fn archive_open(&self, consumer: &str) -> bool {
+    /// the consumer.
+    fn archive_open(&self) -> bool {
         if self.archive_pages == 0 {
             return false;
         }
@@ -369,7 +458,7 @@ impl LineageWatch {
             registry: self.registry,
             epoch: self.epoch,
             generation,
-            name: consumer.into(),
+            name: self.consumer.as_str().into(),
         };
         super::frontier::memo().known(&who).1 < self.archive_pages
     }
@@ -394,7 +483,8 @@ impl LineageWatch {
             }
             let engine = service.engine_for(&waiting.segment.route).await.ok()?;
             let handle = engine.stream_handle(waiting.segment.identity).await.ok()?;
-            self.watched.push(Watched { engine, handle });
+            let watched = Watched::of(engine, &handle, &self.consumer);
+            self.watched.push(watched);
             self.ends.push(waiting.segment.sealed_end);
             self.seg_ids.push(waiting.segment.seg_id);
             added = true;
@@ -402,41 +492,32 @@ impl LineageWatch {
         Some(added)
     }
 
-    /// Whether `consumer` has nothing left to lease on any segment: every
+    /// Whether the consumer has nothing left to lease on any segment: every
     /// segment's queue state is loaded and the consumer's cursor there has
     /// reached the segment's durable tail (or sealed end). A settle advances
     /// the cursor over every settled record at it (`settle`), so a cursor
     /// short of the tail names a record leased or still to lease. A
     /// consumer the loaded state does not hold has no rows there: cursor 0,
     /// as loading its rows would make it. A closed engine, a poisoned or
-    /// unloaded state is not drained: the walk decides.
-    pub(crate) fn drained(&self, consumer: &str) -> bool {
-        !self.foreign
-            && !self.archive_open(consumer)
-            && self.watched.iter().zip(&self.ends).all(|(w, end)| {
-                if w.engine.is_closed() {
-                    return false;
-                }
-                let Ok(state) = w.handle.state.lock() else {
-                    return false;
-                };
-                let tail = end.unwrap_or(state.durable.next);
-                let cursor = state
-                    .queue
-                    .consumers
-                    .get(consumer)
-                    .map_or(0, |cs| cs.cursor);
-                state.queue.loaded && cursor >= tail
-            })
+    /// unloaded state, or an evicted one a commit moved, is not drained: the
+    /// walk decides.
+    pub(crate) fn drained(&self) -> bool {
+        let drained = |(w, end): (&Watched, &Option<u64>)| {
+            !w.engine.is_closed()
+                && w.look(&self.consumer).is_some_and(|look| {
+                    look.loaded && look.cursor >= end.unwrap_or(look.view.durable)
+                })
+        };
+        !self.foreign && !self.archive_open() && self.watched.iter().zip(&self.ends).all(drained)
     }
 
-    /// What a walk of `consumer` taken now may read: on each segment the
+    /// What a walk of the consumer taken now may read: on each segment the
     /// records past its cursor at the segment's mean payload a record, with
     /// 64 B framing each and 4 KiB a walk, at most `whole`. A walk reads its
     /// coverage from the cursor, so these are the bytes it materializes; a
-    /// segment whose state is poisoned counts `whole`.
-    pub(crate) fn coverage(&self, consumer: &str, whole: u64) -> u64 {
-        if self.foreign || self.archive_open(consumer) {
+    /// segment that shows nothing (`Watched::look`) counts `whole`.
+    pub(crate) fn coverage(&self, whole: u64) -> u64 {
+        if self.foreign || self.archive_open() {
             return whole;
         }
         let estimate = self
@@ -444,33 +525,28 @@ impl LineageWatch {
             .iter()
             .zip(&self.ends)
             .fold(4096u64, |sum, (w, end)| {
-                let Ok(state) = w.handle.state.lock() else {
+                let Some(look) = w.look(&self.consumer) else {
                     return whole;
                 };
-                let tail = end.unwrap_or(state.durable.next);
-                let cursor = state
-                    .queue
-                    .consumers
-                    .get(consumer)
-                    .map_or(0, |cs| cs.cursor);
-                let mean = state.durable.logical / state.durable.next.max(1);
-                sum.saturating_add(tail.saturating_sub(cursor).saturating_mul(mean + 64))
+                let tail = end.unwrap_or(look.view.durable);
+                let past = tail.saturating_sub(look.cursor);
+                sum.saturating_add(past.saturating_mul(look.mean + 64))
             });
         estimate.min(whole)
     }
 
     /// The views a walk taken now is taken against, and the earliest
     /// deadline among the consumer's live leases; `None` when an engine
-    /// closed or a state is poisoned (walk again).
-    pub(crate) fn seen(&self, consumer: &str) -> Option<(Seen, Option<Instant>)> {
-        observe(&self.watched, consumer).map(|(views, lease)| (Seen(views), lease))
+    /// closed or a segment shows nothing (walk again).
+    pub(crate) fn seen(&self) -> Option<(Seen, Option<Instant>)> {
+        observe(&self.watched, &self.consumer).map(|(views, lease)| (Seen(views), lease))
     }
 
     /// Every segment's commit notification, registered now.
     pub(crate) fn notified(&self) -> Vec<tokio::sync::futures::Notified<'_>> {
         self.watched
             .iter()
-            .map(|w| w.handle.waiter().durable.notified())
+            .map(|w| w.waiter.durable.notified())
             .collect()
     }
 }
@@ -482,21 +558,21 @@ async fn pause(deadline: Instant) -> bool {
     true
 }
 
-/// The segments of `waiting` this instance serves, held for the length of
+/// The segments of `waits` this instance serves, watched for the length of
 /// a wait; `None` when one of them cannot be had here.
-async fn watch_local(service: &Arc<ConsumerService>, waiting: &[Waiting]) -> Option<Vec<Watched>> {
-    let mut watched = Vec::with_capacity(waiting.len());
-    for waiting in waiting.iter().filter(|w| w.owner.is_none()) {
+async fn watch_local(service: &Arc<ConsumerService>, waits: &Waits<'_>) -> Option<Vec<Watched>> {
+    let mut watched = Vec::with_capacity(waits.segments.len());
+    for waiting in waits.segments.iter().filter(|w| w.owner.is_none()) {
         let engine = service.engine_for(&waiting.segment.route).await.ok()?;
         let handle = engine.stream_handle(waiting.segment.identity).await.ok()?;
-        watched.push(Watched { engine, handle });
+        watched.push(Watched::of(engine, &handle, waits.consumer));
     }
     Some(watched)
 }
 
 /// Each segment's view and the earliest future deadline among the
-/// consumer's leases. `None` when an engine closed or a state is poisoned:
-/// the walk must run again to surface it.
+/// consumer's leases. `None` when an engine closed or a segment shows nothing
+/// (`Watched::look`): the walk must run again to surface it.
 fn observe(watched: &[Watched], consumer: &str) -> Option<(Vec<View>, Option<Instant>)> {
     let now_ms = crate::shard::now_ms();
     let mut views = Vec::with_capacity(watched.len());
@@ -505,17 +581,9 @@ fn observe(watched: &[Watched], consumer: &str) -> Option<(Vec<View>, Option<Ins
         if w.engine.is_closed() {
             return None;
         }
-        let state = w.handle.state.lock().ok()?;
-        let (digest, lease) = state
-            .queue
-            .consumers
-            .get(consumer)
-            .map_or((0, None), |cs| consumer_digest(cs, now_ms));
-        next_lease = next_lease.into_iter().chain(lease).min();
-        views.push(View {
-            durable: state.durable.next,
-            consumer: digest,
-        });
+        let look = w.look(consumer)?;
+        next_lease = next_lease.into_iter().chain(look.lease).min();
+        views.push(look.view);
     }
     let lease = next_lease
         .map(|at| Instant::now() + Duration::from_millis(u64::try_from(at - now_ms).unwrap_or(0)));

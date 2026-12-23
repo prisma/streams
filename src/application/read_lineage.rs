@@ -48,7 +48,9 @@ impl ReadService {
         desc: StreamDesc,
         scope: LineageScope,
     ) -> Result<StreamDesc, ReadFailure> {
-        let view = self.registry.lineage_view(desc, scope).await;
+        // Boxed: only a read that starts in the archive loads one, and every
+        // read's future would hold room for it.
+        let view = Box::pin(self.registry.lineage_view(desc, scope)).await;
         view.map_err(|error| ReadFailure::Storage(error.into()))
     }
 

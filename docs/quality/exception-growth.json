@@ -133,20 +133,26 @@
       "scope": "function",
       "lint": "clippy::unwrap_used",
       "metrics": {
-        "scope_lines": 81,
+        "scope_lines": 70,
         "syntax_facts": 140,
-        "unwrap_site:ordinary-call::0eca504d0924318b": 1,
-        "unwrap_site:ordinary-call::3d96856466cfd4a9": 1,
-        "unwrap_site:ordinary-call::53080bf8c14d085d": 1,
-        "unwrap_site:ordinary-call::943907e179873d9a": 1,
-        "unwrap_site:ordinary-call::aeaaa3050e5a45de": 1,
-        "unwrap_site:ordinary-call::c6ce19da235c5f39": 1,
-        "unwrap_site:path::11e284f3072042af": 1,
-        "unwrap_site:path::170a730da262f661": 2,
-        "unwrap_site:path::7f34e5ba4975f4ed": 3
+        "unwrap_site:ordinary-call::120eaec1b1456ab7": 1,
+        "unwrap_site:ordinary-call::40779296c07c1b9b": 1,
+        "unwrap_site:ordinary-call::4ebb6dc639f27b45": 1,
+        "unwrap_site:ordinary-call::5e4a8fca354b63a5": 1,
+        "unwrap_site:ordinary-call::b02875c0a3bd91bb": 1,
+        "unwrap_site:ordinary-call::d050d828159d2e24": 1,
+        "unwrap_site:ordinary-call::f84a8e55f75bbc4e": 1,
+        "unwrap_site:path::219864b646c70db8": 7,
+        "unwrap_site:path::21ab7880064beb61": 2,
+        "unwrap_site:path::26a1f5dc41febb45": 3,
+        "unwrap_site:path::288d5fe50b01d49b": 1,
+        "unwrap_site:path::3bbeb473cde72c23": 4,
+        "unwrap_site:path::6ea44f23f3e4c255": 2,
+        "unwrap_site:path::7d7ad6d510ad59f5": 1,
+        "unwrap_site:path::b2d769bdc59afa1f": 1
       },
-      "rationale": "Fork reads take the typed scan start that separates a u64::MAX position from now (ec55262f). A woken fork long-poll waits through wait_fork_tail(&handle, start, wait) in place of wait_tail(&handle, Deliver::Durable, start, wait), so it takes its whole min(maxBytes, 8 MiB) page budget again: one call fingerprint and one path swapped, one syntax fact fewer, no unwrap added.",
-      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge; restated under his round-3 call 3 of 2026-10-13 (README \"Owner decisions\", row \"Public-beta calls, round 3 (decided 2026-10-13)\", (3): execute_fork_read's row restated so a woken fork long-poll takes min(maxBytes, 8 MiB) again), with the values the gate prints"
+      "rationale": "Fork reads take the typed scan start that separates a u64::MAX position from now (ec55262f). A woken fork long-poll waits through wait_fork_tail(&handle, start, wait) in place of wait_tail(&handle, Deliver::Durable, start, wait), so it takes its whole min(maxBytes, 8 MiB) page budget again: one call fingerprint and one path swapped, one syntax fact fewer, no unwrap added. Wave 2 W2.1: a parked fork long-poll waits on its stream's waiter: wait_fork_tail takes the engine and the handle and lets the handle go, and the read takes it again (engine.read_handle) before the page, so the closure flag is still read after the page from one handle. The two empty outcomes became one closure, which pays for it: scope_lines 81 -> 70, syntax_facts 140 -> 140, no unwrap added; the fingerprints are the swapped calls and paths.",
+      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-12-23 (\"Approve all.\", Wave 2 decision OD-2, Option A: rows of execute_read and execute_fork_read restated, with metrics that do not grow, so a parked long-poll lets go of its stream handle), with the values the gate prints; the row was approved 2026-09-25 for the formal-verification closure merge"
     },
     {
       "path": "src/application/read_request.rs",
@@ -154,11 +160,11 @@
       "scope": "function",
       "lint": "clippy::cast_possible_truncation",
       "metrics": {
-        "scope_lines": 183,
-        "syntax_facts": 343
+        "scope_lines": 181,
+        "syntax_facts": 342
       },
-      "rationale": "The read checks a continuation's entry start and verifies or settles it before serving (TLA-018-F3), with the u64::MAX position distinct from now (ec55262f). F6 fix A (2026-11-18, GATE-DECISION-f6-execute-read-rows-2026-11-18.md): the not-owner branch calls the new method ReadService::remote_page(owner, &command, span.seg_id, from) instead of the eight-line path call to read_remote::remote_read_page, so a 409 naming this instance is re-resolved once and served here (addendum 2026-11-18 A2); the scope only shrank and these are the gate's after values (scope_lines 190 -> 183, syntax_facts 343 -> 343).",
-      "approver": "Fable 5.2 under the owner's delegation for exception-growth rows on #149, 2026-11-18 (GATE-DECISION-f6-execute-read-rows-2026-11-18.md), for the owner's review: the scope shrank, so the row takes the gate's after values; the row was approved by Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
+      "rationale": "The read checks a continuation's entry start and verifies or settles it before serving (TLA-018-F3), with the u64::MAX position distinct from now (ec55262f). F6 fix A (2026-11-18, GATE-DECISION-f6-execute-read-rows-2026-11-18.md): the not-owner branch calls the new method ReadService::remote_page(owner, &command, span.seg_id, from) instead of the eight-line path call to read_remote::remote_read_page, so a 409 naming this instance is re-resolved once and served here (addendum 2026-11-18 A2); the scope only shrank and these are the gate's after values (scope_lines 190 -> 183, syntax_facts 343 -> 343). Wave 2 W2.1: a parked long-poll waits on its stream's waiter: wait_tail takes the engine and the handle and lets the handle go, and the read takes it again (engine.read_handle) before it executes; the segmented test became is_segmented (scope_lines 183 -> 181, syntax_facts 343 -> 342).",
+      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-12-23 (\"Approve all.\", Wave 2 decision OD-2, Option A: rows of execute_read and execute_fork_read restated, with metrics that do not grow, so a parked long-poll lets go of its stream handle), with the values the gate prints; the row was approved 2026-09-25 for the formal-verification closure merge"
     },
     {
       "path": "src/application/read_request.rs",
@@ -166,11 +172,11 @@
       "scope": "function",
       "lint": "clippy::excessive_nesting",
       "metrics": {
-        "scope_lines": 183,
-        "syntax_facts": 343
+        "scope_lines": 181,
+        "syntax_facts": 342
       },
-      "rationale": "The read checks a continuation's entry start and verifies or settles it before serving (TLA-018-F3), with the u64::MAX position distinct from now (ec55262f). F6 fix A (2026-11-18, GATE-DECISION-f6-execute-read-rows-2026-11-18.md): the not-owner branch calls the new method ReadService::remote_page(owner, &command, span.seg_id, from) instead of the eight-line path call to read_remote::remote_read_page, so a 409 naming this instance is re-resolved once and served here (addendum 2026-11-18 A2); the scope only shrank and these are the gate's after values (scope_lines 190 -> 183, syntax_facts 343 -> 343).",
-      "approver": "Fable 5.2 under the owner's delegation for exception-growth rows on #149, 2026-11-18 (GATE-DECISION-f6-execute-read-rows-2026-11-18.md), for the owner's review: the scope shrank, so the row takes the gate's after values; the row was approved by Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
+      "rationale": "The read checks a continuation's entry start and verifies or settles it before serving (TLA-018-F3), with the u64::MAX position distinct from now (ec55262f). F6 fix A (2026-11-18, GATE-DECISION-f6-execute-read-rows-2026-11-18.md): the not-owner branch calls the new method ReadService::remote_page(owner, &command, span.seg_id, from) instead of the eight-line path call to read_remote::remote_read_page, so a 409 naming this instance is re-resolved once and served here (addendum 2026-11-18 A2); the scope only shrank and these are the gate's after values (scope_lines 190 -> 183, syntax_facts 343 -> 343). Wave 2 W2.1: a parked long-poll waits on its stream's waiter: wait_tail takes the engine and the handle and lets the handle go, and the read takes it again (engine.read_handle) before it executes; the segmented test became is_segmented (scope_lines 183 -> 181, syntax_facts 343 -> 342).",
+      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-12-23 (\"Approve all.\", Wave 2 decision OD-2, Option A: rows of execute_read and execute_fork_read restated, with metrics that do not grow, so a parked long-poll lets go of its stream handle), with the values the gate prints; the row was approved 2026-09-25 for the formal-verification closure merge"
     },
     {
       "path": "src/application/read_request.rs",
@@ -178,11 +184,11 @@
       "scope": "function",
       "lint": "clippy::let_underscore_must_use",
       "metrics": {
-        "scope_lines": 183,
-        "syntax_facts": 343
+        "scope_lines": 181,
+        "syntax_facts": 342
       },
-      "rationale": "The read checks a continuation's entry start and verifies or settles it before serving (TLA-018-F3), with the u64::MAX position distinct from now (ec55262f). F6 fix A (2026-11-18, GATE-DECISION-f6-execute-read-rows-2026-11-18.md): the not-owner branch calls the new method ReadService::remote_page(owner, &command, span.seg_id, from) instead of the eight-line path call to read_remote::remote_read_page, so a 409 naming this instance is re-resolved once and served here (addendum 2026-11-18 A2); the scope only shrank and these are the gate's after values (scope_lines 190 -> 183, syntax_facts 343 -> 343).",
-      "approver": "Fable 5.2 under the owner's delegation for exception-growth rows on #149, 2026-11-18 (GATE-DECISION-f6-execute-read-rows-2026-11-18.md), for the owner's review: the scope shrank, so the row takes the gate's after values; the row was approved by Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
+      "rationale": "The read checks a continuation's entry start and verifies or settles it before serving (TLA-018-F3), with the u64::MAX position distinct from now (ec55262f). F6 fix A (2026-11-18, GATE-DECISION-f6-execute-read-rows-2026-11-18.md): the not-owner branch calls the new method ReadService::remote_page(owner, &command, span.seg_id, from) instead of the eight-line path call to read_remote::remote_read_page, so a 409 naming this instance is re-resolved once and served here (addendum 2026-11-18 A2); the scope only shrank and these are the gate's after values (scope_lines 190 -> 183, syntax_facts 343 -> 343). Wave 2 W2.1: a parked long-poll waits on its stream's waiter: wait_tail takes the engine and the handle and lets the handle go, and the read takes it again (engine.read_handle) before it executes; the segmented test became is_segmented (scope_lines 183 -> 181, syntax_facts 343 -> 342).",
+      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-12-23 (\"Approve all.\", Wave 2 decision OD-2, Option A: rows of execute_read and execute_fork_read restated, with metrics that do not grow, so a parked long-poll lets go of its stream handle), with the values the gate prints; the row was approved 2026-09-25 for the formal-verification closure merge"
     },
     {
       "path": "src/application/read_request.rs",
@@ -190,11 +196,11 @@
       "scope": "function",
       "lint": "clippy::too_many_lines",
       "metrics": {
-        "scope_lines": 183,
-        "syntax_facts": 343
+        "scope_lines": 181,
+        "syntax_facts": 342
       },
-      "rationale": "The read checks a continuation's entry start and verifies or settles it before serving (TLA-018-F3), with the u64::MAX position distinct from now (ec55262f). F6 fix A (2026-11-18, GATE-DECISION-f6-execute-read-rows-2026-11-18.md): the not-owner branch calls the new method ReadService::remote_page(owner, &command, span.seg_id, from) instead of the eight-line path call to read_remote::remote_read_page, so a 409 naming this instance is re-resolved once and served here (addendum 2026-11-18 A2); the scope only shrank and these are the gate's after values (scope_lines 190 -> 183, syntax_facts 343 -> 343).",
-      "approver": "Fable 5.2 under the owner's delegation for exception-growth rows on #149, 2026-11-18 (GATE-DECISION-f6-execute-read-rows-2026-11-18.md), for the owner's review: the scope shrank, so the row takes the gate's after values; the row was approved by Søren Bramer Schmidt (repository owner), approved 2026-09-25 for the formal-verification closure merge"
+      "rationale": "The read checks a continuation's entry start and verifies or settles it before serving (TLA-018-F3), with the u64::MAX position distinct from now (ec55262f). F6 fix A (2026-11-18, GATE-DECISION-f6-execute-read-rows-2026-11-18.md): the not-owner branch calls the new method ReadService::remote_page(owner, &command, span.seg_id, from) instead of the eight-line path call to read_remote::remote_read_page, so a 409 naming this instance is re-resolved once and served here (addendum 2026-11-18 A2); the scope only shrank and these are the gate's after values (scope_lines 190 -> 183, syntax_facts 343 -> 343). Wave 2 W2.1: a parked long-poll waits on its stream's waiter: wait_tail takes the engine and the handle and lets the handle go, and the read takes it again (engine.read_handle) before it executes; the segmented test became is_segmented (scope_lines 183 -> 181, syntax_facts 343 -> 342).",
+      "approver": "Søren Bramer Schmidt (repository owner), approved 2026-12-23 (\"Approve all.\", Wave 2 decision OD-2, Option A: rows of execute_read and execute_fork_read restated, with metrics that do not grow, so a parked long-poll lets go of its stream handle), with the values the gate prints; the row was approved 2026-09-25 for the formal-verification closure merge"
     },
     {
       "path": "src/application/read_request.rs",

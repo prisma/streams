@@ -26,6 +26,7 @@ mod read_lineage;
 pub(crate) mod lineage;
 
 pub(crate) mod read_budget;
+mod read_wait;
 mod read_wire;
 
 pub(crate) mod read_keys;

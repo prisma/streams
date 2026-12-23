@@ -155,6 +155,7 @@ OWNERS = (
     owner('quota_offered', 'src/quota/offered.rs',
           'quota::offered:: dst_tests::fair_shed:: dst_tests::weighted_shares::'),
     owner('consumer_pull_wait', 'src/application/consumer/pull_wait.rs',
+          'application::consumer::pull_wait:: dst_tests::parked_handles:: '
           'dst_tests::parked_waits:: dst_tests::consumer_ dst_tests::read_memory::a_woken_pull'
           ' dst_tests::shared_cell_capacity::empty_pulls_are_held dst_tests::shared_cell_capacity::a_parked_pull'
           ' dst_tests::live_wait::'),
@@ -385,6 +386,10 @@ OWNERS = (
     owner('bootstrap_s3_store', 'src/bootstrap/s3_store.rs', 'bootstrap::'),
     owner('bootstrap_service_runtime', 'src/bootstrap/service_runtime.rs', 'bootstrap::service_runtime::'),
     owner('bootstrap_tests', 'src/bootstrap/tests.rs', 'bootstrap::'),
+    # A long-poll's parked wait, which holds its stream's waiter and not its handle.
+    owner('read_wait', 'src/application/read_wait.rs',
+          'dst_tests::parked_handles:: dst_tests::reads_applied:: dst_tests::read_memory_wakes:: '
+          'dst_tests::read_memory::a_woken_long_poll dst_tests::read_application::'),
     owner('read_request', 'src/application/read_request.rs', 'dst_tests::read_application:: dst_tests::reads_applied:: dst_tests::reads_applied_history:: dst_tests::read_memory::a_woken_long_poll dst_tests::read_memory_wakes:: dst_tests::reads_engine_closed:: dst_tests::fleet_handoff_reads::'),
     owner('http_serve', 'src/http/serve.rs', 'http::serve::'),
     owner('http_serve_drain', 'src/http/serve/drain.rs', 'http::serve::drain::'),
@@ -480,7 +485,8 @@ OWNERS = (
     # What parked readers wait on, whether or not the stream's handle is resident: its unit, and
     # reads that a durable and an applied group wake.
     owner('shard_waiters', 'src/shard/waiters.rs',
-          'shard::waiters:: dst_tests::reads_ring:: dst_tests::reads_applied::'),
+          'shard::waiters:: dst_tests::parked_handles:: dst_tests::reads_ring:: '
+          'dst_tests::reads_applied::'),
     owner('shard_resident', 'src/shard/resident.rs',
           'shard:: dst_tests::topology_policy::one_stream_carrying'),
     owner('transaction_publish', 'src/shard/transaction/publish.rs', 'shard::'),

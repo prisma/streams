@@ -349,9 +349,10 @@ impl ReadService {
         range: ReadRange,
         max_bytes: usize,
     ) -> Result<ReadPage, StorageFailure> {
-        read_stitched(self, desc, key, range, max_bytes)
-            .await
-            .map_err(StorageFailure::from)
+        // Boxed: only forks read this way, and every read's future would
+        // hold room for it, a parked long-poll's included.
+        let page = Box::pin(read_stitched(self, desc, key, range, max_bytes));
+        page.await.map_err(StorageFailure::from)
     }
     /// (engine, handle) for a stream's sole segment identity.
     pub(crate) async fn handle_of(
