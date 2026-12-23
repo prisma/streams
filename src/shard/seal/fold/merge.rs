@@ -6,7 +6,7 @@
 //! One merge, under the fold's serial lock and the process's one merge
 //! permit: the oldest eligible inputs of one level (each at most a quarter
 //! of the merge budget, together at most half; at least two) are read
-//! by chronological range, merged stream by stream (entries a consolidated chunk
+//! by chronological range, merged stream by stream (entries a joined chunk
 //! contains dropped), PUT and read back like a fold's object, then one
 //! batch puts the new pointer row and deletes the inputs' (WAL-flushed,
 //! durable; an error closes the engine). The same batch writes a `'G'` row
@@ -24,7 +24,7 @@ use super::postings;
 use bytes::Bytes;
 use slatedb::WriteBatch;
 
-use super::{FoldError, FoldSettings, finish, kept_entries};
+use super::{FoldError, FoldSettings, finish, kept_entries, lock, stage_locators};
 use crate::shard::ShardEngine;
 use crate::spill::directory::DirEntry;
 use crate::spill::object::ObjectId;
@@ -90,7 +90,14 @@ pub(super) fn merge_inputs(
 }
 
 impl ShardEngine {
+    /// What `p` is charged as a merge's input, its bytes less its postings: one
+    /// GET of its footer, once. The loop asks every tick while a level holds
+    /// enough objects, whether or not they fit a merge.
     async fn merge_charge(&self, p: &Pointer) -> Result<u64, FoldError> {
+        let charges = &self.fold_state().merge_charges;
+        if let Some(charge) = lock(charges).get(&p.id) {
+            return Ok(*charge);
+        }
         let footer = self
             .fetch_footer(p)
             .await
@@ -99,7 +106,9 @@ impl ShardEngine {
             .iter()
             .map(|f| format::posting_len(f.posting_count))
             .sum();
-        Ok(p.footer_off.saturating_sub(posting_bytes))
+        let charge = p.footer_off.saturating_sub(posting_bytes);
+        lock(charges).insert(p.id, charge);
+        Ok(charge)
     }
 
     async fn eligible_at_level<'a>(
@@ -124,6 +133,7 @@ impl ShardEngine {
     ) -> Result<Option<Vec<Pointer>>, FoldError> {
         let item_cap = s.merge_bytes / 4;
         let half_budget = s.merge_bytes / 2;
+        lock(&self.fold_state().merge_charges).retain(|id, _| set.contains_key(id));
         for level in 0..format::MAX_LEVEL {
             let fan_in = s
                 .fan_in
@@ -219,7 +229,7 @@ impl ShardEngine {
         fs.check_abort(super::test_hooks::FoldStep::Verified)?;
         let mut batch = WriteBatch::new();
         if let Some(built) = &built {
-            self.stage_locators(&mut batch, &built.pointer).await?;
+            stage_locators(&mut batch, built)?;
             batch.put(
                 runindex::pointer_key(id),
                 runindex::encode_pointer(&built.pointer),
@@ -288,7 +298,7 @@ impl ShardEngine {
             base,
             path,
             offsets,
-            footer: footer.as_ref().clone(),
+            footer,
         })
     }
 }

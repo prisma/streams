@@ -1,8 +1,10 @@
 //! The sealed-read caches (layout 6, DESIGN-6A §2.4, REVIEW-6A F15): one
 //! process-wide byte budget each, least recently used out first.
 //!
-//! - **Index cache**: run-index footers and runs, by object path and byte
-//!   offset, `INDEX_CACHE_BYTES`.
+//! - **Index cache**: one stream's runs and posting blocks, by run-index
+//!   object path and byte offset, `INDEX_CACHE_BYTES`. A footer, which has an
+//!   entry for every stream of a shard, is never kept: only a fold and its
+//!   merges read one.
 //! - **Chunk cache**: whole sealed chunks (at `chunk_off`) and single-anchor
 //!   slices (at `chunk_off + slice_start`, strictly inside the chunk) of at
 //!   most `CHUNK_CACHE_MAX_ITEM` bytes, by segment object path and byte
@@ -12,8 +14,8 @@
 //! entry is charged what it holds: its value's bytes, its key twice and
 //! `ENTRY_OVERHEAD`. A value over its cache's largest item is not kept, so
 //! one large item never empties a cache: an eighth of the chunk cache's
-//! budget, half of the index cache's, whose footers every sealed read
-//! consults. Every value is immutable (objects are written once,
+//! budget, half of the index cache's, where a long stream's run is read by
+//! every page of it. Every value is immutable (objects are written once,
 //! `PutMode::Create`), so a cached value is never stale.
 //!
 //! The scope is the process's data store, not the engine
@@ -35,9 +37,8 @@ use bytes::Bytes;
 /// The index cache's budget, beside the lane cache's
 /// (`shard::ShardEngine::LANE_CACHE_BYTES`) in the budget lines' sum
 /// (`budget::INDEX_AND_READ_BYTES`).
-pub(crate) const INDEX_CACHE_BYTES: u64 = 26 << 20;
-/// The largest value the index cache keeps. A footer has one entry per
-/// stream in its object, and every sealed read consults it.
+pub(crate) const INDEX_CACHE_BYTES: u64 = 8 << 20;
+/// The largest value the index cache keeps: a run of some 20,000 chunks.
 pub(crate) const INDEX_CACHE_MAX_ITEM: u64 = INDEX_CACHE_BYTES / 2;
 /// The chunk cache's budget.
 pub(crate) const CHUNK_CACHE_BYTES: u64 = 8 << 20;
@@ -255,11 +256,10 @@ pub(crate) fn evict_object(scope: &EngineScope, path: &str) {
     chunk_cache().evict_object(&key);
 }
 
-/// A cached run-index footer or run (decoded).
+/// A cached run (decoded) or posting range of a run-index object.
 #[derive(Clone, PartialEq)]
 pub(crate) enum IndexValue {
     Postings(Bytes),
-    Footer(std::sync::Arc<Vec<super::runindex::format::FooterEntry>>),
     Run(std::sync::Arc<Vec<super::directory::DirEntry>>),
 }
 

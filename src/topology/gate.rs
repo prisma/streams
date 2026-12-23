@@ -2,8 +2,7 @@
 //! writer outside the committer takes shared, around exactly one batch, and that a split takes
 //! exclusive to quiesce the parent.
 //!
-//! - **The writers:** fold, run-index merge, consolidation, the cleaner's copy, the collector's
-//!   `'G'` deletes, purge reclaim and its row deletes, the orphan sweep's cursor, and
+//! - **The writers:** fold, run-index merge, the cleaner's copy, the collector's `'G'` deletes, purge reclaim and its row deletes, the orphan sweep's cursor, and
 //!   `request_purge`. Each writes through `ShardEngine::write_index_batch`, which takes the gate
 //!   shared for exactly that one batch. `request_purge` alone never waits for it: it tries the
 //!   gate before `refs` and again for its batch, and answers `Busy` while a split holds it (its
@@ -26,8 +25,8 @@
 //!   split's snapshot pass until the release, the committer records every queue whose state row
 //!   a group writes, so the delta re-reads exactly those.
 //! - **"Collection off"** ([`MaintenanceGate::collection_off`]): while a split prepares, the
-//!   passes that delete or rewrite objects stand down (the orphan sweep, consolidation, the
-//!   cleaner, purge reclaim and the run-index merge). Seals, folds, trims and `request_purge`
+//!   passes that delete or rewrite objects stand down (the orphan sweep, the cleaner, purge
+//!   reclaim and the run-index merge). Seals, folds, trims and `request_purge`
 //!   continue: their rows are sentinel rows the split's delta covers, or objects its lists cover.
 //! - **"Final"** ([`MaintenanceGate::is_final`]): from the `'T'` a split or merge wrote, the
 //!   source's log is final. The operation sets it while it holds the gate exclusive, at the point

@@ -1,8 +1,8 @@
 #![cfg(test)]
 //! A split of a shard whose folded chunks a newer object superseded (S4-DESIGN §6.2 step 2.2;
-//! GATE-DECISION-meas149-reshaping-2026-11-16 F1a). A cleaner's copy and a consolidation each
-//! decrement the old object's `'R'` for every chunk they copy and write the new object's rows, but
-//! leave the old entries in the run-index object until a later fold or merge drops them. The
+//! GATE-DECISION-meas149-reshaping-2026-11-16 F1a). A cleaner's copy decrements the old object's
+//! `'R'` for every chunk it copies and writes the new object's rows, but leaves the old entries in
+//! the run-index object until a later fold or merge drops them. The
 //! reclaim's live set (`spill::gc::live_entries`) drops a superseded entry; a split's recount that
 //! kept it would count a chunk the parent's `'R'` no longer does, its sum check would fail, and
 //! every split of the shard would roll back until a fold stripped the old entries.
@@ -18,7 +18,6 @@ use crate::keyspace::tag::POINTER;
 use crate::spill::object::ObjectId;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
 
 /// The split of `cell`'s leaf `00`, which must publish: the children's `'R'` rows summed per
 /// object, and the parent's before it.
@@ -90,50 +89,44 @@ async fn a_split_after_a_cleaners_copy_counts_the_copy_not_its_original() {
     engine_shutdown(state).await;
 }
 
-/// The consolidator of `engine` finished `n` jobs, within 10 s.
-async fn consolidated(engine: &crate::shard::ShardEngine, n: u64) {
-    let t0 = Instant::now();
-    loop {
-        let c = engine.seal_json()["consolidation"].clone();
-        if c["done"].as_u64() >= Some(n) {
-            return;
-        }
-        assert!(
-            t0.elapsed() < Duration::from_secs(10),
-            "no consolidation: {c}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-/// **A shard whose folded small chunks a read consolidated splits.** The high stream of the leaf
-/// `00` takes ten more records, each sealed into its own object, and the leaf folds them all into a
-/// run-index object. A read of the stream from its start fetches the small chunks and consolidates
-/// them into one chunk of a new object: each original's `'R'` loses those chunks, while the run
-/// still names them. With no further fold, the split publishes, the children's `'R'` rows sum to
-/// the parent's per object, and the stream reads back as before.
+/// **A shard whose cleaner joined folded chunks splits.** Both streams of the leaf `00` take ten
+/// more records, each round sealed into one object the two share, and the leaf folds them all into
+/// a run-index object. The low stream is deleted and purged, and the cleaner copies the high
+/// stream's chunks, which continue each other, into fewer: each original's `'R'` row is zeroed,
+/// while the run still names every one. With no further fold, the split publishes, the children's
+/// `'R'` rows sum to the parent's per object, and the stream reads back as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_split_after_a_consolidation_of_folded_chunks_publishes() {
+async fn a_split_after_a_cleaners_copy_joined_folded_chunks_publishes() {
+    let _clock = crate::billing::billing_clock_lock().read().await;
     let cell = cell().await;
-    let (addr, parent) = (cell.addr, &cell.parent);
+    let (state, addr, parent) = (&cell.state, cell.addr, &cell.parent);
     drive(parent);
+    parent
+        .gc_state()
+        .configure(|s| s.clean_pays = |_, _, live_chunks, _| live_chunks > 0);
     for n in 0..10 {
-        assert_eq!(append(addr, &cell.high, 10 + n).await.0, 204, "append {n}");
+        for name in [&cell.low, &cell.high] {
+            assert_eq!(append(addr, name, 10 + n).await.0, 204, "append {n}");
+        }
         parent.seal_requested().await.expect("seal");
     }
     parent.fold_once().await.expect("fold");
-    let folded = counted(parent).await;
     let want = records(addr, &cell.high).await;
-    consolidated(parent, 1).await;
+    let desc = stored(state, &state.deployment.raw_adapter_sref(&cell.low)).await;
+    let path = format!("/v1/stream/{}", cell.low);
+    assert_eq!(hreq(addr, "DELETE", &path, &[], b"").await.0, 204, "delete");
+    sweep_until_purged(state, parent, desc.dynamic_segment_identity(0)).await;
+    parent.clean_pass().await.expect("clean");
     let after = counted(parent).await;
-    assert_ne!(after, folded, "the consolidation moved the chunks");
+    let chunks: u64 = after.values().map(|(chunks, _)| chunks).sum();
+    assert!(chunks < 10, "the copies joined chunks: {after:?}");
     assert!(
         !tagged(parent, POINTER).await.is_empty(),
         "the run still names them"
     );
 
-    let summed = split_publishes(&cell, "op-consolidated").await;
+    let summed = split_publishes(&cell, "op-joined").await;
     assert_eq!(summed, after, "the children's 'R' rows sum to the parent's");
     assert_eq!(records(addr, &cell.high).await, want);
-    engine_shutdown(&cell.state).await;
+    engine_shutdown(state).await;
 }

@@ -1,6 +1,5 @@
 //! The sealed-read caches' byte budget: least recently used out first, an
-//! oversized value never kept, the gauges exact; and the consolidation
-//! byte semaphore's size.
+//! oversized value never kept, the gauges exact.
 use super::cache::ByteLru;
 
 #[test]
@@ -57,7 +56,7 @@ fn a_value_over_an_eighth_of_the_budget_is_not_kept() {
 /// A cache keeps a value up to its largest item and not past it; the index
 /// cache's largest item is half its budget.
 #[test]
-fn the_index_cache_keeps_a_footer_up_to_half_its_budget() {
+fn the_index_cache_keeps_a_run_up_to_half_its_budget() {
     use super::cache::{INDEX_CACHE_BYTES, INDEX_CACHE_MAX_ITEM, index_cache};
     assert_eq!(INDEX_CACHE_MAX_ITEM, INDEX_CACHE_BYTES / 2);
     assert_eq!(index_cache().max_item(), INDEX_CACHE_MAX_ITEM);
@@ -70,20 +69,6 @@ fn the_index_cache_keeps_a_footer_up_to_half_its_budget() {
         [Some(630), None],
         "the older value left for the budget; the oversized one was never kept"
     );
-}
-
-/// The footer cliff is above the documented cell bound. A footer's decoded
-/// entry measured 82 B (100,004 entries, 8,200,328 B), so LIMITS.md's 65,536
-/// streams fit under the index cache's largest item; moving the cache, the
-/// entry or the bound the wrong way fails here.
-/// Past the largest item a read still works, fetching the footer whole
-/// behind `footer_permit`, slowly.
-#[test]
-fn a_footer_of_the_documented_stream_bound_fits_the_index_cache() {
-    use crate::spill::runindex::format::FooterEntry;
-    const MEASURED_ENTRY_BYTES: u64 = 82;
-    const _: () = assert!(size_of::<FooterEntry>() as u64 <= MEASURED_ENTRY_BYTES);
-    const _: () = assert!(65_536 * MEASURED_ENTRY_BYTES <= super::cache::INDEX_CACHE_MAX_ITEM);
 }
 
 /// A touch makes its value the most recent: every value inserted before
@@ -118,19 +103,9 @@ fn the_process_caches_keep_their_largest_item_and_report_their_budgets() {
     assert_eq!(j["index_cache"]["budget"], INDEX_CACHE_BYTES);
     assert_eq!(
         (CHUNK_CACHE_BYTES, INDEX_CACHE_BYTES),
-        (8 << 20, 26 << 20),
+        (8 << 20, 8 << 20),
         "the budgets the memory budget lines (spill::budget) add up"
     );
-}
-
-/// The consolidation semaphore holds one KiB permit per byte budgeted
-/// (whatever other tests hold, never more than the budget is free).
-#[test]
-fn the_consolidation_semaphore_admits_at_most_its_byte_budget() {
-    use super::budget::{CONSOLIDATION_BYTES, consolidation_permits};
-    let budget = usize::try_from(CONSOLIDATION_BYTES / 1024).unwrap();
-    assert_eq!(budget, 8192);
-    assert!(consolidation_permits().available_permits() <= budget);
 }
 
 /// A deleted object's keys leave the cache (GATE-DECISION-s22-join-2026-11-20 Addendum 79): every
@@ -194,9 +169,9 @@ fn a_deleted_object_leaves_both_process_caches_under_its_scope() {
     use super::cache::{EngineScope, IndexValue, chunk_cache, evict_object, index_cache};
     let (scope, other) = (EngineScope::default(), EngineScope::default());
     let path = "shards/00/hseg/evicted-by-scope";
-    let footer = || IndexValue::Footer(std::sync::Arc::new(Vec::new()));
+    let run = || IndexValue::Run(std::sync::Arc::new(Vec::new()));
     for at in [&scope, &other] {
-        index_cache().insert(&at.key(path), 0, footer(), 8);
+        index_cache().insert(&at.key(path), 0, run(), 8);
         chunk_cache().insert(&at.key(path), 0, bytes::Bytes::from_static(b"chunk"), 5);
     }
     evict_object(&scope, path);

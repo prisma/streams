@@ -12,10 +12,10 @@
 //!   `ver:u8=1 level:u8 len:varint footer_off:varint footer_len:varint
 //!   runs:varint entries:varint seals:varint orphan_chunks:varint
 //!   orphan_bytes:varint created_ms:varint`. `seals` counts the directory
-//!   rows the object's lineage folded; `orphan_*` the chunks a consolidation
-//!   superseded (still stored until package 6 frees them).
+//!   rows the object's lineage folded; `orphan_*` the chunks a cleaner's
+//!   copy superseded.
 //! - The orphan row: `0xFF×16 ‖ 'O' ‖ epoch BE ‖ seq BE` →
-//!   `ver:u8=1 chunks:varint bytes:varint`, written by a consolidation
+//!   `ver:u8=1 chunks:varint bytes:varint`, written by a cleaner's copy
 //!   beside its directory row (the chunks it superseded) and folded into
 //!   the next pointer row's counters.
 //! - How chunks tile offsets across the directory and the objects
@@ -64,7 +64,7 @@ pub(crate) fn orphan_key(id: ObjectId) -> Vec<u8> {
     sentinel_key(ORPHAN_TAG, id)
 }
 
-/// Chunks a consolidation superseded: stored, never read again.
+/// Chunks a cleaner's copy superseded: never read again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Orphans {
     pub(crate) chunks: u64,

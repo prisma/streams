@@ -221,11 +221,13 @@ impl Window {
             return Ok(true);
         }
         let forced = f.first <= self.from;
-        if !self.charge(u64::from(f.run_len), forced) {
+        let len = u64::from(f.run_len);
+        // A run its row holds costs the read's index budget nothing.
+        if loc.run.is_none() && !self.charge(len, forced) {
             return Ok(false);
         }
         let run = engine
-            .fetch_located_run(loc.id, f, || self.charge(u64::from(f.run_len), forced))
+            .fetch_located_run(loc, || self.charge(len, forced))
             .await?;
         if !self.select(engine, loc, &run, forced).await? {
             return Ok(false);
@@ -378,7 +380,7 @@ impl ShardEngine {
             if loc.entry.first >= window.to {
                 continue;
             }
-            // Keep the earliest runs. A later consolidation can start
+            // Keep the earliest runs. A later object's joined chunk can start
             // before an earlier locator, so order by first for tiling.
             rows.insert((loc.entry.first, loc.entry.last, loc.id), loc);
             if rows.len() > MAX_CHUNKS_LOOKED_AT
@@ -601,6 +603,7 @@ mod test_support {
             id,
             entry: decoded[0].0.clone(),
             base: 0,
+            run: None,
         };
         let mut w_run = blank_window(2, fp);
         w_run.from = 1;
@@ -706,7 +709,8 @@ mod test_support {
                 orphans: crate::spill::runindex::Orphans::default(),
                 created_ms: 0,
             };
-            let (k, v) = catalog::encode(&pointer, &decoded[0].0, 0);
+            let run = crate::spill::runindex::format::encode_run(&decoded[0].1).unwrap();
+            let (k, v) = catalog::encode(&pointer, &decoded[0].0, 0, &run);
             batch.put(k, v);
         }
         engine.db.write(batch).await.unwrap();
@@ -817,7 +821,7 @@ mod test_support {
             orphans: crate::spill::runindex::Orphans::default(),
             created_ms: 0,
         };
-        let (k, v) = catalog::encode(&pointer, &decoded[0].0, 0);
+        let (k, v) = catalog::encode(&pointer, &decoded[0].0, 0, &[]);
         engine.db.put(&k, &v).await.unwrap();
         let steps = engine
             .keyed_steps(
@@ -907,6 +911,7 @@ mod test_support {
             id,
             entry: fe,
             base: 0,
+            run: None,
         };
         // Exhaust budget beforehand: forced boundary run still fetches directory +
         // Block 0 (f.first <= (fp, 0)), then clamps window.to at Block 1's first offset.

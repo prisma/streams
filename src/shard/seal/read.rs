@@ -8,9 +8,10 @@
 //! 1. below the boundary, from the ring when it holds the whole sealed
 //!    part, else from the segment objects: the chunks of the in-memory
 //!    directory and of the runs the fold wrote to run-index objects, found
-//!    by the stream's locator rows (`spill::postings::catalog`), tiled from
-//!    the one holding `from` (`spill::runindex::tiling`: the holder with the
-//!    largest last offset, so a consolidated chunk wins), one ranged GET per
+//!    by the stream's locator rows, which hold the small ones themselves
+//!    (`spill::postings::catalog`), tiled from the one holding `from`
+//!    (`spill::runindex::tiling`: the holder with the largest last offset, so
+//!    a cleaner's joined chunk wins), one ranged GET per
 //!    chunk (from the last anchor at or before the offset due to the first
 //!    anchor past the window or the byte budget) unless the chunk cache
 //!    holds it whole, at most `MAX_IN_FLIGHT` at
@@ -263,7 +264,6 @@ impl ShardEngine {
         let mut bodies = stream::iter(gets).buffered(MAX_IN_FLIGHT);
         let mut part = Part::new();
         let mut due = scan.from;
-        let mut wholes = Vec::new();
         let mut spent = false;
         for step in &steps {
             let plan = match step {
@@ -280,9 +280,6 @@ impl ShardEngine {
             let body = body?;
             let served_before = part.out.frames.len();
             let pages = admit_plan(hash, plan, &body)?;
-            if plan.whole {
-                wholes.push((plan.entry.clone(), body));
-            }
             if part.take_pages(pages, &mut due, scan, key_filter) {
                 spent = true;
                 break;
@@ -291,7 +288,6 @@ impl ShardEngine {
                 sp.counters.summary_misses.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.offer_consolidation(hash, wholes);
         if !spent {
             part.reached = due >= scan.to;
         }
@@ -306,31 +302,11 @@ impl ShardEngine {
         hash: [u8; 16],
         scan: RingScan,
     ) -> Result<Vec<Span>, RangeReadError> {
-        let picks = self.sealed_pick_entries(hash, scan).await?;
-        Ok(picks
-            .iter()
-            .map(crate::shard::seal::fold::span_of)
-            .collect())
-    }
-
-    /// The chunks a sealed read of `scan` would fetch (the consolidator's
-    /// re-check: a job copies exactly these, or nothing).
-    pub(crate) async fn sealed_pick_entries(
-        &self,
-        hash: [u8; 16],
-        scan: RingScan,
-    ) -> Result<Vec<DirEntry>, RangeReadError> {
         let _pin = self.gc_state().pin();
         let candidates = self.sealed_candidates(hash, scan).await?.list;
         let spans: Vec<Span> = candidates.iter().map(Candidate::span).collect();
         let picks = tile(&spans, scan.from, scan.to, MAX_CHUNKS_LOOKED_AT);
-        Ok(picks
-            .into_iter()
-            .filter_map(|i| match candidates.get(i) {
-                Some(Candidate::Chunk(e)) => Some(e.clone()),
-                _ => None,
-            })
-            .collect())
+        Ok(picks.into_iter().map(|i| spans[i]).collect())
     }
 
     /// The chunks that may serve an unkeyed read of `scan`: the directory's
@@ -338,11 +314,11 @@ impl ShardEngine {
     /// after: a fold writes its runs' locators before it removes the entries it
     /// folded, so no chunk is in neither). Runs are fetched in offset order
     /// while they start within the reach of the chunks so far, so every
-    /// chunk holding an offset the read serves is a candidate (a
-    /// consolidated chunk supersedes the chunks it copied, which the
-    /// collector may have deleted). The directory alone serves when it tiles
-    /// the window: an original's `'K'` row is older than its consolidation's,
-    /// so it is never folded later.
+    /// chunk holding an offset the read serves is a candidate (a cleaner's
+    /// copy supersedes the chunks it copied, which the collector may have
+    /// deleted). The directory alone serves when it tiles the window: an
+    /// original's `'K'` row is older than its copy's, so it is never folded
+    /// later.
     async fn sealed_candidates(
         &self,
         hash: [u8; 16],
@@ -367,14 +343,14 @@ impl ShardEngine {
         }
         // Every run starting within the reach so far is fetched, even once
         // the chunks found tile the window: a later object may hold a
-        // consolidated chunk that supersedes them, whose originals' objects
-        // the collector may have deleted (`seal::gc`).
+        // cleaner's copy that supersedes them, whose originals' objects the
+        // collector may have deleted (`seal::gc::clean`).
         for run in self.located_runs(hash, scan).await? {
             candidates.sort_by_key(|c| c.span().first);
             if run.entry.first > Reach::of(&candidates, scan).end {
                 break;
             }
-            let entries = self.fetch_located_run(run.id, &run.entry, || true).await?;
+            let entries = self.fetch_located_run(&run, || true).await?;
             let held = entries.iter().filter(|e| e.last >= scan.from).cloned();
             candidates.extend(held.map(Candidate::Chunk));
         }
@@ -390,7 +366,7 @@ impl ShardEngine {
     /// objects it is in (at most one a live object). The row holds what the
     /// object's footer says of the run, so no footer, which holds every stream
     /// of the shard, is fetched to find it.
-    async fn located_runs(
+    pub(super) async fn located_runs(
         &self,
         hash: [u8; 16],
         scan: RingScan,

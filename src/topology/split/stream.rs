@@ -1,7 +1,7 @@
 //! The split's streamed plan (GATE-DECISION-s22-join-2026-11-20 Addenda 132 and 133): each child's
 //! counts from the source's sentinel rows and the run-index objects its `'I'` rows name, with no
 //! run index held decoded. A stream's live chunks are judged over all of its entries at once
-//! (`gc::live_entries`: an equal span in two objects keeps the newer, a consolidated chunk drops
+//! (`gc::live_entries`: an equal span in two objects keeps the newer, a joined chunk drops
 //! the chunks it covers), so the pass goes by stream, not by object: every object's runs are sorted
 //! by stream hash, strictly, and its footer names each run's offset and length. The pass reads each
 //! object's footer and keeps those boundaries only; it then reads the runs a segment of the hash

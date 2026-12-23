@@ -73,10 +73,9 @@ streams it cannot let go, those with unsealed records or a request in flight,
 count toward its split line, 70% of the same figure (edge change #312). The
 65,536 is the per-stream maps' bound, not a hot-set guarantee. Streams per shard
 are comfortable to about 100k on a 1 GiB cell. A sealed read finds its stream's
-runs by the stream's own rows; a run-index object's footer, which holds every
-stream of the shard, is read whole only to fold, merge and purge, and past about
-200k streams in one object it is no longer cached and those fetch it one at a
-time, slowly. Measured 2026-11-06 (at the prior `HANDLE_MAX_RESIDENT = 8,192` cap):
+runs by the stream's own rows, and so does its purge; a run-index object's
+footer, which holds every stream of the shard, is read whole only to fold and to
+merge, one at a time, and is never cached. Measured 2026-11-06 (at the prior `HANDLE_MAX_RESIDENT = 8,192` cap):
 100,000 tiny streams touched at 300/s on a 1 GiB dedicated cell, peak 356 MiB,
 no shed.
 

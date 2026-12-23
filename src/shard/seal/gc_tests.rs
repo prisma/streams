@@ -8,17 +8,15 @@
 //!   deleted, the other streams read back exactly, and a later load of the
 //!   stream fails; purging every stream leaves no segment object;
 //! - a crash between an object's PUT and its commit (seal, fold,
-//!   consolidation) leaves an orphan the sweep deletes, never an object in
+//!   cleaner's copy) leaves an orphan the sweep deletes, never an object in
 //!   flight; a fenced writer's object is swept by the new owner;
 //! - a `'G'` row outlives a restart and its object is deleted only after
 //!   the grace, counted from the restart;
 //! - a sealed read that planned with a chunk keeps its object stored while
 //!   it runs, and reads it exactly;
-//! - a consolidation offered before a purge and run after it supersedes
-//!   nothing (no second decrement);
 //! - a purge refuses a group that also writes the stream, and an append
 //!   after it fails;
-//! - the physical size (G10) is exact through consolidation and purge.
+//! - the physical size (G10) is exact through a cleaner's copy and a purge.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -217,16 +215,15 @@ pub(super) async fn purge_now(engine: &Arc<ShardEngine>, hash: [u8; 16]) -> u64 
     }
 }
 
-async fn wait_consolidations(engine: &Arc<ShardEngine>, n: u64) {
-    let c = &engine.layout.seal.fold.consolidator;
-    let t0 = Instant::now();
-    while get(&c.done) + get(&c.skipped) + get(&c.failed) < n {
-        assert!(
-            t0.elapsed() < Duration::from_secs(10),
-            "the consolidator never finished"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+/// Every object of the shard a candidate the cleaner's next pass copies, at
+/// whatever it saves: a stream's chunks that continue each other join.
+pub(super) async fn copy_everything(engine: &Arc<ShardEngine>) {
+    engine.gc_state().configure(|s| {
+        s.purge_delay = Duration::ZERO;
+        s.clean_pays = |_, _, live_chunks, _| live_chunks > 0;
+    });
+    engine.set_l0_line(4_096);
+    engine.recount_totals().await;
 }
 
 /// One append that may fail (a purged stream's).
@@ -263,8 +260,7 @@ async fn try_append(engine: &Arc<ShardEngine>, hash: [u8; 16]) -> Result<u64, St
     }
 }
 
-/// The stream's chunks as one consolidation job would carry them: each
-/// whole chunk's bytes from the store.
+/// The stream's live chunks, each with its whole bytes from the store.
 pub(super) async fn whole_chunks(rig: &Rig, hash: [u8; 16]) -> Vec<(DirEntry, Bytes)> {
     let mut out = Vec::new();
     for e in rig.engine.live_chunks(hash).await.unwrap() {
@@ -295,19 +291,8 @@ async fn a_purge_reclaims_exactly_its_streams_chunks_and_their_objects() {
     let none = BTreeSet::new();
     let a = audit(&rig, &none, "after the seals").await;
     assert!(a.live_chunks > 16, "{a:?}");
-    // A cold walk of stream 0 consolidates its ten one-stream seals.
     let oracle = oracle.into_inner().unwrap();
     read_all(&rig, &oracle, &BTreeSet::new(), "the first walk").await;
-    wait_consolidations(&rig.engine, 1).await;
-    assert_eq!(get(&rig.engine.layout.seal.fold.consolidator.done), 1);
-    let a = audit(&rig, &none, "after the consolidation").await;
-    assert!(
-        a.garbage >= 8,
-        "the one-chunk objects it superseded wait for their delete: {a:?}"
-    );
-    assert!(rig.engine.collect().await.unwrap() >= 8);
-    audit(&rig, &none, "after their deletes").await;
-    read_all(&rig, &oracle, &BTreeSet::new(), "after the deletes").await;
     // Purge stream 1: exactly its chunks are decremented.
     let victim = streams[1];
     let chunks = rig.engine.live_chunks(victim).await.unwrap().len() as u64;
@@ -417,11 +402,10 @@ async fn objects_put_without_their_commit_are_swept_and_objects_in_flight_are_no
     parked.expect("the parked seal commits");
     let none = BTreeSet::new();
     audit(&rig, &none, "after the sweep").await;
-    // A consolidation whose batch fails: its object is swept too, and it
+    // A cleaning pass whose batch fails: its copy is swept too, and it
     // decremented nothing.
     rounds(&rig, &mut rng, &streams[..1], &oracle, 8).await;
-    let job = whole_chunks(&rig, streams[0]).await;
-    assert!(job.len() >= 8);
+    copy_everything(&rig.engine).await;
     rig.engine
         .layout
         .seal
@@ -429,12 +413,11 @@ async fn objects_put_without_their_commit_are_swept_and_objects_in_flight_are_no
         .hooks
         .fail_next_batch
         .store(true, Ordering::Relaxed);
-    rig.engine.offer_consolidation(streams[0], job);
-    wait_consolidations(&rig.engine, 1).await;
-    assert_eq!(get(&rig.engine.layout.seal.fold.consolidator.failed), 1);
+    let copy = rig.engine.clean_pass().await;
+    assert!(copy.is_err(), "the copy's batch failed: {copy:?}");
     let orphans = unnamed(&rig, &["hseg"]).await;
-    assert_eq!(orphans.len(), 1, "the consolidation's object");
-    audit(&rig, &orphans, "after the failed consolidation").await;
+    assert_eq!(orphans.len(), 1, "the copy");
+    audit(&rig, &orphans, "after the failed copy").await;
     assert_eq!(rig.engine.sweep_orphans().await.unwrap().orphans, 1);
     audit(&rig, &none, "after the second sweep").await;
     let oracle = oracle.into_inner().unwrap();
@@ -603,20 +586,18 @@ async fn a_read_that_planned_with_a_chunk_keeps_its_object_until_it_ends() {
     rounds(&rig, &mut rng, &[hash], &oracle, 10).await;
     rig.engine.fold_once().await.unwrap();
     let oracle = oracle.into_inner().unwrap();
-    let job = whole_chunks(&rig, hash).await;
-    assert_eq!(job.len(), 10);
+    assert_eq!(rig.engine.live_chunks(hash).await.unwrap().len(), 10);
     // A read parks at its first GET, having planned with the originals.
     let hold = Hold::new();
     *rig.engine.layout.seal.hooks.get_hold.lock().unwrap() = Some(hold.clone());
     let o = oracle[&hash].clone();
-    let consolidate = async {
+    let copy = async {
         hold.wait_entered().await;
-        // The consolidation supersedes every original: each one-chunk
-        // object reaches zero.
-        rig.engine.offer_consolidation(hash, job);
-        wait_consolidations(&rig.engine, 1).await;
-        assert_eq!(get(&rig.engine.layout.seal.fold.consolidator.done), 1);
-        let a = audit(&rig, &BTreeSet::new(), "after the consolidation").await;
+        // The copy supersedes every original: each one-chunk object
+        // reaches zero.
+        copy_everything(&rig.engine).await;
+        assert_eq!(rig.engine.clean_pass().await.unwrap().copied_chunks, 10);
+        let a = audit(&rig, &BTreeSet::new(), "after the copy").await;
         assert_eq!(a.garbage, 10);
         assert_eq!(
             rig.engine.collect().await.unwrap(),
@@ -627,10 +608,7 @@ async fn a_read_that_planned_with_a_chunk_keeps_its_object_until_it_ends() {
         *rig.engine.layout.seal.hooks.get_hold.lock().unwrap() = None;
         hold.release();
     };
-    let (read, ()) = tokio::join!(
-        read_back(&rig.engine, hash, &o, Deliver::Durable),
-        consolidate
-    );
+    let (read, ()) = tokio::join!(read_back(&rig.engine, hash, &o, Deliver::Durable), copy);
     read.expect("the pinned read reads its chunks exactly");
     let none = BTreeSet::new();
     assert_eq!(
@@ -639,16 +617,9 @@ async fn a_read_that_planned_with_a_chunk_keeps_its_object_until_it_ends() {
         "deleted once it ended"
     );
     audit(&rig, &none, "after the deletes").await;
-    read_all(
-        &rig,
-        &oracle,
-        &BTreeSet::new(),
-        "from the consolidated chunk",
-    )
-    .await;
-    // The consolidated chunk folded into a later run-index object than the
-    // originals' (whose objects are gone): a read takes both runs and
-    // picks the consolidated chunk.
+    read_all(&rig, &oracle, &BTreeSet::new(), "from the copy").await;
+    // The copy folded into a later run-index object than the originals'
+    // (whose objects are gone): a read takes both runs and picks the copy.
     // A restart: no chunk cache holds the originals any more.
     rig.engine.fold_once().await.unwrap();
     let rig = reopen(rig).await;
@@ -663,39 +634,6 @@ async fn a_read_that_planned_with_a_chunk_keeps_its_object_until_it_ends() {
         &oracle,
         &BTreeSet::new(),
         "through two run-index objects",
-    )
-    .await;
-    rig.engine.begin_close();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_consolidation_offered_before_a_purge_supersedes_nothing_after_it() {
-    let rig = gc_rig("gc-race").await;
-    let mut rng = StdRng::seed_from_u64(0x6C06);
-    let streams = hashes(&mut rng, 2);
-    let oracle = Mutex::new(Oracle::new());
-    rounds(&rig, &mut rng, &streams, &oracle, 10).await;
-    let job = whole_chunks(&rig, streams[0]).await;
-    purge_now(&rig.engine, streams[0]).await;
-    rig.engine.offer_consolidation(streams[0], job);
-    wait_consolidations(&rig.engine, 1).await;
-    let c = &rig.engine.layout.seal.fold.consolidator;
-    assert_eq!(
-        (get(&c.done), get(&c.skipped)),
-        (0, 1),
-        "a dead stream is not consolidated"
-    );
-    assert_eq!(get(&rig.engine.gc_state().counters.inexact), 0);
-    let none = BTreeSet::new();
-    audit(&rig, &none, "after the refused job").await;
-    rig.engine.collect().await.unwrap();
-    audit(&rig, &none, "after the deletes").await;
-    let oracle = oracle.into_inner().unwrap();
-    read_all(
-        &rig,
-        &oracle,
-        &BTreeSet::from([streams[0]]),
-        "the live stream",
     )
     .await;
     rig.engine.begin_close();
@@ -795,7 +733,7 @@ pub(super) fn late_append(hash: [u8; 16]) -> crate::shard::AppendReq {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn the_physical_size_is_exact_through_consolidation_and_purge() {
+async fn the_physical_size_is_exact_through_a_copy_and_a_purge() {
     let rig = gc_rig("gc-g10").await;
     let hash = [0x52; 16];
     let oracle = Mutex::new(Oracle::new());
@@ -833,9 +771,8 @@ async fn the_physical_size_is_exact_through_consolidation_and_purge() {
         refs, sealed,
         "the shard's live bytes are the stream's sealed chunks"
     );
-    let job = whole_chunks(&rig, hash).await;
-    rig.engine.offer_consolidation(hash, job);
-    wait_consolidations(&rig.engine, 1).await;
+    copy_everything(&rig.engine).await;
+    assert_eq!(rig.engine.clean_pass().await.unwrap().copied_chunks, 9);
     let after = chunks(&rig.engine.live_chunks(hash).await.unwrap());
     assert!(after < sealed, "one chunk header instead of nine");
     assert_eq!(
@@ -862,14 +799,14 @@ async fn a_reclaim_runs_in_bounded_batches_and_resumes_after_a_failed_one() {
     let chunks = rig.engine.live_chunks(hash).await.unwrap().len() as u64;
     assert_eq!(chunks, 10);
     rig.engine.request_purge(hash, 0).await.unwrap();
-    // One locator sweep, then the second reclaim batch fails without writing.
+    // The second reclaim batch fails without writing.
     rig.engine
         .layout
         .seal
         .fold
         .hooks
         .fail_nth_batch
-        .store(3, Ordering::Relaxed);
+        .store(2, Ordering::Relaxed);
     let first = rig.engine.purge_stream(hash).await;
     assert!(
         first.is_err(),

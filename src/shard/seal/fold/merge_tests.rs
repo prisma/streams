@@ -168,10 +168,7 @@ fn a_merge_drops_the_entries_a_later_chunk_contains_and_sums_its_inputs() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(
-        built.dropped, 2,
-        "the two chunks the consolidated one holds"
-    );
+    assert_eq!(built.dropped, 2, "the two chunks the joined one holds");
     let p = &built.pointer;
     assert_eq!((p.level, p.runs, p.entries, p.seals), (1, 2, 2, 5));
     assert_eq!(p.orphans, o(3, 30));
@@ -295,22 +292,13 @@ async fn a_childs_merge_keeps_only_its_own_ranges_streams() {
     assert_eq!(rig.engine.index_entries(sibling).await.unwrap().len(), 2);
     *rig.engine.gc_state().range_override.lock().unwrap() =
         Some(crate::keyspace::range::Range::of("0"));
-    rig.engine
-        .merge_once()
-        .await
-        .expect("a merge is due")
-        .unwrap();
-    assert_eq!(
-        rig.engine.layout.seal.fold.set().len(),
-        1,
-        "one merged object"
-    );
+    let merge = rig.engine.merge_once().await.expect("a merge is due");
+    let merged = merge.unwrap().expect("one merged object");
+    assert_eq!(rig.engine.layout.seal.fold.set().len(), 1);
     assert_eq!(rig.engine.index_entries(own).await.unwrap().len(), 2);
-    assert_eq!(
-        rig.engine.index_entries(sibling).await.unwrap(),
-        Vec::<DirEntry>::new(),
-        "the sibling's entries are not carried"
-    );
+    let footer = rig.engine.fetch_footer(&merged).await.unwrap();
+    let carried: Vec<_> = footer.iter().map(|f| (f.hash, f.entries)).collect();
+    assert_eq!(carried, [(own, 2)], "the sibling's entries are not carried");
     rig.engine.begin_close();
 }
 
@@ -319,6 +307,7 @@ async fn a_multipart_merge_streams_postings_larger_than_the_input_cap() {
     use super::postings::{Segment, Source};
     use crate::spill::object::{CHUNK_CRC_LEN, CHUNK_HEADER_LEN, DIR_ENTRY_LEN};
     use crate::spill::postings::seed::Seed;
+    use object_store::ObjectStoreExt;
     let rig = rig_with("posting-merge", manual(), 0, Duration::from_millis(2)).await;
     let engine = &rig.engine;
     let fs = engine.fold_state();
@@ -364,7 +353,12 @@ async fn a_multipart_merge_streams_postings_larger_than_the_input_cap() {
     let footer = engine.fetch_footer(&merged).await.unwrap();
     assert_eq!(footer[0].posting_count, 261_000);
     assert_eq!(footer[0].run_off, format::posting_len(261_000));
-    let runs = engine.fetch_run(&merged, &footer[0]).await.unwrap();
+    let path = object_store::path::Path::from(engine.run_index_path(merged.id));
+    let object = engine.data_store.get(&path).await.unwrap();
+    let body = object.bytes().await.unwrap();
+    let at = usize::try_from(footer[0].run_off).unwrap();
+    let run = &body[at..at + footer[0].run_len as usize];
+    let runs = format::decode_run(run).unwrap();
     assert_eq!(
         runs.iter().map(|e| e.first).collect::<Vec<_>>(),
         [0, 260_000]

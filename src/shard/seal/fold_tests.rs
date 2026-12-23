@@ -126,27 +126,11 @@ async fn read_all(rig: &Rig, oracle: &Oracle, what: &str) {
     }
 }
 
-/// Every consolidation a read offered has finished: one in flight publishes
-/// its entry before its `'K'` row commits (as a seal does), which the
-/// tiling check would read as an entry no row names.
-async fn consolidations_done(rig: &Rig) {
-    let c = &rig.engine.layout.seal.fold.consolidator;
-    let t0 = std::time::Instant::now();
-    while get(&c.done) + get(&c.skipped) + get(&c.failed) < get(&c.offered) {
-        assert!(
-            t0.elapsed() < Duration::from_secs(10),
-            "the consolidator never finished"
-        );
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-}
-
 /// The tiling invariant across the directory and the run-index objects:
 /// the chunks a read picks tile `[0, absorbed)` with no gap, and every
 /// directory entry is still named by a `'K'` row.
 async fn check_tiling(rig: &Rig, streams: &[[u8; 16]], what: &str) {
     settle(&rig.engine).await;
-    consolidations_done(rig).await;
     let rows = directory_rows(rig).await;
     for hash in streams {
         let handle = rig.engine.stream_handle(*hash).await.unwrap();
@@ -228,8 +212,9 @@ async fn a_fold_moves_every_directory_row_into_one_object() {
     let oracle = oracle.into_inner().unwrap();
     read_all(&rig, &oracle, "after the fold").await;
     let fold = &rig.engine.layout.seal.fold.counters;
-    assert_eq!(get(&fold.footer_gets), 1, "one footer GET, then the cache");
-    assert!(get(&fold.run_gets) >= streams.len() as u64);
+    assert_eq!(get(&fold.footer_gets), 1, "the fold's read-back alone");
+    let past_a_row = rows.values().filter(|run| run.len() > 4).count() as u64;
+    assert!(past_a_row > 0 && get(&fold.run_gets) >= past_a_row);
     assert!(
         rig.engine.fold_once().await.unwrap().object.is_none(),
         "nothing left to fold"
@@ -876,13 +861,6 @@ async fn a_gap_a_corrupt_index_row_leaves_answers_corruption_and_nothing_else_do
         "the 'K' row and the pointer row"
     );
     assert!(rig.engine.layout.seal.fold.set().is_empty());
-    assert!(
-        rig.engine
-            .runs_of(&c, 0, u64::MAX)
-            .await
-            .unwrap()
-            .is_empty()
-    );
     assert_eq!(read_result(&rig, c, 0, None).await, Ok(3), "located");
     let prefix = crate::spill::postings::catalog::prefix(&c);
     let mut rows = rig.engine.db.scan_prefix(&prefix[..], ..).await.unwrap();

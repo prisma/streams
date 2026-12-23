@@ -54,8 +54,7 @@ async fn own_and_ancestor(rig: &Rig) -> (ObjectId, ObjectId) {
     (own, ancestor)
 }
 
-/// A decrement (the purge's reclaim, a consolidation's or the cleaner's
-/// commit) that zeroes both rows stages `'G'` for the own object and `'E'`
+/// A decrement (the purge's reclaim, the cleaner's commit) that zeroes both rows stages `'G'` for the own object and `'E'`
 /// for the ancestor's, and reports both as zeroed, so reads pin both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn an_ancestors_last_reference_becomes_a_pending_release_never_garbage() {

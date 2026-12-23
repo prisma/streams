@@ -259,10 +259,6 @@ impl ShardEngine {
         );
         let folder = self.clone();
         self.spawn_required("seal-fold", async move { folder.fold_loop().await });
-        let consolidator = self.clone();
-        self.spawn_required("seal-consolidate", async move {
-            consolidator.consolidate_loop().await
-        });
         let collector = self.clone();
         self.spawn_required("seal-gc", async move { collector.gc_loop().await });
         let watch = self.clone();

@@ -4,7 +4,7 @@
 //! stream's, sealed beside streams that died) is rewritten. Its live chunks
 //! are copied into a new object, which supersedes them (a newer object wins
 //! an equal span, `spill::runindex::tiling`; a stream's contiguous chunks are
-//! consolidated into one), and the old object is released through the
+//! joined into one), and the old object is released through the
 //! collector's decrements, pins and grace.
 //!
 //! The rule, `clean_pays`: rewrite when a month of the dead bytes' storage
@@ -51,7 +51,8 @@
 //!   (`clean_pays_over`); a queue's chunks are never joined in the copy;
 //! - the live chunks are fetched (ranged GETs, self-verifying) and the copy
 //!   object PUT before the refcount lock, within a pass budget of bytes and
-//!   GETs drawn from the process's consolidation permits;
+//!   GETs, under the process's one merge permit: what a pass holds is inside
+//!   the merge's budget line (`spill::budget::MERGE_BUFFER_BYTES`);
 //! - under the lock every copied chunk is checked again (still in its
 //!   stream's live set, a queue's `'H'` row and intervals read again, never
 //!   from the gather); any change abandons the copy object whole
@@ -62,8 +63,8 @@
 //! No pass while the shard log is at its L0 watermark's yield mark.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
 
 use bytes::Bytes;
 use object_store::{ObjectStoreExt, PutMode, PutOptions, PutPayload};
@@ -141,6 +142,9 @@ const CANDIDATES: usize = 4096;
 /// One pass's copies at most: live bytes and GETs.
 const PASS_BYTES: u64 = 4 << 20;
 const PASS_GETS: u64 = 64;
+/// What a pass holds at most; a larger chunk is never copied.
+const HELD_BYTES: u64 = 8 << 20;
+const _: () = assert!(HELD_BYTES < crate::spill::budget::MERGE_BUFFER_BYTES);
 
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
@@ -258,14 +262,17 @@ pub(crate) struct CleanReport {
 
 /// The chunks a pass copies: (old entry, its whole chunk's bytes).
 type Copied = Vec<(DirEntry, Bytes)>;
-/// The copied chunks by stream.
-type ByStream = BTreeMap<[u8; 16], Copied>;
+/// Chunks by stream: gathered, and once the copy holds their bytes.
+type ByStream<C> = BTreeMap<[u8; 16], Vec<C>>;
 
-/// Gathered chunks together with the consolidation permits held across
-/// `write_copy`.
-struct Gathered {
-    copied: Copied,
-    permits: Vec<tokio::sync::SemaphorePermit<'static>>,
+/// A copy object the store has: what its batch needs of it, and the entries it
+/// supersedes.
+struct CopyObject<'a> {
+    claim: super::ObjectClaim<'a>,
+    len: usize,
+    chunks: Vec<object::EncodedChunk>,
+    keys: Vec<Summary>,
+    old: ByStream<DirEntry>,
 }
 
 impl ShardEngine {
@@ -275,19 +282,21 @@ impl ShardEngine {
         if gc.clean.len() == 0 || gc.gate.collection_off() || self.layout.l0.at_yield_mark() {
             return Ok(CleanReport::default());
         }
-        let Gathered {
-            copied,
-            permits: _permits,
-        } = self.gather().await?;
+        // Held while the pass holds chunks, and no lock is taken under it: a
+        // merge waits for it with its shard's fold lock held, and a purge for
+        // that lock with `refs` held.
+        let Ok(one) = crate::spill::budget::merge_permit().acquire().await else {
+            return Ok(CleanReport::default());
+        };
+        let copied = self.gather().await?;
         if copied.is_empty() {
             return Ok(CleanReport::default());
         }
-        self.write_copy(copied).await
+        self.write_copy(copied, one).await
     }
 
-    /// The due candidates' live chunks, fetched within the pass budget and
-    /// the process's consolidation permits (acquired per chunk before its GET).
-    async fn gather(&self) -> Result<Gathered, GcError> {
+    /// The due candidates' live chunks, fetched within the pass budget.
+    async fn gather(&self) -> Result<Copied, GcError> {
         let gc = self.gc_state();
         let s = gc.settings();
         let now = crate::shard::now_ms().unsigned_abs();
@@ -295,7 +304,6 @@ impl ShardEngine {
         let most = duration_ms(s.totals_every);
         let mut sets = LiveSets::new();
         let mut copied = Copied::new();
-        let mut permits = Vec::new();
         let mut budget = (0u64, 0u64);
         for (id, row) in gc.clean.due(now, duration_ms(s.purge_delay)) {
             if budget.0 >= PASS_BYTES || budget.1 >= PASS_GETS {
@@ -315,42 +323,36 @@ impl ShardEngine {
             budget.1 = budget.1.saturating_add(1);
             let copyable: Vec<DirEntry> = chunks
                 .into_iter()
-                .filter(|e| u64::from(e.chunk_len) <= crate::spill::budget::CONSOLIDATION_BYTES)
+                .filter(|e| u64::from(e.chunk_len) <= HELD_BYTES)
                 .collect();
             if copyable.is_empty() {
                 gc.clean.back_off(id, now, first, most);
                 continue;
             }
-            if !self
-                .fetch_permitted(copyable, &mut copied, &mut permits, &mut budget)
-                .await?
-            {
+            if !self.fetch_held(copyable, &mut copied, &mut budget).await? {
                 break;
             }
         }
-        Ok(Gathered { copied, permits })
+        Ok(copied)
     }
 
-    /// Acquire consolidation permits before fetching each chunk so a pass
-    /// never exceeds the process's consolidation semaphore or wastes GETs.
-    async fn fetch_permitted(
+    /// Fetches `chunks` while the pass holds at most `HELD_BYTES`, judged
+    /// before each GET; whether every one fit.
+    async fn fetch_held(
         &self,
         chunks: Vec<DirEntry>,
         copied: &mut Copied,
-        permits: &mut Vec<tokio::sync::SemaphorePermit<'static>>,
         budget: &mut (u64, u64),
     ) -> Result<bool, GcError> {
         for e in chunks {
-            let chunk_bytes = u64::from(e.chunk_len);
-            let kib = u32::try_from(chunk_bytes.div_ceil(1024)).unwrap_or(u32::MAX);
-            let Ok(permit) = crate::spill::budget::consolidation_permits().try_acquire_many(kib)
-            else {
+            let held = budget.0.saturating_add(u64::from(e.chunk_len));
+            let fits = held <= HELD_BYTES;
+            if !fits {
                 return Ok(false);
-            };
+            }
             let body = self.chunk_bytes(&e).await?;
-            permits.push(permit);
             copied.push((e, body));
-            budget.0 = budget.0.saturating_add(chunk_bytes);
+            budget.0 = held;
             budget.1 = budget.1.saturating_add(1);
         }
         Ok(true)
@@ -522,9 +524,32 @@ impl ShardEngine {
         Ok(body)
     }
 
-    /// Write `copied` as one copy object and commit it in place of them;
+    /// Write `copied` as one copy object, its bytes let go with the permit
+    /// `one` once the store has them, and commit it in place of them;
     /// abandoned whole when a copied chunk changed meanwhile.
-    async fn write_copy(&self, copied: Copied) -> Result<CleanReport, GcError> {
+    async fn write_copy(
+        &self,
+        copied: Copied,
+        one: tokio::sync::SemaphorePermit<'static>,
+    ) -> Result<CleanReport, GcError> {
+        let copy = self.put_copy(copied).await?;
+        drop(one);
+        #[cfg(test)]
+        self.gc_state().after_clean_put().await?;
+        let gc = self.gc_state();
+        let _refs = gc.refs.lock().await;
+        if !self.still_live(&copy.old).await? {
+            gc.counters.clean_abandoned.fetch_add(1, Ordering::Relaxed);
+            return Ok(CleanReport {
+                abandoned: true,
+                ..CleanReport::default()
+            });
+        }
+        self.commit_copy(&copy).await
+    }
+
+    /// Encodes `copied` as one copy object and PUTs it.
+    async fn put_copy(&self, copied: Copied) -> Result<CopyObject<'_>, GcError> {
         let by_stream = by_stream(copied)?;
         let queues = self.queue_streams(by_stream.keys()).await?;
         let inputs = copy_inputs(&by_stream, &queues)?;
@@ -549,33 +574,24 @@ impl ShardEngine {
             )
             .await
             .map_err(|e| GcError::Store(e.to_string()))?;
-        #[cfg(test)]
-        self.gc_state().after_clean_put().await?;
-        let gc = self.gc_state();
-        let _refs = gc.refs.lock().await;
-        if !self.still_live(&by_stream).await? {
-            gc.counters.clean_abandoned.fetch_add(1, Ordering::Relaxed);
-            return Ok(CleanReport {
-                abandoned: true,
-                ..CleanReport::default()
-            });
-        }
-        let report = self.commit_copy(id, &encoded, &keys, &by_stream).await?;
-        drop(claim);
-        Ok(report)
+        let entries = |(hash, chunks): ([u8; 16], Copied)| {
+            (hash, chunks.into_iter().map(|(e, _)| e).collect())
+        };
+        Ok(CopyObject {
+            claim,
+            len: encoded.len,
+            chunks: encoded.chunks,
+            keys,
+            old: by_stream.into_iter().map(entries).collect(),
+        })
     }
 
     /// The copy's batch (the caller holds `refs`): the old chunks'
     /// decrements, the copy's `'K'`, `'R'` and `'O'` rows; its entries
     /// published before it, withdrawn if it fails.
-    async fn commit_copy(
-        &self,
-        id: ObjectId,
-        encoded: &object::EncodedObject,
-        keys: &[Summary],
-        by_stream: &ByStream,
-    ) -> Result<CleanReport, GcError> {
-        let old: Vec<&DirEntry> = by_stream.values().flatten().map(|(e, _)| e).collect();
+    async fn commit_copy(&self, copy: &CopyObject<'_>) -> Result<CleanReport, GcError> {
+        let id = copy.claim.id;
+        let old: Vec<&DirEntry> = copy.old.values().flatten().collect();
         let mut superseded = Decrements::new();
         for e in &old {
             gc::decrement(&mut superseded, e);
@@ -583,13 +599,13 @@ impl ShardEngine {
         let mut batch = WriteBatch::new();
         let zeroed = self.stage_decrements(&mut batch, &superseded).await?;
         let rows: Vec<(&object::EncodedChunk, &Summary)> =
-            encoded.chunks.iter().zip(keys).collect();
+            copy.chunks.iter().zip(&copy.keys).collect();
         batch.put(directory::directory_key(id), postings::encode(&rows));
         let row = Refcount {
-            live_bytes: encoded.chunks.iter().map(|c| u64::from(c.entry.len)).sum(),
-            live_chunks: encoded.chunks.len() as u64,
+            live_bytes: copy.chunks.iter().map(|c| u64::from(c.entry.len)).sum(),
+            live_chunks: copy.chunks.len() as u64,
             created_ms: crate::shard::now_ms().unsigned_abs(),
-            object_len: encoded.len as u64,
+            object_len: copy.len as u64,
         };
         batch.put(gc::refcount_key(id), gc::encode_refcount(&row));
         let orphans = Orphans {
@@ -597,19 +613,15 @@ impl ShardEngine {
             bytes: old.iter().map(|e| u64::from(e.chunk_len)).sum(),
         };
         batch.put(runindex::orphan_key(id), runindex::encode_orphans(orphans));
-        let entries: Vec<([u8; 16], Seeded)> = encoded
+        let entries: Vec<([u8; 16], Seeded)> = copy
             .chunks
             .iter()
-            .zip(keys)
+            .zip(&copy.keys)
             .map(|(c, k)| (c.entry.hash, Seeded::of(id, c, k)))
             .collect();
-        for (hash, e) in &entries {
-            self.publish_consolidated(*hash, e, true);
-        }
+        self.publish_copy(&entries, true);
         if let Err(e) = self.write_decrements(batch, &zeroed).await {
-            for (hash, e) in &entries {
-                self.publish_consolidated(*hash, e, false);
-            }
+            self.publish_copy(&entries, false);
             return Err(e);
         }
         self.layout.seal.fold.note_orphans(id, orphans);
@@ -618,7 +630,7 @@ impl ShardEngine {
         c.cleaned_chunks
             .fetch_add(orphans.chunks, Ordering::Relaxed);
         c.clean_copied_bytes
-            .fetch_add(encoded.len as u64, Ordering::Relaxed);
+            .fetch_add(copy.len as u64, Ordering::Relaxed);
         c.clean_passes.fetch_add(1, Ordering::Relaxed);
         Ok(CleanReport {
             released: zeroed.len() as u64,
@@ -627,10 +639,27 @@ impl ShardEngine {
         })
     }
 
+    /// Publish (or withdraw) a copy's directory entries.
+    fn publish_copy(&self, entries: &[([u8; 16], Seeded)], publish: bool) {
+        let mut dir = self
+            .layout
+            .seal
+            .directory
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (hash, e) in entries {
+            if publish {
+                dir.insert(*hash, e.clone());
+            } else {
+                dir.remove(hash, e.last, e.object);
+            }
+        }
+    }
+
     /// Under the refcount lock: every copied chunk's stream still counts
     /// the chunk (`counted`, its `'H'` row and intervals read again now,
     /// never the gather's).
-    async fn still_live(&self, by_stream: &ByStream) -> Result<bool, GcError> {
+    async fn still_live(&self, by_stream: &ByStream<DirEntry>) -> Result<bool, GcError> {
         for (hash, chunks) in by_stream {
             let Some(live) = self.counted(*hash).await? else {
                 return Ok(false);
@@ -640,7 +669,7 @@ impl ShardEngine {
                     .iter()
                     .any(|l| l.object == e.object && l.chunk_off == e.chunk_off)
             };
-            if !chunks.iter().all(|(e, _)| counted(e)) {
+            if !chunks.iter().all(counted) {
                 return Ok(false);
             }
         }
@@ -649,7 +678,7 @@ impl ShardEngine {
 }
 
 /// The copied chunks by stream, in offset order.
-fn by_stream(mut copied: Copied) -> Result<ByStream, GcError> {
+fn by_stream(mut copied: Copied) -> Result<ByStream<(DirEntry, Bytes)>, GcError> {
     copied.sort_by_key(|(e, _)| (e.first, e.object));
     let mut by_stream = ByStream::new();
     for (e, body) in copied {
@@ -665,7 +694,7 @@ fn by_stream(mut copied: Copied) -> Result<ByStream, GcError> {
 /// chunk, but a native queue's (`queues`) stay apart, as the sealer cut them
 /// (S3b-DESIGN §7.4).
 fn copy_inputs(
-    by_stream: &ByStream,
+    by_stream: &ByStream<(DirEntry, Bytes)>,
     queues: &BTreeSet<[u8; 16]>,
 ) -> Result<Vec<object::ChunkInput>, GcError> {
     let mut inputs = Vec::new();
@@ -678,10 +707,7 @@ fn copy_inputs(
                     .is_none_or(|(e, _)| chunks[i - 1].0.last.saturating_add(1) != e.first);
             if ends {
                 let run = &chunks[start..i];
-                inputs.push(
-                    super::super::consolidate::consolidated_input(*hash, run)
-                        .map_err(GcError::Index)?,
-                );
+                inputs.push(joined_input(*hash, run).map_err(GcError::Index)?);
                 start = i;
             }
         }
@@ -689,7 +715,43 @@ fn copy_inputs(
     Ok(inputs)
 }
 
+/// One chunk's input from `chunks` of `hash`, which must continue each other
+/// from the first's first offset: every page of them, byte for byte.
+fn joined_input(
+    hash: [u8; 16],
+    chunks: &[(DirEntry, Bytes)],
+) -> Result<object::ChunkInput, String> {
+    let mut pages = Vec::new();
+    let mut max_ts = i64::MIN;
+    let first = chunks.first().map_or(0, |(e, _)| e.first);
+    let mut due = first;
+    for (e, body) in chunks {
+        let chunk = object::decode_chunk(body).map_err(|err| format!("{err:?}"))?;
+        if chunk.hash != hash
+            || chunk.first != due
+            || chunk.first != e.first
+            || chunk.last != e.last
+        {
+            return Err(format!(
+                "chunk [{}, {}] does not continue at {due}",
+                chunk.first, chunk.last
+            ));
+        }
+        due = chunk.last.saturating_add(1);
+        max_ts = max_ts.max(chunk.max_ts);
+        pages.extend(chunk.pages);
+    }
+    Ok(object::ChunkInput {
+        hash,
+        first,
+        max_ts,
+        pages,
+    })
+}
+
 #[cfg(test)]
 mod queue_tests;
+#[cfg(test)]
+mod race_tests;
 #[cfg(test)]
 mod tests;

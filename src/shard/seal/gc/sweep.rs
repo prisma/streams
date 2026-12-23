@@ -1,5 +1,5 @@
 //! The orphan sweep (DESIGN-pkg6 §5): objects no row names, left by a
-//! seal, fold, merge or consolidation whose batch never landed (a crash
+//! seal, fold, merge or cleaner's copy whose batch never landed (a crash
 //! between its PUT and its commit, a fenced writer, a refused seal).
 //!
 //! Per prefix (`hseg/`, `ridx/`) one LIST continues from the `'W'` cursor,

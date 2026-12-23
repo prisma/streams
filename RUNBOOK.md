@@ -521,19 +521,21 @@ was death (§3.6).
   `seal.sealed_reads` in `/v1/debug/timings`; `seal.summary_skips` counts
   the chunks keyed reads skipped without a GET.
   A read of offsets sealed before the shard's last fold also reads its
-  stream's runs from the run-index objects (`shards/<prefix>/ridx/…`):
-  `seal.fold.run_gets` counts those GETs (the process's index cache,
-  `seal.caches.index_cache`, serves repeats), `seal.chunk_cache_hits` the
-  chunks served from the chunk cache. `seal.fold.footer_gets` counts the
-  whole footers folds, merges and purges read; no read fetches one (edge
-  change #313). A walker over many small chunks
-  consolidates them (`seal.consolidation`); the chunks it superseded are
-  counted, still stored, in `seal.fold.orphan_bytes` until the collector
-  releases their objects. The segment cleaner rewrites an object whose live
-  chunks are a minority of its bytes once its dead bytes pay for the copy
-  (`seal.gc.cleaned`, `cleaned_chunks`, `clean_copied_bytes`,
-  `clean_candidates`; `clean_abandoned` counts copies a purge or a
-  consolidation overtook, left to the orphan sweep).
+  stream's runs. A run of at most four small chunks is in the stream's own
+  locator row; a larger one is in a run-index object
+  (`shards/<prefix>/ridx/…`): `seal.fold.run_gets` counts those GETs (the
+  process's index cache, `seal.caches.index_cache`, serves repeats),
+  `seal.chunk_cache_hits` the chunks served from the chunk cache.
+  `seal.fold.footer_gets` counts the whole footers folds and merges read; no
+  read and no purge fetches one (edge changes #313, #316). The segment
+  cleaner rewrites an object whose live chunks are a minority of its bytes
+  once its dead bytes pay for the copy, and joins a stream's chunks that
+  continue each other (`seal.gc.cleaned`, `cleaned_chunks`,
+  `clean_copied_bytes`, `clean_candidates`; `clean_abandoned` counts copies
+  a purge or a trim overtook, left to the orphan sweep); the chunks it
+  superseded are counted, still stored, in `seal.fold.orphan_bytes` until
+  the collector releases their objects. A read of many small chunks joins
+  nothing: it costs a GET a chunk until the cleaner copies them.
 - `seal.directory_bytes` climbing past 4 MiB on a shard, or
   `seal.fold.failures` rising → the fold is not keeping up: the directory
   (memory) then grows at the seal rate. Look for the fold's warnings
@@ -993,7 +995,7 @@ anything listed in `$SOAK_HOME/preserve.txt`.
   (`src/shard/seal/gc.rs`, edge changes #230/#231; §5 `/v1/debug/store`
   and alert rows 31–32): dead incarnations are purged ~10 min after delete
   or expiry, and their bytes leave the container's usage then, each seal writes a refcount row
-  (`'R'`) decremented on consolidation, purge, or queue trim, an object with
+  (`'R'`) decremented on a cleaner's copy, a purge or a queue trim, an object with
   zero live chunks is deleted after a 10-min grace, the segment cleaner
   rewrites fragmented objects once dead bytes exceed half the object and pay
   for the copy, and the orphan sweep removes unreferenced objects. Deletion
@@ -1401,7 +1403,7 @@ NOTIFY, while every other row pages from the first deploy;
 | 28 | `r28_admission_gate_closed` | NOTIFY | the issuer's `/v1/admin/metrics` `gate_open` | `false`: sign-ups are refused, as expected after `cell-admin gate --close`. Only with `ISSUER_ORIGIN` | cell-watch to `<notify channel>` |
 | 29 | `r29_bytes_put_growth` | NOTIFY | `/operator/data.json` `local.store.totals.bytes_put` (every byte the process put since `totals.since_ms`: the WAL, L0 flushes, compaction and the sealer's segment objects included; a restart starts it again) | grew by more than 8 × G (400 GiB at G = 50 GiB) over the trailing 24 h: the bound from above on the bucket's growth, which sees what row 23 cannot (bytes stored and deleted between two drain rounds of a shard; the owner's call stored-cap #1 (c) of 2026-10-14). Cell-wide and unattributed, and raised by the store's own rewrites as much as by writes: the factor 8 is the lead's, uncalibrated until the certification cell measures `bytes_put` per stored byte. With row 23 quiet, look for a tenant that deletes what it writes: `rollup.stored.largest` and the projects' append and delete rates | cell-watch to `<notify channel>` |
 | 30 | `r30_sealed_index_corrupt` | PAGE | `local.sealed_index_corrupt_rows` (seal-index rows, directory, run-index pointer or orphan, that the local engines' opens and folds skipped because they do not decode; edge #222) | above 0: a stream whose chunks only that row named answers its reads through the hole with a corruption error (`sealed range corrupt`), every other stream is served. The shard's log says `skipped a directory row that does not decode` (or `pointer`, `orphan`) with the key; `GET /v1/debug/timings` each shard's `seal.fold.corrupt_rows`. The row stays in place for repair; a restart counts it again | cell-watch to `<on-call>` |
-| 31 | `r31_gc_inexact` | PAGE | `local.gc_inexact_decrements` (decrements of a segment object's refcount row the local collectors refused because the row cannot take them; edge #230) | above 0: an index entry no seal counted, so the shard's storage accounting is wrong and the collector stops reclaiming that stream or consolidation. The shard's log names the object (`inexact refcount`); `GET /v1/debug/timings` each shard's `seal.gc.inexact`. Nothing is deleted on a refused decrement | cell-watch to `<on-call>` |
+| 31 | `r31_gc_inexact` | PAGE | `local.gc_inexact_decrements` (decrements of a segment object's refcount row the local collectors refused because the row cannot take them; edge #230) | above 0: an index entry no seal counted, so the shard's storage accounting is wrong and the collector stops reclaiming that stream or copy. The shard's log names the object (`inexact refcount`); `GET /v1/debug/timings` each shard's `seal.gc.inexact`. Nothing is deleted on a refused decrement | cell-watch to `<on-call>` |
 | 32 | `r32_gc_reclaim_lag` | NOTIFY | `local.gc_oldest_unreclaimed_late_secs` (how long the oldest dead incarnation, deleted or replaced, has waited past its purge's due instant, at the local collectors' last recount; `local.gc_unreclaimed_incarnations` counts them; edge #230) | above 3,600 s: deleted data is still stored past the stated delay. A purge waits while another operation of the stream is in its commit group (`seal.gc.purges_refused` grows) or while its shard is not open on this instance; `GET /v1/debug/timings` each shard's `seal.gc` | cell-watch to `<notify channel>` |
 | 33 | `r33_l0_watermark` (level) | PAGE / NOTIFY | `local.l0_max` against `local.l0_line` (the most L0 SSTs any local shard log holds, and its `l0_max_ssts`); `local.l0_shards_shedding`, `local.l0_write_sheds` (edge #234) | a shard shedding, or `l0_write_sheds` growth: PAGE (from three quarters of the line, 24 of 32, that shard's appends and queue sends answer `503 shard_l0_backpressure` with `Retry-After: 2` until its L0s drain below half the line; reads, claims, settles, deletes and the control plane are served); `l0_max` at five eighths of the line (20 of 32): NOTIFY, compaction is falling behind the flushes (from half the line the queue collector starts no pass, `local.l0_collector_yields`). At the line itself SlateDB stalls every write of the shard. `GET /v1/debug/load` `maintenance_shards.shards[].l0` names the shard; its log says `L0 watermark shed ENGAGED` | cell-watch to `<on-call>` / `<notify channel>` |
 

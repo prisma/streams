@@ -112,7 +112,7 @@ pub(crate) struct Counts {
     /// Per object the child's entries name: its live chunks and bytes among them, with the source's
     /// creation time and length. Zero is absent.
     pub refcounts: Vec<(ObjectId, Refcount)>,
-    /// The orphans (chunks a consolidation or a cleaner's copy superseded) of the objects whose
+    /// The orphans (chunks a cleaner's copy superseded) of the objects whose
     /// first entry the child's range holds: an orphan count names no stream, so exactly one child
     /// takes each row, whole.
     pub orphans: Vec<(ObjectId, Orphans)>,
@@ -178,7 +178,7 @@ impl Released {
 /// The counts of the child of `range`, from a source's sentinel `rows` (its `'K'`, `'R'` and `'O'`)
 /// and the `(hash, entry)` pairs of the source's run-index objects (the footers its `'I'` rows
 /// name): per stream whose entity hash the range holds, its live chunks as the reclaim counts them
-/// (`gc::live_entries`: a chunk a consolidation or a cleaner's copy superseded is dropped, though
+/// (`gc::live_entries`: a chunk a cleaner's copy superseded is dropped, though
 /// its entry stays in a `'K'` row or a run until a fold or merge drops it), less those the stream
 /// has `released`; each `'K'` row decoded whole so every kept chunk keeps the offset the row gives
 /// it (K-SPLIT-DECISION-2026-11-09).

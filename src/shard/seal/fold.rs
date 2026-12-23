@@ -7,15 +7,16 @@
 //! One fold, one at a time (`fold_once`):
 //! - **F1** scan the `'K'` rows (at most `max_rows`, oldest first) and the
 //!   `'O'` rows. Every `'K'` row it finds already has its entries in the
-//!   in-memory directory: a seal and a consolidation publish theirs before
+//!   in-memory directory: a seal and a cleaner's copy publish theirs before
 //!   their commit (`seal::steps` step 5). A row that does not decode is
 //!   counted and left where it is.
-//! - **F2** build the object: each stream's entries, those a consolidated
-//!   chunk contains dropped (`tiling::drop_covered`), in stream order.
+//! - **F2** build the object: each stream's entries, those a joined chunk
+//!   contains dropped (`tiling::drop_covered`), in stream order.
 //! - **F3** PUT it (`PutMode::Create`) under this opening's writer epoch.
 //! - **F4** GET its trailer and footer back and decode them: the object is
 //!   about to become the only index of its chunks.
-//! - **F5** one shard-log batch: the pointer row put, every folded `'K'`
+//! - **F5** one shard-log batch: the pointer row and a locator row for each
+//!   of its streams put (`spill::postings::catalog`), every folded `'K'`
 //!   and `'O'` row deleted, then the batch durable (`write_index_batch`). A
 //!   fenced writer's batch fails, so its object is never referenced (an
 //!   orphan). Any error leaves the batch's outcome unknown (SlateDB may
@@ -104,8 +105,8 @@ pub(crate) struct FoldCounters {
     pub(crate) failures: AtomicU64,
     pub(crate) rows_folded: AtomicU64,
     pub(crate) entries_folded: AtomicU64,
-    /// Entries a fold or merge dropped because a consolidated chunk in the
-    /// same object contains them.
+    /// Entries a fold or merge dropped because a cleaner's joined chunk in
+    /// the same object contains them.
     pub(crate) entries_dropped: AtomicU64,
     pub(crate) objects: AtomicU64,
     pub(crate) object_bytes: AtomicU64,
@@ -133,7 +134,7 @@ pub(crate) struct FoldState {
     /// One fold or merge at a time.
     pub(super) serial: tokio::sync::Mutex<()>,
     set: RwLock<RunSet>,
-    /// Orphan rows not yet folded, by the consolidation that wrote them.
+    /// Orphan rows not yet folded, by the cleaner's copy that wrote them.
     unfolded_orphans: Mutex<BTreeMap<ObjectId, Orphans>>,
     last_fold: Mutex<Option<Instant>>,
     /// Wakes the fold loop when its settings change, so a new tick or
@@ -149,8 +150,9 @@ pub(crate) struct FoldState {
     /// The keys of rows the open or a fold skipped, each counted once.
     corrupt: Mutex<std::collections::BTreeSet<Vec<u8>>>,
     pub(crate) counters: FoldCounters,
-    /// Read-triggered consolidation's queue and counters.
-    pub(crate) consolidator: super::consolidate::Consolidator,
+    /// What each live object is charged as a merge's input (`merge`), once
+    /// its footer was read for it.
+    merge_charges: Mutex<BTreeMap<ObjectId, u64>>,
     #[cfg(test)]
     pub(crate) hooks: test_hooks::FoldHooks,
 }
@@ -217,7 +219,7 @@ impl FoldState {
             .fold(folded, |a, o| a.add(*o))
     }
 
-    /// A consolidation's orphan row was written.
+    /// A cleaner's orphan row was written.
     pub(crate) fn note_orphans(&self, id: ObjectId, o: Orphans) {
         lock(&self.unfolded_orphans).insert(id, o);
     }
@@ -307,7 +309,10 @@ struct Scan {
 /// An object ready to PUT, and what its pointer row says of it.
 struct Built {
     segments: Vec<postings::Segment>,
+    /// The runs, the footer and the trailer: the object past its postings.
     bytes: Vec<u8>,
+    /// The footer as the store holds it, once the object was read back.
+    footer: Vec<format::FooterEntry>,
     pointer: Pointer,
     dropped: u64,
 }
@@ -425,7 +430,7 @@ impl ShardEngine {
         // (F5)
         let mut batch = WriteBatch::new();
         if let Some(built) = &built {
-            self.stage_locators(&mut batch, &built.pointer).await?;
+            stage_locators(&mut batch, built)?;
             batch.put(
                 runindex::pointer_key(id),
                 runindex::encode_pointer(&built.pointer),
@@ -564,29 +569,6 @@ impl ShardEngine {
         tracing::error!(shard = %self.prefix, key = %crate::crypto::hex(key), "skipped a {kind} row that does not decode");
     }
 
-    /// Publish under the same serial lock and batch as the pointer.
-    async fn stage_locators(&self, batch: &mut WriteBatch, p: &Pointer) -> Result<(), FoldError> {
-        let footer = self
-            .fetch_footer(p)
-            .await
-            .map_err(|e| FoldError::Verify(format!("{e:?}")))?;
-        let mut base = 0;
-        for f in footer.iter() {
-            let (key, value) = crate::spill::postings::catalog::encode(p, f, base);
-            base += format::posting_len(f.posting_count);
-            if self.gc_state().heads_exist()
-                && self
-                    .purged_stream(&f.hash)
-                    .await
-                    .map_err(|e| FoldError::Store(e.to_string()))?
-            {
-                continue;
-            }
-            batch.put(key, value);
-        }
-        Ok(())
-    }
-
     async fn put_verified(&self, built: &mut Built) -> Result<(), FoldError> {
         let fs = self.fold_state();
         #[cfg(test)]
@@ -610,6 +592,7 @@ impl ShardEngine {
                 pointer.runs
             )));
         }
+        built.footer = footer;
         Ok(())
     }
 
@@ -617,8 +600,8 @@ impl ShardEngine {
         runindex::run_index_path(&self.object_root(id.home), id)
     }
 
-    /// One shard-log batch outside the committer (a fold, a merge, a
-    /// consolidation): applied, then durable (`index_batch_durable`). Any
+    /// One shard-log batch outside the committer (a fold, a merge, the
+    /// collector's): applied, then durable (`index_batch_durable`). Any
     /// error leaves its outcome unknown, so the engine closes.
     pub(crate) async fn write_index_batch(&self, batch: WriteBatch) -> Result<(), FoldError> {
         let shared = self.gc_state().gate.shared().await;
@@ -736,6 +719,26 @@ impl ShardEngine {
         *lock(&fs.unfolded_orphans) = orphans;
         Ok(())
     }
+}
+
+/// Stages the locator row of every run of `built`, in the batch that puts its
+/// pointer row and under the same serial lock. A run of a dead stream whose
+/// reclaim is not done has one too: the reclaim finds its chunks by it.
+fn stage_locators(batch: &mut WriteBatch, built: &Built) -> Result<(), FoldError> {
+    let held = u64::try_from(built.bytes.len()).unwrap_or(u64::MAX);
+    let suffix = built.pointer.len.saturating_sub(held);
+    let mut base = 0;
+    for f in &built.footer {
+        let start = usize::try_from(f.run_off.saturating_sub(suffix)).unwrap_or(usize::MAX);
+        let run = start
+            .checked_add(f.run_len as usize)
+            .and_then(|end| built.bytes.get(start..end))
+            .ok_or_else(|| FoldError::Verify(format!("{:?}: run range", built.pointer.id)))?;
+        let (key, value) = crate::spill::postings::catalog::encode(&built.pointer, f, base, run);
+        base += format::posting_len(f.posting_count);
+        batch.put(key, value);
+    }
+    Ok(())
 }
 
 /// Whether a fold is due: the period passed with anything unfolded, the
@@ -869,6 +872,7 @@ fn finish(
     Ok(Some(Built {
         segments: Vec::new(),
         bytes,
+        footer: Vec::new(),
         pointer,
         dropped: 0,
     }))

@@ -70,7 +70,7 @@ S3b-DESIGN §4.3, §5.9, §7.3, §7.4, §11.2).
 | `ReclaimRows` (`KAtReclaim` point 8), `ReclaimDecrement` | `gc/purge.rs` `reclaim_locked`: F4's order (package 6's change in step 5) |
 | `SendScheduled` (a scheduled message's bit references it; `Unreferenced` point 2 counts open deliveries only) | `trim.rs` `queue_refs_in` (the `'d'` rows and the range rows' `sbits`) |
 | `Fold`, `Recount` (`EntryDropped` point 6) | `seal/fold.rs` `kept_entries` (the folds and merges); `topology/sentinel.rs` `child_counts` (the split's seed) |
-| `Consolidate` (`QueueChunksMove` point 4) | `seal/consolidate.rs` (`is_queue_stream`: a queue read offers no chunk) |
+| `Consolidate` (`QueueChunksMove` point 4) | `gc/clean.rs` (`copy_inputs`: a queue's chunks stay apart in a copy); until layout 10 a read's consolidation, which offered no queue chunk |
 | `PassCapture`, `PassRewrite`, `ClearDebt` (`ClearByGeneration` point 7) | `shard/queue_maintenance.rs` (`capture_debt`, the rewrite, `NqOp::ClearDebt`); `transaction/native_queue/mod.rs` (`nq_debt`, the clear by generation) |
 | `CleanGather`, `CleanCommit` (`StillLive` point 9), `CleanAbandon` | `gc/clean.rs`: the copy's PUT outside `refs` from the live set `counted_entries` gives; under `refs`, `still_live` reads it again before `commit_copy`; a queue's chunks never joined (`copy_inputs`) |
 | `ReadStart`/`ReadEnd`, `Collect`, `Crash` | sealed reads' pins (`gc::pin`); the collector; a lost pass |

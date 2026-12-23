@@ -38,7 +38,7 @@ const FOLD_PERIOD: Duration = Duration::from_millis(300);
 const FOLD_WINDOW: Duration = Duration::from_millis(600);
 
 /// Each engine's chunks sealed so far, by sample time: the folded entries
-/// plus the directory's (no consolidation runs: nothing reads).
+/// plus the directory's (no cleaning pass runs).
 struct Sealed {
     samples: VecDeque<(Instant, u64)>,
     peak_directory: u64,

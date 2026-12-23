@@ -90,7 +90,7 @@ pub(crate) mod tag {
     pub(crate) const REFCOUNT: u8 = b'R';
     /// A run-index object's pointer.
     pub(crate) const POINTER: u8 = b'I';
-    /// A consolidation's superseded chunks.
+    /// The chunks a cleaner's copy superseded.
     pub(crate) const ORPHAN: u8 = b'O';
     /// An own object to delete after its grace.
     pub(crate) const GARBAGE: u8 = b'G';

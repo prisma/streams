@@ -3,7 +3,7 @@
 //! process, on a shard where a long-lived stream (the ledger) shares every
 //! seal object with a stream that dies:
 //! - the dead stream's purge leaves each object pinned by one ledger chunk;
-//!   a pass copies the ledger's chunks into one consolidated chunk, the old
+//!   a pass joins the ledger's chunks into one in its copy, the old
 //!   objects are released and deleted, the ledger reads back exactly, and
 //!   the refcounts stay exact (the gc audit after every step);
 //! - a crash after the copy's PUT leaves an orphan the sweep deletes, the
@@ -11,7 +11,8 @@
 //! - a read that started before the copy keeps the old objects stored;
 //! - a purge request landing mid-pass abandons the copy whole; a purge after
 //!   it reclaims the copy; a fold after it keeps the copy;
-//! - a consolidation queued with the old chunks finds the copy and skips;
+//! - a copy folded into a later run-index object wins over the originals the
+//!   earlier one names; only chunks that continue each other join;
 //! - an object pinned only by dead streams backs off; nothing runs inside
 //!   the quiet period or at the L0 watermark's yield mark.
 
@@ -28,10 +29,13 @@ use super::super::super::tests::{Oracle, Rig, append_recorded, read_back, reopen
 use super::super::CleanHook;
 use super::{
     CANDIDATES, Candidates, CleanReport, MONTH_MS, PASS_BYTES, clean_pays, clean_pays_over,
+    joined_input,
 };
 use crate::shard::Deliver;
+use crate::spill::directory::{DirEntry, KeySummary};
 use crate::spill::gc::Refcount;
-use crate::spill::object::ObjectId;
+use crate::spill::object::{ChunkInput, ObjectId};
+use crate::spill::test_pages::keyed_page;
 
 const KB: u64 = 1000;
 const MB: u64 = 1000 * KB;
@@ -317,7 +321,7 @@ async fn a_pass_rewrites_objects_a_ledger_chunk_pins_and_releases_them() {
     assert_eq!(
         (a.live_objects, a.live_chunks, a.garbage),
         (1, 1, 4),
-        "one consolidated chunk"
+        "one joined chunk"
     );
     assert_eq!(rig.engine.collect().await.unwrap(), 4);
     let left: BTreeSet<ObjectId> = stored(&rig, "hseg").await.into_keys().collect();
@@ -479,27 +483,6 @@ async fn a_fold_after_the_copy_keeps_it_and_a_purge_reclaims_it() {
     rig.engine.begin_close();
 }
 
-/// A consolidation offered the old chunks after the copy finds the copy as
-/// their pick and skips.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_consolidation_queued_with_the_old_chunks_skips() {
-    let oracle = Mutex::new(Oracle::new());
-    let (rig, _) = pinned("clean-race-cons", 8, &oracle).await;
-    let old = whole_chunks(&rig, LEDGER).await;
-    assert_eq!(old.len(), 8);
-    rig.engine.clean_pass().await.unwrap();
-    let c = &rig.engine.layout.seal.fold.consolidator;
-    let before = c.skipped.load(std::sync::atomic::Ordering::Relaxed);
-    rig.engine.offer_consolidation(LEDGER, old);
-    let t0 = std::time::Instant::now();
-    while c.skipped.load(std::sync::atomic::Ordering::Relaxed) == before {
-        assert!(t0.elapsed() < Duration::from_secs(10), "the job never ran");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    audit(&rig, &BTreeSet::new(), "after the stale job").await;
-    rig.engine.begin_close();
-}
-
 /// An object whose live chunks are all a dead stream's backs off: a pass
 /// reads it and copies nothing, the next one does not read it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
@@ -599,39 +582,6 @@ async fn a_pass_stops_at_its_byte_budget() {
     let released = |r: CleanReport| usize::try_from(r.released).unwrap();
     assert_eq!(released(rig.engine.clean_pass().await.unwrap()), first);
     assert_eq!(released(rig.engine.clean_pass().await.unwrap()), 15 - first);
-    rig.engine.begin_close();
-}
-
-/// A consolidation of the ledger's old chunks landing while the pass holds
-/// its copy supersedes them: the copy's re-check finds its chunks no longer
-/// live and abandons it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_consolidation_landing_mid_pass_abandons_the_copy() {
-    let oracle = Mutex::new(Oracle::new());
-    let (rig, _) = pinned("clean-race-cons-mid", 8, &oracle).await;
-    let old = whole_chunks(&rig, LEDGER).await;
-    let hold = Hold::new();
-    *rig.engine.gc_state().clean_hook.lock().unwrap() = Some(CleanHook::Hold(hold.clone()));
-    let c = &rig.engine.layout.seal.fold.consolidator;
-    let race = async {
-        hold.wait_entered().await;
-        let before = c.done.load(std::sync::atomic::Ordering::Relaxed);
-        rig.engine.offer_consolidation(LEDGER, old);
-        let t0 = std::time::Instant::now();
-        while c.done.load(std::sync::atomic::Ordering::Relaxed) == before {
-            assert!(t0.elapsed() < Duration::from_secs(10), "the job never ran");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        hold.release();
-    };
-    let (report, ()) = tokio::join!(rig.engine.clean_pass(), race);
-    assert!(report.unwrap().abandoned, "its chunks were superseded");
-    let orphans = unnamed(&rig, &["hseg"]).await;
-    assert_eq!(orphans.len(), 1, "the abandoned copy");
-    audit(&rig, &orphans, "after the abandoned copy").await;
-    read_back(&rig.engine, LEDGER, &ledger(&oracle), Deliver::Durable)
-        .await
-        .unwrap();
     rig.engine.begin_close();
 }
 
@@ -775,14 +725,14 @@ async fn a_child_rewrites_exactly_its_half_of_a_shared_object() {
     rig.engine.begin_close();
 }
 
-/// Candidates whose live chunks exceed the 8 MiB consolidation semaphore (Astra #10):
+/// Candidates whose live chunks exceed the 8 MiB a pass may hold (Astra #10):
 /// 1. An object holding >8 MiB of live chunks (`<= 8 MiB` each) must make partial
-///    forward progress across passes instead of fetching all chunks, failing
-///    `try_acquire_many`, and spinning forever.
+///    forward progress across passes instead of fetching all chunks and
+///    spinning forever.
 /// 2. An object whose only live chunk exceeds 8 MiB must back off instead of
 ///    starving later candidates.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn cleaner_makes_partial_progress_above_consolidation_cap_and_backs_off_oversized_chunk() {
+async fn cleaner_makes_partial_progress_above_what_it_may_hold_and_backs_off_oversized_chunk() {
     let rig = clean_rig("clean-over-cap").await;
     rig.engine.configure_seal(|s| {
         s.max_object_bytes = 32 << 20;
@@ -867,4 +817,54 @@ async fn cleaner_makes_partial_progress_above_consolidation_cap_and_backs_off_ov
         "backed-off oversized candidate must not spin"
     );
     rig.engine.begin_close();
+}
+
+/// One stored chunk of `hash`: offsets `first..first + n`, one page each,
+/// as its own object, and the entry that names it (its first and last offset
+/// as `claim` says, when it does).
+fn chunk_of(hash: [u8; 16], first: u64, n: u64, claim: Option<(u64, u64)>) -> (DirEntry, Bytes) {
+    let input = ChunkInput {
+        hash,
+        first,
+        max_ts: i64::try_from(first).unwrap(),
+        pages: (first..first + n)
+            .map(|o| keyed_page(&hash, "k", o, &[vec![u8::try_from(o).unwrap()]], 1))
+            .collect(),
+    };
+    let object = crate::spill::object::encode(std::slice::from_ref(&input)).unwrap();
+    let c = object.chunks.first().unwrap();
+    let at = usize::try_from(c.entry.offset).unwrap();
+    let end = at + usize::try_from(c.entry.len).unwrap();
+    let body = object.to_bytes().slice(at..end);
+    let mut e = DirEntry::of(id(first), c, KeySummary::of(&input).unwrap());
+    if let Some((first, last)) = claim {
+        (e.first, e.last) = (first, last);
+    }
+    (e, body)
+}
+
+#[test]
+fn only_chunks_that_continue_as_their_entries_say_join() {
+    let h = [0x41; 16];
+    let ok = [chunk_of(h, 3, 2, None), chunk_of(h, 5, 3, None)];
+    let input = joined_input(h, &ok).unwrap();
+    assert_eq!((input.hash, input.first, input.max_ts), (h, 3, 5));
+    let pages: Vec<u64> = input.pages.iter().map(|(last, _)| *last).collect();
+    assert_eq!(pages, [3, 4, 5, 6, 7]);
+    let refused = [
+        ("another stream's chunk", chunk_of([0x42; 16], 5, 3, None)),
+        ("a gap", chunk_of(h, 6, 3, None)),
+        (
+            "an entry naming another first",
+            chunk_of(h, 5, 3, Some((4, 7))),
+        ),
+        (
+            "an entry naming another last",
+            chunk_of(h, 5, 3, Some((5, 8))),
+        ),
+    ];
+    for (what, chunk) in refused {
+        let chunks = [chunk_of(h, 3, 2, None), chunk];
+        assert!(joined_input(h, &chunks).is_err(), "{what}");
+    }
 }

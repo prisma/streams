@@ -585,7 +585,8 @@ async fn a_keyed_page_stops_before_a_partial_run_at_the_index_budget() {
     use bytes::Bytes;
     let rig = super::gc_tests::gc_rig("budget-postings").await;
     let hash = [56; 16];
-    for _ in 0..24 {
+    // Two GETs a run (its fences, then a block): 32 of the 40 in a page.
+    for _ in 0..40 {
         for key in ["wanted", "other"] {
             append_lane(&rig.engine, hash, key, vec![Bytes::from_static(b"v")]).await;
         }
@@ -593,7 +594,7 @@ async fn a_keyed_page_stops_before_a_partial_run_at_the_index_budget() {
         rig.engine.fold_once().await.unwrap();
     }
     let hooks = &rig.engine.layout.seal.hooks;
-    for (from, last) in [(0, 41), (42, 47)] {
+    for (from, last) in [(0, 63), (64, 79)] {
         let before = get(&hooks.index_gets);
         let bytes = get(&hooks.index_bytes);
         let at = ReadAt {
@@ -607,121 +608,13 @@ async fn a_keyed_page_stops_before_a_partial_run_at_the_index_budget() {
         assert!(get(&hooks.index_gets) - before <= 64);
         assert!(get(&hooks.index_bytes) - bytes <= 1 << 20);
         assert_eq!(page.last, Some(last));
-        assert_eq!(page.completed, last == 47);
+        assert_eq!(page.completed, last == 79);
         assert_eq!(
             page.recs.iter().map(|r| r.off).collect::<Vec<_>>(),
             (from..=last).step_by(2).collect::<Vec<_>>()
         );
     }
     rig.engine.begin_close();
-}
-
-#[test]
-fn catalog_checksum_golden_and_decode_rejects_every_boundary() {
-    use crate::spill::crc32c::crc32c;
-    use crate::spill::object::ObjectId;
-    use crate::spill::postings::catalog;
-    use crate::spill::runindex::format::{
-        DENSE, FooterEntry, InlineBloom, MAX_LEVEL, TRAILER_LEN, posting_len,
-    };
-    use crate::spill::runindex::{Orphans, Pointer};
-
-    let hash = [0x61; 16];
-    let p = Pointer {
-        id: ObjectId {
-            home: 1,
-            epoch: 2,
-            seq: 3,
-        },
-        level: MAX_LEVEL,
-        len: 100 + 20 + TRAILER_LEN as u64,
-        footer_off: 120,
-        footer_len: 10,
-        runs: 1,
-        entries: 1,
-        seals: 1,
-        orphans: Orphans::default(),
-        created_ms: 0,
-    };
-    let f = FooterEntry {
-        hash,
-        run_off: 100,
-        run_len: 20,
-        first: 7,
-        last: 7,
-        entries: 1,
-        flags: DENSE,
-        bloom: InlineBloom::new(&[0xAB; 9]),
-        posting_count: 1,
-    };
-    let (key, val) = catalog::encode(&p, &f, 0);
-    let body = &val[..val.len() - 4];
-    let want_crc = crc32c(&[key.as_slice(), body].concat());
-    assert_ne!(want_crc, 0);
-    assert_ne!(want_crc, 1);
-    assert_eq!(&val[val.len() - 4..], &want_crc.to_be_bytes());
-    assert!(
-        catalog::decode(hash, &key, &val).is_some(),
-        "exact boundaries (first==last, bloom=9, run_off+run_len+TRAILER==len) must decode"
-    );
-
-    let re_crc = |mut v: Vec<u8>| {
-        let len = v.len();
-        let c = crc32c(&[key.as_slice(), &v[..len - 4]].concat());
-        v[len - 4..].copy_from_slice(&c.to_be_bytes());
-        v
-    };
-    let patch_u64 = |off: usize, n: u64| {
-        let mut v = val.clone();
-        v[off..off + 8].copy_from_slice(&n.to_be_bytes());
-        re_crc(v)
-    };
-    let patch_u32 = |off: usize, n: u32| {
-        let mut v = val.clone();
-        v[off..off + 4].copy_from_slice(&n.to_be_bytes());
-        re_crc(v)
-    };
-    let mut bad_flags = val.clone();
-    bad_flags[2] = 0x80;
-    assert!(catalog::decode(hash, &key, &re_crc(bad_flags)).is_none());
-
-    let mut bad_level = val.clone();
-    bad_level[1] = MAX_LEVEL + 1;
-    assert!(catalog::decode(hash, &key, &re_crc(bad_level)).is_none());
-
-    assert!(
-        catalog::decode(hash, &key, &patch_u64(4, 8)).is_none(),
-        "first > last"
-    );
-    assert!(
-        catalog::decode(hash, &key, &patch_u32(48, 0)).is_none(),
-        "entries == 0"
-    );
-
-    let mut big_bloom = val[..val.len() - 4].to_vec();
-    big_bloom.push(0xCC);
-    big_bloom.extend_from_slice(&[0; 4]);
-    assert!(
-        catalog::decode(hash, &key, &re_crc(big_bloom)).is_none(),
-        "bloom > 9"
-    );
-
-    assert!(
-        catalog::decode(hash, &key, &patch_u64(36, posting_len(1) + 1)).is_none(),
-        "bytes != posting_len"
-    );
-    assert!(
-        catalog::decode(hash, &key, &patch_u64(28, 100)).is_none(),
-        "base + bytes > run_off"
-    );
-    assert!(
-        catalog::decode(hash, &key, &patch_u32(44, 4)).is_none(),
-        "run_len <= 4"
-    );
-    assert!(
-        catalog::decode(hash, &key, &patch_u64(12, p.len - 1)).is_none(),
-        "run_off + run_len + TRAILER > len"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]

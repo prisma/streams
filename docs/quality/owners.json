@@ -1267,14 +1267,6 @@
     {
       "category": "macro-dsl",
       "count": 1,
-      "owner": "crate::a_consolidation_landing_mid_pass_abandons_the_copy",
-      "path": "src/shard/seal/gc/clean/tests.rs",
-      "reason": "The cleaner's pass and the consolidation that supersedes its chunks run concurrently in one test task, so the consolidation lands while the pass waits after its PUT; the compiler checks the join's expansion and both futures borrow the test's rig.",
-      "syntax": "tokio::join"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
       "owner": "crate::race_a_trim",
       "path": "src/shard/seal/gc/clean/queue_tests.rs",
       "reason": "The cleaner's pass and the ack and trim that release its queue chunk run concurrently in one test task, so the trim lands while the pass waits after its PUT; the compiler checks the join's expansion and both futures borrow the test's engine.",
@@ -1669,7 +1661,7 @@
       "count": 1,
       "owner": "crate::split_superseded",
       "path": "src/dst/dst_tests.rs",
-      "reason": "A split of a shard whose folded chunks a cleaner's copy or a consolidation superseded (S4 6.2 step 2.2, GATE-DECISION-meas149-reshaping F1a): the children's recount keeps each stream's live set as the reclaim does, so their 'R' rows sum to the parent's and the split publishes instead of rolling back; compiler and the full DST suite exercise the module.",
+      "reason": "A split of a shard whose folded chunks a cleaner's copy superseded (S4 6.2 step 2.2, GATE-DECISION-meas149-reshaping F1a): the children's recount keeps each stream's live set as the reclaim does, so their 'R' rows sum to the parent's and the split publishes instead of rolling back; compiler and the full DST suite exercise the module.",
       "syntax": "path = \"tests/split_superseded.rs\""
     },
     {
@@ -5853,7 +5845,7 @@
       "count": 1,
       "owner": "crate::a_read_that_planned_with_a_chunk_keeps_its_object_until_it_ends",
       "path": "src/shard/seal/gc_tests.rs",
-      "reason": "The read parked at its first GET and the consolidation and collection that zero its objects run concurrently in one test task so the pin is exercised; the compiler checks the join's expansion.",
+      "reason": "The read parked at its first GET and the cleaning pass and the collection that zero its objects run concurrently in one test task so the pin is exercised; the compiler checks the join's expansion.",
       "syntax": "tokio::join"
     },
     {
@@ -5869,7 +5861,7 @@
       "count": 1,
       "owner": "crate::footer_permit::ONE",
       "path": "src/spill/budget.rs",
-      "reason": "One run-index footer fetch at a time per instance (spill::budget::footer_permit, Fable 5.1's decision of 2026-11-05): a footer has one entry per stream in its object and every sealed read consults it, so concurrent misses must share one GET and at most one uncacheable footer is in memory; a static is the process-wide bound, as merge_permit's is.",
+      "reason": "One run-index footer fetch at a time per instance (spill::budget::footer_permit, Fable 5.1's decision of 2026-11-05): a footer has one entry per stream in its object, only a fold's read-back and the merges read one, and nothing caches it, so at most one is being decoded; a static is the process-wide bound, as merge_permit's is.",
       "syntax": "tokio :: sync :: Semaphore"
     },
     {
@@ -5877,15 +5869,7 @@
       "count": 1,
       "owner": "crate::merge_permit::ONE",
       "path": "src/spill/budget.rs",
-      "reason": "One run-index merge at a time per instance (spill::budget::MERGE_BUFFER_BYTES, REVIEW-6A F15 budget line): a merge holds its inputs and output in memory, so every shard's merges share this one permit to keep the line process-wide.",
-      "syntax": "tokio :: sync :: Semaphore"
-    },
-    {
-      "category": "global",
-      "count": 1,
-      "owner": "crate::consolidation_permits::KIB",
-      "path": "src/spill/budget.rs",
-      "reason": "Pages held by read-triggered consolidations in flight, process-wide in KiB permits (spill::budget::CONSOLIDATION_BYTES, REVIEW-6A F15 budget line); a read that cannot take its permits offers nothing.",
+      "reason": "One run-index merge or cleaning pass at a time per instance (spill::budget::MERGE_BUFFER_BYTES, REVIEW-6A F15 budget line): a merge holds its inputs and output in memory and a pass the chunks it copies, so every shard's share this one permit to keep the line process-wide.",
       "syntax": "tokio :: sync :: Semaphore"
     },
     {
@@ -6029,15 +6013,7 @@
       "count": 1,
       "owner": "crate::FoldState::json",
       "path": "src/shard/seal/fold.rs",
-      "reason": "Operator-debug gauges (edge change #220/#221): serde macro output is compiled and asserted by the fold and consolidation tests; no service state.",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::Consolidator::json",
-      "path": "src/shard/seal/consolidate.rs",
-      "reason": "Operator-debug gauges (edge change #220/#221): serde macro output is compiled and asserted by the fold and consolidation tests; no service state.",
+      "reason": "Operator-debug gauges (edge change #220/#221): serde macro output is compiled and asserted by the fold and cache tests; no service state.",
       "syntax": "serde_json::json"
     },
     {
@@ -6045,7 +6021,7 @@
       "count": 1,
       "owner": "crate::ByteLru < V >::json",
       "path": "src/spill/cache.rs",
-      "reason": "Operator-debug gauges (edge change #220/#221): serde macro output is compiled and asserted by the fold and consolidation tests; no service state.",
+      "reason": "Operator-debug gauges (edge change #220/#221): serde macro output is compiled and asserted by the fold and cache tests; no service state.",
       "syntax": "serde_json::json"
     },
     {
@@ -6053,7 +6029,7 @@
       "count": 1,
       "owner": "crate::json",
       "path": "src/spill/cache.rs",
-      "reason": "Operator-debug gauges (edge change #220/#221): serde macro output is compiled and asserted by the fold and consolidation tests; no service state.",
+      "reason": "Operator-debug gauges (edge change #220/#221): serde macro output is compiled and asserted by the fold and cache tests; no service state.",
       "syntax": "serde_json::json"
     },
     {
@@ -6063,22 +6039,6 @@
       "path": "src/shard/seal/fold.rs",
       "reason": "Expression selection between the engine's close signal and the fold loop's tick; compiler checks expansion.",
       "syntax": "tokio::select"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::ShardEngine::consolidate_loop",
-      "path": "src/shard/seal/consolidate.rs",
-      "reason": "Expression selection between the engine's close signal and the consolidator's next job; compiler checks expansion.",
-      "syntax": "tokio::select"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::consolidations_racing_reads_seals_and_folds_lose_nothing",
-      "path": "src/shard/seal/consolidate_tests.rs",
-      "reason": "The appender, the walkers and the folder run concurrently in one test task so consolidations race reads, seals and folds; the compiler checks the join's expansion and every future borrows the test's rig.",
-      "syntax": "tokio::join"
     },
     {
       "category": "macro-dsl",
@@ -6279,6 +6239,14 @@
       "path": "src/dst/tests/shared_cell_scale.rs",
       "reason": "A checkpoint's request body or the answer expected of it (layout 10); serde macro output is compiled and asserted by the DST.",
       "syntax": "serde_json::json"
+    },
+    {
+      "category": "macro-dsl",
+      "count": 1,
+      "owner": "crate::copies_racing_reads_seals_folds_and_deletes_lose_nothing",
+      "path": "src/shard/seal/gc/clean/race_tests.rs",
+      "reason": "The appender, the walkers, the folder and the cleaner run concurrently in one test task so copies race reads, seals, folds, merges and deletes; the compiler checks the join's expansion and every future borrows the test's rig.",
+      "syntax": "tokio::join"
     }
   ]
 }

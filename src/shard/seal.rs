@@ -59,9 +59,6 @@ use crate::spill::metrics::ShardLogMetrics;
 mod amplification_tests;
 #[cfg(test)]
 mod budget_tests;
-mod consolidate;
-#[cfg(test)]
-mod consolidate_tests;
 #[cfg(test)]
 mod dispatch_tests;
 pub(crate) mod fold;
@@ -72,6 +69,8 @@ pub(crate) mod gc;
 mod gc_tests;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod locator_tests;
 #[cfg(test)]
 mod memory_tests;
 #[cfg(test)]
@@ -454,7 +453,6 @@ impl SealState {
             j["directory_bytes"] = d.bytes().into();
         }
         j["fold"] = self.fold.json();
-        j["consolidation"] = self.fold.consolidator.json();
         j["caches"] = crate::spill::cache::json();
         j["attribution"] = crate::spill::metrics::attribution();
         j["gc"] = self.gc.json();
@@ -467,7 +465,7 @@ impl SealState {
     }
 
     /// The next object sequence of this opening (seals, folds, merges and
-    /// consolidations share it).
+    /// the cleaner's copies share it).
     pub(crate) fn next_object_seq(&self) -> u64 {
         self.next_seq.fetch_add(1, Ordering::Relaxed) + 1
     }

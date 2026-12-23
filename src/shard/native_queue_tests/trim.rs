@@ -342,25 +342,6 @@ async fn the_cleaners_read_gives_each_chunk_its_latest_hold() {
     assert_eq!(e.queue_view(&NEIGHBOUR).await.unwrap(), QueueView::Deleting);
 }
 
-/// A queue's chunks never join (§7.4): its released intervals rely on them
-/// tiling its offsets, so a read of eight whole sealed chunks offers none to
-/// consolidation, where a stream's would be offered.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_queue_read_offers_no_chunk_to_consolidation() {
-    let (e, _db, _c) = clocked("nq-trim-whole", QueueConfig::default()).await;
-    for n in 0..8 {
-        send_sealed(&e, msg(&format!("m{n}"))).await;
-    }
-    let (pages, _) = e
-        .prepare_queue_pages(HASH, PrepareFrom::Frontier, usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(pages.len(), 8, "every chunk read whole");
-    let offered = &e.layout.seal.fold.consolidator.offered;
-    let offered = offered.load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(offered, 0);
-}
-
 /// Make every message of the queue sealed, leased and acked: `n` chunks,
 /// one each, nothing holding them.
 async fn n_acked_chunks(e: &Arc<ShardEngine>, n: usize) {

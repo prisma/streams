@@ -5144,11 +5144,11 @@
     "scenarios": []
   },
   {
-    "name": "a_split_after_a_consolidation_of_folded_chunks_publishes",
+    "name": "a_split_after_a_cleaners_copy_joined_folded_chunks_publishes",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "d1a604237f74d8d60a893aaf792d1f60bbb85e8ec019ca7f546c1ae0e706c3e6",
+    "function_sha256": "561da7e69f9874bc3f4bf18e522a105669e9e9458e60788edba0b15cd782004d",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/split_superseded.rs",

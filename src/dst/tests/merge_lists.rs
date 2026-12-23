@@ -5,7 +5,7 @@
 //! a `-d` list of the holdings added since under a home it did. A quiet pause PUTs no list.
 //!
 //! The diff rests on one fact: between Preparing and the park the holdings only grow (collection
-//! is off on both sources, and with it the consolidation and the fold's merge). A seal and a fold
+//! is off on both sources, and with it the cleaner and the fold's merge). A seal and a fold
 //! in that window add holdings and the merge publishes; a holding removed in it fails the merge,
 //! which rolls back. Either way what each reader sees under each home afterwards is exact:
 //! - the open-time detector (`lineage_refusal`) HEADs `refs/<M>` under every home `M`'s rows name;

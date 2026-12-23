@@ -633,7 +633,7 @@ async fn put_lists(
 /// (`super::split::pause_lists`); every other list stands as Preparing wrote it. A `-d` list only
 /// adds, so a holding Preparing listed that the quiesced rows lack fails the merge (it rolls back)
 /// rather than leave a diff that cannot say so. None is expected: collection is off on both
-/// sources from Preparing, and with it the consolidation and the fold's merge, the steps that drop
+/// sources from Preparing, and with it the fold's merge, the steps that drop
 /// a holding.
 fn pause_lists_of(prepared: &Lists, merged: &[Row]) -> Result<(Lists, Lists), String> {
     let now = lists_of(merged)?;

@@ -668,7 +668,7 @@ with no lock against the committer.
   every `'H'` state (`'k'` outlives Trimming until the purge's last
   decrement): the folds and merges drop released entries, a split's recount
   counts none of them, `purge_due` skips a Trimming row, and a queue read
-  offers no chunk to consolidation.
+  offers no chunk to consolidation (which edge change #316 removed for streams too).
 - **The cleaner** (`shard/seal/gc/clean.rs`) rewrites an object a live
   queue's chunks keep stored. A queue is a hash with a queue state row. Live
   (`'H'` absent or Trimming, not deleting), its live set is its live entries

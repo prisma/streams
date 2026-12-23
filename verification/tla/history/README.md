@@ -1433,8 +1433,9 @@ Layout 6A's segment objects (`hseg/`) and run-index objects (`ridx/`) are
 the repository's own objects, and package 6 deletes them itself
 (`src/shard/seal/gc.rs`, `gc/purge.rs`, `gc/sweep.rs`, rows and the liveness
 rule in `src/spill/gc.rs`). A segment object's `'R'` row counts its
-unreclaimed chunks: the seal's commit writes it, a consolidation decrements
-the chunks it supersedes, a purge's reclaim decrements a dead stream's
+unreclaimed chunks: the seal's commit writes it, a cleaner's copy decrements
+the chunks it supersedes (the model's `Consolidate` and `CleanCommit`; reads
+consolidate nothing since layout 10), a purge's reclaim decrements a dead stream's
 chunks, every such read-modify-write under the engine's `refs` lock. A row
 reaching zero is deleted with a `'G'` row in the same batch; a merge writes
 a `'G'` row for each run-index object it merged away. The collector deletes a
@@ -1452,8 +1453,8 @@ task (`src/application/creation/reconcile.rs`) that settles what a deleted
 child still owes.
 
 The repository-owned decisions checked here are the refcount writers, the
-consolidation's re-check (its chunks are still the picks and its stream is
-not dead), the committer's refusal of a purged stream's seal, the reader's
+copy's re-check (its chunks are still their stream's live ones and the stream
+is not dead), the committer's refusal of a purged stream's seal, the reader's
 candidate set (every index source its window reaches), the pin, the sweep's
 in-flight rule, and the fork-pin protocol.
 
@@ -1508,7 +1509,7 @@ child name (`Prev`), and whether the binary with the index is deployed.
 | `Put(o)` | A seal's, fold's, merge's or consolidation's PUT (`PutMode::Create`), its id drawn by `claim_object`, which registers it in flight (`gc.rs`) | One step; the claim is released when the operation's outcome is known. |
 | `SealCommit(o)` | The seal's commit, staged by the committer (`transaction/seal.rs::stage_seal`): its `'K'` and `'R'` rows | Atomic in one group. Refused for a purged stream (`load_tail` fails on the purged set or the `'H'` row; mutation point `SealAdmits`). It never reads the store. |
 | `Abort(o)` | An operation that fails after its PUT: a refused seal, a failed batch | Its claim drops; its object is an orphan. |
-| `ConsCommit` | `consolidate_one` under `refs`: `still_picked` (the picks over the range are exactly the job's chunks, and no `'H'` row) then one batch: `'K'`, `'R'`, `'O'` and every superseded chunk's decrement | Atomic: `refs` is held from the re-check until the batch is durable (`write_decrements`). Mutation point `ConsAdmits`. |
+| `ConsCommit` | A copy that joins a stream's chunks. Until layout 10 also a read's consolidation (`consolidate_one`: `still_picked`, the picks over the range are exactly the job's chunks, and no `'H'` row); since then the cleaner's alone (`write_copy` under `refs`: `still_live`, every copied chunk still in its stream's live set), whose batch is the same: `'K'`, `'R'`, `'O'` and every superseded chunk's decrement | Atomic: `refs` is held from the re-check until the batch is durable (`write_decrements`). Mutation point `ConsAdmits`. |
 | `Request`, `PurgeStep` | `request_purge` (an `'H'` row); `stage_purge` in the committer: tail and pending rows deleted, `'H'` Purged | `PurgeStep` waits until no read of the stream admitted before its death runs (ASM-PURGE-DELAY: the purge delay of 10 min). |
 | `Reclaim(s)` | `reclaim_locked` under `refs`: `live_chunks` (directory, then every live run-index object's run; `spill::gc::live_entries`), decrements, `'H'.reclaimed = head` in one batch | Atomic under `refs`. |
 | `Drop(c)` | A fold's or merge's `kept_entries`: covered entries and those below the stream's `reclaimed` | A superset: the model drops any decremented entry at any time. |

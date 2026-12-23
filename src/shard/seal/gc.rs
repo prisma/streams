@@ -4,7 +4,7 @@
 //! swept. The rows and the liveness rule are `spill::gc`.
 //!
 //! - **Refcounts.** A segment object's `'R'` row counts its unreclaimed
-//!   chunks. A seal's commit writes it; a consolidation decrements the
+//!   chunks. A seal's commit writes it; a cleaner's copy decrements the
 //!   chunks it supersedes; a purge's reclaim decrements a dead stream's
 //!   chunks. Every read-modify-write of `'R'` rows runs under the engine's
 //!   `refs` lock, from its reads until its batch is durable, so no two
@@ -118,7 +118,6 @@ pub(crate) struct GcCounters {
     pub(crate) reclaims: AtomicU64,
     pub(crate) reclaimed_chunks: AtomicU64,
     pub(crate) reclaimed_bytes: AtomicU64,
-    pub(crate) superseded_chunks: AtomicU64,
     pub(crate) zeroed: AtomicU64,
     pub(crate) deleted: AtomicU64,
     pub(crate) deleted_bytes: AtomicU64,
@@ -166,7 +165,7 @@ pub(crate) struct GcState {
     /// read that started at or before it may hold them.
     zeroed: Mutex<BTreeMap<ObjectId, u64>>,
     /// Object sequences of this opening drawn by a seal, fold, merge or
-    /// consolidation whose batch's outcome is not known yet.
+    /// copy whose batch's outcome is not known yet.
     in_flight: Mutex<BTreeSet<u64>>,
     last_sweep: Mutex<Option<Instant>>,
     /// When the sweep's cursor last wrapped to the start (a fenced
@@ -355,7 +354,6 @@ impl GcState {
             "reclaims": n(&c.reclaims),
             "reclaimed_chunks": n(&c.reclaimed_chunks),
             "reclaimed_bytes": n(&c.reclaimed_bytes),
-            "superseded_chunks": n(&c.superseded_chunks),
             "zeroed": n(&c.zeroed),
             "deleted": n(&c.deleted),
             "deleted_bytes": n(&c.deleted_bytes),
@@ -401,7 +399,7 @@ impl Drop for ReadPin<'_> {
     }
 }
 
-/// An object id drawn for a seal, fold, merge or consolidation, in flight
+/// An object id drawn for a seal, fold, merge or cleaner's copy, in flight
 /// until dropped: the orphan sweep leaves its object alone meanwhile.
 pub(crate) struct ObjectClaim<'a> {
     gc: &'a GcState,
@@ -451,7 +449,7 @@ impl ShardEngine {
     }
 
     /// The next object id of this opening (seals, folds, merges and
-    /// consolidations share the sequence, so no two of them name the same
+    /// copies share the sequence, so no two of them name the same
     /// key or path), in flight until the claim drops.
     pub(crate) fn claim_object(&self) -> ObjectClaim<'_> {
         let gc = self.gc_state();
@@ -629,7 +627,7 @@ impl ShardEngine {
         }
     }
 
-    async fn recount_totals(&self) {
+    pub(crate) async fn recount_totals(&self) {
         if let Ok(heads) = self.head_rows().await {
             let owing: Vec<u64> = heads
                 .iter()

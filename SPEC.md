@@ -554,7 +554,7 @@ lives, encryption, retention, erasure as built, backups) is
   stream's pages are sealed within the age trigger (45 s) whether or not a
   keyed request follows.
 - **L4 Segment objects are reclaimed by reference count**: each object's
-  refcount row counts its live chunks; an object a consolidation or a purge
+  refcount row counts its live chunks; an object a cleaner's copy or a purge
   leaves with none is deleted after a 10 min grace (C6). An object whose
   live chunks are under half its bytes is rewritten by the segment cleaner
   once its dead bytes pay for the copy within a month (about 295 KB at the
