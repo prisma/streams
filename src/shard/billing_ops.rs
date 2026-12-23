@@ -189,7 +189,7 @@ impl ShardEngine {
         if let Some(StaticBilling::Read(meta)) =
             resident.map(|handle| billing_view(&handle, Visibility::Durable))
         {
-            return Ok(meta);
+            return meta.map(checked).transpose();
         }
         let durable = slatedb::config::ReadOptions {
             durability_filter: slatedb::config::DurabilityLevel::Remote,
@@ -218,7 +218,7 @@ impl ShardEngine {
     ) -> anyhow::Result<Option<crate::billing::SegmentBillingMetaV1>> {
         let handle = self.stream_handle(hash).await?;
         if let StaticBilling::Read(meta) = billing_view(&handle, Visibility::Applied) {
-            return Ok(meta);
+            return meta.map(checked).transpose();
         }
         let stored = self.static_row_for_commit(hash).await?;
         cache_static_billing(&handle, &stored);

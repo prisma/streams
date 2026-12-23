@@ -963,3 +963,27 @@ async fn keep_hot_rows_tracks_staged_native_queue_debt_deltas_and_clears_prev() 
 
     rig.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn cold_billed_load_still_rejects_corrupt_billing_month() {
+    let rig = Rig::start("resident-bad-month").await;
+    let mut bad = planted_row();
+    bad.storage_accounted_through_ms = 1_000;
+    bad.month_month = 13;
+    let mut batch = WriteBatch::new();
+    super::test_support::seed_billing(&mut batch, &SEGMENT, &bad, &TailFields::default());
+    rig.db.write(batch).await.unwrap();
+    let err1 = rig.append(b"first").await.unwrap_err();
+    assert!(
+        format!("{err1:?}").contains("invalid billing month"),
+        "{err1:?}"
+    );
+    let err2 = rig.append(b"second").await.unwrap_err();
+    assert!(
+        format!("{err2:?}").contains("invalid billing month"),
+        "{err2:?}"
+    );
+    let err3 = rig.engine.load_billing_meta(SEGMENT).await.unwrap_err();
+    assert!(err3.to_string().contains("invalid billing month"), "{err3}");
+    rig.stop().await;
+}

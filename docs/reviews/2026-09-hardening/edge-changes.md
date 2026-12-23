@@ -4576,6 +4576,21 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by owner approval (2026-12-22; Carbon Review 3 minimal design).
 - **Check against commit:** written with the change.
 
+### #310 (Wave 1, `7f7a2fa1f` + this commit) — `shard_loads[].top_stream_appends_per_s` and `lesser_child_appends_per_s` measure from committed append deltas (`AppendGrowth`) instead of locking every resident handle
+
+- **Program item:** Wave 1 performance & cost reduction (Tier 3.6a, amending #261 and #301; modeled on #277).
+- **Surface:** fleet-internal / operator (`fleet/<instance>.json` `shard_loads[]` and `GET /operator/data.json` `fleet.heartbeats[*].shard_loads[*].{top_stream_appends_per_s,lesser_child_appends_per_s}`). No data-plane wire change.
+- **Endpoint:** `src/shard/resident/growth.rs` (`AppendGrowth`), `src/shard/transaction/hot.rs` (`keep_hot_rows`), `src/shard/resident.rs` (`take_append_growth`), `src/fleet/heartbeat/shard_load.rs` (`TopStreams::observe`, `share`).
+- **Condition:** every heartbeat tick on an open shard engine, in particular when a stream is newly created or reloaded after handle eviction during a beat interval.
+- **Before:** each heartbeat called `engine.applied_tails()`, locking `self.streams`, cloning every resident `Arc<StreamHandle>` (up to 16,384), locking each `handle.state` mutex, and subtracting the previous beat's snapshot; a newly created or cold-reloaded stream had no prior snapshot, so its appends were omitted on its first beat.
+- **After:** committed appends record `local.fields.next.saturating_sub(local.base.next)` directly into a bounded per-engine `AppendGrowth` map (`MAX_STREAMS = 65,536`, `None` until heartbeats begin) drained in `O(1)` once per beat. An engine's own first beat still reports `0`, while newly created or cold-reloaded streams are counted from their first beat onward without locking idle handles.
+- **Retry semantics:** none client-visible.
+- **Who is affected:** operators reading `GET /operator/data.json` and the topology policy's `Hold::HotEntity` evaluation (now accurate on the first beat of newly split child segments and cold-reloaded streams, and free of `O(handles)` heartbeat lock sweeps).
+- **Pinning tests:** `fleet::heartbeat::shard_load::tests::{a_shards_busiest_stream_is_measured_by_its_tails_growth, each_engines_load_reads_its_ring_its_handles_and_its_busiest_stream, beside_a_held_stream}`, `shard::resident::growth::tests::*`, `dst::dst_tests::topology_doubling::*`, `dst::dst_tests::topology_policy::one_stream_carrying_a_shards_appends_holds_hot_entity_and_does_not_split`.
+- **Risk grade and reason:** low — eliminates `O(handles)` heartbeat contention and fixes first-beat blind spots on new/reloaded streams while preserving exact `Hold::HotEntity` semantics.
+- **Status:** RATIFIED by owner approval (2026-12-23; Wave 1 Carbon Post-Review 1).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).
