@@ -808,3 +808,40 @@ impl ReadCommand {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::is_segmented;
+    use crate::registry::StreamDesc;
+    use crate::segmap::{PendingTransition, SegmentMap};
+
+    fn with_map(segments: Option<SegmentMap>) -> StreamDesc {
+        let mut persisted = crate::sse::feed::tests::test_desc("is-seg").to_persisted();
+        persisted.segments = segments;
+        StreamDesc::try_from(persisted).unwrap()
+    }
+
+    #[test]
+    fn is_segmented_distinguishes_absent_single_pending_and_split_maps() {
+        assert!(!is_segmented(&with_map(None)));
+
+        let initial = SegmentMap::initial("", 1);
+        assert!(!is_segmented(&with_map(Some(initial.clone()))));
+
+        let mut pending = initial.clone();
+        pending.pending = Some(PendingTransition {
+            kind: "split".to_owned(),
+            segs: vec![0],
+            split_at: 1 << 63,
+            started_ms: 2,
+            seal_gen: 1,
+        });
+        assert!(is_segmented(&with_map(Some(pending))));
+
+        let mut split = initial;
+        split
+            .split(0, 1 << 63, 0, [0; 16], [1; 16], 2)
+            .expect("split initial segment");
+        assert!(is_segmented(&with_map(Some(split))));
+    }
+}

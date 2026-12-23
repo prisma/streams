@@ -100,13 +100,17 @@ impl<'a> TailWait<'a> {
             // missed.
             let wakes = (waiter.durable.notified(), waiter.applied.notified());
             let moves = Some(waiter.moves());
-            let over = moves != seen && self.over(held.take(), stream).await?;
-            if over || expired {
+            if moves != seen && self.over(held.take(), stream).await? {
+                return Ok(self.tail);
+            }
+            if expired {
                 return Ok(self.tail);
             }
             seen = moves;
-            let woken = tokio::time::timeout_at(self.deadline, self.woken(wakes));
-            expired = woken.await.is_err();
+            let Some(left) = self.deadline.checked_duration_since(Instant::now()) else {
+                return Ok(self.tail);
+            };
+            expired = tokio::time::timeout(left, self.woken(wakes)).await.is_err();
         }
     }
 
@@ -221,13 +225,16 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::wait_tail;
+    use futures_util::FutureExt;
+    use tokio::sync::Notify;
+
+    use super::{TailWait, wait_tail};
     use crate::shard::{Deliver, ShardConfig, ShardEngine, ShardMaintenance};
 
     /// A durable long-poll whose start offset lies past the stream's tail
     /// (`tail.0 < start`) still parks until its deadline instead of returning
     /// immediately.
-    #[tokio::test(start_paused = true, crate = "crate::test_rt")]
+    #[tokio::test(crate = "crate::test_rt")]
     async fn a_past_tail_wait_parks_until_its_deadline() {
         let store = Arc::new(object_store::memory::InMemory::new());
         let db = crate::keyspace::db_builder("read-wait-tests", store.clone())
@@ -243,15 +250,55 @@ mod tests {
             ShardMaintenance::default(),
         );
         let handle = engine.stream_handle([7; 16]).await.unwrap();
-        let mut wait = Duration::from_secs(5);
-        let tail = wait_tail(&engine, handle, Deliver::Durable, 2, &mut wait)
-            .await
-            .unwrap();
+        let mut wait = Duration::from_millis(50);
+        let tail = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_tail(&engine, handle, Deliver::Durable, 2, &mut wait),
+        )
+        .await
+        .expect("past-tail wait should return at its deadline")
+        .unwrap();
         assert_eq!(tail, (0, false, 0));
         assert!(
             wait.is_zero(),
             "past-tail wait should park until deadline, left {wait:?}"
         );
+        engine.begin_close();
+    }
+
+    /// `TailWait::woken` stays pending until its visibility's notify fires.
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn woken_waits_until_notified() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let db = crate::keyspace::db_builder("read-wait-woken", store.clone())
+            .build()
+            .await
+            .unwrap();
+        let engine = ShardEngine::start(
+            "read-wait-woken".into(),
+            Arc::new(db),
+            store,
+            ShardConfig::default(),
+            None,
+            ShardMaintenance::default(),
+        );
+        let (durable, applied) = (Notify::new(), Notify::new());
+        for visibility in [Deliver::Durable, Deliver::Applied] {
+            let wait = TailWait::new(&engine, visibility, 0, Duration::from_secs(1));
+            let mut fut = Box::pin(wait.woken((durable.notified(), applied.notified())));
+            assert!(
+                fut.as_mut().now_or_never().is_none(),
+                "{visibility:?} wait must stay pending before a wake"
+            );
+            match visibility {
+                Deliver::Durable => durable.notify_waiters(),
+                Deliver::Applied => applied.notify_waiters(),
+            }
+            assert!(
+                fut.now_or_never().is_some(),
+                "{visibility:?} wait must resolve once notified"
+            );
+        }
         engine.begin_close();
     }
 }

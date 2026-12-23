@@ -245,7 +245,7 @@ mod tests {
             let counters = usage.counters(&stream(16));
             Arc::ptr_eq(&counters, &usage.overflow_counters)
         };
-        assert_eq!((0..).take_while(shares).count(), 4_095);
+        assert_eq!((0..4_096).take_while(shares).count(), 4_095);
         assert_eq!(usage.tracked_streams(), MAX_TRACKED);
     }
 

@@ -744,3 +744,43 @@ async fn a_failed_catch_up_read_is_read_again_after_a_bounded_wait() {
 async fn an_empty_catch_up_page_is_read_again_after_a_bounded_wait() {
     catch_up_fault_is_retried("catch-up-empty", |s| &s.empty_pages).await;
 }
+
+/// An unsegmented SSE request carrying a cursor minted for another segment
+/// id is rejected with `400 invalid_cursor`, never served as if the cursor
+/// belonged to segment 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn an_unsegmented_sse_request_rejects_a_cursor_from_another_segment() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (state, addr) = http_rig(mem()).await;
+    create_json_stream(addr, "ssebadseg").await;
+    let sref = state.deployment.raw_adapter_sref("ssebadseg");
+    let desc = state.registry.get(&sref).await.unwrap().unwrap();
+    let key = crate::crypto::StreamKey::from_b64(PRISMA_KEY).unwrap();
+    let cursor = crate::product_cursor::KeyCursor {
+        epoch: desc.epoch(),
+        key_hash: crate::crypto::hash16(b"ga"),
+        seg_id: 1,
+        offset: 0,
+    }
+    .encode(&desc.project_id, &key);
+    let mut sck = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /v1/streams/ssebadseg/records:sse?routingKey=ga&cursor={cursor} HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\nprisma-encryption-key: {PRISMA_KEY}\r\n\r\n"
+    );
+    sck.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 2048];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), sck.read(&mut buf))
+        .await
+        .expect("bad-segment SSE response timed out")
+        .expect("bad-segment SSE read");
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    engine_shutdown(&state).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 400 "),
+        "expected 400 invalid_cursor for wrong-segment SSE cursor, got:\n{resp}"
+    );
+    assert!(
+        resp.contains("invalid_cursor"),
+        "expected invalid_cursor error body, got:\n{resp}"
+    );
+}

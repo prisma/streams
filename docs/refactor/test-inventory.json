@@ -7980,6 +7980,17 @@
     "scenarios": []
   },
   {
+    "name": "an_unsegmented_sse_request_rejects_a_cursor_from_another_segment",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "d418e71685867e6e7cb2515b153ef20406bc26b5b6fd77aff8ef32e22f647cb6",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/sse_delivery.rs",
+    "scenarios": []
+  },
+  {
     "name": "an_unsettled_lease_is_redelivered_through_the_wait_at_its_deadline",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

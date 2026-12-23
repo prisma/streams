@@ -390,7 +390,7 @@ OWNERS = (
     owner('read_wait', 'src/application/read_wait.rs',
           'application::read_wait:: dst_tests::parked_handles:: dst_tests::reads_applied:: dst_tests::read_memory_wakes:: '
           'dst_tests::read_memory::a_woken_long_poll dst_tests::read_application::'),
-    owner('read_request', 'src/application/read_request.rs', 'dst_tests::read_application:: dst_tests::reads_applied:: dst_tests::reads_applied_history:: dst_tests::read_memory::a_woken_long_poll dst_tests::read_memory_wakes:: dst_tests::reads_engine_closed:: dst_tests::fleet_handoff_reads::'),
+    owner('read_request', 'src/application/read_request.rs', 'application::read::request::tests:: dst_tests::read_application:: dst_tests::reads_applied:: dst_tests::reads_applied_history:: dst_tests::reads_history::a_fork_inside_an_unabsorbed_parent_page_reads_to_its_boundary dst_tests::read_memory::a_woken_long_poll dst_tests::read_memory_wakes:: dst_tests::reads_engine_closed:: dst_tests::fleet_handoff_reads::'),
     owner('http_serve', 'src/http/serve.rs', 'http::serve::'),
     owner('http_serve_drain', 'src/http/serve/drain.rs', 'http::serve::drain::'),
     owner('http_serve_http2_bounds', 'src/http/serve/http2_bounds.rs', 'http::serve::'),
