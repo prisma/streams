@@ -428,15 +428,15 @@ fn shipped_shed_line_keeps_the_boot_checks_headroom() {
 
 /// Layout 6's index and read structures (`spill::budget`: directories,
 /// index and chunk caches, merges and the cleaner's copies) have budget lines
-/// of 84 MiB together; with the fixed caches and the boot check's 100 MiB of
-/// headroom they stay under the shed line: 144 + 84 + 100 = 328 <= 500.
+/// of 140 MiB together; with the fixed caches and the boot check's 100 MiB of
+/// headroom they stay under the shed line: 144 + 140 + 100 = 384 <= 500.
 #[test]
 fn layout6_index_and_read_budgets_fit_under_the_shed_line() {
     let c = load_with(&[]);
     let fixed_mb = shipped_fixed_memory_budget_bytes(&c) / (1024 * 1024);
     let index_mb = crate::spill::budget::INDEX_AND_READ_BYTES / (1024 * 1024);
-    assert_eq!(index_mb, 84);
-    assert_eq!(fixed_mb + index_mb + 100, 328);
+    assert_eq!(index_mb, 140);
+    assert_eq!(fixed_mb + index_mb + 100, 384);
     assert!(fixed_mb + index_mb + 100 <= c.cli.admit_rss_shed_mb);
 }
 
@@ -444,7 +444,7 @@ fn layout6_index_and_read_budgets_fit_under_the_shed_line() {
 /// the shed line unless `REGISTRY_RETAIN_MB` sets it (64 MiB with no shed
 /// line), in the effective configuration; beside the fixed caches, layout
 /// 6's index and read budgets and the boot check's 100 MiB of headroom it
-/// stays under the shed line: 144 + 84 + 62 + 100 = 390 <= 500.
+/// stays under the shed line: 144 + 140 + 62 + 100 = 446 <= 500.
 #[test]
 fn the_registry_retain_budget_is_an_eighth_of_the_shed_line_unless_set() {
     let c = load_with(&[]);
@@ -465,14 +465,14 @@ fn the_registry_retain_budget_is_an_eighth_of_the_shed_line_unless_set() {
     let fixed_mb = shipped_fixed_memory_budget_bytes(&c) / (1024 * 1024);
     let index_mb = crate::spill::budget::INDEX_AND_READ_BYTES / (1024 * 1024);
     let retain_mb = c.registry_retain_bytes() as u64 / (1024 * 1024);
-    assert_eq!(fixed_mb + index_mb + retain_mb + 100, 390);
+    assert_eq!(fixed_mb + index_mb + retain_mb + 100, 446);
     assert!(fixed_mb + index_mb + retain_mb + 100 <= c.cli.admit_rss_shed_mb);
 }
 
 /// Every line under the shed line on a 1 GiB cell, with 100 MiB burst headroom:
-/// index/read 84, retained 62, clean handles 94 (16,384), tail ring 8,
-/// usage tracker 14, auth page cache 12 (6+6 MiB): 374. Plus fixed caches (48)
-/// and key cache (15): 437 <= 500 MiB shed line.
+/// index/read 140, retained 62, clean handles 94 (16,384), tail ring 8,
+/// usage tracker 14, auth page cache 12 (6+6 MiB): 430. Plus fixed caches (48)
+/// and key cache (15): 493 <= 500 MiB shed line.
 #[test]
 fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
     const MIB: u64 = 1 << 20;
@@ -483,7 +483,7 @@ fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
         crate::shard::ShardEngine::LANE_CACHE_BYTES,
         crate::spill::cache::CHUNK_CACHE_BYTES,
     ];
-    assert_eq!(caches.map(|bytes| bytes / MIB), [8, 4, 8]);
+    assert_eq!(caches.map(|bytes| bytes / MIB), [8, 4, 64]);
     let lines = [
         crate::spill::budget::INDEX_AND_READ_BYTES / MIB,
         c.registry_retain_bytes() as u64 / MIB,
@@ -493,10 +493,10 @@ fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
         crate::auth::partition::AUTH_PAGE_CACHE_BYTES / MIB,
         100,
     ];
-    assert_eq!(lines, [84, 62, 94, 8, 14, 12, 100]);
+    assert_eq!(lines, [140, 62, 94, 8, 14, 12, 100]);
     let sum: u64 = lines.iter().sum();
     let on_profile = shipped_fixed_memory_budget_bytes(&profile) / MIB;
-    assert_eq!(on_profile + sum + 15, 437);
+    assert_eq!(on_profile + sum + 15, 493);
     assert!(on_profile + sum + 15 <= profile.cli.admit_rss_shed_mb);
 }
 
@@ -938,7 +938,10 @@ fn the_shared_cells_instance_bounds_stay_within_the_sum_the_owner_accepted() {
 /// 16 MiB, measured 359 MiB, 225 MiB of it not cache. The plateau that model
 /// gives for the profile's caches must leave 100 MiB under the shed line.
 /// The tail ring, measured off, is a byte budget evicted in order as the
-/// caches are, so it is modelled as one more cache.
+/// caches are, so it is modelled as one more cache. The compliant load reads
+/// its tails, so the model leaves out the sealed chunk cache, which only
+/// readers of history fill: at the caches' 2.1 bytes its 64 MiB would add 117
+/// MiB to the 308 here (edge change #317).
 #[test]
 fn the_shared_cells_load_working_set_leaves_room_under_the_shed_line() {
     const NOT_CACHE_MIB: u64 = 191;
@@ -948,6 +951,7 @@ fn the_shared_cells_load_working_set_leaves_room_under_the_shed_line() {
     let caches =
         c.cli.shared_cache_bytes + (c.billing.telemetry_cache_bytes + c.cli.tail_ring_bytes) as u64;
     let plateau = NOT_CACHE_MIB + caches * 21 / 10 / mib;
+    assert_eq!(plateau, 308);
     assert!(
         plateau + HEADROOM_MIB <= c.cli.admit_rss_shed_mb,
         "caches and ring of {} MiB give a {plateau} MiB plateau, which leaves less than \

@@ -4711,6 +4711,23 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by owner approval of the Wave 3 sign-offs (2026-12-23) for the rows, the removal of the consolidator and the cache budget.
 - **Check against commit:** written with the change.
 
+### #317 (this record's commit) — The cache of sealed chunks holds 64 MiB, not 8: a history of that size read again costs no store request
+
+- **Program item:** Wave 3 performance, cost and simplification program (W3.5).
+- **Surface:** process; the latency of repeated reads of history on both surfaces; operator-debug (the gauge's budget).
+- **Endpoint:** `src/spill/cache.rs` (`CHUNK_CACHE_BYTES`); `GET /v1/debug/timings` `seal.caches.chunk_cache.budget`.
+- **Condition:** reads of sealed offsets the tail ring does not hold, whose chunks the process read before.
+- **Before:** 8 MiB. Readers that walked more than that in order found nothing of the walk before them: each chunk left the cache before the next walk reached it.
+- **After:** 64 MiB, a chunk of at most 1 MiB as before. A read whose window ends inside a chunk still caches only a whole chunk or a single-anchor slice of it, as before.
+- **Retry semantics:** unchanged.
+- **Memory:** the 1 GiB sheet (`config::tests::the_1_gib_budget_lines_add_up_under_the_shed_line`) goes from 437 to 493 MiB of the 500 MiB shed line, with its 100 MiB of headroom inside. The sheet counts bytes held. What the allocator keeps resident for them is more: a model of this cache (four threads, 2 GiB of churn each, mimalloc 0.1.52 as the binary has it, aarch64 Linux, 2026-12-23) held 1.13 resident bytes a cached byte for chunks of 0.3 to 8 KB, 1.98 for 0.2 to 1 MB and 2.64 for a mix, after a forced collection. The load model beside the sheet (`the_shared_cells_load_working_set_leaves_room_under_the_shed_line`, 308 MiB) leaves this cache out, because the load it was fitted to reads tails: with the cache full at that model's 2.1 it would be 426 MiB, 74 under the line where the model wants 100. Past the line the sampler forces a collection and, if that is not enough, appends are shed until it is under it again.
+- **Who is affected:** readers of history, for the better; writers on a cell whose readers fill the cache, if its resident memory reaches the shed line.
+- **Deployment comparison:** to do before a cell takes the build: the replay load of `docs/LIMITS.md` (457 MiB with the 8 MiB cache and 48 MiB of telemetry cache).
+- **Pinning tests:** `shard::seal::amplification_tests::a_second_walk_of_a_twelve_mib_history_costs_no_get`, `spill::cache_tests::the_process_caches_keep_their_largest_item_and_report_their_budgets`, `config::tests::{layout6_index_and_read_budgets_fit_under_the_shed_line, the_1_gib_budget_lines_add_up_under_the_shed_line}`.
+- **Risk grade and reason:** medium: no answer changes, but the sheet is 7 MiB from the line and resident memory was not measured on a cell. Commits 2 and 3 of the wave gave back 58 MiB of budget (telemetry 32, index 18, consolidation 8), which this spends.
+- **Status:** RATIFIED by owner approval of the Wave 3 sign-offs (2026-12-23) for the budget; the resident figures above were not before the owner and are recorded for the deployment hold.
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

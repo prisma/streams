@@ -103,9 +103,11 @@ fn the_process_caches_keep_their_largest_item_and_report_their_budgets() {
     assert_eq!(j["index_cache"]["budget"], INDEX_CACHE_BYTES);
     assert_eq!(
         (CHUNK_CACHE_BYTES, INDEX_CACHE_BYTES),
-        (8 << 20, 8 << 20),
+        (64 << 20, 8 << 20),
         "the budgets the memory budget lines (spill::budget) add up"
     );
+    assert_eq!(CHUNK_CACHE_MAX_ITEM, 1 << 20);
+    assert_eq!(super::cache::chunk_cache().max_item(), CHUNK_CACHE_MAX_ITEM);
 }
 
 /// A deleted object's keys leave the cache (GATE-DECISION-s22-join-2026-11-20 Addendum 79): every

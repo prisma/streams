@@ -525,7 +525,11 @@ was death (§3.6).
   locator row; a larger one is in a run-index object
   (`shards/<prefix>/ridx/…`): `seal.fold.run_gets` counts those GETs (the
   process's index cache, `seal.caches.index_cache`, serves repeats),
-  `seal.chunk_cache_hits` the chunks served from the chunk cache.
+  `seal.chunk_cache_hits` the chunks served from the chunk cache
+  (`seal.caches.chunk_cache`: 64 MiB for the process since edge change #317,
+  chunks of at most 1 MiB). Clients that replay history fill it; under churn
+  mimalloc holds 1.1 to 2.6 resident bytes for each cached one, so an instance
+  near `ADMIT_RSS_SHED_MB` while it serves replays may be holding this cache.
   `seal.fold.footer_gets` counts the whole footers folds and merges read; no
   read and no purge fetches one (edge changes #313, #316). The segment
   cleaner rewrites an object whose live chunks are a minority of its bytes

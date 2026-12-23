@@ -95,6 +95,39 @@ async fn a_sealed_read_fetches_at_most_an_anchor_span_beyond_its_pages() {
     rig.engine.begin_close();
 }
 
+/// **A history past eight MiB is walked again with no GET**: the chunk cache
+/// holds 64 MiB of chunks of at most 1 MiB. A walk in order over more than a
+/// cache holds hits nothing: each chunk leaves before the walk returns to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_second_walk_of_a_twelve_mib_history_costs_no_get() {
+    let rig = rig_with("second-walk", manual(), 0, Duration::from_millis(2)).await;
+    let mut rng = StdRng::seed_from_u64(0xA50);
+    let hash = hashes(&mut rng, 1)[0];
+    let oracle = std::sync::Mutex::new(Oracle::new());
+    let mut sealed = 0;
+    for _ in 0..25 {
+        let records = (0..32).map(|_| random_bytes(&mut rng, RECORD)).collect();
+        append_recorded(&rig.engine, &oracle, hash, records).await;
+        let seal = rig.engine.seal_once(Trigger::Requested).await.unwrap();
+        sealed += seal.page_bytes;
+    }
+    assert!(sealed > 12 << 20, "{sealed}");
+    let gets = &rig.engine.layout.seal.counters.sealed_gets;
+    let mut walks = Vec::new();
+    for _ in 0..2 {
+        let before = get(gets);
+        // A page of 8 MiB is sixteen whole chunks.
+        for (from, records) in [(0, 512), (512, 288)] {
+            let page = ReadAt::all(from, 8 << 20);
+            let page = merged(&rig.engine, hash, page, Deliver::Durable).await;
+            assert_eq!(page.unwrap().recs.len(), records);
+        }
+        walks.push(get(gets) - before);
+    }
+    assert_eq!(walks, [25, 0], "GETs of the first and the second walk");
+    rig.engine.begin_close();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn hot_postings_resume_exactly_after_the_sixty_fourth_range() {
     use super::tests::append_lane;

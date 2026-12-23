@@ -121,7 +121,10 @@ container first and then every write. Measured
 on a 1 GiB shared cell at documented capacity (8 tenants, 65,536 streams, 1,200
 requests a second): cursor reads, 373 MiB, 0 refusals; every tenant replaying
 six-chunk streams from offset 0 at full rate, 457 MiB, 8.4 round trips a read, 0
-refusals, 43 MiB under the shed line.
+refusals, 43 MiB under the shed line. That was with an 8 MiB cache of sealed
+chunks and 48 MiB of telemetry cache; since edge changes #315 to #317 the chunk
+cache is 64 MiB, the telemetry cache 16 MiB and the index cache 8 MiB (26
+before), and the replay is not measured again yet.
 
 - A project created through self-serve (the interim issuer) gets
   **10 requests a second**, unless its workspace's allow-list entry names

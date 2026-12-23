@@ -10,7 +10,7 @@
 //! | Lane cache (durable and sealed-predecessor dedupe lanes) | `ShardEngine::LANE_CACHE_BYTES` | LRU eviction |
 //! | Merges (input objects and output) and the cleaner's copies | `MERGE_BUFFER_BYTES` | one merge or cleaning pass at a time per process, a merge's inputs within half of it, a pass within a quarter (`seal::gc::clean`) |
 //!
-//! Their sum, `INDEX_AND_READ_BYTES`, is 84 MiB; with the fixed caches and
+//! Their sum, `INDEX_AND_READ_BYTES`, is 140 MiB; with the fixed caches and
 //! the boot check's 100 MiB of headroom it stays under the shed line
 //! (`config::tests`).
 

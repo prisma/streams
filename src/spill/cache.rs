@@ -13,9 +13,9 @@
 //! Both are budget lines under the 500 MB shed line (`spill::budget`). An
 //! entry is charged what it holds: its value's bytes, its key twice and
 //! `ENTRY_OVERHEAD`. A value over its cache's largest item is not kept, so
-//! one large item never empties a cache: an eighth of the chunk cache's
-//! budget, half of the index cache's, where a long stream's run is read by
-//! every page of it. Every value is immutable (objects are written once,
+//! one large item never empties a cache: `CHUNK_CACHE_MAX_ITEM` of the chunk
+//! cache's budget, half of the index cache's, where a long stream's run is
+//! read by every page of it. Every value is immutable (objects are written once,
 //! `PutMode::Create`), so a cached value is never stale.
 //!
 //! The scope is the process's data store, not the engine
@@ -40,8 +40,10 @@ use bytes::Bytes;
 pub(crate) const INDEX_CACHE_BYTES: u64 = 8 << 20;
 /// The largest value the index cache keeps: a run of some 20,000 chunks.
 pub(crate) const INDEX_CACHE_MAX_ITEM: u64 = INDEX_CACHE_BYTES / 2;
-/// The chunk cache's budget.
-pub(crate) const CHUNK_CACHE_BYTES: u64 = 8 << 20;
+/// The chunk cache's budget: a history of this size is walked again with no
+/// GET. It is counted once, for the process, in the 1 GiB sheet
+/// (`config::tests`); the resident bytes the allocator holds for it are more.
+pub(crate) const CHUNK_CACHE_BYTES: u64 = 64 << 20;
 /// What an entry holds beyond its value and key strings: its slots in the map
 /// and the order index, charged with the strings (the key is held twice).
 pub(crate) const ENTRY_OVERHEAD: u64 = 128;
@@ -75,6 +77,7 @@ pub(crate) struct ByteLru<V> {
 
 impl<V: Clone + PartialEq> ByteLru<V> {
     /// A cache whose largest item is an eighth of its budget.
+    #[cfg(test)]
     pub(crate) fn new(budget: u64) -> Self {
         Self::with_max_item(budget, budget / 8)
     }
@@ -273,8 +276,9 @@ pub(crate) fn index_cache() -> &'static ByteLru<IndexValue> {
 
 /// The process's chunk cache.
 pub(crate) fn chunk_cache() -> &'static ByteLru<Bytes> {
-    static CACHE: std::sync::LazyLock<ByteLru<Bytes>> =
-        std::sync::LazyLock::new(|| ByteLru::new(CHUNK_CACHE_BYTES));
+    static CACHE: std::sync::LazyLock<ByteLru<Bytes>> = std::sync::LazyLock::new(|| {
+        ByteLru::with_max_item(CHUNK_CACHE_BYTES, CHUNK_CACHE_MAX_ITEM)
+    });
     &CACHE
 }
 
