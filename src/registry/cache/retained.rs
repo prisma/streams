@@ -22,14 +22,16 @@ use crate::tenant::TenantStreamRef;
 /// The retained tier's byte budget until it is configurable: 64 MiB.
 pub(super) const RETAIN_BYTES: usize = 64 << 20;
 
-const DELETED: u8 = 1;
-const SOFT_DELETED: u8 = 2;
-const SEALED: u8 = 4;
-const PARENT_REF_PENDING: u8 = 8;
-const ETAG_QUOTED: u8 = 16;
-const ETAG_RAW: u8 = 32;
-const KEY_FP_RAW: u8 = 64;
-const WATCH_KEY_SET: u8 = 128;
+const DELETED: u16 = 1;
+const SOFT_DELETED: u16 = 1 << 1;
+const SEALED: u16 = 1 << 2;
+const PARENT_REF_PENDING: u16 = 1 << 3;
+const ETAG_QUOTED: u16 = 1 << 4;
+const ETAG_RAW: u16 = 1 << 5;
+const KEY_FP_RAW: u16 = 1 << 6;
+const WATCH_KEY_SET: u16 = 1 << 7;
+const EXPIRES_AT_SET: u16 = 1 << 8;
+const TTL_INLINE_SET: u16 = 1 << 9;
 
 const RAW_CONTENT_TYPE: u16 = u16::MAX;
 /// Cap on interned content types before falling back to `Extra::raw_content_type`.
@@ -143,7 +145,7 @@ impl ContentTypes {
 }
 
 /// Optional and non-canonical fields, allocated only when present so ordinary
-/// streams and queues carry zero per-entry heap allocation.
+/// streams and queues, with a TTL or without, carry zero per-entry heap.
 #[derive(Default)]
 struct Extra {
     raw_etag: Option<Box<str>>,
@@ -151,9 +153,9 @@ struct Extra {
     raw_watch_sig_key: Option<Box<str>>,
     raw_content_type: Option<Box<str>>,
     seal_op: Option<Box<str>>,
-    expires_at_ms: Option<i64>,
     logical_close_ms: Option<i64>,
-    ttl_secs: Option<u64>,
+    /// A TTL past `u32::MAX` seconds; every other one is `Entry::ttl_secs`.
+    ttl_secs_wide: Option<u64>,
     seal_gen_counter: u64,
 }
 
@@ -164,9 +166,8 @@ impl Extra {
             && self.raw_watch_sig_key.is_none()
             && self.raw_content_type.is_none()
             && self.seal_op.is_none()
-            && self.expires_at_ms.is_none()
             && self.logical_close_ms.is_none()
-            && self.ttl_secs.is_none()
+            && self.ttl_secs_wide.is_none()
             && self.seal_gen_counter == 0
     }
 
@@ -181,7 +182,7 @@ impl Extra {
 }
 
 /// One retained descriptor: every field an ordinary descriptor serves,
-/// compacted to 112 B inline (`129 B` charged with key and control byte), and
+/// compacted to 120 B inline (`137 B` charged with key and control byte), and
 /// the ETag it was served under. The name and project are the request's
 /// (`TenantStreamRef`), so they are not held.
 struct Entry {
@@ -190,11 +191,15 @@ struct Entry {
     key_fingerprint: [u8; 16],
     watch_sig_key: [u8; 32],
     created_ms: i64,
+    /// Held when `EXPIRES_AT_SET`.
+    expires_at_ms: i64,
     /// The tier's keep counter when this entry was kept, for the LRU.
     touched: u64,
     extra: Option<Box<Extra>>,
+    /// Held when `TTL_INLINE_SET`; a wider one is `Extra::ttl_secs_wide`.
+    ttl_secs: u32,
     content_type: u16,
-    flags: u8,
+    flags: u16,
 }
 
 impl Entry {
@@ -212,11 +217,14 @@ impl Entry {
             return None;
         }
         let epoch = hex16(&d.stream_epoch)?;
-        let mut flags: u8 = [
+        let ttl_secs = d.ttl_secs.and_then(|secs| u32::try_from(secs).ok());
+        let mut flags: u16 = [
             (d.deleted, DELETED),
             (d.soft_deleted, SOFT_DELETED),
             (d.sealed, SEALED),
             (d.parent_ref_pending, PARENT_REF_PENDING),
+            (d.expires_at_ms.is_some(), EXPIRES_AT_SET),
+            (ttl_secs.is_some(), TTL_INLINE_SET),
         ]
         .into_iter()
         .filter(|&(on, _)| on)
@@ -224,9 +232,8 @@ impl Entry {
         .sum();
         let mut extra = Extra {
             seal_op: d.seal_op.as_deref().map(Into::into),
-            expires_at_ms: d.expires_at_ms,
             logical_close_ms: d.logical_close_ms,
-            ttl_secs: d.ttl_secs,
+            ttl_secs_wide: d.ttl_secs.filter(|_| ttl_secs.is_none()),
             seal_gen_counter: d.seal_gen_counter,
             ..Extra::default()
         };
@@ -265,8 +272,10 @@ impl Entry {
             key_fingerprint: key_fp,
             watch_sig_key,
             created_ms: d.created_ms,
+            expires_at_ms: d.expires_at_ms.unwrap_or_default(),
             touched: 0,
             extra: (!extra.is_empty()).then(|| Box::new(extra)),
+            ttl_secs: ttl_secs.unwrap_or_default(),
             content_type,
             flags,
         })
@@ -331,7 +340,7 @@ impl Entry {
             stream_epoch: crate::crypto::hex(&self.epoch),
             key_fingerprint: self.key_fp_text(),
             created_ms: self.created_ms,
-            expires_at_ms: extra.and_then(|e| e.expires_at_ms),
+            expires_at_ms: (self.flags & EXPIRES_AT_SET != 0).then_some(self.expires_at_ms),
             deleted: self.flags & DELETED != 0,
             soft_deleted: self.flags & SOFT_DELETED != 0,
             logical_close_ms: extra.and_then(|e| e.logical_close_ms),
@@ -339,7 +348,11 @@ impl Entry {
             fork_children: Vec::new(),
             init: None,
             content_type,
-            ttl_secs: extra.and_then(|e| e.ttl_secs),
+            ttl_secs: if self.flags & TTL_INLINE_SET != 0 {
+                Some(u64::from(self.ttl_secs))
+            } else {
+                extra.and_then(|e| e.ttl_secs_wide)
+            },
             segments: None,
             sealed: self.flags & SEALED != 0,
             seal_gen_counter: extra.map_or(0, |e| e.seal_gen_counter),
@@ -363,7 +376,7 @@ impl Entry {
     }
 }
 
-fn pack_etag(etag: &str, flags: &mut u8, extra: &mut Extra) -> [u8; 16] {
+fn pack_etag(etag: &str, flags: &mut u16, extra: &mut Extra) -> [u8; 16] {
     if let Some(bytes) = hex16(etag) {
         bytes
     } else if let Some(bytes) = etag

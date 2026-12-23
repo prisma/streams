@@ -240,16 +240,21 @@ fn the_compaction_round_trips_every_field() {
 }
 
 /// A production-shaped ordinary entry (hex epoch and fingerprint, base64
-/// verifier, quoted MD5 ETag) is charged at most 129 bytes, so
-/// the 64 MiB tier holds over 520,000 of them.
+/// verifier, quoted MD5 ETag) is charged at most 137 bytes, with a TTL or
+/// without, so the 64 MiB tier holds over 489,000 of either.
 #[test]
-fn an_ordinary_entry_is_charged_at_most_129_bytes() {
+fn an_ordinary_entry_is_charged_at_most_137_bytes_with_or_without_a_ttl() {
     use base64::Engine;
+    let etag = "\"0123456789abcdef0123456789abcdef\"";
     let mut d = desc("sz", EPOCH, false);
     d.key_fingerprint = crate::crypto::hex(&[7u8; 16]);
     d.watch_sig_key = Some(base64::engine::general_purpose::STANDARD.encode([9u8; 32]));
-    let charged = super::retained::charged(&d, "\"0123456789abcdef0123456789abcdef\"");
-    assert!(charged <= 129, "charged {charged} bytes");
+    let plain = super::retained::charged(&d, etag);
+    assert!(plain <= 137, "charged {plain} bytes without a TTL");
+    d.ttl_secs = Some(3600);
+    d.expires_at_ms = Some(1_790_000_003_600);
+    let ttl = super::retained::charged(&d, etag);
+    assert!(ttl <= 137, "charged {ttl} bytes with a TTL");
 }
 
 /// Past its budget the tier sheds the least recently kept entries first:
@@ -629,15 +634,53 @@ fn each_extra_field_alone_prevents_empty_and_round_trips() {
     d.seal_op = Some("op-1".into());
     check(d, canonical_etag, "seal_op");
     let mut d = base();
-    d.expires_at_ms = Some(123_456);
-    check(d, canonical_etag, "expires_at_ms");
-    let mut d = base();
     d.logical_close_ms = Some(789_012);
     check(d, canonical_etag, "logical_close_ms");
     let mut d = base();
-    d.ttl_secs = Some(60);
-    check(d, canonical_etag, "ttl_secs");
+    d.ttl_secs = Some(u64::from(u32::MAX) + 1);
+    check(d, canonical_etag, "ttl_secs past u32");
     let mut d = base();
     d.seal_gen_counter = 3;
     check(d, canonical_etag, "seal_gen_counter");
+}
+
+/// A TTL is held inline: every expiry, and every TTL up to `u32::MAX`
+/// seconds, alone or together, round-trips (zero and the bounds included)
+/// charged as an entry without one. One second more goes to the heap,
+/// whichever expiry goes with it.
+#[test]
+fn a_ttl_round_trips_inline_up_to_u32_max_seconds_and_past_it_on_the_heap() {
+    let sref = ts("ttl");
+    let etag = "\"0123456789abcdef0123456789abcdef\"";
+    let inline = u64::from(u32::MAX);
+    for expires_at_ms in [None, Some(0), Some(-1), Some(123_456), Some(i64::MAX)] {
+        for ttl_secs in [
+            None,
+            Some(0),
+            Some(60),
+            Some(inline),
+            Some(inline + 1),
+            Some(u64::MAX),
+        ] {
+            let mut d = desc("ttl", EPOCH, false);
+            d.key_fingerprint = crate::crypto::hex(&[7u8; 16]);
+            d.expires_at_ms = expires_at_ms;
+            d.ttl_secs = ttl_secs;
+            let heap = if ttl_secs.is_some_and(|secs| secs > inline) {
+                super::retained::extra_size()
+            } else {
+                0
+            };
+            assert_eq!(
+                super::retained::charged(&d, etag),
+                one() + heap,
+                "charge of {ttl_secs:?} expiring at {expires_at_ms:?}"
+            );
+            let (back, _) = super::retained::round_trip(&d, etag, &sref).expect("ordinary");
+            assert_eq!(
+                (back.ttl_secs, back.expires_at_ms),
+                (ttl_secs, expires_at_ms)
+            );
+        }
+    }
 }
