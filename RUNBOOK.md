@@ -520,11 +520,13 @@ was death (§3.6).
   `other`). Compare each shard's `seal.sealed_gets` with
   `seal.sealed_reads` in `/v1/debug/timings`; `seal.summary_skips` counts
   the chunks keyed reads skipped without a GET.
-  A read of offsets sealed before the shard's last fold also reads the
-  run-index objects (`shards/<prefix>/ridx/…`): `seal.fold.footer_gets`
-  and `seal.fold.run_gets` count those GETs (the process's index cache,
+  A read of offsets sealed before the shard's last fold also reads its
+  stream's runs from the run-index objects (`shards/<prefix>/ridx/…`):
+  `seal.fold.run_gets` counts those GETs (the process's index cache,
   `seal.caches.index_cache`, serves repeats), `seal.chunk_cache_hits` the
-  chunks served from the chunk cache. A walker over many small chunks
+  chunks served from the chunk cache. `seal.fold.footer_gets` counts the
+  whole footers folds, merges and purges read; no read fetches one (edge
+  change #313). A walker over many small chunks
   consolidates them (`seal.consolidation`); the chunks it superseded are
   counted, still stored, in `seal.fold.orphan_bytes` until the collector
   releases their objects. The segment cleaner rewrites an object whose live

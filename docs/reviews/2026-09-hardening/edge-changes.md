@@ -4630,6 +4630,21 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED in substance by the owner's decision OD-1 (2026-12-23, "Approve all."); this text was written with the change.
 - **Check against commit:** written with the change.
 
+### #313 (this record's commit) — An unkeyed read of sealed records finds its stream's runs by the stream's own locator rows, so a run-index pointer row that does not decode no longer fails it, and a locator row that does not decode does
+
+- **Program item:** Wave 2 performance and cost reduction (W2.3). Amends #222 for the pointer row; keyed reads have read this way since layout 9.
+- **Surface:** data plane, both surfaces, and the answers of sealed reads after corruption.
+- **Endpoint:** `src/shard/seal/read.rs` (`ShardEngine::sealed_candidates`, `located_runs`): every unkeyed read past the in-memory directory's reach, native queues' message reads and the consolidator's re-check.
+- **Condition:** (a) any such read; (b) a shard whose log holds a run-index pointer row (`'I'`) or a locator row (`'J'`) that does not decode.
+- **Before:** (a) The read took every live run-index object's footer, each holding every stream of the shard, from the index cache or one GET an object. (b) The open skipped an undecodable pointer row, and an unkeyed read of an offset only that object held answered corruption (`sealed range corrupt`), while a keyed read of it was served. An unkeyed read did not look at locator rows.
+- **After:** (a) The read scans its stream's locator rows, one a run, and fetches only the runs its window reaches: no footer GET. Records, offsets and cursors are the same. (b) An unkeyed read is served as a keyed one is: the undecodable pointer row does not concern it. A read that meets an undecodable locator row of its own stream answers corruption (`sealed range corrupt: locator`), and no other stream's does. A seal directory row (`'K'`) that does not decode fails the reads that meet its hole as before (#222). The open still counts an undecodable pointer row (`local.sealed_index_corrupt_rows`, alert 30), and a purge, which finds a stream's runs by the pointer rows, still misses that object's. An undecodable locator row is not counted there, as it was not for keyed reads.
+- **Retry semantics:** unchanged (corruption is not retryable).
+- **Who is affected:** readers of streams folded into several run-index objects, whose cold reads cost fewer store requests; a shard with a corrupt index row (none observed).
+- **Pinning tests:** `shard::seal::runs::runs_tests::a_read_over_folded_runs_fetches_no_footer`, `shard::seal::consolidate_tests::a_later_runs_consolidated_chunk_wins_in_a_window_an_earlier_run_tiles`, `shard::seal::fold_tests::a_gap_a_corrupt_index_row_leaves_answers_corruption_and_nothing_else_does`.
+- **Risk grade and reason:** low. Every fold and merge writes a run's locator row in the batch that publishes the object, so the rows name what the footers name; the seal, fold, merge, consolidation, collection and queue suites read through them.
+- **Status:** to be ratified (the owner approved the change with the Wave 2 plan on 2026-12-23; this record was not before them).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).
@@ -5750,6 +5765,8 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Check against commit:** written with the change.
 
 ### #222 (this record's commit) — A seal directory, run-index pointer or orphan row that does not decode is skipped and counted instead of stopping the shard's sealer, and a read that meets the hole it may leave answers corruption
+
+> Amended by #313: a pointer row that does not decode fails no read; the stream's own locator row does.
 
 - **Program item:** layout 6A, package 5 (Fable 5.1's design review S2-3; the lead's ratification condition of 2026-10-28).
 - **Surface:** availability and answers of sealed reads after corruption; operator surface and alerting.

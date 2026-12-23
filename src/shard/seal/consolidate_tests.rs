@@ -176,6 +176,45 @@ async fn a_cold_walk_consolidates_small_chunks_and_counts_the_orphans() {
     rig.engine.begin_close();
 }
 
+/// **A later run's consolidated chunk wins over an earlier run's copies**, even
+/// in a window the earlier run tiles alone: the collector may have deleted the
+/// objects of the twelve chunks the first run holds. Neither run's object gives
+/// up its footer to find that out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_later_runs_consolidated_chunk_wins_in_a_window_an_earlier_run_tiles() {
+    let rig = rig_with("consolidate-wins", manual(), 0, Duration::from_millis(2)).await;
+    let hash = [0x3C; 16];
+    let oracle = Mutex::new(Oracle::new());
+    let mut rng = StdRng::seed_from_u64(0xD2);
+    for i in 0..24 {
+        let records = vec![random_bytes(&mut rng, 500)];
+        append_recorded(&rig.engine, &oracle, hash, records).await;
+        rig.engine.seal_once(Trigger::Requested).await.unwrap();
+        if i == 11 {
+            rig.engine.fold_once().await.unwrap();
+        }
+    }
+    let oracle = oracle.into_inner().unwrap();
+    read_back(&rig.engine, hash, &oracle[&hash], Deliver::Durable)
+        .await
+        .unwrap();
+    wait_done(&rig.engine, 1).await;
+    rig.engine.fold_once().await.unwrap();
+    let rig = reopen(rig).await;
+    let fold = &rig.engine.layout.seal.fold;
+    assert_eq!(fold.set().len(), 2, "the originals' run and the later one");
+    let first_run = crate::shard::RingScan {
+        from: 0,
+        to: 12,
+        max_bytes: 1 << 20,
+    };
+    let picks = rig.engine.sealed_picks(hash, first_run).await.unwrap();
+    let spans: Vec<_> = picks.iter().map(|s| (s.first, s.last)).collect();
+    assert_eq!(spans, [(0, 23)], "the consolidated chunk alone");
+    assert_eq!(get(&fold.counters.footer_gets), 0);
+    rig.engine.begin_close();
+}
+
 /// The consolidated chunk is put only where no object is: an object
 /// already at its claimed path (a sequence another writer used) fails the
 /// job and stays as it was, and the read stays exact.

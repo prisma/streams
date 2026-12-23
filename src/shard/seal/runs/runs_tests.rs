@@ -244,6 +244,48 @@ async fn a_read_the_directory_tiles_alone_fetches_no_footer() {
     rig.engine.begin_close();
 }
 
+/// **A read finds its folded runs by its stream's own locator rows**, not in
+/// the footer of every run-index object of the shard: a stream folded into
+/// three of them is read by a new owner, whose caches are cold, with one GET a
+/// run its window reaches and no footer's. The footers hold every stream of the
+/// shard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_read_over_folded_runs_fetches_no_footer() {
+    let rig = rig_with("runs-located", manual(), 0, Duration::from_millis(2)).await;
+    let mut rng = StdRng::seed_from_u64(0x7E9);
+    let streams = hashes(&mut rng, 3);
+    for _ in 0..3 {
+        for &hash in &streams {
+            append_lane(&rig.engine, hash, "", vec![random_bytes(&mut rng, 300)]).await;
+        }
+        rig.engine.seal_once(Trigger::Requested).await.unwrap();
+        rig.engine.fold_once().await.unwrap();
+    }
+    let rig = reopen(rig).await;
+    let fold = &rig.engine.layout.seal.fold;
+    assert_eq!(fold.set().len(), 3, "run-index objects");
+    let handle = rig.engine.stream_handle(streams[0]).await.unwrap();
+    let window = crate::shard::RingScan {
+        from: 0,
+        to: 2,
+        max_bytes: 1 << 20,
+    };
+    let read = rig
+        .engine
+        .read_stream_window(&handle, window, None, crate::shard::Deliver::Durable);
+    assert_eq!(read.await.unwrap().last_offset, Some(1));
+    let count = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        (
+            count(&fold.counters.footer_gets),
+            count(&fold.counters.run_gets)
+        ),
+        (0, 2),
+        "(footer GETs, run GETs)"
+    );
+    rig.engine.begin_close();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn index_range_with_retries_charges_exact_range_length() {
     let (rig, p, _) = folded("runs-range-len").await;

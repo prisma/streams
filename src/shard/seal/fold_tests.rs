@@ -791,10 +791,11 @@ async fn read_result(
 /// restarts: the open skips and counts it once, the sealer keeps sealing
 /// and the fold keeps folding (leaving the row in place), every read of A
 /// whose window reaches the hole answers corruption (unkeyed and keyed),
-/// a read of A past the hole and every read of B are exact. The same for
-/// a pointer row: after a fold, the pointer row is overwritten, and A's
-/// folded offsets answer corruption while a stream sealed afterwards reads
-/// exactly.
+/// a read of A past the hole and every read of B are exact. A pointer row
+/// overwritten after a fold hides the object from the purge (`runs_of`) and
+/// from no read, which finds its runs by the stream's own locator row; with
+/// that row overwritten the stream's folded offsets answer corruption, and
+/// every other stream reads exactly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_gap_a_corrupt_index_row_leaves_answers_corruption_and_nothing_else_does() {
     let rig = cold_rig("fold-gap").await;
@@ -876,13 +877,27 @@ async fn a_gap_a_corrupt_index_row_leaves_answers_corruption_and_nothing_else_do
     );
     assert!(rig.engine.layout.seal.fold.set().is_empty());
     assert!(
-        hole(read_result(&rig, c, 0, None).await),
-        "c's folded chunks are behind the pointer row"
+        rig.engine
+            .runs_of(&c, 0, u64::MAX)
+            .await
+            .unwrap()
+            .is_empty()
     );
-    let o = oracle.lock().unwrap()[&d].clone();
-    read_back(&rig.engine, d, &o, Deliver::Durable)
-        .await
-        .unwrap();
+    assert_eq!(read_result(&rig, c, 0, None).await, Ok(3), "located");
+    let prefix = crate::spill::postings::catalog::prefix(&c);
+    let mut rows = rig.engine.db.scan_prefix(&prefix[..], ..).await.unwrap();
+    let locator = rows.next().await.unwrap().expect("c's one run").key;
+    corrupt_row(&rig, locator.to_vec()).await;
+    for key in [None, Some("")] {
+        let read = read_result(&rig, c, 0, key).await;
+        assert!(read.is_err_and(|e| e.contains("sealed range corrupt: locator")));
+    }
+    for hash in [b, d] {
+        let o = oracle.lock().unwrap()[&hash].clone();
+        read_back(&rig.engine, hash, &o, Deliver::Durable)
+            .await
+            .unwrap();
+    }
     rig.engine.begin_close();
 }
 

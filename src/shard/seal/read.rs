@@ -7,12 +7,13 @@
 //! and needs no race check. A window `[from, to)` is served:
 //! 1. below the boundary, from the ring when it holds the whole sealed
 //!    part, else from the segment objects: the chunks of the in-memory
-//!    directory and of the run-index objects the fold wrote (`runs`),
-//!    tiled from the one holding `from` (`spill::runindex::tiling`: the
-//!    holder with the largest last offset, so a consolidated chunk wins),
-//!    one ranged GET per chunk (from the last anchor at or before the
-//!    offset due to the first anchor past the window or the byte budget)
-//!    unless the chunk cache holds it whole, at most `MAX_IN_FLIGHT` at
+//!    directory and of the runs the fold wrote to run-index objects, found
+//!    by the stream's locator rows (`spill::postings::catalog`), tiled from
+//!    the one holding `from` (`spill::runindex::tiling`: the holder with the
+//!    largest last offset, so a consolidated chunk wins), one ranged GET per
+//!    chunk (from the last anchor at or before the offset due to the first
+//!    anchor past the window or the byte budget) unless the chunk cache
+//!    holds it whole, at most `MAX_IN_FLIGHT` at
 //!    once, every page admitted, tiled and clipped. A keyed read skips a
 //!    dense run its bloom excludes and a chunk its key summary excludes
 //!    without a GET (their offsets still count as consumed), and filters a
@@ -42,6 +43,7 @@ use crate::spill::cache::{CHUNK_CACHE_MAX_ITEM, chunk_cache};
 use crate::spill::directory::{DirEntry, Directory};
 use crate::spill::object::{self, CHUNK_CRC_LEN, CHUNK_HEADER_LEN, DIR_ENTRY_LEN};
 use crate::spill::pending::PendingPage;
+use crate::spill::postings::catalog::{self, Locator};
 use crate::spill::runindex::tiling::{Span, tile};
 
 mod keyed;
@@ -231,7 +233,7 @@ impl ShardEngine {
         let steps = if let Some(key) = key_filter {
             self.keyed_steps(hash, scan, key).await?
         } else {
-            let candidates = self.sealed_candidates(hash, scan, None).await?;
+            let candidates = self.sealed_candidates(hash, scan).await?;
             let (steps, gap) = plan_steps(&sp.counters, &candidates.list, scan, None);
             self.refuse_index_gap(hash, gap, candidates.complete)?;
             steps
@@ -319,7 +321,7 @@ impl ShardEngine {
         scan: RingScan,
     ) -> Result<Vec<DirEntry>, RangeReadError> {
         let _pin = self.gc_state().pin();
-        let candidates = self.sealed_candidates(hash, scan, None).await?.list;
+        let candidates = self.sealed_candidates(hash, scan).await?.list;
         let spans: Vec<Span> = candidates.iter().map(Candidate::span).collect();
         let picks = tile(&spans, scan.from, scan.to, MAX_CHUNKS_LOOKED_AT);
         Ok(picks
@@ -331,22 +333,20 @@ impl ShardEngine {
             .collect())
     }
 
-    /// The chunks that may serve `scan`: the directory's (taken first),
-    /// then each live run-index object's run of the stream (the set taken
-    /// after: a fold installs its object before it removes the entries it
+    /// The chunks that may serve an unkeyed read of `scan`: the directory's
+    /// (taken first), then each run of the stream its locator rows name (read
+    /// after: a fold writes its runs' locators before it removes the entries it
     /// folded, so no chunk is in neither). Runs are fetched in offset order
     /// while they start within the reach of the chunks so far, so every
     /// chunk holding an offset the read serves is a candidate (a
     /// consolidated chunk supersedes the chunks it copied, which the
-    /// collector may have deleted); a keyed read skips a dense run its bloom
-    /// excludes without a GET, as a span of consumed offsets. The directory
-    /// alone serves when it tiles the window: an original's `'K'` row is
-    /// older than its consolidation's, so it is never folded later.
+    /// collector may have deleted). The directory alone serves when it tiles
+    /// the window: an original's `'K'` row is older than its consolidation's,
+    /// so it is never folded later.
     async fn sealed_candidates(
         &self,
         hash: [u8; 16],
         scan: RingScan,
-        key_filter: Option<&str>,
     ) -> Result<Candidates, RangeReadError> {
         let entries = {
             let directory = self
@@ -365,44 +365,55 @@ impl ShardEngine {
                 complete: false,
             });
         }
-        let fp = key_filter.map(crate::spill::directory::fingerprint);
-        let complete = true;
         // Every run starting within the reach so far is fetched, even once
         // the chunks found tile the window: a later object may hold a
         // consolidated chunk that supersedes them, whose originals' objects
         // the collector may have deleted (`seal::gc`).
-        for (pointer, footer) in self.runs_of(&hash, scan.from, scan.to).await? {
+        for run in self.located_runs(hash, scan).await? {
             candidates.sort_by_key(|c| c.span().first);
-            let reach = Reach::of(&candidates, scan);
-            if footer.first > reach.end {
+            if run.entry.first > Reach::of(&candidates, scan).end {
                 break;
             }
-            if let Some(fp) = fp
-                && footer.dense()
-                && !footer.may_hold(fp)
-            {
-                self.layout
-                    .seal
-                    .fold
-                    .counters
-                    .run_bloom_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                candidates.push(Candidate::Skip(Span {
-                    first: footer.first,
-                    last: footer.last,
-                    rank: (0, 0, 0),
-                }));
-                continue;
-            }
-            let run = self.fetch_run(&pointer, &footer).await?;
-            let held = run.iter().filter(|e| e.last >= scan.from).cloned();
+            let entries = self.fetch_located_run(run.id, &run.entry, || true).await?;
+            let held = entries.iter().filter(|e| e.last >= scan.from).cloned();
             candidates.extend(held.map(Candidate::Chunk));
         }
         candidates.sort_by_key(|c| c.span().first);
         Ok(Candidates {
             list: candidates,
-            complete,
+            complete: true,
         })
+    }
+
+    /// The stream's folded runs that hold an offset of the window, by first
+    /// offset: one locator row a run, whichever of the shard's run-index
+    /// objects it is in (at most one a live object). The row holds what the
+    /// object's footer says of the run, so no footer, which holds every stream
+    /// of the shard, is fetched to find it.
+    async fn located_runs(
+        &self,
+        hash: [u8; 16],
+        scan: RingScan,
+    ) -> Result<Vec<Locator>, RangeReadError> {
+        let prefix = catalog::prefix(&hash);
+        // A row's key starts with its run's last offset.
+        let from = scan.from.to_be_bytes();
+        // Every page past the directory's reach scans its stream's locators again.
+        let options = crate::native_queue::scan_options();
+        let mut rows = self
+            .db
+            .scan_prefix_with_options(prefix.as_slice(), from.as_slice().., &options)
+            .await?;
+        let mut runs = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let run = catalog::decode(hash, &row.key, &row.value)
+                .ok_or_else(|| sealed_corrupt("locator"))?;
+            if run.entry.first < scan.to {
+                runs.push(run);
+            }
+        }
+        runs.sort_by_key(|run| (run.entry.first, run.entry.last, run.id));
+        Ok(runs)
     }
 
     /// A gap below the boundary where every index source was consulted,

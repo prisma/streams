@@ -71,11 +71,12 @@ edge change #294): a stream beyond them reloads its tail from the shard on its
 next touch (one store GET of the tail row). They do not split a shard: only the
 streams it cannot let go, those with unsealed records or a request in flight,
 count toward its split line, 70% of the same figure (edge change #312). The
-65,536 is the per-stream
-maps' bound, not a hot-set guarantee. Footers are read whole: streams per shard
-are comfortable to about 100k on a 1 GiB cell. Past about 200k streams in one
-object a footer is no longer cached, and sealed reads fetch it one at a time,
-slowly. Measured 2026-11-06 (at the prior `HANDLE_MAX_RESIDENT = 8,192` cap):
+65,536 is the per-stream maps' bound, not a hot-set guarantee. Streams per shard
+are comfortable to about 100k on a 1 GiB cell. A sealed read finds its stream's
+runs by the stream's own rows; a run-index object's footer, which holds every
+stream of the shard, is read whole only to fold, merge and purge, and past about
+200k streams in one object it is no longer cached and those fetch it one at a
+time, slowly. Measured 2026-11-06 (at the prior `HANDLE_MAX_RESIDENT = 8,192` cap):
 100,000 tiny streams touched at 300/s on a 1 GiB dedicated cell, peak 356 MiB,
 no shed.
 

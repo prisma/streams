@@ -321,7 +321,7 @@ OWNERS = (
     owner('shard_seal_queue_cut', 'src/shard/seal/queue_cut.rs', 'shard::seal::queue_cut:: shard::native_queue_tests::'),
     owner('shard_seal_queue_skip', 'src/shard/seal/queue_skip.rs', 'shard::seal::queue_skip:: shard::seal::budget_tests:: shard::native_queue_tests::trim::'),
     owner('shard_seal_open', 'src/shard/seal/open.rs', 'shard::seal:: shard::billing_read_tests::'),
-    owner('shard_seal_read', 'src/shard/seal/read.rs', 'dst_tests::read_reserve:: shard::seal::read_tests:: shard::seal::read::plan_tests:: shard::seal::runs::runs_tests::a_read_the_directory_tiles_alone_fetches_no_footer shard::seal::fold_tests:: shard::seal::consolidate_tests:: dst_tests::reads_raw:: dst_tests::reads_applied:: shard::seal::gc_tests::'),
+    owner('shard_seal_read', 'src/shard/seal/read.rs', 'dst_tests::read_reserve:: shard::seal::read_tests:: shard::seal::read::plan_tests:: shard::seal::runs::runs_tests:: shard::seal::fold_tests:: shard::seal::consolidate_tests:: dst_tests::reads_raw:: dst_tests::reads_applied:: shard::seal::gc_tests::'),
     owner('spill_directory_row', 'src/spill/directory/row.rs', 'spill::directory_tests:: shard::seal::'),
     owner('spill_crc32c', 'src/spill/crc32c.rs', 'spill::crc32c_tests:: spill::object_tests::'),
     owner('spill_directory', 'src/spill/directory.rs', 'spill::directory_tests:: shard::seal::read_tests::'),
