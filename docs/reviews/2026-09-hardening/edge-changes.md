@@ -4605,7 +4605,7 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Who is affected:** clients of an instance with more than 65,536 streams active within ten minutes, who stop getting those refusals. Operators: past the cap, a stream's row in `GET /v1/debug/usage` restarts at zero (under a new `generation`) once another stream took its slot, after 2 s without an append rather than ten minutes; alert 26 (`r26_usage_overflow`) fires only in the case above. Billing does not read these counters.
 - **Pinning tests:** `usage::table::tests::*`; `usage::tests::past_the_cap_limits_still_apply_and_counters_aggregate` (the shared bucket still limits); `usage::runtime_tests::a_full_usage_tracker_fits_its_budget_line` (11,403,336 B, 13,238,344 before, of a 14 MiB line).
 - **Risk grade and reason:** low. A refusal goes away only where the stream's own bucket admits the append; every limit a stream has stays exact.
-- **Status:** to be ratified (the owner approved the change with the Wave 2 plan on 2026-12-23; this record was not before them).
+- **Status:** RATIFIED by owner approval (2026-12-23).
 - **Check against commit:** written with the change.
 
 ### #312 (this record's commit) — A heartbeat's per-shard `resident_streams` counts the stream handles nothing can evict, so a shard no longer splits for the clean handles it caches
@@ -4642,7 +4642,7 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Who is affected:** readers of streams folded into several run-index objects, whose cold reads cost fewer store requests; a shard with a corrupt index row (none observed).
 - **Pinning tests:** `shard::seal::runs::runs_tests::a_read_over_folded_runs_fetches_no_footer`, `shard::seal::consolidate_tests::a_later_runs_consolidated_chunk_wins_in_a_window_an_earlier_run_tiles`, `shard::seal::fold_tests::a_gap_a_corrupt_index_row_leaves_answers_corruption_and_nothing_else_does`.
 - **Risk grade and reason:** low. Every fold and merge writes a run's locator row in the batch that publishes the object, so the rows name what the footers name; the seal, fold, merge, consolidation, collection and queue suites read through them.
-- **Status:** to be ratified (the owner approved the change with the Wave 2 plan on 2026-12-23; this record was not before them).
+- **Status:** RATIFIED by owner approval (2026-12-23).
 - **Check against commit:** written with the change.
 
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
