@@ -217,7 +217,12 @@ async fn r03_a_consumer_answer_shares_its_groups_failure_and_dispatch() {
         .into_iter()
         .map(|(c, op)| cursor_request(STREAM, c, op))
         .unzip();
-    rig.engine.commit_group(ops).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        rig.engine.commit_group(ops),
+    )
+    .await
+    .expect("cursor group must not wait on held dispatch");
     for reply in &mut replies {
         assert!(matches!(
             reply.try_recv(),
@@ -291,7 +296,12 @@ async fn durable_cursor_ignores_unflushed_memtable_writes() {
     );
     let gate = engine.test_hold_dispatch().await;
     let (op, reply) = cursor_request(STREAM, "c", put(EPOCH, 42, Some("k")));
-    engine.commit_group(vec![op]).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        engine.commit_group(vec![op]),
+    )
+    .await
+    .expect("cursor group must not wait on held dispatch");
     assert_eq!(
         engine.durable_cursor(&STREAM, "c").await.unwrap(),
         None,

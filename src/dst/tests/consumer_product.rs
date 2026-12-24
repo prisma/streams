@@ -266,3 +266,66 @@ async fn product_consumer_drains_lineage_across_split() {
     assert_eq!(consumer(addr, "GET", path, b"").await, (200, last));
     engine_shutdown(&state).await;
 }
+
+/// `ConsumerService` enforces project match, consumer scope, and stream grant
+/// directly, preserving `AuthError` on scope/grant denials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn consumer_service_enforces_access_and_preserves_auth_error() {
+    use crate::application::consumer::{ConsumerAccess, ConsumerRequest, ConsumerService};
+    use crate::auth::RequestPrincipal;
+    use crate::project_policy::{ContainerKind, ProjectQuotas};
+    use crate::tenant::{CanonicalPrefix, ProjectId, ScopeSet, StreamGrant};
+
+    let (state, addr) = http_rig(mem()).await;
+    create_json_stream(addr, "guarded").await;
+    let sref = state.deployment.raw_adapter_sref("guarded");
+    let service = ConsumerService {
+        registry: state.registry.clone(),
+        shards: state.shards.clone(),
+    };
+    let make = |project: ProjectId, scopes: ScopeSet, grant: StreamGrant| RequestPrincipal {
+        project_id: project,
+        quotas: ProjectQuotas::default(),
+        kind: ContainerKind::Streams,
+        credential_id: "cred-1".into(),
+        ownership_version: 1,
+        grant_version: 1,
+        scopes,
+        grant,
+        expires_at: i64::MAX,
+    };
+    fn req<'a>(
+        stream: &crate::tenant::TenantStreamRef,
+        p: &'a RequestPrincipal,
+    ) -> ConsumerRequest<'a> {
+        ConsumerRequest {
+            stream: stream.clone(),
+            consumer: "w".to_owned(),
+            key: PRISMA_KEY.to_owned(),
+            access: ConsumerAccess::Account(p),
+        }
+    }
+
+    let meta_read = ScopeSet::parse("streams.metadata.read").0;
+    let other = make(
+        ProjectId::new("proj-other").unwrap(),
+        meta_read,
+        StreamGrant::All,
+    );
+    let err = service.get(req(&sref, &other)).await.unwrap_err();
+    assert_eq!((err.code, err.auth.is_some()), ("unauthorized", false));
+
+    let no_scope = make(sref.project_id().clone(), ScopeSet::EMPTY, StreamGrant::All);
+    let err = service.get(req(&sref, &no_scope)).await.unwrap_err();
+    assert_eq!((err.code, err.auth.is_some()), ("unauthorized", true));
+
+    let wrong_grant = make(
+        sref.project_id().clone(),
+        meta_read,
+        StreamGrant::Prefixes(vec![CanonicalPrefix::normalize("other").unwrap()].into()),
+    );
+    let err = service.get(req(&sref, &wrong_grant)).await.unwrap_err();
+    assert_eq!((err.code, err.auth.is_some()), ("unauthorized", true));
+
+    engine_shutdown(&state).await;
+}

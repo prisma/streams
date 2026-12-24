@@ -37,6 +37,8 @@ async fn one_drain_round_takes_up_to_512_project_rows() {
         let key = project_usage::key(engine.home(), &format!("many-{n}"));
         engine.db.put(&key, usage.encode()).await.unwrap();
     }
+    // The drain sends durable rows alone (`DurabilityLevel::Remote`).
+    engine.db.flush().await.unwrap();
     let mut rounds = Vec::new();
     for _ in 0..3 {
         rounds.push(crate::billing::drain_once(&rig.state).await.unwrap());

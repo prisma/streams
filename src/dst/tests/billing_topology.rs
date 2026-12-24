@@ -156,3 +156,25 @@ async fn storage_accrues_once_through_a_split_whose_children_are_counted_late() 
     assert_eq!(engine_of(state, &desc, 0).await.home(), children[0].home());
     engine_shutdown(state).await;
 }
+
+/// Merging two freshly split children before any drain counted them still
+/// counts both sources before handover so no bytes or records are lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_merge_of_uncounted_split_children_counts_them_before_handover() {
+    let _clock = crate::billing::billing_clock_lock().read().await;
+    let rig = rig().await;
+    let (state, addr) = (&rig.state, rig.addr);
+    with_rollup(state).await;
+    let owned = owned_bytes(state, PROJECT).await;
+
+    let children = split(state, &rig.parent).await;
+    // Merge immediately without settling/counting `children` first: `merge`
+    // must invoke `topology::usage::count` on each uncounted source.
+    let merged = merge(state, [&children[0], &children[1]]).await;
+    settle_usage(state).await;
+    assert_settled(&merged, owned).await;
+    let billed = container_usage(addr, PROJECT).await;
+    assert_eq!(billed["ingestRecords"], 4, "{billed}");
+    assert_eq!(billed["ownedStoredBytesNow"], owned, "{billed}");
+    engine_shutdown(state).await;
+}

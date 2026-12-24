@@ -134,13 +134,28 @@ pub(super) async fn billing_clock_past(at: i64) {
 pub(super) async fn drain_log(state: &State, engine: &Engine) {
     let mut wait = DrainWait::default();
     let deadline = tokio::time::Instant::now() + DRAINED_WITHIN;
+    let mut prev_progress = None;
+    let mut stalled = 0usize;
     loop {
-        wait.round(state).await;
+        let emitted = wait.round(state).await;
         let acked = state.billing.usage_acks().through(engine.home());
         if !engine.owes_usage(acked).await.expect("usage rows") {
             return;
         }
         wait.still_unsent(state, "the log's usage rows");
+        let unsent = engine.unsent_rows(acked).await.expect("unsent rows");
+        let progress = (acked, unsent);
+        if emitted > 0 && prev_progress == Some(progress) {
+            stalled += 1;
+            let limit = 2 * state.shards.engines().len() + 2;
+            assert!(
+                stalled <= limit,
+                "the log's usage acks stalled at acked={acked} unsent={unsent} through {stalled} non-empty drain rounds"
+            );
+        } else {
+            stalled = 0;
+            prev_progress = Some(progress);
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
             "the ledger never took the log's usage rows"

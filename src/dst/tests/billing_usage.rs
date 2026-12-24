@@ -931,3 +931,28 @@ async fn unsent_usage_and_emit_error_levels_reflect_shard_state() {
     );
     engine_shutdown(&closing).await;
 }
+
+/// `StreamDesc::meter_read_chunk` records both payload bytes and record count
+/// with zero extra read operations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn stream_desc_meter_read_chunk_records_payload_bytes_and_records() {
+    let (state, addr) = http_rig(mem()).await;
+    create_json_stream(addr, "chunk-meter").await;
+    let sref = state.deployment.raw_adapter_sref("chunk-meter");
+    let desc = super::billing_closure_debts::stored(&state, &sref).await;
+    desc.meter_read_chunk(&state, 42, 3);
+    state.billing.reads().seal_if_aged(0);
+    let drained = state.billing.reads().drain_sealed(16);
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].rows.len(), 1);
+    let row = &drained[0].rows[0];
+    assert_eq!(
+        (
+            row.read_operations,
+            row.read_records,
+            row.read_payload_bytes
+        ),
+        (0, 3, 42)
+    );
+    engine_shutdown(&state).await;
+}

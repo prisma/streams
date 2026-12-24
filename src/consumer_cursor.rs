@@ -85,10 +85,12 @@ pub(crate) enum CursorOut {
 
 /// The key of `consumer`'s row under the stream's storage identity.
 pub(crate) fn key(hash: &[u8; 16], consumer: &str) -> Vec<u8> {
-    let mut key = crate::keyspace::stream_row(hash, 1 + consumer.len());
-    key.push(b'c');
-    key.extend_from_slice(consumer.as_bytes());
-    key
+    [
+        hash.as_slice(),
+        &[crate::keyspace::STREAM, b'c'],
+        consumer.as_bytes(),
+    ]
+    .concat()
 }
 
 /// The routing-key hash a signed key cursor's text names, unverified.

@@ -59,8 +59,11 @@ impl Rig {
     ) -> Self {
         let db = crate::keyspace::db_builder(prefix, store.clone()).build();
         let db = Arc::new(db.await.unwrap());
-        for (key, value) in rows {
-            db.put(&key, &value).await.unwrap();
+        for (key, value) in &rows {
+            db.put(key, value).await.unwrap();
+        }
+        if !rows.is_empty() {
+            db.flush().await.unwrap();
         }
         let config = ShardConfig::default();
         let engine = ShardEngine::start(
@@ -75,7 +78,9 @@ impl Rig {
     }
 
     async fn group(&self, ops: Vec<CommitOp>) {
-        self.engine.commit_group(ops).await;
+        tokio::time::timeout(Duration::from_secs(5), self.engine.commit_group(ops))
+            .await
+            .expect("commit_group must not stall on held dispatch");
     }
 
     /// One append to `hash` billed to `project`, as its own group.
@@ -516,6 +521,61 @@ async fn duplicate_count_steps_in_one_or_later_group_are_ignored() {
     assert_eq!(
         (figures(p).4, p.storage_byte_ms_month.as_str()),
         (500, "30000000")
+    );
+    rig.stop().await;
+}
+
+/// A `SealCommit::Count` arriving as the first group on a fresh engine loads
+/// stored usage rows via `changes_usage` before staging, preserving prior
+/// ingest counters and adding the counted bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn first_group_seal_count_loads_stored_usage_rows() {
+    use super::CountStep;
+    use crate::shard::seal::SealCommit;
+    use crate::tenant::ProjectId;
+    use std::collections::HashMap;
+
+    let now = month_start_ms(2026, 5) + 1_000_000;
+    let _clock = Clock::at(now).await;
+    let split = now - 60_000;
+    let rig = Rig::start("usage-fresh-count").await;
+    let home = rig.engine.home();
+    let mut existing = ProjectUsage::opened(split);
+    existing.own(split, 1_000);
+    existing.ingest(5, 70);
+    existing.stamp(1);
+    rig.db
+        .put(project_usage::key(home, "p"), existing.encode())
+        .await
+        .unwrap();
+    let (mark_k, mark_v) = project_usage::mark_row(split);
+    rig.db.put(mark_k, mark_v).await.unwrap();
+    rig.db.flush().await.unwrap();
+    // Do NOT call `rig.engine.read_usage()` here: `prepare` must load usage
+    // rows because `changes_usage` recognizes `CommitOp::Seal(Count)`.
+    let (resp, rx) = oneshot::channel();
+    let owned = HashMap::from([(ProjectId::new("p").unwrap(), 500)]);
+    let op = CommitOp::Seal(Box::new(SealCommit::Count(CountStep {
+        since_ms: split,
+        owned,
+        resp,
+    })));
+    rig.group(vec![op]).await;
+    assert!(rx.await.is_err(), "count group committed");
+    rig.db.flush().await.unwrap();
+    let page = rig.engine.unsent_usage(1, 10).await.unwrap().unwrap();
+    let p = page
+        .snapshots
+        .iter()
+        .find(|s| s.identity.container_id == "p")
+        .expect("updated project snapshot past seq 1");
+    assert_eq!(
+        (
+            p.ingest_records_month,
+            p.ingest_payload_bytes_month,
+            p.owned_frame_bytes_current
+        ),
+        (5, 70, 1_500)
     );
     rig.stop().await;
 }

@@ -236,4 +236,22 @@ mod tests {
         let want = (503, Some("5".to_string()), "temporarily_unavailable".into());
         assert_eq!(wire(response).await, want);
     }
+
+    #[test]
+    fn preflight_answers_no_content_with_cors_headers() {
+        let response = super::preflight();
+        assert_eq!(response.status(), axum::http::StatusCode::NO_CONTENT);
+        let h = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+        };
+        assert_eq!(h("access-control-allow-origin"), "*");
+        assert!(h("access-control-allow-methods").contains("OPTIONS"));
+        assert!(h("access-control-allow-headers").contains("authorization"));
+        assert_eq!(h("access-control-expose-headers"), "*");
+        assert_eq!(h("access-control-max-age"), "600");
+    }
 }

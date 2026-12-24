@@ -2781,6 +2781,17 @@
     "scenarios": []
   },
   {
+    "name": "a_merge_of_uncounted_split_children_counts_them_before_handover",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "f361553204d56e67581a5df84579fbb260f77b560f228fa65a40d6082692ec31",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_topology.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_merge_on_an_instance_past_its_ceiling_starts",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -7754,6 +7765,17 @@
     "scenarios": []
   },
   {
+    "name": "consumer_service_enforces_access_and_preserves_auth_error",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "73d10c2cb3a566b9358858425a5197a3db7f691e553f4b208b39e4142fe5c48a",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_product.rs",
+    "scenarios": []
+  },
+  {
     "name": "consumers_and_producers_stay_inside_their_project",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -10155,7 +10177,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "3ded93210bc468f5c50a3ccb141222232b0801d4ab69e557c38bd22d66761556",
+    "function_sha256": "a8d61ea1265507efe60cb5514ca87b088284788aa2142ed0363b48a294f320c9",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_drain_bounds.rs",
@@ -12932,6 +12954,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_policy.rs",
+    "scenarios": []
+  },
+  {
+    "name": "stream_desc_meter_read_chunk_records_payload_bytes_and_records",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "55ecda8a2c5195ebf9c3bdcdfc5d78b1ad38a111fb97db9ace12bd7e9b2c18c3",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_usage.rs",
     "scenarios": []
   },
   {
