@@ -4692,7 +4692,7 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Deployment comparison:** Not applicable: a cell is recreated at layout 10.
 - **Pinning tests:** `billing::project_usage::tests::*`, `billing::tail_usage::tests::*`, `shard::project_usage::tests::*`, `rollup::page::late_close_tests::*`, `dst::dst_tests::billing_usage::{project_usage_is_exact_and_runs_on_server_time, a_streams_usage_is_an_unknown_route, usage_pipeline_end_to_end_exactly_once}`, `dst::dst_tests::billing_restart::a_restart_sends_each_row_again_and_the_rollup_bills_it_once`, `dst::dst_tests::billing_walk_custody::a_cold_shard_whose_purge_is_due_is_kept_until_the_purge_ran`, `dst::dst_tests::billing_topology::a_split_and_a_merge_leave_a_containers_stored_bytes_as_they_were`, `dst::dst_tests::quota_stored_cap::a_project_at_its_stored_cap_is_refused_and_its_neighbour_is_not`, `dst::dst_tests::billing_closure_debts::an_expired_source_its_fork_reads_is_never_replaced_and_keeps_billing`.
 - **Risk grade and reason:** high: the figures an invoice is made of have a new owner. Each figure is in the batch of the records it counts, and the whole path is pinned end to end; what a container pays more is a dead stream's last 10 minutes.
-- **Status:** RATIFIED by owner approval of the Wave 3 sign-offs (2026-12-23) and owner confirmation of the ~10 min delete-to-purge / live-fork billing lag (2026-12-24; contingent on Carbon Post-Review 3b approval).
+- **Status:** RATIFIED by owner approval of the Wave 3 sign-offs (2026-12-23) and owner confirmation of the ~10 min delete-to-purge / live-fork billing lag (2026-12-24), after Carbon Post-Review 3c APPROVE.
 - **Check against commit:** written with the change.
 
 ### #316 (this record's commit) — A stream's small folded runs are held in its own locator rows; reads consolidate nothing, a purge reads its stream's rows alone, and the debug view loses the consolidator's counters
@@ -4725,7 +4725,7 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Deployment comparison:** to do before raising above 32 MiB: the replay load of `docs/LIMITS.md` (457 MiB with the 8 MiB cache and 48 MiB of telemetry cache).
 - **Pinning tests:** `shard::seal::amplification_tests::a_second_walk_of_a_twelve_mib_history_costs_no_get`, `spill::cache_tests::the_process_caches_keep_their_largest_item_and_report_their_budgets`, `config::tests::{layout6_index_and_read_budgets_fit_under_the_shed_line, the_1_gib_budget_lines_add_up_under_the_shed_line}`.
 - **Risk grade and reason:** low-medium: no answer changes; 32 MiB is 4x Wave 2's 8 MiB while keeping the net Wave 3 cache delta negative (-28 MiB) and >=125 MiB headroom at 2.1x mimalloc churn.
-- **Status:** Owner approved 32 MiB on 2026-12-24 (deferring 64 MiB until Linux aarch64 replay measurement); ratification contingent on Carbon Post-Review 3b approval.
+- **Status:** RATIFIED by owner approval of 32 MiB on 2026-12-24 (deferring 64 MiB until Linux aarch64 replay measurement), after Carbon Post-Review 3c APPROVE.
 - **Check against commit:** written with the change.
 
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping

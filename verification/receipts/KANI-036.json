@@ -6,9 +6,9 @@
       "covers_satisfied": 2,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "7c2ff6aca69584e9085f914f1065b1b55dd6a9706568fcac45a4aaea9fa9f704",
+      "log_sha256": "243f2c59a9515a41f03a8c1b27b4c7eb2724d08013317bddf03f549bba076e9c",
       "role": "baseline",
-      "seconds": 116.0,
+      "seconds": 66.9,
       "verdict": "pass"
     },
     {
@@ -19,15 +19,15 @@
       "failed_checks": [
         "\"a lower epoch is stale, whatever the sequence, hashes or closure\""
       ],
-      "log_sha256": "26172fd3c5fee3f268914dddbebaf0436b88b8779e3d08baf0cd1686875147b0",
+      "log_sha256": "b2e91e288afd25d1187d6fbe2715cbdb5080285ad50a213378c1844bcfe7d1a5",
       "mutated": {
         "src/shard/commit_plan.rs": {
-          "baseline": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
-          "control": "b4f1d02bf7c5dc514719a9f04cc9b989b29a0132eaf6036dbfa51f713a448e92"
+          "baseline": "95e91d69fe384284b33ccbcae5990462c602b730e0e3cf6a07fe96c4705625ca",
+          "control": "8e48cce52dc86a9c249d66acd839e59d25951161a649a18e3e0def393fe54bef"
         }
       },
       "role": "negative-control",
-      "seconds": 42.0,
+      "seconds": 39.2,
       "verdict": "fail"
     },
     {
@@ -38,15 +38,15 @@
       "failed_checks": [
         "\"a new epoch must start at sequence 0\""
       ],
-      "log_sha256": "ba75a1cb99174def177e3e9dcd0035afc77eec116f442161f572d8b0ec1eb5fe",
+      "log_sha256": "305d2224d6ea6e37debbc1449194afadf1aec3e9eb7e120c4faf41c42948d655",
       "mutated": {
         "src/shard/commit_plan.rs": {
-          "baseline": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
-          "control": "184e36728352369036a7138ac3810417f8fe1dc71aaac3f2a6a9f22af8895476"
+          "baseline": "95e91d69fe384284b33ccbcae5990462c602b730e0e3cf6a07fe96c4705625ca",
+          "control": "5c3978cb1a9d0acf723d43dd42b0c2f0149704a361beb10ec6feab9916804ea7"
         }
       },
       "role": "negative-control",
-      "seconds": 78.0,
+      "seconds": 71.1,
       "verdict": "fail"
     }
   ],
@@ -64,7 +64,7 @@
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
-      "src/shard/commit_plan.rs": "eb693cf640e58f48700b0e8abedaaf3cac4c67cd2e44397d05fa9dc699f49d00",
+      "src/shard/commit_plan.rs": "95e91d69fe384284b33ccbcae5990462c602b730e0e3cf6a07fe96c4705625ca",
       "src/shard/commit_plan/proofs.rs": "8261cd8738051f9028800b24a54ad0499518c56b4114248b4ed82fff16673c12",
       "verification/kani/controls/KANI-036-accept-a-lower-epoch.patch": "a41605ccfa79e1ce80c672deccace628bafa23d7ab28cdaf9249eaf54c6ac42a",
       "verification/kani/controls/KANI-036-new-epoch-may-skip-zero.patch": "3d5ba9d6416c09de5930b78f7e29a29f44646925b57f31af0627767fc49a5cdf"
@@ -181,10 +181,10 @@
       }
     }
   },
-  "inputs_sha256": "558098943a76bb44ed89883adf19a2fe2e0f308ff27fba99d8d1b9746a301b09",
+  "inputs_sha256": "8f325d408557c925181cf4b6cf9df2779c29d0c3842f02bee397f16ecf0e4b05",
   "run_on": {
     "dirty_tree": false,
-    "revision": "61dae9bf3f24da81a9e29ac1da4f14f09820a1f3"
+    "revision": "c37107ac46bafd919bf2a99877e11ab1b6bbb4f6"
   },
   "schema": 2,
   "tools": {
