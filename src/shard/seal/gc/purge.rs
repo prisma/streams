@@ -387,11 +387,18 @@ impl ShardEngine {
         }
         let c = &self.gc_state().counters;
         let batch_max = self.gc_state().settings().reclaim_batch.max(1);
+        let mut prev_first: Option<Vec<u8>> = None;
         loop {
             let keys = self.stream_row_keys(hash, batch_max).await.map_err(store)?;
             if keys.is_empty() {
                 return Ok(());
             }
+            if prev_first.as_deref() == keys.first().map(Vec::as_slice) {
+                return Err(GcError::Store(
+                    "purge row deletion made no progress".to_owned(),
+                ));
+            }
+            prev_first = keys.first().cloned();
             let mut batch = WriteBatch::new();
             for k in &keys {
                 batch.delete(k);
