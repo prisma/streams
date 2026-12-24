@@ -100,13 +100,13 @@ check("scan sees every record once", scanned.length === 5, JSON.stringify(scanne
 // cursor, committed, is where the next loop starts, past c1's four records.
 const workers = await orders.consumer("fulfilment", { routingKey: "c1" });
 check("a new consumer starts at the beginning", (await workers.get()).cursor === "beginning");
-const page = await workers.read();
-const numbers = JSON.stringify(page.records.map((r) => r.n));
+const consumerPage = await workers.read();
+const numbers = JSON.stringify(consumerPage.records.map((r) => r.n));
 check("a consumer reads its routing key", numbers === "[0,1,2,3]", numbers);
-await workers.commit(page.cursor);
+await workers.commit(consumerPage.cursor);
 const resumed = await (await orders.consumer("fulfilment")).get();
 check("a commit is the consumer's durable checkpoint",
-  resumed.cursor === page.cursor && resumed.routingKey === "c1", JSON.stringify(resumed));
+  resumed.cursor === consumerPage.cursor && resumed.routingKey === "c1", JSON.stringify(resumed));
 check("the next page starts after it", (await workers.read()).records.length === 0);
 await workers.delete();
 check("a deleted consumer is gone",
