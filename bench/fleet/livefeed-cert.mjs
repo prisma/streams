@@ -377,18 +377,27 @@ await sleep(3000);
 for (const n of Object.keys(PORTS)) {
   leg(`boot ${n} (livefeed + enforce + workload)`, procs[n].exitCode === null);
 }
-// Wait for fleet convergence: every instance serves basic requests and
-// its ring lists all three servers.
+// Wait for fleet convergence: every instance serves basic requests,
+// its ring lists all three servers, and initial join-pin overrides have
+// drained across every instance so all three agree on ownership before
+// the opt-out probes run.
 await serving(Object.keys(PORTS));
 let rings = {};
+let overrides = {};
 for (let i = 0; i < 60; i++) {
-  rings = Object.fromEntries(await Promise.all(Object.keys(PORTS).map(async (n) =>
-    [n, (await debug(n))?.ring?.active ?? []])));
-  if (Object.values(rings).every((a) => Object.keys(PORTS).every((n) => a.includes(n)))) break;
+  const snaps = await Promise.all(Object.keys(PORTS).map(async (n) =>
+    [n, (await debug(n))?.ring ?? {}]));
+  rings = Object.fromEntries(snaps.map(([n, r]) => [n, r.active ?? []]));
+  overrides = Object.fromEntries(snaps.map(([n, r]) => [n, r.overrides ?? {}]));
+  const allActive = Object.values(rings).every((a) => Object.keys(PORTS).every((n) => a.includes(n)));
+  const allDrained = Object.values(overrides).every((o) => Object.keys(o).length === 0);
+  if (allActive && allDrained) break;
   await sleep(500);
 }
 leg("every instance's ring lists all three servers",
-  Object.values(rings).every((a) => Object.keys(PORTS).every((n) => a.includes(n))), JSON.stringify(rings));
+  Object.values(rings).every((a) => Object.keys(PORTS).every((n) => a.includes(n)))
+    && Object.values(overrides).every((o) => Object.keys(o).length === 0),
+  JSON.stringify({ rings, overrides }));
 TOK = await tokenOf();
 
 // Identify the live child (contains the hot key) and the sealed parent.
