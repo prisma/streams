@@ -43,7 +43,7 @@ pub(crate) const INDEX_CACHE_MAX_ITEM: u64 = INDEX_CACHE_BYTES / 2;
 /// The chunk cache's budget: a history of this size is walked again with no
 /// GET. It is counted once, for the process, in the 1 GiB sheet
 /// (`config::tests`); the resident bytes the allocator holds for it are more.
-pub(crate) const CHUNK_CACHE_BYTES: u64 = 64 << 20;
+pub(crate) const CHUNK_CACHE_BYTES: u64 = 32 << 20;
 /// What an entry holds beyond its value and key strings: its slots in the map
 /// and the order index, charged with the strings (the key is held twice).
 pub(crate) const ENTRY_OVERHEAD: u64 = 128;

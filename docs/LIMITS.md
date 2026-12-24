@@ -31,7 +31,10 @@ with every answer and its retry rule is
 - An operator may still give one project a cap as a cost guard
   (`cell-admin quota --project P --quota max_stored_bytes=N`). That project
   is refused appends `429 stored_bytes_limit`, not retryable, once it
-  stores N bytes (edge change #158).
+  stores N bytes (edge change #158). Deleted and expired streams release
+  `ownedStoredBytesNow` and `max_stored_bytes` headroom when background
+  reclamation completes (~10 minutes after deletion, or after the last fork
+  referencing the source is deleted; edge change #315).
 - Native queues keep their own per-queue `maxQueuedBytes` (default 256 MiB)
   and share the container's write/read/memory isolation (`queued_append_bytes`,
   `append_bytes_per_sec`, `read_bytes_per_sec`, `max_stored_bytes`, memory
@@ -123,8 +126,9 @@ requests a second): cursor reads, 373 MiB, 0 refusals; every tenant replaying
 six-chunk streams from offset 0 at full rate, 457 MiB, 8.4 round trips a read, 0
 refusals, 43 MiB under the shed line. That was with an 8 MiB cache of sealed
 chunks and 48 MiB of telemetry cache; since edge changes #315 to #317 the chunk
-cache is 64 MiB, the telemetry cache 16 MiB and the index cache 8 MiB (26
-before), and the replay is not measured again yet.
+cache is 32 MiB, the telemetry cache 16 MiB and the index cache 8 MiB (26
+before), and the replay is not measured again yet (raising to 64 MiB is
+deferred until Linux replay measurement).
 
 - A project created through self-serve (the interim issuer) gets
   **10 requests a second**, unless its workspace's allow-list entry names
