@@ -479,19 +479,33 @@ async fn duplicate_count_steps_in_one_or_later_group_are_ignored() {
     .await;
     rig.engine.read_usage().await.unwrap();
     let make = || {
-        let (resp, _rx) = tokio::sync::oneshot::channel();
+        let (resp, rx) = tokio::sync::oneshot::channel();
         let mut owned = HashMap::new();
         owned.insert(ProjectId::new("p").unwrap(), 500);
-        CommitOp::Seal(Box::new(SealCommit::Count(CountStep {
-            since_ms: split,
-            owned,
-            resp,
-        })))
+        (
+            CommitOp::Seal(Box::new(SealCommit::Count(CountStep {
+                since_ms: split,
+                owned,
+                resp,
+            }))),
+            rx,
+        )
     };
     // Two CountSteps in one group (hits `self.counted == true`).
-    rig.group(vec![make(), make()]).await;
+    let ((op1, rx1), (op2, rx2)) = (make(), make());
+    rig.group(vec![op1, op2]).await;
+    assert!(
+        rx1.await.is_err() && rx2.await.is_err(),
+        "group 1 committed"
+    );
     // A third CountStep after `since_ms` is cleared (hits `since_ms.is_none()`).
-    rig.group(vec![make()]).await;
+    let (op3, rx3) = make();
+    rig.group(vec![op3]).await;
+    assert!(rx3.await.is_err(), "group 2 committed without error");
+    assert!(
+        !rig.engine.is_closed(),
+        "engine stays open after duplicate count"
+    );
     rig.db.flush().await.unwrap();
     let page = rig.engine.unsent_usage(0, 10).await.unwrap().unwrap();
     let p = page

@@ -324,16 +324,19 @@ impl GroupUsage {
     }
 
     /// The streams `count_project_usage` found. Idempotent if a second step
-    /// arrives in the same group or after the count already published.
+    /// arrives in the same group or after the count already published; still
+    /// stages the idempotent mark deletion so a standalone duplicate step
+    /// never submits an empty `WriteBatch`.
     pub(super) fn count(&mut self, engine: &ShardEngine, step: &CountStep) {
-        if self.counted
-            || engine
+        let uncounted = !self.counted
+            && engine
                 .layout
                 .usage
                 .rows
                 .lock()
-                .is_ok_and(|rows| rows.since_ms.is_none())
-        {
+                .is_ok_and(|rows| rows.since_ms.is_some());
+        self.counted = true;
+        if !uncounted {
             return;
         }
         let now_ms = billing_now_ms();
@@ -341,7 +344,6 @@ impl GroupUsage {
             let usage = self.of(engine, project, now_ms);
             usage.own_since(step.since_ms, now_ms, *bytes);
         }
-        self.counted = true;
     }
 
     /// Stage the group's rows into `batch`, each under the log's next change.
