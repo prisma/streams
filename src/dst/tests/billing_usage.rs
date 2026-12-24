@@ -905,6 +905,11 @@ async fn unsent_usage_and_emit_error_levels_reflect_shard_state() {
             resp,
         })
         .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while close_engine.queued_ops() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(close_engine.queued_ops(), 0, "seal fence never dequeued");
     let _ = log.take();
     let close = async {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);

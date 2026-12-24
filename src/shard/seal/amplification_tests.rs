@@ -96,7 +96,7 @@ async fn a_sealed_read_fetches_at_most_an_anchor_span_beyond_its_pages() {
 }
 
 /// **A history past eight MiB is walked again with no GET**: the chunk cache
-/// holds 64 MiB of chunks of at most 1 MiB. A walk in order over more than a
+/// holds 32 MiB of chunks of at most 1 MiB. A walk in order over more than a
 /// cache holds hits nothing: each chunk leaves before the walk returns to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_second_walk_of_a_twelve_mib_history_costs_no_get() {

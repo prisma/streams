@@ -370,13 +370,16 @@ async fn non_owner_skips_deleted_queue_and_locally_owned_split_streams() {
 }
 
 /// Consumer rows stay on the root shard, so owning a child segment does not
-/// exempt consumer routes from early `409 not_stream_owner` refusal.
+/// exempt consumer routes from early `409 not_stream_owner` refusal before
+/// project admission. Omitting `prisma-encryption-key` distinguishes early
+/// `foreign_stream_op` refusal (`409 not_stream_owner`) from post-admission
+/// handler rejection (`400 missing_encryption_key`).
 async fn assert_consumer_routes_refused_early(
     addr: std::net::SocketAddr,
     stream_url: &str,
     headers: &[(&str, &str)],
 ) {
-    let opt = [headers[0], headers[1], ("streams-forwarded", "opt-out")];
+    let opt = [headers[0], ("streams-forwarded", "opt-out")];
     for method in ["PUT", "GET", "DELETE"] {
         let (st, _, body) = super::fixture_requests::preq(
             addr,

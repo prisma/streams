@@ -14185,7 +14185,7 @@
     "attributes": [
       "#[tokio::test(crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "b9e1536fca712d633f07a0c24a2f435b9348c8d4e07b30d2016b5a7dd1cfbbf6",
+    "function_sha256": "66fffd7552d7f898381c834b481002b4484a12928c9749932efd6f9879cfacd3",
     "mechanisms": [],
     "configuration": [
       "let (seed, _) = http_rig(closed_store.clone()).await;",
