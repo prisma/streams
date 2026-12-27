@@ -118,6 +118,8 @@ async fn held_group(
         while held.in_flight() < TOGETHER && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        // Time for any read past these to reach the hold.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let together = held.most_in_flight();
         held.release();
         together
@@ -289,11 +291,11 @@ async fn a_group_reads_its_cold_settles_rows_together() {
         })
         .collect();
     let (together, answers) = held_group(&e, &held, acks).await;
-    // Each queue's delivery and range rows, read ahead once and reused by
-    // the settle from the handle's resident hot rows.
+    // Each queue's delivery and range rows, read ahead at once and reused
+    // by the settle from the handle's resident hot rows.
     assert_eq!(
         (together, held.total()),
-        (TOGETHER, 2 * usize::from(QUEUES)),
+        (2 * TOGETHER, 2 * usize::from(QUEUES)),
         "the settles' rows load together"
     );
     for answer in answers {

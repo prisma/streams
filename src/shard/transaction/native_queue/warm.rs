@@ -6,22 +6,46 @@
 //! commit path. A queue touched once an hour is cold at every touch, and
 //! at every sweep its debt brings it to an hour later: its state row, its
 //! index blocks and its settled rows have left the memtable and the cache.
+//! The rows an operator's verb names are cold whenever it is used: a cancel
+//! of 1,000 ids that read them one after another held the shard 1.7 s.
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::stage::{NativeStage, index_range, key_time};
+use futures_util::StreamExt;
+
+use super::stage::{NativeStage, family_range, index_range, key_time};
 use crate::native_queue::{NqOp, keys};
 use crate::shard::resident::{HotRow, HotRows, NativeHot};
 use crate::shard::transaction::CommitTransaction;
 use crate::shard::{ShardEngine, StreamHandle, now_ms};
+
+/// The rows of one queue a read-ahead keeps in flight.
+const ROWS_AT_ONCE: usize = 16;
+
+/// A row a group's operations read by its key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Row {
+    /// The delivery row of the message at an offset.
+    Delivery(u64),
+    /// The range row of an index (`range::index_of`).
+    Range(u64),
+    /// What a scheduled message at an offset left: its by-offset row, then
+    /// the scheduled entry that row names.
+    Scheduled(u64),
+    /// The dedup entry of a tag.
+    Dedup([u8; 16]),
+}
 
 /// What a group's operations on one native queue read before they stage.
 #[derive(Default)]
 pub(in crate::shard::transaction) struct NativeReads {
     /// The largest claim the group makes of the queue; 0 when it makes none.
     claim: usize,
-    /// The offsets the group's settles name.
-    settles: BTreeSet<u64>,
+    /// The rows the group's operations name, each once.
+    rows: BTreeSet<Row>,
+    /// The most failed deliveries the group redrives without naming them; 0
+    /// when it does not.
+    redrive: usize,
     /// Whether the group sweeps the queue.
     sweep: bool,
 }
@@ -40,9 +64,23 @@ impl NativeReads {
     pub(in crate::shard::transaction) fn add(&mut self, op: &NqOp) {
         match op {
             NqOp::Claim { max, .. } => self.claim = self.claim.max(*max),
-            NqOp::Settle { items } => {
-                self.settles
-                    .extend(items.iter().map(|item| item.token.offset));
+            NqOp::Send { messages, .. } => {
+                let tags = messages.iter().filter_map(|m| m.dedup_tag);
+                self.rows.extend(tags.map(Row::Dedup));
+            }
+            NqOp::Settle { items } => self.messages(items.iter().map(|item| item.token.offset)),
+            NqOp::Discard { offsets } => self.messages(offsets.iter().copied()),
+            NqOp::Cancel { offsets } => {
+                self.messages(offsets.iter().copied());
+                self.rows
+                    .extend(offsets.iter().copied().map(Row::Scheduled));
+            }
+            NqOp::Redrive {
+                all: true, limit, ..
+            } => self.redrive = self.redrive.max(*limit),
+            // A redriven message keeps its reference: no range row is read.
+            NqOp::Redrive { offsets, .. } => {
+                self.rows.extend(offsets.iter().copied().map(Row::Delivery));
             }
             NqOp::Sweep { .. } => self.sweep = true,
             NqOp::Batch(ops) => {
@@ -51,6 +89,16 @@ impl NativeReads {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The rows an operation that ends messages reads: each one's delivery
+    /// row, which carries its facts, and the range row holding it.
+    fn messages(&mut self, offsets: impl Iterator<Item = u64>) {
+        for offset in offsets {
+            self.rows.insert(Row::Delivery(offset));
+            let index = crate::native_queue::range::index_of(offset);
+            self.rows.insert(Row::Range(index));
         }
     }
 }
@@ -77,12 +125,72 @@ impl WarmTarget<'_> {
             }
         });
     }
+
+    /// Whether the handle's hot rows, or those seeded so far, hold a row.
+    fn held(&self, seeded: Option<&NativeHot>, row: Row) -> bool {
+        let holds = |hot: &NativeHot| match row {
+            Row::Delivery(offset) => hot.has_delivery(offset),
+            Row::Range(index) => hot.has_range(index),
+            Row::Scheduled(_) | Row::Dedup(_) => false,
+        };
+        let resident = self
+            .handle
+            .and_then(|h| h.hot(|hot| hot.native().is_some_and(holds)));
+        resident.unwrap_or(false) || seeded.is_some_and(holds)
+    }
+
+    /// One stored row of the queue: `None` when there is none, or when it
+    /// could not be read (staging reads it again and reports the error).
+    async fn get(&self, key: Vec<u8>) -> Option<Option<Vec<u8>>> {
+        #[cfg(test)]
+        crate::shard::test_support::held_native_row_read(&self.engine.prefix).await;
+        let raw = self.engine.db.get(key).await.ok()?;
+        Some(raw.map(|row| row.to_vec()))
+    }
+
+    /// Read `row`, leaving its block cached, and answer it when a handle can
+    /// hold it (`seed_row`).
+    async fn read(&self, row: Row) -> (Row, Option<Option<Vec<u8>>>) {
+        let found = match row {
+            Row::Delivery(offset) => {
+                self.get(keys::by_offset(self.hash, keys::DELIVERY, offset))
+                    .await
+            }
+            Row::Range(index) => {
+                self.get(keys::by_offset(self.hash, keys::RANGE, index))
+                    .await
+            }
+            Row::Dedup(tag) => self.get(keys::dedup(self.hash, &tag)).await,
+            Row::Scheduled(offset) => {
+                let at = self.get(keys::by_offset(self.hash, keys::SCHEDULED_AT, offset));
+                let at = at.await.flatten();
+                let at = at.and_then(|raw| <[u8; 8]>::try_from(raw).ok());
+                if let Some(at) = at.map(i64::from_le_bytes) {
+                    self.get(keys::by_time(self.hash, keys::AVAIL, at, offset))
+                        .await;
+                }
+                None
+            }
+        };
+        (row, found)
+    }
+
+    /// Leave a row read ahead where staging looks first.
+    fn seed_row(&self, seeded: &mut Option<NativeHot>, row: Row, found: Option<Vec<u8>>) {
+        match (row, found) {
+            (Row::Delivery(offset), Some(raw)) => {
+                self.seed(seeded, |n| n.seed_delivery(offset, raw));
+            }
+            (Row::Range(index), found) => self.seed(seeded, |n| n.seed_range(index, found)),
+            _ => {}
+        }
+    }
 }
 
 impl CommitTransaction<'_> {
     /// Read what the group's operations on the native queue `hash` will
     /// read: its state row, the stored rows a claim's or a sweep's walk of
-    /// each index reads, and each settled delivery's delivery row. Rows
+    /// each index reads, and the rows its other operations name. Rows
     /// already resident on `handle`'s `HotRows` are skipped. A successful
     /// lookup seeds the handle even when the row was absent. A failed
     /// lookup leaves staging to load the row and report any error.
@@ -119,7 +227,9 @@ impl CommitTransaction<'_> {
         if reads.sweep {
             Self::warm_sweep(&target, &mut seeded, &mut st).await;
         }
-        Self::warm_settles(&target, &mut seeded, &reads.settles).await;
+        let failed = Self::warm_failed(&target, reads.redrive).await;
+        let rows = reads.rows.iter().copied().chain(failed);
+        Self::warm_rows(&target, &mut seeded, rows).await;
         seeded.map_or(HotRow::Miss, |hot| HotRow::Hit(Some(hot)))
     }
 
@@ -161,44 +271,50 @@ impl CommitTransaction<'_> {
         }
     }
 
-    /// The delivery row of each settled delivery (`nq_settle_one`), which
-    /// carries the message's facts, and the range rows holding them.
-    async fn warm_settles(
+    /// The rows the group's operations name, `ROWS_AT_ONCE` at a time. A
+    /// handle keeps a bounded number of them; the rest are found again in the
+    /// blocks these reads cached.
+    async fn warm_rows(
         target: &WarmTarget<'_>,
         seeded: &mut Option<NativeHot>,
-        offsets: &BTreeSet<u64>,
+        rows: impl Iterator<Item = Row>,
     ) {
-        for &offset in offsets {
-            let cached = target
-                .handle
-                .and_then(|h| h.hot(|hot| hot.native().is_some_and(|n| n.has_delivery(offset))))
-                .unwrap_or(false);
-            if cached {
-                continue;
-            }
-            #[cfg(test)]
-            crate::shard::test_support::held_native_row_read(&target.engine.prefix).await;
-            match target
-                .engine
-                .db
-                .get(keys::by_offset(target.hash, keys::DELIVERY, offset))
-                .await
-            {
-                Ok(Some(raw)) => {
-                    let bytes = raw.to_vec();
-                    target.seed(seeded, |n| n.seed_delivery(offset, bytes));
-                }
-                Ok(None) => {}
-                Err(_) => return,
-            }
-        }
-        let range_indices: BTreeSet<u64> = offsets
-            .iter()
-            .map(|o| crate::native_queue::range::index_of(*o))
+        let cold: Vec<Row> = rows
+            .filter(|row| !target.held(seeded.as_ref(), *row))
             .collect();
-        for index in range_indices {
-            Self::warm_range_index(target, seeded, index).await;
+        let mut read = futures_util::stream::iter(cold)
+            .map(|row| target.read(row))
+            .buffer_unordered(ROWS_AT_ONCE);
+        while let Some((row, found)) = read.next().await {
+            if let Some(found) = found {
+                target.seed_row(seeded, row, found);
+            }
         }
+    }
+
+    /// The delivery rows a redrive of `limit` unnamed failed deliveries
+    /// reads (`nq_failed_offsets`), found by the failure index it walks.
+    async fn warm_failed(target: &WarmTarget<'_>, limit: usize) -> Vec<Row> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return out;
+        }
+        let (from, to) = family_range(target.hash, keys::FAILED);
+        let prefix = from.len();
+        #[cfg(test)]
+        crate::shard::test_support::held_native_index_read(&target.engine.prefix).await;
+        let options = crate::native_queue::scan_options();
+        let scan = target.engine.db.scan_with_options(from..to, &options);
+        let Ok(mut rows) = scan.await else {
+            return out;
+        };
+        while out.len() < limit
+            && let Ok(Some(row)) = rows.next().await
+        {
+            let offset = keys::decode_time_key(prefix, &row.key).map(|(_, offset)| offset);
+            out.extend(offset.map(Row::Delivery));
+        }
+        out
     }
 
     /// The range row at the lane's frontier, which a claim or a sweep of
@@ -206,29 +322,7 @@ impl CommitTransaction<'_> {
     /// handle the group loads beside this (S3b-DESIGN §6.1).
     async fn warm_lane(target: &WarmTarget<'_>, seeded: &mut Option<NativeHot>, st: &NativeStage) {
         let index = crate::native_queue::range::index_of(st.state.frontier);
-        Self::warm_range_index(target, seeded, index).await;
-    }
-
-    async fn warm_range_index(target: &WarmTarget<'_>, seeded: &mut Option<NativeHot>, index: u64) {
-        let cached = target
-            .handle
-            .and_then(|h| h.hot(|hot| hot.native().is_some_and(|n| n.has_range(index))))
-            .unwrap_or(false)
-            || seeded.as_ref().is_some_and(|n| n.has_range(index));
-        if cached {
-            return;
-        }
-        #[cfg(test)]
-        crate::shard::test_support::held_native_row_read(&target.engine.prefix).await;
-        if let Ok(raw) = target
-            .engine
-            .db
-            .get(keys::by_offset(target.hash, keys::RANGE, index))
-            .await
-        {
-            let value = raw.map(|b| b.to_vec());
-            target.seed(seeded, |n| n.seed_range(index, value));
-        }
+        Self::warm_rows(target, seeded, std::iter::once(Row::Range(index))).await;
     }
 
     /// The stored rows a walk of `fam` reads: from where it starts
@@ -266,49 +360,4 @@ impl CommitTransaction<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::NativeReads;
-    use crate::native_queue::{NqOp, SettleItem, SettleKind, Token};
-
-    #[test]
-    fn batch_op_registers_child_claim_settle_and_sweep_reads() {
-        let mut reads = NativeReads::default();
-        reads.add(&NqOp::Batch(vec![
-            NqOp::Settle {
-                items: vec![
-                    SettleItem {
-                        token: Token {
-                            offset: 7,
-                            lease_gen: 1,
-                        },
-                        kind: SettleKind::Ack,
-                        code: None,
-                    },
-                    SettleItem {
-                        token: Token {
-                            offset: 12,
-                            lease_gen: 2,
-                        },
-                        kind: SettleKind::Release,
-                        code: None,
-                    },
-                ],
-            },
-            NqOp::Claim {
-                max: 5,
-                max_bytes: 1024,
-                lease_ms: None,
-                prepared: Vec::new(),
-            },
-            NqOp::Sweep {
-                prepared: Vec::new(),
-            },
-        ]));
-        assert_eq!(reads.claim, 5);
-        assert_eq!(
-            reads.settles.iter().copied().collect::<Vec<_>>(),
-            vec![7, 12]
-        );
-        assert!(reads.sweep);
-    }
-}
+mod tests;
