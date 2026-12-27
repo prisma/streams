@@ -104,6 +104,10 @@ test('the admin seed leaves failed and scheduled messages, and a pass counts wha
     assert.equal((await C.listFailed(call, '/v1/queues/admin', 1000, 0)).complete, false);
     const r = await call('POST', '/v1/queues/admin:cancel', { ids: ids.slice(0, 700) });
     assert.equal(r.json.cancelled, 700);
+    const over = await call('POST', '/v1/queues/admin:cancel', { ids: Array.from({ length: 1001 }, (_, i) => `msg_${i}`) });
+    assert.deepEqual([over.status, over.json.error.code], [400, 'invalid_request']);
+    const planned = C.parseCancels(options(fake, []).cancels);
+    assert.ok(planned.every(({ size }) => size <= 1000), 'the default cancels are requests the server takes');
   } finally {
     await fake.close();
   }

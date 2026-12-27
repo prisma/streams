@@ -192,6 +192,7 @@ export function startFakeQueues(opts = {}) {
       return json(res, 200, { messages: page.map((id) => ({ id })), next: page.length === Number(url.searchParams.get('limit')) ? page.at(-1) : null });
     }
     if (req.method === 'POST' && rest === ':cancel') {
+      if (body.ids.length > 1000) return err(res, 400, 'invalid_request');
       return json(res, 200, { cancelled: body.ids.filter((id) => q.msgs.delete(id)).length });
     }
     return err(res, 404, 'not_found');

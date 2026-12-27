@@ -122,3 +122,56 @@ async fn the_stats_say_when_the_next_message_falls_due() {
     assert_eq!(stats(addr, "due").await["nextAvailableAt"], Value::Null);
     engine_shutdown(&state).await;
 }
+
+/// An operator verb names at most 1,000 messages (edge change #319): with
+/// 1,001 ids `:cancel`, `:discard`, `:redrive` and `:republish` each answer
+/// `400 invalid_request` before anything is read or written, and a redrive
+/// takes ids or `all`, not both; the same verbs with 1,000 ids are served.
+/// Before: any number was taken, and 10,000 ids held the shard for 17 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn an_operator_verb_takes_at_most_a_thousand_ids() {
+    let (state, addr) = http_rig(mem()).await;
+    served(addr, 201, "PUT", "/v1/queues/ids", "").await;
+    for body in [r#"{"body":"failed"}"#, r#"{"body":"waiting"}"#] {
+        served(addr, 201, "POST", "/v1/queues/ids/messages", body).await;
+    }
+    let got = claimed(addr, "ids", 1).await;
+    settle(addr, "ids", &got[0].1, r#""op":"fail""#).await;
+    let (_, hash) = queue_engine(&state, "ids").await;
+    // The queue's two messages first, then ids of messages it never had.
+    let ids: Vec<String> = (0..1_001).map(|o| keys::message_id(&hash, o)).collect();
+    let before = stats(addr, "ids").await;
+    let verbs = [
+        "/v1/queues/ids:cancel",
+        "/v1/queues/ids/groups/default:discard",
+        "/v1/queues/ids/groups/default:redrive",
+        "/v1/queues/ids:republish",
+    ];
+    let named = |n: usize, more: &str| format!("{{\"ids\":{:?}{more}}}", &ids[..n]);
+    for verb in verbs {
+        let (status, answer) = ask(addr, "POST", verb, &named(1_001, "")).await;
+        assert_eq!(
+            (status, answer["error"]["code"].as_str()),
+            (400, Some("invalid_request")),
+            "{verb}: {answer}"
+        );
+    }
+    let both = named(1, r#","all":true"#);
+    let (status, answer) = ask(addr, "POST", verbs[2], &both).await;
+    assert_eq!(
+        (status, answer["error"]["code"].as_str()),
+        (400, Some("invalid_request")),
+        "{answer}"
+    );
+    assert_eq!(stats(addr, "ids").await, before, "nothing changed");
+
+    let answer = served(addr, 200, "POST", verbs[2], &named(1_000, "")).await;
+    assert_eq!(answer["redriven"], 1, "the failed message");
+    let answer = served(addr, 200, "POST", verbs[1], &named(1_000, "")).await;
+    assert_eq!(answer["discarded"], 0, "it is no longer failed");
+    let answer = served(addr, 200, "POST", verbs[3], &named(1_000, "")).await;
+    assert_eq!(answer["results"].as_array().map(Vec::len), Some(2));
+    let answer = served(addr, 200, "POST", verbs[0], &named(1_000, "")).await;
+    assert_eq!(answer["cancelled"], 4, "two sent, two republished");
+    engine_shutdown(&state).await;
+}

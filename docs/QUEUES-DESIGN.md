@@ -1043,7 +1043,7 @@ worker** is the pilot's simplest option, with its idle cost stated.
 | `GET /v1/queues/{name}/messages/{id}` | envelope and delivery state (needs the key; `404 reclaimed` once retired) |
 | `PUT …/groups/default` · `GET` | group config (`maxAttempts`, `backoff`, `leaseMs`, `maxBatch`, `maxInFlight`, `rate`, wake-up subscription) |
 | `POST …/groups/default:claim` · `:settle` | claim; ack / retry / extend / fail / discard / release |
-| `POST …/groups/default:pause` · `:resume` · `POST /v1/queues/{name}:cancel` | operator actions |
+| `POST …/groups/default:pause` · `:resume` · `POST /v1/queues/{name}:cancel` | operator actions (≤ 1,000 ids a request, as `:redrive`, `:discard` and `:republish`: edge #319) |
 | `GET …/groups/default/failed` · `POST …:redrive` · `:discard` | dead-letter view (paginated) and recovery |
 | `POST /v1/queues/{name}:republish` | republish failed messages as new ones |
 | `GET …/groups/default/pending` | peek (paginated) |

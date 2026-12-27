@@ -4743,6 +4743,21 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-27 (question Q9, answer (a)).
 - **Check against commit:** written with the change.
 
+### #319 (this record's commit) — An operator verb on a queue names at most 1,000 messages
+
+- **Program item:** Queues 10x program, Wave Q1 (D3, owner question Q7).
+- **Surface:** product: the queue routes (§2.23).
+- **Endpoint:** `POST /v1/queues/{name}:cancel`, `{name}:republish`, `…/groups/default:discard`, `…/groups/default:redrive` (`application::queues::admin::check_ids`).
+- **Condition:** a request with more than 1,000 `ids`; and a `:redrive` with a non-empty `ids` and `all: true`.
+- **Before:** any number of ids was taken. The committer reads every id's rows inside one commit group, so 10,000 ids on a cold queue held the shard 17.6 s, answered `503 queue_timeout` after 10 s and still ran to the end (`docs/QUEUES-PRICING-BENCHMARK.md` §13.5). A `:redrive` with both `ids` and `all` ignored the ids and redrove up to `limit` failed messages.
+- **After:** `400 invalid_request`, not retryable, before the shard reads or writes anything: "at most 1000 message ids per request"; "redrive takes ids or all, not both". 1,000 ids are served as before.
+- **Retry semantics:** the refusals are final; the client splits its list.
+- **Who is affected:** an operator script that names more than 1,000 messages in one request, or sends both `ids` and `all`. The SDK's `cancel`, `discard`, `redrive` and `republish` pass the refusal on (the SDK never sends both).
+- **Pinning tests:** `dst::dst_tests::queue_views::an_operator_verb_takes_at_most_a_thousand_ids` (red before: `/v1/queues/ids:cancel: {"cancelled":2}`, `left: (200, None)`, `right: (400, Some("invalid_request"))`).
+- **Risk grade and reason:** low: the same limit as a send batch and a settle; the refused requests were the ones that stalled every other client of the shard.
+- **Status:** RATIFIED by the owner on 2026-12-27 (question Q7, answer (a)) for the 1,000-id limit. The `ids` with `all` refusal is the wave blueprint's; it was written there as existing behaviour and is new.
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

@@ -554,24 +554,24 @@ export class Queue<T = unknown> {
     };
   }
 
-  /** Failed deliveries back to due: by id, or up to `limit` of them. */
+  /** Failed deliveries back to due: by id (≤ 1,000), or up to `limit` of them. */
   async redrive(target: string[] | { all: true; limit?: number }): Promise<RedriveResult> {
     const doc = Array.isArray(target) ? { ids: target } : { all: true, limit: target.limit };
     return this.json("POST", this.group(":redrive"), JSON_TYPE, JSON.stringify(doc));
   }
 
-  /** Failed deliveries removed from the dead-letter view. */
+  /** Failed deliveries removed from the dead-letter view (≤ 1,000 ids). */
   async discard(ids: string[]): Promise<{ discarded: number }> {
     return this.json("POST", this.group(":discard"), JSON_TYPE, JSON.stringify({ ids }));
   }
 
-  /** Every group skips these messages; open leases answer `stale`. */
+  /** Every group skips these messages (≤ 1,000 ids); open leases answer `stale`. */
   async cancel(ids: string[]): Promise<{ cancelled: number }> {
     return this.json("POST", this.path(":cancel"), JSON_TYPE, JSON.stringify({ ids }));
   }
 
-  /** Failed messages sent again as new messages; never sent twice after a
-   * lost answer (each attempt makes copies). */
+  /** Failed messages (≤ 1,000 ids) sent again as new messages; never sent
+   * twice after a lost answer (each attempt makes copies). */
   async republish(ids: string[]): Promise<Array<{ from: string; id: string }>> {
     const headers = this.key === undefined ? JSON_TYPE : { ...JSON_TYPE, ...this.kh("republish") };
     const body = await this.json<{ results: Array<{ from: string; id: string }> }>("POST", this.path(":republish"),

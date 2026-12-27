@@ -9,7 +9,9 @@ use super::envelope::{self, Shown};
 use super::{
     FailureClass, Message, QueueFailure, QueueKey, QueueService, QueueTarget, fail, unexpected,
 };
-use crate::native_queue::{DeliveryState, DeliveryView, NqOp, NqOut, PrepareFrom, QueueConfig};
+use crate::native_queue::{
+    DeliveryState, DeliveryView, MAX_BATCH, NqOp, NqOut, PrepareFrom, QueueConfig,
+};
 
 /// The longest page of the failed and pending views.
 const MAX_PAGE: usize = 1_000;
@@ -90,6 +92,7 @@ impl QueueService {
         ids: &[String],
         cancel: bool,
     ) -> Result<u64, QueueFailure> {
+        check_ids(ids)?;
         let offsets = t.offsets(ids);
         let op = if cancel {
             NqOp::Cancel { offsets }
@@ -107,6 +110,14 @@ impl QueueService {
         t: &QueueTarget,
         input: super::RedriveInput,
     ) -> Result<Redriven, QueueFailure> {
+        check_ids(&input.ids)?;
+        if input.all && !input.ids.is_empty() {
+            return Err(fail(
+                FailureClass::Invalid,
+                "invalid_request",
+                "redrive takes ids or all, not both",
+            ));
+        }
         let op = NqOp::Redrive {
             offsets: t.offsets(&input.ids),
             all: input.all,
@@ -409,6 +420,20 @@ impl QueueService {
         let job = super::QueueDeletion::new(self.clone(), &t.desc);
         let _ticket = self.work.submit(job.key(), job.into_action());
     }
+}
+
+/// An operator verb names at most `MAX_BATCH` messages (edge change #319):
+/// the committer reads each one's rows inside its commit group, so an
+/// unbounded list would hold every operation of the shard.
+pub(super) fn check_ids(ids: &[String]) -> Result<(), QueueFailure> {
+    if ids.len() <= MAX_BATCH {
+        return Ok(());
+    }
+    Err(fail(
+        FailureClass::Invalid,
+        "invalid_request",
+        "at most 1000 message ids per request",
+    ))
 }
 
 /// Cap a page of deliveries to `ADMIN_PAGE_BYTES`, always taking at least

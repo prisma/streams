@@ -343,6 +343,7 @@ impl QueueService {
         key: &QueueKey,
         ids: &[String],
     ) -> Result<Vec<(String, String)>, QueueFailure> {
+        super::admin::check_ids(ids)?;
         let mut from = Vec::new();
         let mut messages = Vec::new();
         for offset in t.offsets(ids) {

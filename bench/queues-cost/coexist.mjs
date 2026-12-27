@@ -44,8 +44,9 @@ const ARM_DEFAULTS = {
   consumers: 66, queues: 6, waitMs: 20_000, probes: 8, immediate: 4, probeLoMs: 3000, probeHiMs: 8000,
   // Arm D: single-record appends, often enough to sample a short stall. The
   // scheduled backlog is what pushes the rows out of memory into the store;
-  // cancels are "ids per request x requests", oldest ids first.
-  failed: 12_000, scheduled: 100_000, cancels: '1000x8,10000x1', adminConcurrency: 4, pageLimit: 1000, adminAppendRate: 40,
+  // cancels are "ids per request x requests", oldest ids first; a request
+  // names at most 1,000 ids (edge #319), so Wave Q0's 1 x 10,000 is 10 x 1,000.
+  failed: 12_000, scheduled: 100_000, cancels: '1000x8,1000x10', adminConcurrency: 4, pageLimit: 1000, adminAppendRate: 40,
 };
 
 const camel = (k) => k.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
