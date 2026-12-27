@@ -1,6 +1,7 @@
 # Native queues — pricing goal and cost benchmark
 
-Status: **benchmark definition, 2026-10-23; first results 2026-10-24 (§9): goal not met yet.** It sets the price goal for
+Status: **benchmark definition, 2026-10-23; first results 2026-10-24 (§9): goal not met yet; the
+baseline before the Queues 10x waves is §13 (2026-12-27).** It sets the price goal for
 native queues ([QUEUES-DESIGN.md](QUEUES-DESIGN.md)), builds a scenario from
 Prisma's own queue traffic, prices that scenario on Cloudflare Queues, and
 defines how we measure our cost of running the same scenario. Q0 runs a
@@ -511,6 +512,189 @@ a price must rest on the deployed shape.
   figure. It has not run: a 24-hour load-sensitive soak holds the Mac. The
   field run's 2-shard arm provides the figure instead, and this section
   records it when it lands.
-- `bench/queues-cost/run-ab.sh` hard-codes `INITIAL_SHARDS=4`; the decision's
-  bench change (`INITIAL_SHARDS=${QUEUE_SHARDS:-2}`, recorded in each arm's
-  `costs.json`) lands in a separate bench commit.
+- `bench/queues-cost/run-ab.sh` runs `INITIAL_SHARDS=${QUEUE_SHARDS:-2}` and
+  records the count in each arm's `arm.json` and in `costs.json`.
+- **Superseded by §13:** the 71,280 PUTs an hour above assumed at most one WAL
+  upload per shard and ~101 ms. The commit pump no longer has that cap.
+
+## 13. Baseline before the Queues 10x waves (Wave Q0, 2026-12-27)
+
+What `65b2930fc` does today, so each wave has a before-number. These are short
+Mac windows: compare them with each other and with the same command on a later
+commit, not with the ceilings of §5. Acceptance stays with the owner.
+
+**What ran.** Server and s3lite built at `65b2930fc` (each mark records the
+commit the server reports). s3lite at 25 ms; `TOKIO_WORKERS=2`,
+`ADMIT_RSS_SHED_MB=500`, now the rig's defaults, the rest the soak7 posture.
+Busiest-hour rates, `COMPRESS=160` and `--delay-scale 0.25`, so the 80-minute
+`deliverAt` spread, the 2-minute delay and the retry delays are each 30 s or
+less. 45 s of warm-up and 90 s measured (120 s in the coexistence arms), one
+run at a time. The 2-shard runs share one arm A: 20 streams, 12.5 appends a
+second of 10 KiB, which keeps the two shards' pumps at 71% and 58%.
+
+A short window has almost no scheduled backlog (108 MiB live at 100x) and no
+long compactions, so Class B and transfer in are lower bounds. Class A is
+hardly affected: about 94% of it is WAL uploads, which a window of 90 s counts
+well (the 1x arm ran twice: 581 and 582 WAL PUTs per 1,000 messages).
+
+### 13.1 Cost and latency by scale
+
+Class A and B, bytes and CPU are arm B minus arm A, per message sent; the
+1-shard rows are the queue alone against an empty cell. Latencies are p50 / p99
+in ms over the whole run. "Lag" is a first delivery's claim less its
+`availableAt`.
+
+| | 1x, 2 shards | 10x, 2 shards | 100x, 2 shards | 100x, 1 shard | 200x, 1 shard |
+|---|---:|---:|---:|---:|---:|
+| Messages sent a second | 17.2 | 171.5 | 1,715 | 1,720 | 3,392 |
+| Messages completed a second | 17.3 | 173.2 | 1,733 | 1,736 | 3,447 |
+| Send | 75 / 138 | 72 / 143 | 51 / 85 | 64 / 147 | 65 / 213 |
+| Claim of work already due | 100 / 135 | 99 / 107 | 68 / 109 | 61 / 97 | 61 / 94 |
+| Settle | 73 / 135 | 61 / 131 | 55 / 106 | 56 / 134 | 58 / 197 |
+| Lag | 161 / 3,741 | 94 / 532 | 66 / 182 | 64 / 171 | 63 / 184 |
+| Class A per 1,000 messages | 616 | 131 | 24.7 | 19.7 | 10.0 |
+| of which WAL PUTs | 582 | 124 | 23.3 | 18.7 | 9.4 |
+| Class B per 1,000 messages | 115 | 49.6 | 36.5 | 37.2 | 33.9 |
+| of which SST GETs | 74.3 | 39.6 | 34.6 | 34.0 | 32.2 |
+| Bytes into the store per message | 1,653 | 1,047 | 883 | 920 | 922 |
+| CPU, ms per 1,000 messages | 3,618 | 1,119 | 201 | 196 | 128 |
+| Peak RSS in the window, MiB | 56 | 95 | 270 | 278 | 321 |
+| Marginal, $ per million sent | 2.44 | 0.543 | 0.122 | 0.104 | 0.065 |
+| Fully loaded, $ per million sent | 2.66 | 0.612 | 0.134 | 0.116 | 0.073 |
+| Valid | yes | yes | yes | yes | no |
+
+- **Two shards hold 100x**, and so does one: no refusals, nothing lost. §11
+  had one shard saturating at 589 messages a second.
+- **The 1-shard ceiling lies between 200x and 400x.** At 200x the rates held
+  and nothing was lost, but admission refused 571 sends and 144 settles (429,
+  all retried), which voids the run by the rig's rule, and RSS was still
+  rising. At 400x it collapsed: 1,342 sent and 974 completed a second in the
+  window, thousands of errors, and RSS reached 923 MiB while the generator
+  pushed on, past the 500 MB shed line. That run was stopped by hand. The rig
+  caps requests in flight at 512, against 4,096 on the shared cell, so 400x
+  says where this posture breaks, not where a shared cell does.
+
+### 13.2 A busy queue shard uploads its WAL up to 3.2 times as often as the gap allows
+
+Sections 10 to 12 rest on one WAL upload per shard and ~101 ms, 9.9 a second.
+Since `ca1ab5d59` (2026-12-13) a flush with 32 requests or 128 KiB pending
+skips the gap, on the ground that it has paid for its own PUT
+(`src/shard/pump.rs`). Under queue load the busy shards pass the gap's rate:
+
+| | WAL flushes a second, busiest shard | Requests a flush | WAL PUTs per 1,000 messages | At most, had the gap held |
+|---|---:|---:|---:|---:|
+| 1x, 2 shards | 12.4 | 18 | 582 | 412 |
+| 10x, 2 shards | 23.3 | 35 | 124 | 41 |
+| 100x, 2 shards | 31.7 | 78 | 23.3 | 4.1 |
+| 100x, 1 shard | 31.8 | 100 | 18.7 | 5.8 |
+| 10x beside streams, 1 shard | 24.6 | 36 | 107 | 20 |
+
+- **Requests trip it, not bytes.** The pump's byte count holds stream appends
+  only: a queue alone shows 0 bytes a flush.
+- **Most of those requests are not the clients'.** The pump counted 3.5 to 4.5
+  requests for each send, claim and settle the replay made. A send or settle
+  wakes every claim parked on its queue (`native_queue::wake` is
+  `notify_waiters`), each goes through the committer again, and an empty one
+  counts like any other. A flush can so be "self-funded" by claims that wrote
+  nothing.
+- **It also buys latency**: a send no longer waits out the gap at 100x (p50 51
+  ms). Any change here trades that against Class A.
+
+### 13.3 Streams and queues on one shard
+
+`run-ab.sh coexist`, 1 shard. The streams are 6 appends a second of 10 KiB at
+random instants (a 64% busy pump) and 8 reads a second, timed from the instant
+each was due. The queue is 10x: 173 messages a second sent, 174 completed.
+p50 / p99 / max in ms:
+
+| | Streams alone | Beside the queue | Change at p50 / p99 |
+|---|---:|---:|---:|
+| Append | 37.8 / 72.2 / 78.7 | 59.5 / 134 / 307 | +57% / +86% |
+| Tail read | 4.8 / 32.4 / 36.8 | 4.1 / 30.1 / 32.7 | none measurable |
+| Scan from the start | 5.9 / 35.1 / 39.0 | 5.0 / 10.0 / 35.0 | none measurable |
+| Peak RSS, MiB | 54 | 117 | +63 |
+| WAL PUTs a minute | 381 | 1,494 | +1,113 |
+
+The queue beside them: send 64 / 134, claim of due work 69 / 109, settle 59 /
+126, lag 88 / 440. Over the streams alone it cost 114 Class A (107 WAL PUTs) and
+57.8 Class B (50.0 SST GETs) per 1,000 messages, and 1,067 bytes in per message.
+
+### 13.4 Idle queues, and messages that fall due
+
+66 long-poll consumers on 6 empty queues of one shard, 120 s, against the same
+queues with no consumer:
+
+- **Parked consumers cost no store requests.** 0 WAL PUTs and 0 SST GETs a
+  minute. The open shard itself makes 155-195 Class B a minute (SlateDB
+  polling for the next manifest and compactions object), with or without them.
+- **A scheduled message waits up to 5 s for a parked consumer.** Nothing wakes
+  a claim when a message falls due: it looks again after a nap of at most 5 s
+  (`src/application/queues/delivery.rs`). Measured from `availableAt`:
+
+| | Probes | p50 | p99 | Max |
+|---|---:|---:|---:|---:|
+| Sent for now, idle queue | 24 | 117 | 181 | 181 |
+| Scheduled, idle queue | 48 | 1,646 | 4,647 | 4,647 |
+| Scheduled, 1x replay | 1,414 | 182 | 4,343 | 4,993 |
+| Scheduled, 10x replay | 14,155 | 85 | 554 | 5,009 |
+| Scheduled, 100x replay, 2 shards | 141,528 | 63 | 173 | 284 |
+
+Traffic hides it: another send or settle on the queue wakes the claims.
+
+### 13.5 An operator's request stops the shard
+
+One shard, streams at 40 single-record appends a second, a queue with 12,000
+failed and 100,000 scheduled messages. Each window lasts until an append
+commits again. Append latency as p50 / p99 / max in ms:
+
+| Window | Lasted | Stream appends | Failed appends | The operator's request, p50 |
+|---|---:|---:|---:|---:|
+| Quiet | 30 s | 85 / 133 / 143 | 0 | |
+| List failed, one pass, 1,000 a page | 7.4 s | 417 / 1,583 / 1,661 | 0 | 584 |
+| List failed, 4 at once, rows now cached | 15.3 s | 122 / 205 / 235 | 0 | 118 |
+| Cancel 8 x 1,000 ids, 4 at once | 13.6 s | 3,292 / 7,069 / 7,143 | 0 | 6,340 |
+| Cancel 1 x 10,000 ids | 17.6 s | 5,099 / 9,958 / 10,004 | 308 of 708, 408 | 10,007, 503 `queue_timeout` |
+
+- **Cause.** The committer runs a shard's operations one at a time and awaits
+  each cold row it reads inside the group: about 34 SST GETs a second during
+  the cancels, one round trip at a time, at a tenth of a core. A cancel holds
+  the shard about 1.7 s per 1,000 ids. Stream reads do not pass through it and
+  were not affected.
+- **The timeout does not end it.** The operator got 503 after 10 s; the shard
+  took no append for another 7.6 s.
+- **The failed view ends early without saying so.** One pass over 12,000 failed
+  messages listed 11,000 and then answered `next: null`. A page after a cursor
+  reads the index from its start, 10,000 rows and the page
+  (`nq_failed_offsets`), so nothing past row 11,000 is reachable at a limit of
+  1,000, and every page after the first reads up to 11,000 rows in the
+  committer.
+- The seeded rows had left memory for the store. Rows still in memory
+  cancel in a fraction of a second (a smoke run cancelled 4,000 in 0.1 s), so a
+  small or fresh queue does not show this.
+
+### 13.6 Commands
+
+```bash
+cargo build --locked --release --bin streams-slate --bin s3lite
+(cd bench/awsbench && cargo build --locked --release)
+B=$PWD/target/release/streams-slate R=$PWD/target/q0/campaign
+export WARMUP_S=45 DURATION_S=90 DRAIN_S=90 PROFILE=peak COMPRESS=160 BASELINE_INTERVAL_MS=1600
+D="--delay-scale 0.25"
+H="$D --send-concurrency 256 --max-consumers 256 --handler-ms 25,250"
+run=bench/queues-cost/run-ab.sh
+ARMS=A $run ab q0-s2 $B $R/s2                                                    # the shared arm A
+ARMS=B ARM_A_DIR=$R/s2/A SCALE=1   REPLAY_ARGS="$D" $run ab q0-s2-1x   $B $R/s2-1x
+ARMS=B ARM_A_DIR=$R/s2/A SCALE=10  REPLAY_ARGS="$D" $run ab q0-s2-10x  $B $R/s2-10x
+ARMS=B ARM_A_DIR=$R/s2/A SCALE=100 REPLAY_ARGS="$H" $run ab q0-s2-100x $B $R/s2-100x
+ARMS=A QUEUE_SHARDS=1 WARMUP_S=10 DURATION_S=60 $run standalone q0-s1 $B $R/s1   # an empty cell
+ARMS=B QUEUE_SHARDS=1 ARM_A_DIR=$R/s1/A SCALE=100 REPLAY_ARGS="$H" $run standalone q0-s1-100x $B $R/s1-100x
+DURATION_S=120 REPLAY_ARGS="$D" $run coexist q0-coexist $B $R/coexist            # arms S C I D, 14 min
+# the ceiling steps, SCALE=200 and 400
+ARMS=B QUEUE_SHARDS=1 ARM_A_DIR=$R/s1/A WARMUP_S=40 DURATION_S=45 DRAIN_S=60 SCALE=200 \
+  REPLAY_ARGS="$H" $run standalone q0-s1-200x $B $R/s1-200x
+```
+
+About 30 minutes for the baseline, plus the ceiling steps. An `ab` run exits 1
+when `cf_bill.py` prints `NOT MET`, as all three did; its verdict sets a
+busiest-hour month against the average month's ceiling, so read the
+per-million figures instead. The raw files stay under `target/`.
