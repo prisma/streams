@@ -4815,6 +4815,21 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** awaiting the owner's ratification. The change itself is the wave's approved blueprint.
 - **Check against commit:** written with the change.
 
+### #324 (this record's commit) — Only requests that wrote something pay for a WAL upload
+
+- **Program item:** Queues 10x program, Wave Q1 (addendum 1 of the post-Q0 review).
+- **Surface:** process (the pace of WAL uploads, so the latency of writes on a shard with little write load); operator-debug (`GET /v1/debug/timings`: `pump.flushed_reqs` and `groups[].reqs`).
+- **Endpoint:** `src/shard/transaction/mod.rs` (`CommitTransaction::stage`), read by `src/shard/pump.rs` (`WAL_SELF_FUND_REQS`).
+- **Condition:** a commit group holding operations that write nothing: empty claims, sweeps with nothing to move, duplicate producer appends, refusals.
+- **Before:** the pump takes 32 pending requests to have paid for a WAL PUT and skips the 100 ms gap for them. A group counted every operation it held, so 31 empty claims beside one send flushed at once: a loaded queue shard uploaded its WAL up to 3.2 times as often as the gap allows, most of it paid for by claims that wrote nothing (`docs/QUEUES-PRICING-BENCHMARK.md` §13.2).
+- **After:** an operation counts once if it staged a write (a row, a page, a tail, a seal's or a purge's), and not otherwise. 32 writes, or 128 KiB of appends, still skip the gap. `flushed_reqs` and `groups[].reqs` report the same count.
+- **Retry semantics:** unchanged.
+- **Who is affected:** writers on a shard whose traffic is mostly empty claims: their writes now wait out the gap once the 8-token burst is spent, as on any other lightly written shard (at most 100 ms). Operators who read requests per flush see fewer.
+- **Pinning tests:** `shard::transaction_tests::a_group_counts_only_the_requests_that_staged_a_write` (red before: `one of 41 operations wrote`, `left: 41`, `right: 1`).
+- **Risk grade and reason:** low: it restores the pacing the owner decided (2026-10-07, 2026-12-13) for requests that cost no WAL byte; no answer changes.
+- **Status:** awaiting the owner's ratification. The change itself is the wave's approved blueprint.
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

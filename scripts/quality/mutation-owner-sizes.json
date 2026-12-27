@@ -359,7 +359,7 @@
     "transaction_barrier": 12,
     "transaction_consumer_cursor": 9,
     "transaction_finalize": 32,
-    "transaction_group": 12,
+    "transaction_group": 19,
     "transaction_hot": 2,
     "transaction_maintenance": 16,
     "transaction_overlay": 25,

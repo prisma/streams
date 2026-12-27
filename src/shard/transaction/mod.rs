@@ -41,6 +41,7 @@ pub(super) struct CommitTransaction<'a> {
     maintenance_retired: u64,
     started: std::time::Instant,
     queue_wait_us: u32,
+    /// The operations that staged a write (`stage`).
     reqs: u32,
     #[cfg(test)]
     client_append_hashes: std::collections::HashSet<[u8; 16]>,
@@ -92,7 +93,7 @@ impl<'a> CommitTransaction<'a> {
             maintenance_retired: 0,
             started,
             queue_wait_us,
-            reqs: ops.len() as u32,
+            reqs: 0,
             #[cfg(test)]
             client_append_hashes: Default::default(),
         };
@@ -121,10 +122,29 @@ impl<'a> CommitTransaction<'a> {
             _ => {}
         }
     }
+    /// Stage one operation, and count it among the group's requests if it
+    /// staged a write. The pump takes 32 requests waiting for a WAL PUT to have
+    /// paid for it (`pump::WAL_SELF_FUND_REQS`), and one that wrote nothing (an
+    /// empty claim, a duplicate append, a refusal) needs none: it is answered
+    /// with whatever its group or an earlier one makes durable.
     async fn stage(&mut self, op: CommitOp) {
+        let wrote = std::mem::take(&mut self.extra_writes);
+        let advanced = self.stage_op(op).await;
+        self.reqs += u32::from(advanced || self.extra_writes);
+        self.extra_writes |= wrote;
+    }
+    /// Stage one operation; whether it moved its stream's tail, a write
+    /// `extra_writes` does not say.
+    async fn stage_op(&mut self, op: CommitOp) -> bool {
         let op = match op {
-            CommitOp::Seal(seal) => return self.stage_seal(*seal).await,
-            CommitOp::Cursor(req) => return self.cursor(req),
+            CommitOp::Seal(seal) => {
+                self.stage_seal(*seal).await;
+                return false;
+            }
+            CommitOp::Cursor(req) => {
+                self.cursor(req);
+                return false;
+            }
             op => op,
         };
         let hash = match &op {
@@ -132,7 +152,7 @@ impl<'a> CommitTransaction<'a> {
             CommitOp::Close(r) => r.hash,
             CommitOp::SealFence(r) => r.hash,
             CommitOp::NativeQueue { hash, .. } => *hash,
-            CommitOp::Seal(_) | CommitOp::Cursor(_) => return,
+            CommitOp::Seal(_) | CommitOp::Cursor(_) => return false,
         };
 
         // Temporarily take one overlay to stage through the owner without
@@ -143,10 +163,11 @@ impl<'a> CommitTransaction<'a> {
                 Ok(handle) => StreamOverlay::new(handle),
                 Err(error) => {
                     Self::reject_op(op, AppendErr::Internal(error.to_string()));
-                    return;
+                    return false;
                 }
             },
         };
+        let tail = (local.fields.next, local.fields.closed);
         match op {
             CommitOp::Append(req) => self.append(&mut local, hash, req).await,
             CommitOp::Close(req) => self.close(&mut local, hash, req).await,
@@ -157,7 +178,9 @@ impl<'a> CommitTransaction<'a> {
             CommitOp::Seal(_) | CommitOp::Cursor(_) => {}
         }
         local.frames.seal_only = false;
+        let advanced = tail != (local.fields.next, local.fields.closed);
         self.streams.insert(hash, local);
+        advanced
     }
     /// A rejected group backs no fence it staged (a failed write retires the
     /// engine first), so the seal fences cached for its streams go with it: a

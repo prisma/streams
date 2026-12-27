@@ -25,10 +25,15 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::named("r03a-mixed").await
+    }
+    /// A fixture on a shard of its own name: a fault armed for one test's shard
+    /// (`test_support::fail_usage_read`) is not another's.
+    async fn named(prefix: &str) -> Self {
         let store: Arc<dyn object_store::ObjectStore> =
             Arc::new(object_store::memory::InMemory::new());
         let db = Arc::new(
-            crate::keyspace::db_builder("r03a-mixed", store.clone())
+            crate::keyspace::db_builder(prefix, store.clone())
                 .build()
                 .await
                 .unwrap(),
@@ -37,14 +42,7 @@ impl Fixture {
             tail_ring_bytes: 1 << 20,
             ..Default::default()
         };
-        let engine = ShardEngine::start(
-            "r03a-mixed".into(),
-            db,
-            store,
-            cfg,
-            None,
-            Default::default(),
-        );
+        let engine = ShardEngine::start(prefix.into(), db, store, cfg, None, Default::default());
         Self {
             engine,
             usage: Arc::new(Default::default()),
@@ -368,7 +366,7 @@ async fn append_over_planted_row(
     row: Vec<u8>,
     value: &[u8],
 ) -> (Result<AppendAck, AppendErr>, bool) {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::named("planted-row").await;
     let mut seed = WriteBatch::new();
     seed.put(&row, value);
     fixture.engine.db.write(seed).await.unwrap();
@@ -420,7 +418,7 @@ async fn r12_an_undecodable_stream_seq_row_refuses_the_append_and_writes_nothing
 /// still holds the whole sequence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn r53_a_stream_seq_past_the_tail_rows_u16_leaves_the_stream_openable() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::named("r53-long-seq").await;
     let long = "s".repeat(usize::from(u16::MAX) + 1);
     let (mut append, reply) = fixture.append(HASH, 0, AppendFinish::Open);
     if let CommitOp::Append(req) = &mut append {
@@ -468,7 +466,7 @@ async fn r53_a_stream_seq_past_the_tail_rows_u16_leaves_the_stream_openable() {
 
 #[tokio::test(crate = "crate::test_rt")]
 async fn zero_record_close_only_commit_keeps_lane_pinned_until_later_record() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::named("close-only-lane").await;
     let (mut close_only, reply) = fixture.append(HASH, 0, AppendFinish::Close);
     if let CommitOp::Append(req) = &mut close_only {
         req.entries.clear();
@@ -498,4 +496,100 @@ async fn zero_record_close_only_commit_keeps_lane_pinned_until_later_record() {
         .await_terminated(Duration::from_secs(5))
         .await
         .unwrap();
+}
+
+/// The requests a written group counts, which pay for its WAL PUT
+/// (`pump::WAL_SELF_FUND_REQS`), and its bytes: `ops` committed as one group
+/// while the dispatch is held.
+async fn paid_by(engine: &ShardEngine, ops: Vec<CommitOp>) -> (u32, u64) {
+    let _dispatch = engine.test_hold_dispatch().await;
+    engine.commit_group(ops).await;
+    let inflight = engine.in_flight.lock().unwrap();
+    let group = inflight.pending().last().expect("the group wrote");
+    (group.reqs, group.bytes)
+}
+
+/// **A group counts the requests that staged a write, no others.** Beside one
+/// send, ten claims of a queue with nothing due, ten sweeps with nothing to
+/// move, ten claims of a queue that does not exist and ten appends already
+/// stored are 41 operations and one request: they cost the shard no WAL byte,
+/// so they do not pay for its PUT, and the pump still waits out the gap. Every
+/// operation that does write counts once, whatever else it is: an append, a
+/// close, a fence, a consumer's checkpoint, a settle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_group_counts_only_the_requests_that_staged_a_write() {
+    use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage, SettleItem, Token};
+    use crate::native_queue::{NqResult, SettleKind};
+    const QUEUE: [u8; 16] = [105; 16];
+    let fixture = Fixture::named("written-requests").await;
+    let engine = &fixture.engine;
+    let queue = |hash, op| {
+        let (resp, reply) = oneshot::channel::<NqResult>();
+        (CommitOp::NativeQueue { hash, op, resp }, reply)
+    };
+    let claim = || NqOp::Claim {
+        max: 1,
+        max_bytes: 1 << 20,
+        lease_ms: Some(30_000),
+        prepared: Vec::new(),
+    };
+    let cfg = QueueConfig::default();
+    let container = [5; 16];
+    let create = NqOp::Create { cfg, container };
+    engine.submit_native_queue(QUEUE, create).await.unwrap();
+    let (first, first_reply) = fixture.append(HASH, 0, AppendFinish::Open);
+    fixture.commit(vec![first]).await;
+    first_reply.await.unwrap().unwrap();
+
+    let mut ops = Vec::new();
+    for _ in 0..10 {
+        let prepared = Vec::new();
+        ops.push(queue(QUEUE, claim()).0);
+        ops.push(queue(QUEUE, NqOp::Sweep { prepared }).0);
+        ops.push(queue([106; 16], claim()).0);
+        ops.push(fixture.append(HASH, 0, AppendFinish::Open).0);
+    }
+    let send = NqOp::Send {
+        messages: vec![SendMessage {
+            envelope: Bytes::from_static(b"message"),
+            deliver_at: None,
+            dedup_tag: None,
+        }],
+        subkey: [3; 32],
+        key_version: 1,
+    };
+    ops.push(queue(QUEUE, send).0);
+    assert_eq!(ops.len(), 41);
+    let (reqs, bytes) = paid_by(engine, ops).await;
+    assert_eq!(reqs, 1, "one of 41 operations wrote");
+    assert!(!pump::WalFlushPacer::is_self_funded(reqs, bytes));
+
+    // The mixed group of this module. Its append is stored already, twice in
+    // it; another comes past the close, and the consumer it deletes is not
+    // there. The close, the fence, the last append and the checkpoint write.
+    let (group, _replies, _cursors) = fixture.group();
+    assert_eq!(group.len(), 8);
+    assert_eq!(paid_by(engine, group).await.0, 4);
+
+    let NqOut::Claimed { deliveries, .. } =
+        engine.submit_native_queue(QUEUE, claim()).await.unwrap()
+    else {
+        panic!("a claim answers deliveries")
+    };
+    let lease = &deliveries[0];
+    let token = Token {
+        offset: lease.offset,
+        lease_gen: lease.lease_gen,
+    };
+    let item = |token| SettleItem {
+        token,
+        kind: SettleKind::Ack,
+        code: None,
+    };
+    let ack = NqOp::Settle {
+        items: vec![item(token)],
+    };
+    let group = vec![queue(QUEUE, ack).0, queue(QUEUE, claim()).0];
+    assert_eq!(paid_by(engine, group).await.0, 1, "the ack, not the claim");
+    engine.begin_close();
 }

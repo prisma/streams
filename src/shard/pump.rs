@@ -7,6 +7,8 @@
 //! 2. **Self-funding batches:** pending load `>= 128 KiB` or `>= 32` requests
 //!    has already paid for its own Class A WAL PUT at owner pricing, so it
 //!    bypasses the gap immediately (even waking mid-wait) and charges `0` tokens.
+//!    Only requests that staged a write count (`CommitTransaction::stage`): an
+//!    empty claim or a duplicate append pays for nothing.
 //!
 //! The batches the engine writes beside the committer (a fold's, a merge's, the
 //! collectors': `seal::fold`) ride the same flushes, so they cost a WAL PUT only
@@ -22,7 +24,7 @@ use super::{ShardConfig, ShardEngine};
 
 /// Pending payload bytes that self-fund one WAL PUT at owner pricing.
 pub(crate) const WAL_SELF_FUND_BYTES: u64 = 128 * 1024;
-/// Pending request count that self-funds one WAL PUT regardless of body size.
+/// Pending write requests that self-fund one WAL PUT whatever their bytes.
 pub(crate) const WAL_SELF_FUND_REQS: u32 = 32;
 /// Unfunded interactive burst depth (in `gap`-sized tokens).
 pub(crate) const WAL_BURST_TOKENS: u32 = 8;

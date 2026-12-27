@@ -33,7 +33,7 @@ Terms used below:
 | Rule | Value | Why |
 |---|---|---|
 | Shards per instance | 1 or 2 | every busy shard pays its own WAL PUTs: about 10 a second for load that does not fund its own flushes, more when it does (§4.3) |
-| WAL flush gap | 100 ms, the binary default (`WAL_FLUSH_GAP_MS`, `src/config/cli.rs`) | it caps a shard's sustained *unfunded* flushes at 1000 / 101 ≈ 9.9 WAL objects a second; a flush with 128 KiB of appends or 32 requests pending pays for itself and skips it, and up to 8 flushes burst (RUNBOOK §3.2) |
+| WAL flush gap | 100 ms, the binary default (`WAL_FLUSH_GAP_MS`, `src/config/cli.rs`) | it caps a shard's sustained *unfunded* flushes at 1000 / 101 ≈ 9.9 WAL objects a second; a flush with 128 KiB of appends or 32 requests that wrote something pending pays for itself and skips it, and up to 8 flushes burst (RUNBOOK §3.2) |
 | WAL PUTs in flight per shard | 1 | the group-commit pump flushes one WAL at a time; there are no pipelined WAL writes (`src/shard.rs`, the pump) |
 
 The first two rules exist to bound Tigris operation cost. A previous run of
@@ -688,9 +688,11 @@ PUT in flight. Flushes that do not pay for themselves start at most once per
 shard under such load writes at most 1000 / 101 = 9.90 WAL objects a second,
 and fewer when the PUT takes longer than the gap (RUNBOOK §3.2). Since
 `ca1ab5d59` (2026-12-13) a flush with 128 KiB of appends or 32 requests
-pending is self-funded and skips the gap, so 9.90 is the cap of sustained
+pending is self-funded and skips the gap (since edge change #324 only
+requests that wrote something count), so 9.90 is the cap of sustained
 unfunded flushes only: under the queue replay the busiest shard flushed 12.4
-to 31.8 times a second (`docs/QUEUES-PRICING-BENCHMARK.md` §13.2). The rows
+to 31.8 times a second when empty claims still counted
+(`docs/QUEUES-PRICING-BENCHMARK.md` §13.2). The rows
 below were measured before that commit; the 9.9 bar of §6 (decision B1) also
 predates it and holds only for load that never funds its own flushes. Restating
 it is the owner's decision.
