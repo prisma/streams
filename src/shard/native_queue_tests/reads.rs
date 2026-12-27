@@ -154,7 +154,7 @@ impl ObjectStore for HeldTables {
 }
 
 /// Incompressible text (pages are compressed before sealing).
-fn noise(n: usize, seed: u32) -> String {
+pub(super) fn noise(n: usize, seed: u32) -> String {
     let mut x = 0x9E37_79B9_u32 ^ seed.wrapping_mul(0x85EB_CA6B);
     (0..n)
         .map(|_| {

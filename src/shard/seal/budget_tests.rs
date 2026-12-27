@@ -316,7 +316,7 @@ async fn queue_claim_ack_one(
 /// still seal the whole window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_routine_seal_leaves_a_queues_untaken_tip_unsealed() {
-    use crate::native_queue::{NqOp, PrepareFrom, QueueConfig};
+    use crate::native_queue::{NqOp, QueueConfig};
     assert_eq!(super::SealSettings::default().max_streams, 4096);
     let rig = rig("budget-hot-tip", manual(), Duration::from_millis(2)).await;
     let hash = [0x42u8; 16];
@@ -348,7 +348,7 @@ async fn a_routine_seal_leaves_a_queues_untaken_tip_unsealed() {
         );
         let (prep, _) = rig
             .engine
-            .prepare_queue_pages(hash, PrepareFrom::Frontier, usize::MAX)
+            .prepare_queue_pages(hash, usize::MAX)
             .await
             .unwrap();
         assert!(prep.is_empty(), "claim at tip needs zero S3 reads");
@@ -363,7 +363,7 @@ async fn a_routine_seal_leaves_a_queues_untaken_tip_unsealed() {
     assert_eq!(backlog.pages, 2, "unread backlog at frontier == absorbed");
     let (prep, _) = rig
         .engine
-        .prepare_queue_pages(hash, PrepareFrom::Frontier, usize::MAX)
+        .prepare_queue_pages(hash, usize::MAX)
         .await
         .unwrap();
     queue_claim_ack_one(&rig.engine, hash, prep.clone()).await;
@@ -381,7 +381,7 @@ async fn a_routine_seal_leaves_a_queues_untaken_tip_unsealed() {
         );
         let (prep, _) = rig
             .engine
-            .prepare_queue_pages(hash, PrepareFrom::Frontier, usize::MAX)
+            .prepare_queue_pages(hash, usize::MAX)
             .await
             .unwrap();
         queue_claim_ack_one(&rig.engine, hash, prep).await;
@@ -473,16 +473,8 @@ async fn a_seal_skips_uploading_a_resolved_queue_prefix_to_object_storage() {
     );
     assert!(rig.engine.unsealed_page_for_tests(&hash, 0).is_none());
     assert!(rig.engine.unsealed_page_for_tests(&hash, 1).is_none());
-    let msg = rig
-        .engine
-        .submit_native_queue(
-            hash,
-            NqOp::Message {
-                offset: 0,
-                prepared: Vec::new(),
-            },
-        )
-        .await;
+    let view = rig.engine.queue_snapshot(hash).await.unwrap();
+    let msg = view.message(0).await.map(drop);
     assert_eq!(msg.unwrap_err(), NqRefusal::Reclaimed);
     rig.engine.begin_close();
 }

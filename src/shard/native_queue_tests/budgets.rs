@@ -25,14 +25,6 @@ async fn fail_claimed(e: &super::ShardEngine, n: usize) {
     op(e, settle(items.collect())).await.unwrap();
 }
 
-/// Offsets and next cursor of a listing.
-async fn page(e: &super::ShardEngine, listing: NqOp) -> (Vec<u64>, Option<u64>) {
-    match op(e, listing).await.unwrap() {
-        NqOut::Deliveries { items, next } => (items.iter().map(|v| v.offset).collect(), next),
-        other => panic!("a listing answered {other:?}"),
-    }
-}
-
 /// Set the queue's byte budget, its other settings as they are.
 async fn set_max_bytes(e: &super::ShardEngine, max_queued_bytes: u64) {
     let cfg = QueueConfig::default();
@@ -176,13 +168,14 @@ async fn a_redrive_fills_the_byte_budget_exactly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn failed_and_peeked_messages_page_by_offset_with_a_cursor_only_on_a_full_page() {
+async fn failed_and_pending_messages_page_with_a_cursor_only_when_more_follow() {
     let (e, db, c) = clocked("nq-pages", QueueConfig::default()).await;
     op(&e, send_op(vec![msg("a"), msg("b"), msg("c")]))
         .await
         .unwrap();
     fail_claimed(&e, 3).await;
     assert_eq!(state(&db).await.counters.failed, 3);
+    let view = e.queue_snapshot(HASH).await.unwrap();
     // Each failed at the queue's clock: a place is that time and an offset.
     for (after, limit, want, next) in [
         (None, 2, vec![0, 1], Some((c, 1))),
@@ -191,20 +184,20 @@ async fn failed_and_peeked_messages_page_by_offset_with_a_cursor_only_on_a_full_
         (Some((c - 1, 9)), 1, vec![0], Some((c, 0))),
         (Some((c, 2)), 1, vec![], None),
     ] {
-        let got = op(&e, NqOp::ListFailed { after, limit }).await.unwrap();
-        let NqOut::Failed { items, next: at } = got else {
-            panic!("a listing answered {got:?}")
-        };
+        let (items, at) = view.failed(after, limit).await.unwrap();
         let offsets: Vec<u64> = items.iter().map(|v| v.offset).collect();
         assert_eq!((offsets, at), (want, next), "after {after:?}, {limit}");
     }
-    let peek = |after| NqOp::Peek {
-        after,
-        limit: 2,
-        prepared: Vec::new(),
-    };
-    assert_eq!(page(&e, peek(None)).await, (vec![0, 1], Some(1)));
-    assert_eq!(page(&e, peek(Some(1))).await, (vec![2], None));
+    for (after, limit, want, next) in [
+        (None, 2, vec![0, 1], Some(1)),
+        (Some(1), 2, vec![2], None),
+        (None, 3, vec![0, 1, 2], None),
+        (Some(2), 1, vec![], None),
+    ] {
+        let (items, at) = view.pending(after, limit).await.unwrap();
+        let offsets: Vec<u64> = items.iter().map(|v| v.offset).collect();
+        assert_eq!((offsets, at), (want, next), "after {after:?}, {limit}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]

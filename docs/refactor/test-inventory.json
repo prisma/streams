@@ -3009,7 +3009,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "eabc7a0ac12e0fd2c760a1972ca1d40cbb1367f9d3e94f42a2b6ac3065308b28",
+    "function_sha256": "5818d082ef1f136847317a786fb5b6f6c6061556e850d9a656fda84f02c5a609",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/queue_product.rs",
@@ -6236,17 +6236,6 @@
     "scenarios": []
   },
   {
-    "name": "a_view_a_seal_races_at_every_attempt_answers_503_read_failed",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "0ebb7d5791d01cfddd5d97b4cda03796ccacfd3986ac626bdb99448fb72fbe96",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/queue_product.rs",
-    "scenarios": []
-  },
-  {
     "name": "a_wait_names_the_moves_that_did_not_start",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -7193,6 +7182,17 @@
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
     "function_sha256": "f3e0e1f57155e60d151d443889f1fbf94e98c1c1d562cad75db9bde481deeabd",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_views.rs",
+    "scenarios": []
+  },
+  {
+    "name": "an_operators_reads_do_not_wait_for_the_committer",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "f37e12a3e3123afafd69198584203e1d9679051d6e250c7fe966a9b82d08cef1",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/queue_views.rs",
@@ -10221,7 +10221,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "967a932497ee0ca3230974a19e016051b8efd48e67adb71336c9547803bd1412",
+    "function_sha256": "b751460aaaa3c68f3d71bdabd578d4daa44fbe80591fa819b74657f57116fd87",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/queue_segments.rs",

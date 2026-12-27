@@ -4,21 +4,18 @@
 //! subscriptions and deletion.
 use serde::Serialize;
 
-use super::delivery::RESEAL_RETRIES;
 use super::envelope::{self, Shown};
 use super::{
     FailureClass, Message, QueueFailure, QueueKey, QueueService, QueueTarget, fail, unexpected,
 };
-use crate::native_queue::{
-    DeliveryState, DeliveryView, MAX_BATCH, NqOp, NqOut, PrepareFrom, QueueConfig, keys,
-};
+use crate::native_queue::{DeliveryState, DeliveryView, MAX_BATCH, NqOp, NqOut, QueueConfig, keys};
+use crate::shard::record::RangeReadError;
 
 /// The longest page of the failed and pending views.
 const MAX_PAGE: usize = 1_000;
-/// The untaken sealed pages one page of the pending view reads at most.
-const PEEK_PREPARE_BYTES: usize = 1 << 20;
 /// Maximum payload bytes materialized in one `GET /failed` or `GET /pending`
-/// page (1 MiB, matching `PEEK_PREPARE_BYTES` and shared-cell default pages).
+/// page (1 MiB, the sealed pages one pending view reads and a shared cell's
+/// default page).
 const ADMIN_PAGE_BYTES: u64 = 1 << 20;
 
 /// One page of messages and the id to continue after.
@@ -150,14 +147,33 @@ impl QueueService {
         at: PageAt,
     ) -> Result<MessagePage, QueueFailure> {
         let limit = at.limit.unwrap_or(100).clamp(1, MAX_PAGE);
-        let (items, next, bytes) = match view {
-            View::Failed => self.failed(t, at.cursor.as_deref(), limit).await?,
+        let (snapshot, items, next, bytes) = match view {
+            View::Failed => {
+                let after = at.cursor.map(|c| failed_cursor(t, &c)).transpose()?;
+                let page = async {
+                    let snapshot = t.engine.queue_snapshot(t.hash).await?;
+                    let page = snapshot.failed(after, limit).await?;
+                    Ok((snapshot, page))
+                };
+                let (snapshot, (items, next)) = self.read(page).await?;
+                let (items, cut, bytes) = cap_page_bytes(items);
+                let last = items.last().filter(|_| cut);
+                let last = last.and_then(|v| Some((v.failure.as_ref()?.failed_at, v.offset)));
+                let next = last.or(next).map(|at| keys::failed_cursor(&t.hash, at));
+                (snapshot, items, next, bytes)
+            }
             View::Pending => {
                 let after = at.cursor.map(|c| pending_cursor(t, c)).transpose()?;
-                let (items, next) = self.pending(t, after, limit).await?;
+                let page = async {
+                    let snapshot = t.engine.queue_snapshot(t.hash).await?;
+                    let page = snapshot.pending(after, limit).await?;
+                    Ok((snapshot, page))
+                };
+                let (snapshot, (items, next)) = self.read(page).await?;
                 let (items, cut, bytes) = cap_page_bytes(items);
                 let last = items.last().map(|v| v.offset).filter(|_| cut);
-                (items, last.or(next).map(|o| t.id(o)), bytes)
+                let next = last.or(next).map(|offset| t.id(offset));
+                (snapshot, items, next, bytes)
             }
         };
         reserve_read_bytes(bytes).await?;
@@ -168,40 +184,11 @@ impl QueueService {
         };
         let mut messages = Vec::with_capacity(items.len());
         for item in &items {
-            if let Some(env) = read(t, key, item).await? {
+            if let Some(env) = shown_envelope(t, key, item, snapshot.page_of(item).await)? {
                 messages.push(envelope::message(t, item, env, shown));
             }
         }
         Ok(MessagePage { messages, next })
-    }
-
-    /// The failed view's page after the place `cursor` names, oldest failure
-    /// first: its deliveries, the cursor of the page after it, and its bytes.
-    async fn failed(
-        &self,
-        t: &QueueTarget,
-        cursor: Option<&str>,
-        limit: usize,
-    ) -> Result<(Vec<DeliveryView>, Option<String>, u64), QueueFailure> {
-        let place = |c| {
-            keys::parse_failed_cursor(&t.hash, c).ok_or_else(|| {
-                fail(
-                    FailureClass::Invalid,
-                    "invalid_cursor",
-                    "cursor is not a failed-list cursor of this queue",
-                )
-            })
-        };
-        let after = cursor.map(place).transpose()?;
-        let (items, next) = match self.op(t, NqOp::ListFailed { after, limit }).await? {
-            NqOut::Failed { items, next } => (items, next),
-            other => return Err(unexpected(&other)),
-        };
-        let (items, cut, bytes) = cap_page_bytes(items);
-        let last = items.last().filter(|_| cut);
-        let last = last.and_then(|v| Some((v.failure.as_ref()?.failed_at, v.offset)));
-        let next = last.or(next).map(|at| keys::failed_cursor(&t.hash, at));
-        Ok((items, next, bytes))
     }
 
     /// One message and its delivery: 404 `message_not_found` for an id of
@@ -215,9 +202,15 @@ impl QueueService {
         let Some(offset) = t.offsets(&[id.to_string()]).pop() else {
             return Err(super::message_not_found());
         };
-        let view = self.message_view(t, offset).await?;
+        let found = async {
+            let snapshot = t.engine.queue_snapshot(t.hash).await?;
+            let view = snapshot.message(offset).await?;
+            Ok((snapshot, view))
+        };
+        let (snapshot, view) = self.read(found).await?;
         reserve_read_bytes(u64::from(view.bytes)).await?;
-        let Some(env) = read(t, key, &view).await? else {
+        let page = snapshot.page_of(&view).await;
+        let Some(env) = shown_envelope(t, key, &view, page)? else {
             return Err(QueueFailure::from(
                 crate::native_queue::NqRefusal::Reclaimed,
             ));
@@ -235,85 +228,6 @@ impl QueueService {
             message: envelope::message(t, &view, env, shown),
             delivery,
         })
-    }
-
-    /// The pending view's page after `after` (S3b-DESIGN §6.2): its untaken
-    /// sealed pages are read here, at most `PEEK_PREPARE_BYTES` of them. The
-    /// page is exact only up to the offset that read reached, so it ends
-    /// there and its cursor continues from there; a read a seal raced is
-    /// read again.
-    async fn pending(
-        &self,
-        t: &QueueTarget,
-        after: Option<u64>,
-        limit: usize,
-    ) -> Result<(Vec<DeliveryView>, Option<u64>), QueueFailure> {
-        let from = after.map_or(0, |a| a.saturating_add(1));
-        let mut retries = 0;
-        loop {
-            let (prepared, through) = t
-                .engine
-                .prepare_queue_pages(t.hash, PrepareFrom::From(from), PEEK_PREPARE_BYTES)
-                .await
-                .map_err(read_failed)?;
-            let covered = prepared.last().map_or(through, |(o, _)| o + 1);
-            let op = NqOp::Peek {
-                after,
-                limit,
-                prepared,
-            };
-            let (items, next) = match self.op(t, op).await? {
-                NqOut::Deliveries { items, next } => (items, next),
-                other => return Err(unexpected(&other)),
-            };
-            let raced = sealed_boundary(t).await? > through;
-            if raced && retries < RESEAL_RETRIES {
-                retries += 1;
-                continue;
-            }
-            if !raced && covered >= through {
-                return Ok((items, next));
-            }
-            return cut_at(items, next, (from, covered));
-        }
-    }
-
-    /// One message's view (S3b-DESIGN §6.2): its page is read here when it
-    /// is sealed and untaken, and read again when a seal took it after a
-    /// read that found it unsealed; a seal that does so each of four times
-    /// answers 503 `read_failed`, never a message's absence it cannot tell.
-    async fn message_view(
-        &self,
-        t: &QueueTarget,
-        offset: u64,
-    ) -> Result<DeliveryView, QueueFailure> {
-        let mut retries = 0;
-        loop {
-            let (prepared, through) = t
-                .engine
-                .prepare_queue_pages(t.hash, PrepareFrom::At(offset), 1)
-                .await
-                .map_err(read_failed)?;
-            let unread = prepared.is_empty() && offset >= through;
-            let failure = match self.op(t, NqOp::Message { offset, prepared }).await {
-                Ok(NqOut::Message(view)) => return Ok(view),
-                Ok(other) => return Err(unexpected(&other)),
-                Err(failure) => failure,
-            };
-            let raced = unread && sealed_boundary(t).await? > offset;
-            if raced && retries < RESEAL_RETRIES {
-                retries += 1;
-                continue;
-            }
-            if raced {
-                // A seal took the page each time it was read: whether the
-                // message is still there is not known.
-                return Err(read_failed(
-                    "a seal moved the message's page while it was read".to_owned(),
-                ));
-            }
-            return Err(failure);
-        }
     }
 
     /// Update the default group's configuration and the admission budget
@@ -449,6 +363,18 @@ pub(super) fn check_ids(ids: &[String]) -> Result<(), QueueFailure> {
     ))
 }
 
+/// The place a failed page starts after, as an earlier page's cursor names
+/// it.
+fn failed_cursor(t: &QueueTarget, cursor: &str) -> Result<(i64, u64), QueueFailure> {
+    keys::parse_failed_cursor(&t.hash, cursor).ok_or_else(|| {
+        fail(
+            FailureClass::Invalid,
+            "invalid_cursor",
+            "cursor is not a failed-list cursor of this queue",
+        )
+    })
+}
+
 /// The offset a pending page starts after: a message id of this queue.
 fn pending_cursor(t: &QueueTarget, cursor: String) -> Result<u64, QueueFailure> {
     t.offsets(&[cursor]).pop().ok_or_else(|| {
@@ -506,60 +432,25 @@ async fn reserve_read_bytes(bytes: u64) -> Result<(), QueueFailure> {
     }
 }
 
-/// The envelope a listing or a read by id shows: a message whose envelope
-/// will not open is shown without a body (S3b-DESIGN §6.5).
-/// A queue's pages could not be read.
-fn read_failed(error: String) -> QueueFailure {
-    fail(FailureClass::Unavailable, "read_failed", error)
-}
-
-/// The queue stream's sealed boundary now, as a view checks it after the
-/// committer answered.
-async fn sealed_boundary(t: &QueueTarget) -> Result<u64, QueueFailure> {
-    let sealed = t
-        .engine
-        .queue_sealed_boundary(t.hash)
-        .await
-        .map_err(read_failed)?;
-    #[cfg(test)]
-    let sealed = sealed + t.engine.queue_seal_race_for_tests();
-    Ok(sealed)
-}
-
-/// A pending page cut at `covered`, the offset its read of sealed pages
-/// reached: its items before it, and a cursor that continues there. A read
-/// that reached nothing past `from` is a failure the client retries.
-fn cut_at(
-    mut items: Vec<DeliveryView>,
-    next: Option<u64>,
-    (from, covered): (u64, u64),
-) -> Result<(Vec<DeliveryView>, Option<u64>), QueueFailure> {
-    items.retain(|v| v.offset < covered);
-    if let Some(n) = next.filter(|n| *n < covered) {
-        return Ok((items, Some(n)));
-    }
-    match covered.checked_sub(1).filter(|c| *c >= from) {
-        Some(cursor) => Ok((items, Some(cursor))),
-        None => Err(read_failed(
-            "a seal moved the queue's pages while the view read them".to_owned(),
-        )),
-    }
-}
-
-async fn read(
+/// The envelope a listing or a read by id shows of a message, from its page
+/// as its snapshot read it: `None` when the stream holds no page there. A
+/// message whose envelope will not open is shown without a body (S3b-DESIGN
+/// §6.5).
+fn shown_envelope(
     t: &QueueTarget,
     key: &QueueKey,
     view: &DeliveryView,
+    page: Result<Option<bytes::Bytes>, RangeReadError>,
 ) -> Result<Option<envelope::Envelope>, QueueFailure> {
-    match envelope::read(t, key, view.offset).await {
-        Ok(env) => Ok(env),
-        Err(envelope::ReadFailure::Unreadable(_)) => Ok(Some(envelope::Envelope::unreadable())),
-        Err(e @ envelope::ReadFailure::Store(_)) => Err(fail(
-            FailureClass::Unavailable,
-            "read_failed",
-            e.to_string(),
-        )),
-    }
+    let opened = match page {
+        Ok(page) => page.map(|raw| envelope::open(t, key, view.offset, raw)),
+        Err(RangeReadError::Corrupt(why)) => Some(Err(format!("{why:?}"))),
+        Err(RangeReadError::Store(e)) => {
+            let why = e.to_string();
+            return Err(fail(FailureClass::Unavailable, "read_failed", why));
+        }
+    };
+    Ok(opened.map(|env| env.unwrap_or_else(|_| envelope::Envelope::unreadable())))
 }
 
 /// Merge `patch` into `target`: objects field by field, anything else
@@ -626,59 +517,5 @@ mod tests {
         assert!(super::check_wakeup_url("http://example.com/hook").is_err());
         assert!(super::check_wakeup_url("https://example.com:8443/hook").is_err());
         assert!(super::check_wakeup_url("not a url").is_err());
-    }
-}
-
-#[cfg(test)]
-mod cut_tests {
-    use super::{DeliveryView, cut_at};
-    use crate::native_queue::DeliveryState;
-
-    fn views(offsets: &[u64]) -> Vec<DeliveryView> {
-        offsets
-            .iter()
-            .map(|&offset| DeliveryView {
-                offset,
-                state: DeliveryState::Pending,
-                lease_gen: 0,
-                attempt: 0,
-                cycle: 0,
-                enqueued_at: 0,
-                available_at: 0,
-                lease_deadline: 0,
-                failure: None,
-                page: None,
-                bytes: 0,
-            })
-            .collect()
-    }
-
-    fn offsets(cut: &(Vec<DeliveryView>, Option<u64>)) -> (Vec<u64>, Option<u64>) {
-        (cut.0.iter().map(|v| v.offset).collect(), cut.1)
-    }
-
-    /// A page cut where its read of sealed pages reached keeps what lies
-    /// before it and continues there; a cursor before the cut stands; a read
-    /// that reached nothing past the page's start is a retryable failure.
-    #[test]
-    fn a_pending_page_is_cut_where_its_read_reached_and_continues_there() {
-        let cut = cut_at(views(&[3, 4, 9, 12]), None, (3, 10)).unwrap();
-        assert_eq!(offsets(&cut), (vec![3, 4, 9], Some(9)));
-        let cut = cut_at(views(&[3, 4]), Some(4), (3, 10)).unwrap();
-        assert_eq!(offsets(&cut), (vec![3, 4], Some(4)), "a full page's cursor");
-        let cut = cut_at(views(&[3, 11]), Some(11), (3, 6)).unwrap();
-        assert_eq!(
-            offsets(&cut),
-            (vec![3], Some(5)),
-            "a cursor past the cut moves back"
-        );
-        let cut = cut_at(views(&[12]), None, (3, 6)).unwrap();
-        assert_eq!(
-            offsets(&cut),
-            (vec![], Some(5)),
-            "nothing before the cut: continue there"
-        );
-        let failed = cut_at(views(&[7]), None, (5, 5)).unwrap_err();
-        assert_eq!(failed.code, "read_failed");
     }
 }

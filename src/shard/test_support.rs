@@ -265,10 +265,10 @@ impl ShardEngine {
             .map(|p| p.2.clone())
     }
 
-    /// Tests: flip the last byte of the unsealed page at `offset` in the
-    /// resident stream's memory, as a store fault would leave a page whose
-    /// clear header admits and whose envelope will not open.
-    pub(crate) fn corrupt_unsealed_page_for_tests(&self, hash: &[u8; 16], offset: u64) {
+    /// Tests: flip the last byte of the unsealed page at `offset`, in the
+    /// resident stream's memory and in its stored pending row, as a fault would
+    /// leave a page whose clear header admits and whose envelope will not open.
+    pub(crate) async fn corrupt_unsealed_page_for_tests(&self, hash: &[u8; 16], offset: u64) {
         let handle = self
             .streams
             .lock()
@@ -276,16 +276,21 @@ impl ShardEngine {
             .get(hash)
             .cloned()
             .expect("a resident handle");
-        let mut st = handle.state.lock().unwrap();
-        assert!(
-            st.pending.from(offset).any(|p| p.0 == offset),
-            "page {offset} is not unsealed: pause the sealer first (`pause_seal`)"
-        );
-        st.pending.map_page_for_tests(offset, |raw| {
-            let mut raw = raw.to_vec();
-            *raw.last_mut().unwrap() ^= 0xFF;
-            bytes::Bytes::from(raw)
-        });
+        let stored = {
+            let mut st = handle.state.lock().unwrap();
+            assert!(
+                st.pending.from(offset).any(|p| p.0 == offset),
+                "page {offset} is not unsealed: pause the sealer first (`pause_seal`)"
+            );
+            st.pending.map_page_for_tests(offset, |raw| {
+                let mut raw = raw.to_vec();
+                *raw.last_mut().unwrap() ^= 0xFF;
+                bytes::Bytes::from(raw)
+            });
+            crate::spill::pending::concat_pages(st.pending.from(0).map(|p| &p.2))
+        };
+        let key = crate::spill::pending::pending_key(hash);
+        self.db.put(key, stored).await.unwrap();
     }
 }
 

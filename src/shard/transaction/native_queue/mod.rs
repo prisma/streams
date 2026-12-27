@@ -136,15 +136,6 @@ impl CommitTransaction<'_> {
                 limit,
             } => self.nq_redrive(hash, st, (offsets, all, limit), t).await,
             NqOp::Discard { offsets } => self.nq_discard(hash, st, offsets, t).await,
-            NqOp::ListFailed { after, limit } => self.nq_list_failed(hash, st, after, limit).await,
-            NqOp::Peek {
-                after,
-                limit,
-                prepared,
-            } => self.nq_peek(local, st, (after, limit, &prepared)).await,
-            NqOp::Message { offset, prepared } => {
-                self.nq_message(local, st, (offset, &prepared)).await
-            }
             NqOp::Sweep { prepared } => self.nq_sweep(local, st, &prepared, t).await,
             NqOp::ClearDebt {
                 generation,

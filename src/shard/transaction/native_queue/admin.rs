@@ -1,11 +1,10 @@
 //! Queue lifecycle and operator actions (docs/QUEUES-DESIGN.md §6.6-§6.7,
-//! §7.2-§7.3, §8.2 "Queue delete").
-use super::deliveries::view;
-use super::lane::LanePage;
+//! §7.3, §8.2 "Queue delete"). What an operator only reads is not the
+//! committer's (`native_queue_submit::reads`).
 use super::stage::{NativeStage, family_range};
 use super::*;
-use crate::native_queue::rows::{DState, MessageFacts, StateRow};
-use crate::native_queue::{DeliveryView, GroupConfig, QueueConfig};
+use crate::native_queue::rows::{DState, StateRow};
+use crate::native_queue::{GroupConfig, QueueConfig};
 
 /// Every row family a queue owns, deleted family by family (§8.2), its
 /// state row last. Its pages are its stream's, not rows of these families.
@@ -191,8 +190,7 @@ impl CommitTransaction<'_> {
     ) -> NqResult {
         let (offsets, all, limit) = args;
         let offsets = if all {
-            let places = self.nq_failed(&hash, st, None, limit.max(1)).await?;
-            places.into_iter().map(|(_, offset)| offset).collect()
+            self.nq_failed_offsets(&hash, st, limit.max(1)).await?
         } else {
             offsets
         };
@@ -259,185 +257,21 @@ impl CommitTransaction<'_> {
         Ok(NqOut::Count(n))
     }
 
-    /// Up to `limit` entries of the failure index past `after`, as their
-    /// (failedAt, offset), oldest first: one seek, however many lie before.
-    async fn nq_failed(
+    /// The `limit` oldest failed deliveries.
+    async fn nq_failed_offsets(
         &self,
         hash: &[u8; 16],
         st: &NativeStage,
-        after: Option<(i64, u64)>,
         limit: usize,
-    ) -> Result<Vec<(i64, u64)>, NqRefusal> {
-        let (mut from, to) = family_range(hash, keys::FAILED);
-        let prefix = from.len();
-        if let Some((at, offset)) = after {
-            // The first key past the entry's own.
-            from = keys::by_time(hash, keys::FAILED, at, offset);
-            from.push(0);
-        }
+    ) -> Result<Vec<u64>, NqRefusal> {
+        let prefix = keys::family(hash, keys::FAILED).len();
         let rows = self
-            .nq_scan(st, (from, to), limit)
+            .nq_scan(st, family_range(hash, keys::FAILED), limit)
             .await
             .map_err(NqRefusal::Internal)?;
         Ok(rows
             .iter()
-            .filter_map(|(k, _)| keys::decode_time_key(prefix, k))
+            .filter_map(|(k, _)| keys::decode_time_key(prefix, k).map(|x| x.1))
             .collect())
-    }
-
-    pub(super) async fn nq_list_failed(
-        &self,
-        hash: [u8; 16],
-        st: &NativeStage,
-        after: Option<(i64, u64)>,
-        limit: usize,
-    ) -> NqResult {
-        // One entry past the page says whether another page follows.
-        let mut places = self
-            .nq_failed(&hash, st, after, limit.saturating_add(1))
-            .await?;
-        let more = places.len() > limit;
-        places.truncate(limit);
-        let mut items = Vec::with_capacity(places.len());
-        for (_, offset) in &places {
-            if let Some(row) = self.nq_delivery(&hash, st, *offset).await? {
-                items.push(view(*offset, &row.facts(), Some(&row)));
-            }
-        }
-        let next = places.last().copied().filter(|_| more);
-        Ok(NqOut::Failed { items, next })
-    }
-
-    /// Peek (§6.7): open deliveries, unresolved scheduled messages and the
-    /// lane's untaken messages, by offset. The lane is read from the frontier
-    /// on: no page lies at or past the stream's next offset.
-    pub(super) async fn nq_peek(
-        &self,
-        local: &StreamOverlay,
-        st: &mut NativeStage,
-        page: (Option<u64>, usize, &[crate::native_queue::PreparedPage]),
-    ) -> NqResult {
-        let hash = local.handle.hash;
-        let (after, limit, prepared) = page;
-        let from = after.map_or(0, |a| a.saturating_add(1));
-        let mut items: std::collections::BTreeMap<u64, DeliveryView> =
-            std::collections::BTreeMap::new();
-        for (off, row) in self
-            .nq_rows_from(&hash, st, (keys::DELIVERY, from), limit)
-            .await?
-        {
-            let row = crate::native_queue::rows::DeliveryRow::decode(&row)
-                .map_err(NqRefusal::Internal)?;
-            items.insert(off, view(off, &row.facts(), Some(&row)));
-        }
-        for (off, _) in self
-            .nq_rows_from(&hash, st, (keys::SCHEDULED_AT, from), limit)
-            .await?
-        {
-            if let (std::collections::btree_map::Entry::Vacant(slot), Some(sched)) =
-                (items.entry(off), self.nq_scheduled(&hash, st, off).await?)
-            {
-                slot.insert(view(off, &sched.facts, None));
-            }
-        }
-        let lane_from = from.max(st.state.frontier);
-        for v in self
-            .nq_lane_views(local, st, (lane_from, prepared), limit)
-            .await?
-        {
-            items.entry(v.offset).or_insert(v);
-        }
-        let items: Vec<DeliveryView> = items.into_values().take(limit).collect();
-        let next = (items.len() == limit)
-            .then(|| items.last().map(|v| v.offset))
-            .flatten();
-        Ok(NqOut::Deliveries { items, next })
-    }
-
-    /// Up to `limit` rows of a by-offset family from an offset on.
-    async fn nq_rows_from(
-        &self,
-        hash: &[u8; 16],
-        st: &NativeStage,
-        at: (u8, u64),
-        limit: usize,
-    ) -> Result<Vec<(u64, Vec<u8>)>, NqRefusal> {
-        let (fam, from) = at;
-        let start = keys::by_offset(hash, fam, from);
-        let end = family_range(hash, fam).1;
-        let prefix = keys::family(hash, fam).len();
-        let rows = self
-            .nq_scan(st, (start, end), limit)
-            .await
-            .map_err(NqRefusal::Internal)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(k, v)| keys::decode_offset_key(prefix, &k).map(|off| (off, v)))
-            .collect())
-    }
-
-    /// The lane's untaken messages from `from` on, at most `limit` pages
-    /// read, as pending views.
-    async fn nq_lane_views(
-        &self,
-        local: &StreamOverlay,
-        st: &mut NativeStage,
-        lane: (u64, &[(u64, bytes::Bytes)]),
-        limit: usize,
-    ) -> Result<Vec<DeliveryView>, NqRefusal> {
-        let (from, prepared) = lane;
-        let mut out = Vec::new();
-        for p in Self::nq_lane_run(local, prepared, from, limit)? {
-            out.extend(self.nq_lane_view(&local.handle.hash, st, &p).await?);
-        }
-        Ok(out)
-    }
-
-    /// An untaken lane message as a pending view, or `None` for an offset
-    /// the frontier will pass (scheduled, or cancelled).
-    async fn nq_lane_view(
-        &self,
-        hash: &[u8; 16],
-        st: &mut NativeStage,
-        page: &LanePage,
-    ) -> Result<Option<DeliveryView>, NqRefusal> {
-        let range = self.nq_range(hash, st, page.offset).await?;
-        if range.skip.contains(page.offset) || range.cancel.contains(page.offset) {
-            return Ok(None);
-        }
-        let facts = MessageFacts {
-            enqueued_at: page.ts,
-            available_at: page.ts,
-            bytes: page.bytes(),
-        };
-        Ok(Some(view(page.offset, &facts, None)))
-    }
-
-    /// One message by offset: its open delivery, its scheduled entry, or
-    /// its untaken page at or past the frontier (no page lies at or past the
-    /// stream's next offset); `Reclaimed` when it is resolved.
-    pub(super) async fn nq_message(
-        &self,
-        local: &StreamOverlay,
-        st: &mut NativeStage,
-        at: (u64, &[(u64, bytes::Bytes)]),
-    ) -> NqResult {
-        let (offset, prepared) = at;
-        let hash = local.handle.hash;
-        if let Some(row) = self.nq_delivery(&hash, st, offset).await? {
-            return Ok(NqOut::Message(view(offset, &row.facts(), Some(&row))));
-        }
-        if let Some(sched) = self.nq_scheduled(&hash, st, offset).await? {
-            return Ok(NqOut::Message(view(offset, &sched.facts, None)));
-        }
-        if offset >= st.state.frontier {
-            let pages = Self::nq_lane_run(local, prepared, offset, 1)?;
-            if let Some(p) = pages.first().filter(|p| p.offset == offset)
-                && let Some(v) = self.nq_lane_view(&hash, st, p).await?
-            {
-                return Ok(NqOut::Message(v));
-            }
-        }
-        Err(NqRefusal::Reclaimed)
     }
 }

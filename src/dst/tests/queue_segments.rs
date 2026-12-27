@@ -272,7 +272,7 @@ async fn one_unreadable_message_among_a_thousand_sealed_fails_alone() {
             201
         );
     }
-    engine.corrupt_unsealed_page_for_tests(&hash, 500);
+    engine.corrupt_unsealed_page_for_tests(&hash, 500).await;
     engine.pause_seal(false);
     engine.seal_requested().await.expect("seal");
     assert!(

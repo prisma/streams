@@ -8,7 +8,6 @@
 use super::stage::NativeStage;
 use super::*;
 use crate::native_queue::rows::{Cause, DState, DeliveryRow, MessageFacts, decode_scheduled};
-use crate::native_queue::{DeliveryState, DeliveryView, FailureView};
 
 /// Fixed row charge for a message's delivery, index and scheduled rows
 /// (§8.3), added to the debt when it ends.
@@ -322,47 +321,5 @@ pub(super) fn first_delivery(
         failure_expires_at: 0,
         cause: None,
         code: None,
-    }
-}
-
-pub(super) fn view(offset: u64, facts: &MessageFacts, row: Option<&DeliveryRow>) -> DeliveryView {
-    let Some(row) = row else {
-        return DeliveryView {
-            offset,
-            state: DeliveryState::Pending,
-            lease_gen: 0,
-            attempt: 0,
-            cycle: 1,
-            enqueued_at: facts.enqueued_at,
-            available_at: facts.available_at,
-            lease_deadline: 0,
-            failure: None,
-            page: None,
-            bytes: facts.bytes,
-        };
-    };
-    let state = match row.state {
-        DState::Leased => DeliveryState::Leased,
-        DState::Retrying => DeliveryState::Retrying,
-        DState::Failed => DeliveryState::Failed,
-    };
-    DeliveryView {
-        offset,
-        state,
-        lease_gen: row.lease_gen,
-        attempt: row.attempts,
-        cycle: row.cycle,
-        enqueued_at: facts.enqueued_at,
-        available_at: facts.available_at,
-        lease_deadline: row.lease_deadline,
-        failure: (row.state == DState::Failed).then(|| FailureView {
-            cause: row.cause.map_or("explicit", Cause::name),
-            code: row.code.clone(),
-            attempts: row.attempts,
-            failed_at: row.failed_at,
-            failure_expires_at: row.failure_expires_at,
-        }),
-        page: None,
-        bytes: facts.bytes,
     }
 }

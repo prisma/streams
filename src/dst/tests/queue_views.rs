@@ -232,3 +232,62 @@ async fn the_failed_view_continues_from_its_place_when_the_message_there_is_gone
     }
     engine_shutdown(&state).await;
 }
+
+/// An operator's reads do not pass through the shard's committer: with the
+/// committer held, and an operation of its queue waiting in it, the stats,
+/// the failed and pending views and a message by id are each answered, and
+/// none of them takes a place in the committer's queue. Before: each was an
+/// operation of its own, answered `503 queue_timeout` after 10 s here, and a
+/// page of failed messages held every append of the shard while it read
+/// (`docs/QUEUES-PRICING-BENCHMARK.md` §13.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn an_operators_reads_do_not_wait_for_the_committer() {
+    let (state, addr) = http_rig(mem()).await;
+    served(addr, 201, "PUT", "/v1/queues/views", "").await;
+    let batch = r#"{"messages":[{"body":"failed"},{"body":"waiting"}]}"#;
+    served(addr, 201, "POST", "/v1/queues/views/messages:batch", batch).await;
+    let got = claimed(addr, "views", 1).await;
+    settle(addr, "views", &got[0].1, r#""op":"fail""#).await;
+    let (engine, hash) = queue_engine(&state, "views").await;
+
+    let held = engine.test_hold_commit().await;
+    let free = engine.committer_slots_free();
+    let pause = "/v1/queues/views/groups/default:pause";
+    let reads = async {
+        // The committer takes the pause and parks with it.
+        let one = std::time::Duration::from_secs(3);
+        let by_id = format!("/v1/queues/views/messages/{}", keys::message_id(&hash, 1));
+        let mut answers = Vec::new();
+        for path in [
+            "/v1/queues/views",
+            "/v1/queues/views/groups/default/failed",
+            "/v1/queues/views/groups/default/pending",
+            by_id.as_str(),
+        ] {
+            let answer = tokio::time::timeout(one, ask(addr, "GET", path, "")).await;
+            answers.push(answer.unwrap_or_else(|_| panic!("{path} waits for the committer")));
+        }
+        assert!(engine.committer_slots_free() + 1 >= free, "nothing queued");
+        drop(held);
+        answers
+    };
+    let (paused, answers) = futures_util::future::join(ask(addr, "POST", pause, ""), reads).await;
+    assert_eq!((paused.0, &paused.1["paused"]), (200, &Value::Bool(true)));
+    let read: Vec<(u16, String)> = answers
+        .iter()
+        .map(|(status, v)| {
+            let of = |v: &Value| v["body"].as_str().map(str::to_owned);
+            let first = v["messages"]
+                .get(0)
+                .or_else(|| v.get("message"))
+                .and_then(of);
+            (
+                *status,
+                first.unwrap_or_else(|| v["stats"]["failed"].to_string()),
+            )
+        })
+        .collect();
+    let want = ["1", "failed", "failed", "waiting"].map(|body| (200, body.to_owned()));
+    assert_eq!(read, want);
+    engine_shutdown(&state).await;
+}

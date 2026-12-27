@@ -3,12 +3,11 @@
 //! wake-up and expiry is asserted at its exact millisecond.
 #![cfg(test)]
 use super::{
-    HASH, claim, clocked, edit_state, msg, op, roster, send_op, set_clock, settle, state, swept,
+    HASH, claim, clocked, edit_state, failed, msg, op, roster, send_op, set_clock, settle, state,
+    swept,
 };
 use crate::native_queue::rows::StateRow;
-use crate::native_queue::{
-    DAY_MS, HOUR_MS, NqOp, NqOut, QueueConfig, SendMessage, SettleKind, keys,
-};
+use crate::native_queue::{DAY_MS, HOUR_MS, NqOp, QueueConfig, SendMessage, SettleKind, keys};
 
 const RETENTION: i64 = 4 * DAY_MS;
 
@@ -267,13 +266,7 @@ async fn has(db: &slatedb::Db, key: Vec<u8>) -> bool {
 
 /// Each failed message's offset and failure cause, in offset order.
 async fn failures(e: &super::ShardEngine) -> Vec<(u64, &'static str)> {
-    let list = NqOp::ListFailed {
-        after: None,
-        limit: 10,
-    };
-    let NqOut::Failed { items, .. } = op(e, list).await.unwrap() else {
-        panic!("a listing answered otherwise")
-    };
+    let items = failed(e).await;
     let cause = |v: &crate::native_queue::DeliveryView| v.failure.as_ref().map(|f| f.cause);
     items
         .iter()
@@ -357,17 +350,7 @@ async fn a_sweep_that_fills_its_step_looks_again_in_a_second() {
     assert_eq!(swept(&e).await.0, Some(c + RETENTION + 1_000));
     let s = state(&db).await;
     assert_eq!((s.retrying, s.failed), (0, u64::try_from(n).unwrap()));
-    let NqOut::Failed { items, .. } = op(
-        &e,
-        NqOp::ListFailed {
-            after: None,
-            limit: 1,
-        },
-    )
-    .await
-    .unwrap() else {
-        panic!()
-    };
+    let items = failed(&e).await;
     assert_eq!(items[0].failure.as_ref().unwrap().cause, "retention");
 }
 

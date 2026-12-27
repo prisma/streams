@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use super::{HASH, clocked, msg, op, send_op, settle};
-use crate::native_queue::{NqOp, NqOut, PrepareFrom, QueueConfig, SendMessage, SettleKind, hints};
+use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage, SettleKind, hints};
 use crate::shard::{ShardConfig, ShardEngine};
 
 /// Every hint row: its sequence, its queue and its ranges.
@@ -39,10 +39,7 @@ async fn seal(e: &Arc<ShardEngine>) {
 /// A claim of up to `max` with the lane's sealed pages prepared: the
 /// leases' offsets and generations.
 async fn claim_sealed(e: &ShardEngine, max: usize) -> Vec<(u64, u32)> {
-    let (prepared, _) = e
-        .prepare_queue_pages(HASH, PrepareFrom::Frontier, usize::MAX)
-        .await
-        .unwrap();
+    let (prepared, _) = e.prepare_queue_pages(HASH, usize::MAX).await.unwrap();
     let claim = NqOp::Claim {
         max,
         max_bytes: 1 << 20,

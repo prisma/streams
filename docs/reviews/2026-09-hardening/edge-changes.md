@@ -4776,6 +4776,24 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-27 (question Q8, answer (a)).
 - **Check against commit:** written with the change.
 
+### #322 (this record's commit) — An operator's reads of a queue do not pass through its shard's committer
+
+- **Program item:** Queues 10x program, Wave Q1 (L2). The wave's blueprint numbers the owner-decided edges #318-#321 and lists none for this item; this record states what a client can still observe of it.
+- **Surface:** product: the queue routes (§2.23).
+- **Endpoint:** `GET /v1/queues/{name}`, `…/groups/default/failed`, `…/groups/default/pending`, `…/messages/{id}`, and the configuration `PATCH /v1/queues/{name}` merges into (`shard::native_queue_submit::reads`).
+- **Condition:** every such request.
+- **Before:** each was an operation of the shard's committer, which runs one at a time and read the listed rows while it held every other operation of the shard: a pass over the failed view at 1,000 a page took stream appends beside it from 85 to 417 ms at p50 (`docs/QUEUES-PRICING-BENCHMARK.md` §13.5). A full committer queue refused them `503 shard_busy`. A pending page or a read by id that a seal raced four times answered `503 read_failed`. A full last pending page carried a `next` whose page was empty.
+- **After:** the stats read the queue's state row at the shard log's durable sequence. The views read one snapshot of the log, taken as the request comes and read once everything in it is durable, so a page is one moment of the queue: never torn by a write or a seal beside it, never showing a write that could still be lost, and always showing what an earlier answer said. They no longer answer `shard_busy`, and `read_failed` is left for a page the store did not give. A pending page's `next` is `null` on the last page, full or not. An answer that takes over 10 s is `503 queue_timeout`, as before.
+- **Retry semantics:** unchanged; every refusal is retryable as before.
+- **Who is affected:** operators and dashboards, for the better, and everything else on the shard. A read of the stats while a write is still being flushed shows the queue before that write, at once, where it used to wait for the flush.
+- **Pinning tests:**
+  - `dst::dst_tests::queue_views::an_operators_reads_do_not_wait_for_the_committer` (red before: `/v1/queues/views waits for the committer`).
+  - `shard::native_queue_tests::views::` (new): `a_view_shows_one_moment_whatever_the_queue_does_after_it`, `an_unflushed_send_is_in_no_view_until_it_is_durable`, `a_read_after_a_reply_shows_what_it_said`, `a_pending_page_ends_where_its_sealed_read_reached`, `a_pending_page_passes_the_messages_cancelled_before_it`, `a_view_asks_for_the_flush_nobody_else_will`, `a_view_of_a_missing_a_deleting_or_a_closed_queue_is_refused`.
+  - Removed with the race it pinned: `queue_product::a_view_a_seal_races_at_every_attempt_answers_503_read_failed` (#262).
+- **Risk grade and reason:** low: fewer refusals and the same answers; the durability rule (G1) is kept by waiting for the snapshot's own sequence, not by a per-read durable cap, which could tear a page.
+- **Status:** awaiting the owner's ratification. The change itself is the wave's approved blueprint.
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

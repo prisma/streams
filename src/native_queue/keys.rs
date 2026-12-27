@@ -57,6 +57,11 @@ pub(crate) fn family(hash: &[u8; 16], family: u8) -> Vec<u8> {
     k
 }
 
+/// The key past every row of one of the queue's families.
+pub(crate) fn family_end(hash: &[u8; 16], fam: u8) -> Vec<u8> {
+    family(hash, fam + 1)
+}
+
 pub(crate) fn state(hash: &[u8; 16]) -> Vec<u8> {
     family(hash, STATE)
 }

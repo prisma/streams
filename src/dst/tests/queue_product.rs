@@ -405,9 +405,9 @@ async fn a_message_whose_envelope_will_not_open_fails_alone_and_never_holds_the_
         );
     }
     let (engine, hash) = queue_engine(&state, "poison").await;
-    // The second message's page, unsealed in the queue stream's handle,
-    // will not open: its clear header admits, its last byte is flipped.
-    engine.corrupt_unsealed_page_for_tests(&hash, 1);
+    // The second message's page, unsealed in the queue stream's handle and
+    // in its stored row, will not open: its clear header admits, its last byte is flipped.
+    engine.corrupt_unsealed_page_for_tests(&hash, 1).await;
     let (st, v) = q(
         addr,
         "POST",
@@ -844,56 +844,6 @@ async fn the_pending_view_of_a_sealed_queue_pages_by_its_cursor_through_every_me
         "the first page ends early: {pages:?}"
     );
     assert_eq!(shown, sent, "every message once, in order");
-    engine_shutdown(&state).await;
-}
-
-/// A view that a seal races at every attempt answers 503 `read_failed`,
-/// retryable, never a page it cannot prove exact or an absence it cannot
-/// tell (edge change #262): with nothing sealed and the queue's sealed
-/// boundary lifted after every committer answer, as if a seal had moved it
-/// each time, the pending view and a read by id of an acked message read
-/// again three times and then answer 503; unraced, the same requests answer
-/// the pending message and 404 `reclaimed`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_view_a_seal_races_at_every_attempt_answers_503_read_failed() {
-    let (state, addr) = http_rig(mem()).await;
-    assert_eq!(q(addr, "PUT", "/v1/queues/race", Value::Null).await.0, 201);
-    // Nothing sealed: a raced read has read nothing past its start.
-    let (engine, _) = queue_engine(&state, "race").await;
-    engine.pause_seal(true);
-    for body in ["a", "b"] {
-        let (st, _) = q(
-            addr,
-            "POST",
-            "/v1/queues/race/messages",
-            json!({ "body": body }),
-        )
-        .await;
-        assert_eq!(st, 201);
-    }
-    let leased = claim_one(addr, "race", 60_000).await;
-    let (id, token) = (
-        leased["id"].as_str().unwrap().to_string(),
-        leased["token"].clone(),
-    );
-    let acked = settle(addr, "race", json!([{ "token": token, "op": "ack" }])).await;
-    assert_eq!(acked, ["ok"]);
-    let pending = "/v1/queues/race/groups/default/pending";
-    let by_id = format!("/v1/queues/race/messages/{id}");
-    engine.race_queue_seals_for_tests(1);
-    for path in [pending, by_id.as_str()] {
-        let (st, v) = q(addr, "GET", path, Value::Null).await;
-        assert_eq!(
-            (st, &v["error"]["code"]),
-            (503, &json!("read_failed")),
-            "{path}: {v}"
-        );
-    }
-    engine.race_queue_seals_for_tests(0);
-    let (st, v) = q(addr, "GET", pending, Value::Null).await;
-    assert_eq!((st, v["messages"].as_array().map(Vec::len)), (200, Some(1)));
-    let (st, v) = q(addr, "GET", &by_id, Value::Null).await;
-    assert_eq!((st, &v["error"]["code"]), (404, &json!("reclaimed")));
     engine_shutdown(&state).await;
 }
 

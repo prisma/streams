@@ -264,19 +264,6 @@ pub(crate) struct SettleItem {
 /// and the page (S3b-DESIGN §6.2).
 pub(crate) type PreparedPage = (u64, bytes::Bytes);
 
-/// Where a preparation of a queue's sealed pages reads from
-/// (`ShardEngine::prepare_queue_pages`, S3b-DESIGN §6.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PrepareFrom {
-    /// The queue's frontier, as its state row records it (a claim, a
-    /// sweep whose lane is sealed).
-    Frontier,
-    /// This offset or the frontier on, whichever is later (a peek).
-    From(u64),
-    /// This one offset, unless the frontier passed it (a read by id).
-    At(u64),
-}
-
 /// Operations the committer applies to one queue.
 #[derive(Debug)]
 pub(crate) enum NqOp {
@@ -327,22 +314,6 @@ pub(crate) enum NqOp {
     Discard {
         offsets: Vec<u64>,
     },
-    ListFailed {
-        /// The place in the failure index (failedAt, offset) to start after.
-        after: Option<(i64, u64)>,
-        limit: usize,
-    },
-    Peek {
-        after: Option<u64>,
-        limit: usize,
-        /// The untaken sealed pages from `after` on (as `Claim`'s).
-        prepared: Vec<(u64, bytes::Bytes)>,
-    },
-    Message {
-        offset: u64,
-        /// The message's page, when it is sealed and untaken.
-        prepared: Vec<(u64, bytes::Bytes)>,
-    },
     Sweep {
         /// The lane's sealed pages from the frontier, when an earlier
         /// sweep answered `lane_sealed` (as `Claim`'s).
@@ -386,14 +357,59 @@ pub(crate) struct DeliveryView {
     pub available_at: i64,
     pub lease_deadline: i64,
     pub failure: Option<FailureView>,
-    /// The message's page, when the claim served it; `None`: read it from
-    /// the queue's stream.
+    /// The message's page, when whoever made the view held it; `None`: read
+    /// it from the queue's stream.
     #[serde(skip)]
     pub page: Option<bytes::Bytes>,
     /// The message's bytes (its metadata row's), what a claim reserves
     /// before it reads and renders the message.
     #[serde(skip)]
     pub bytes: u32,
+}
+
+impl DeliveryView {
+    /// The message at `offset`, as its delivery `row` describes it, or as
+    /// pending when it has none.
+    pub(crate) fn of(
+        offset: u64,
+        facts: &rows::MessageFacts,
+        row: Option<&rows::DeliveryRow>,
+    ) -> Self {
+        let pending = Self {
+            offset,
+            state: DeliveryState::Pending,
+            lease_gen: 0,
+            attempt: 0,
+            cycle: 1,
+            enqueued_at: facts.enqueued_at,
+            available_at: facts.available_at,
+            lease_deadline: 0,
+            failure: None,
+            page: None,
+            bytes: facts.bytes,
+        };
+        let Some(row) = row else { return pending };
+        let state = match row.state {
+            rows::DState::Leased => DeliveryState::Leased,
+            rows::DState::Retrying => DeliveryState::Retrying,
+            rows::DState::Failed => DeliveryState::Failed,
+        };
+        Self {
+            state,
+            lease_gen: row.lease_gen,
+            attempt: row.attempts,
+            cycle: row.cycle,
+            lease_deadline: row.lease_deadline,
+            failure: (state == DeliveryState::Failed).then(|| FailureView {
+                cause: row.cause.map_or("explicit", rows::Cause::name),
+                code: row.code.clone(),
+                attempts: row.attempts,
+                failed_at: row.failed_at,
+                failure_expires_at: row.failure_expires_at,
+            }),
+            ..pending
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -449,6 +465,8 @@ pub(crate) enum NqRefusal {
     /// The shard committer's queue was full: the operation was not
     /// submitted, so nothing was written (layout 6A package 1).
     Busy,
+    /// A page of the queue's stream could not be read for a view.
+    ReadFailed(String),
     /// The queue's rows are of an earlier format, which this binary does
     /// not read (S3b-DESIGN §14.4): its cell is recreated.
     Format(String),
@@ -482,17 +500,6 @@ pub(crate) enum NqOut {
         remaining: u64,
         capacity: bool,
     },
-    Deliveries {
-        items: Vec<DeliveryView>,
-        next: Option<u64>,
-    },
-    /// A page of the failed view, and the place it ended at when more
-    /// follows.
-    Failed {
-        items: Vec<DeliveryView>,
-        next: Option<(i64, u64)>,
-    },
-    Message(DeliveryView),
     Swept {
         next_deadline: Option<i64>,
         wake: Option<WakeRequest>,

@@ -13,7 +13,7 @@
 //! (invariant F) and is not read. A read stops at the first entry past the
 //! clock, and the claim then raises each index's floor to the first entry
 //! it left: the first due one it did not consume, else that later entry.
-use super::deliveries::{first_delivery, view};
+use super::deliveries::first_delivery;
 use super::lane::LanePage;
 use super::stage::NativeStage;
 use super::*;
@@ -329,7 +329,7 @@ impl CommitTransaction<'_> {
         self.nq_lease(hash, st, (page.offset, &mut row), until);
         range.open += 1;
         Self::nq_set_range(st, page.offset, range);
-        let mut leased = view(page.offset, &facts, Some(&row));
+        let mut leased = DeliveryView::of(page.offset, &facts, Some(&row));
         leased.page = Some(page.raw.clone());
         Ok(Some(leased))
     }
@@ -399,7 +399,7 @@ impl CommitTransaction<'_> {
         let until = budget.lease_until.min(facts.hard_expires_at(&st.state.cfg));
         self.nq_lease(hash, st, (offset, &mut row), until);
         self.nq_open(hash, st, offset).await?;
-        let mut leased = view(offset, &facts, Some(&row));
+        let mut leased = DeliveryView::of(offset, &facts, Some(&row));
         leased.page = (!page.is_empty()).then(|| bytes::Bytes::copy_from_slice(page));
         Ok(Some(leased))
     }
@@ -428,6 +428,6 @@ impl CommitTransaction<'_> {
         let facts = row.facts();
         let until = budget.lease_until.min(facts.hard_expires_at(&st.state.cfg));
         self.nq_lease(hash, st, (offset, &mut row), until);
-        Ok(Some(view(offset, &facts, Some(&row))))
+        Ok(Some(DeliveryView::of(offset, &facts, Some(&row))))
     }
 }

@@ -18,9 +18,7 @@ use super::super::super::test_hooks::Hold as HoldPoint;
 use super::super::super::tests::{Oracle, append_recorded};
 use super::super::CleanHook;
 use super::CleanReport;
-use crate::native_queue::{
-    NqOp, NqOut, PrepareFrom, QueueConfig, SendMessage, SettleItem, SettleKind, Token,
-};
+use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage, SettleItem, SettleKind, Token};
 use crate::shard::ShardEngine;
 use crate::spill::gc;
 use crate::spill::object::ObjectId;
@@ -74,10 +72,7 @@ async fn seal(e: &Arc<ShardEngine>) {
 /// A claim of up to `max` of `QUEUE`, its sealed pages prepared: each
 /// lease's offset and generation.
 async fn claim(e: &ShardEngine, max: usize) -> Vec<(u64, u32)> {
-    let (prepared, _) = e
-        .prepare_queue_pages(QUEUE, PrepareFrom::Frontier, usize::MAX)
-        .await
-        .unwrap();
+    let (prepared, _) = e.prepare_queue_pages(QUEUE, usize::MAX).await.unwrap();
     let claim = NqOp::Claim {
         max,
         max_bytes: 1 << 24,

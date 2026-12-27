@@ -13,9 +13,7 @@ use super::{HASH, clocked, msg, op, send_op, settle};
 use crate::dst::{FaultStore, ObjClass, StoreOp};
 use crate::native_queue::intervals::{self, Interval, Released};
 use crate::native_queue::range::RangeRow;
-use crate::native_queue::{
-    NqOp, NqOut, PrepareFrom, QueueConfig, SendMessage, SettleKind, hints, keys,
-};
+use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage, SettleKind, hints, keys};
 use crate::shard::ShardEngine;
 use crate::shard::seal::test_hooks::Hold;
 use crate::spill::gc::{self, Head, HeadState};
@@ -35,10 +33,7 @@ async fn send_sealed(e: &Arc<ShardEngine>, m: SendMessage) {
 
 /// A claim of up to `max` with the lane's sealed pages prepared.
 async fn claim(e: &ShardEngine, max: usize) -> Vec<(u64, u32)> {
-    let (prepared, _) = e
-        .prepare_queue_pages(HASH, PrepareFrom::Frontier, usize::MAX)
-        .await
-        .unwrap();
+    let (prepared, _) = e.prepare_queue_pages(HASH, usize::MAX).await.unwrap();
     let claim = NqOp::Claim {
         max,
         max_bytes: 1 << 20,

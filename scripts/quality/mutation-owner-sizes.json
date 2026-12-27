@@ -128,6 +128,7 @@
     "nq_lane": 28,
     "nq_prepare": 14,
     "nq_range": 120,
+    "nq_reads": 85,
     "nq_send": 83,
     "nq_settle": 51,
     "nq_stage": 160,

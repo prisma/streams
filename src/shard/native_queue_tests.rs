@@ -25,6 +25,7 @@ mod sweeps;
 mod touched;
 mod trim;
 mod unlease;
+mod views;
 
 const HASH: [u8; 16] = [9; 16];
 /// The container the tests' queues belong to, as the shard's gauges key it.
@@ -149,22 +150,26 @@ async fn state(db: &Db) -> StateRow {
     StateRow::decode(&db.get(keys::state(&HASH)).await.unwrap().unwrap()).unwrap()
 }
 
+fn claim_op(max: usize) -> NqOp {
+    NqOp::Claim {
+        max,
+        max_bytes: 1 << 20,
+        lease_ms: Some(30_000),
+        prepared: Vec::new(),
+    }
+}
+
 async fn claim(e: &ShardEngine, max: usize) -> Vec<crate::native_queue::DeliveryView> {
-    match op(
-        e,
-        NqOp::Claim {
-            max,
-            max_bytes: 1 << 20,
-            lease_ms: Some(30_000),
-            prepared: Vec::new(),
-        },
-    )
-    .await
-    .unwrap()
-    {
+    match op(e, claim_op(max)).await.unwrap() {
         NqOut::Claimed { deliveries, .. } => deliveries,
         other => panic!("claim answered {other:?}"),
     }
+}
+
+/// The queue's failed deliveries, as its failed view lists the first ten.
+async fn failed(e: &ShardEngine) -> Vec<crate::native_queue::DeliveryView> {
+    let view = e.queue_snapshot(HASH).await.unwrap();
+    view.failed(None, 10).await.unwrap().0
 }
 
 fn settle(items: Vec<(u64, u32, SettleKind)>) -> NqOp {
@@ -376,17 +381,7 @@ async fn exhausted_attempts_fail_keylessly_and_redrive_starts_a_new_cycle() {
         .await
         .unwrap();
     }
-    let NqOut::Failed { items, .. } = op(
-        &e,
-        NqOp::ListFailed {
-            after: None,
-            limit: 10,
-        },
-    )
-    .await
-    .unwrap() else {
-        panic!()
-    };
+    let items = failed(&e).await;
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].failure.as_ref().unwrap().cause, "exhausted");
     assert_eq!(
@@ -781,17 +776,8 @@ async fn release_gives_the_attempt_back_twice_then_counts_and_extend_moves_the_d
         panic!()
     };
     assert_eq!(r[0].outcome, SettleOutcome::Ok);
-    let NqOut::Message(v) = op(
-        &e,
-        NqOp::Message {
-            offset: 0,
-            prepared: Vec::new(),
-        },
-    )
-    .await
-    .unwrap() else {
-        panic!()
-    };
+    let v = e.queue_snapshot(HASH).await.unwrap();
+    let v = v.message(0).await.unwrap();
     assert!(
         v.lease_deadline > before + 60_000,
         "the extend moved the deadline"
@@ -833,17 +819,7 @@ async fn an_explicit_retry_past_retention_fails_and_a_scheduled_message_waits_fo
     )
     .await
     .unwrap();
-    let NqOut::Failed { items, .. } = op(
-        &e,
-        NqOp::ListFailed {
-            after: None,
-            limit: 10,
-        },
-    )
-    .await
-    .unwrap() else {
-        panic!()
-    };
+    let items = failed(&e).await;
     assert_eq!(
         items[0].failure.as_ref().unwrap().cause,
         "retention",
@@ -967,8 +943,12 @@ async fn a_queue_of_an_earlier_row_format_is_refused_as_such() {
         None,
         Default::default(),
     );
-    match op(&e, NqOp::Get).await {
-        Err(NqRefusal::Format(why)) => assert!(why.contains("version 3"), "{why}"),
-        other => panic!("an earlier format answered {other:?}"),
+    let claimed = op(&e, claim_op(1)).await.map(drop);
+    let read = e.queue_snapshot(HASH).await.map(drop);
+    for answer in [claimed, read] {
+        match answer {
+            Err(NqRefusal::Format(why)) => assert!(why.contains("version 3"), "{why}"),
+            other => panic!("an earlier format answered {other:?}"),
+        }
     }
 }

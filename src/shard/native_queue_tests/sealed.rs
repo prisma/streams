@@ -1,20 +1,19 @@
 //! A native queue's sealed lane (S3b-DESIGN §6.2-§6.3): once a seal takes
-//! its pages the committer holds none of them, and every walk of the lane -
-//! the sweeper's, the pending view's, a read by id - is served from the
-//! pages its caller read outside the committer, never from a store read in
-//! it.
+//! its pages the committer holds none of them, and every walk of the lane, a
+//! claim's or the sweeper's, is served from the pages its caller read outside
+//! the committer, never from a store read in it.
 #![cfg(test)]
 use std::sync::atomic::Ordering;
 
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
 
 use super::{HASH, clocked, msg, op, send_op, set_clock, state};
 use crate::native_queue::{
-    DAY_MS, NqOp, NqOut, NqRefusal, PrepareFrom, PreparedPage, QueueConfig, SWEEP_STEP, SendMessage,
+    DAY_MS, NqOp, NqOut, PreparedPage, QueueConfig, SWEEP_STEP, SendMessage,
 };
+use crate::shard::ShardEngine;
 use crate::shard::seal::Trigger;
 use crate::shard::seal::test_hooks::Hold;
-use crate::shard::{CommitOp, ShardEngine};
 
 /// Seal the queue stream's pages: none stays in the committer's memory.
 async fn seal(e: &std::sync::Arc<ShardEngine>) {
@@ -22,14 +21,6 @@ async fn seal(e: &std::sync::Arc<ShardEngine>) {
         .await
         .unwrap();
     assert!(e.unsealed_page_for_tests(&HASH, 0).is_none(), "sealed");
-}
-
-/// The offsets a page of a view shows, and its cursor.
-fn shown(out: NqOut) -> (Vec<u64>, Option<u64>) {
-    match out {
-        NqOut::Deliveries { items, next } => (items.iter().map(|v| v.offset).collect(), next),
-        other => panic!("a view answers deliveries: {other:?}"),
-    }
 }
 
 fn offsets(pages: &[PreparedPage]) -> Vec<u64> {
@@ -89,73 +80,34 @@ async fn a_sealed_lane_expires_through_the_pages_its_sweeper_read() {
     );
 }
 
-/// The pending view and a read by id of sealed untaken messages: with
-/// nothing prepared the view shows none of them and a read by id answers
-/// reclaimed; with the pages prepared both show them, each message's facts
-/// from its own page. A prepared window with a gap is shown only up to the
-/// gap, so a view never steps over a message. A preparation starts at the
-/// frontier: a read by id of a message behind it reads nothing.
+/// A claim's preparation reads the sealed lane from the queue's frontier on,
+/// at least one page of it however small its budget; a window with a gap is
+/// leased only up to the gap, so no claim steps over a message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_sealed_untaken_message_is_shown_from_the_pages_its_reader_prepared() {
-    let (e, _db, _c) = clocked("nq-sealed-views", QueueConfig::default()).await;
+async fn a_preparation_starts_at_the_frontier_and_a_gap_in_it_ends_the_claim() {
+    let (e, _db, _c) = clocked("nq-sealed-gap", QueueConfig::default()).await;
     op(&e, send_op(vec![msg("a"), msg("b"), msg("c")]))
         .await
         .unwrap();
     seal(&e).await;
-    let peek = |prepared| NqOp::Peek {
-        after: None,
-        limit: 10,
-        prepared,
-    };
-    assert_eq!(
-        shown(op(&e, peek(Vec::new())).await.unwrap()),
-        (vec![], None)
-    );
-    let (pages, through) = e
-        .prepare_queue_pages(HASH, PrepareFrom::From(0), usize::MAX)
-        .await
-        .unwrap();
+    let (pages, through) = e.prepare_queue_pages(HASH, usize::MAX).await.unwrap();
     assert_eq!((offsets(&pages), through), (vec![0, 1, 2], 3));
-    assert_eq!(
-        shown(op(&e, peek(pages.clone())).await.unwrap()),
-        (vec![0, 1, 2], None)
-    );
-    let gapped = vec![pages[0].clone(), pages[2].clone()];
-    assert_eq!(shown(op(&e, peek(gapped)).await.unwrap()), (vec![0], None));
-    let message = |offset, prepared| NqOp::Message { offset, prepared };
-    assert!(matches!(
-        op(&e, message(1, Vec::new())).await,
-        Err(NqRefusal::Reclaimed)
-    ));
-    let (one, _) = e
-        .prepare_queue_pages(HASH, PrepareFrom::At(1), 1)
-        .await
-        .unwrap();
-    assert_eq!(offsets(&one), [1], "one page, however small the budget");
-    let NqOut::Message(v) = op(&e, message(1, one)).await.unwrap() else {
-        panic!("a read by id answers its message");
-    };
-    assert_eq!(
-        (v.offset, usize::try_from(v.bytes).unwrap()),
-        (1, pages[1].1.len())
-    );
-    let claim = NqOp::Claim {
-        max: 2,
+    let (one, _) = e.prepare_queue_pages(HASH, 1).await.unwrap();
+    assert_eq!(offsets(&one), [0], "one page, however small the budget");
+    let claim = |prepared| NqOp::Claim {
+        max: 3,
         max_bytes: 1 << 20,
         lease_ms: Some(30_000),
-        prepared: pages,
+        prepared,
     };
-    let NqOut::Claimed { deliveries, .. } = op(&e, claim).await.unwrap() else {
+    let gapped = vec![pages[0].clone(), pages[2].clone()];
+    let NqOut::Claimed { deliveries, .. } = op(&e, claim(gapped)).await.unwrap() else {
         panic!("a claim answers deliveries");
     };
-    assert_eq!(deliveries.len(), 2, "0 and 1 leased: the frontier is at 2");
-    let behind = e.prepare_queue_pages(HASH, PrepareFrom::At(1), 1).await;
-    assert_eq!(behind.unwrap(), (Vec::new(), 3));
-    let (from_frontier, _) = e
-        .prepare_queue_pages(HASH, PrepareFrom::From(0), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(offsets(&from_frontier), [2]);
+    let leased: Vec<u64> = deliveries.iter().map(|d| d.offset).collect();
+    assert_eq!(leased, [0], "up to the gap: the frontier is at 1");
+    let (rest, _) = e.prepare_queue_pages(HASH, usize::MAX).await.unwrap();
+    assert_eq!(offsets(&rest), [1, 2]);
 }
 
 /// The families of the queue's rows, in key order.
@@ -192,10 +144,7 @@ async fn a_thousand_untaken_immediate_messages_cost_no_queue_row() {
     seal(&e).await;
     assert_eq!(queue_rows(&db).await, two);
     assert_eq!(db.get(&pending).await.unwrap(), None, "all sealed");
-    let (pages, through) = e
-        .prepare_queue_pages(HASH, PrepareFrom::Frontier, usize::MAX)
-        .await
-        .unwrap();
+    let (pages, through) = e.prepare_queue_pages(HASH, usize::MAX).await.unwrap();
     assert_eq!(
         (offsets(&pages), through),
         ((0..1_000).collect::<Vec<_>>(), 1_000)
@@ -239,43 +188,8 @@ fn swept_sealed(out: &NqOut) -> bool {
 
 /// The lane's sealed pages from the frontier, as a sweeper reads them.
 async fn prepared(e: &ShardEngine) -> Vec<PreparedPage> {
-    let (pages, _) = e
-        .prepare_queue_pages(HASH, PrepareFrom::Frontier, usize::MAX)
-        .await
-        .unwrap();
+    let (pages, _) = e.prepare_queue_pages(HASH, usize::MAX).await.unwrap();
     pages
-}
-
-/// A peek in the commit group that sent the pages it walks shows them: the
-/// group's own pages are part of the lane before the group publishes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_peek_in_the_senders_own_group_shows_the_groups_pages() {
-    let (e, _db, _c) = clocked("nq-sealed-own-group", QueueConfig::default()).await;
-    let (sent, sent_reply) = oneshot::channel();
-    let (peeked, peek_reply) = oneshot::channel();
-    let peek = NqOp::Peek {
-        after: None,
-        limit: 10,
-        prepared: Vec::new(),
-    };
-    e.commit_group(vec![
-        CommitOp::NativeQueue {
-            hash: HASH,
-            op: send_op(vec![msg("a"), msg("b")]),
-            resp: sent,
-        },
-        CommitOp::NativeQueue {
-            hash: HASH,
-            op: peek,
-            resp: peeked,
-        },
-    ])
-    .await;
-    sent_reply.await.unwrap().unwrap();
-    assert_eq!(
-        shown(peek_reply.await.unwrap().unwrap()),
-        (vec![0, 1], None)
-    );
 }
 
 /// A claim in the commit group that seals the lane's pages leases none of

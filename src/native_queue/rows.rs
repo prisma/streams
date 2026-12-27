@@ -22,7 +22,7 @@
 //! retry_cycle i64; roster_at i64 when present.
 use serde::{Deserialize, Serialize};
 
-use super::{Backoff, GroupConfig, QueueConfig};
+use super::{Backoff, GroupConfig, NqRefusal, QueueConfig};
 
 /// The state row's layout version: the first four bytes of every state
 /// row, and the only one `StateRow::decode` accepts.
@@ -305,6 +305,26 @@ impl StateRow {
             v.extend_from_slice(&at.to_le_bytes());
         }
         v
+    }
+
+    /// The state row of the queue `hash` from its stored bytes: a `Format`
+    /// refusal for a row of an earlier format (S3b-DESIGN §14.4), never
+    /// misread.
+    pub(crate) fn stored(hash: &[u8; 16], raw: &[u8]) -> Result<Self, NqRefusal> {
+        let version = raw
+            .get(..4)
+            .and_then(|v| <[u8; 4]>::try_from(v).ok())
+            .map(u32::from_le_bytes);
+        if version.is_some_and(|v| v != STATE_ROW_VERSION) {
+            let why = format!(
+                "queue state row: version {}; this binary reads version {STATE_ROW_VERSION}, \
+                 and a cell holding queues of the earlier format is recreated (RUNBOOK section 11)",
+                version.unwrap_or_default()
+            );
+            tracing::error!(queue = %crate::crypto::hex(&hash[..4]), "{why}");
+            return Err(NqRefusal::Format(why));
+        }
+        Self::decode(raw).map_err(NqRefusal::Internal)
     }
 
     fn flags(&self) -> u8 {

@@ -23,14 +23,8 @@ async fn the_lanes_untaken_messages_are_peeked_and_read_and_a_cancelled_one_is_c
     let s = state(&db).await;
     let counts = (s.frontier, s.queued_messages, s.counters.cancelled);
     assert_eq!(counts, (1, 3, 1));
-    let peek = NqOp::Peek {
-        after: None,
-        limit: 10,
-        prepared: Vec::new(),
-    };
-    let NqOut::Deliveries { items, next } = op(&e, peek).await.unwrap() else {
-        panic!("a peek answers deliveries")
-    };
+    let view = e.queue_snapshot(HASH).await.unwrap();
+    let (items, next) = view.pending(None, 10).await.unwrap();
     let listed: Vec<_> = items.iter().map(|v| (v.offset, v.state)).collect();
     let (leased, pending) = (DeliveryState::Leased, DeliveryState::Pending);
     assert_eq!(listed, [(0, leased), (1, pending), (3, pending)]);
@@ -41,17 +35,13 @@ async fn the_lanes_untaken_messages_are_peeked_and_read_and_a_cancelled_one_is_c
         (last.offset, u64::from(last.bytes), last.available_at),
         three
     );
-    let by_id = |offset| NqOp::Message {
-        offset,
-        prepared: Vec::new(),
-    };
-    let NqOut::Message(v) = op(&e, by_id(3)).await.unwrap() else {
-        panic!("an untaken message is read from its page")
-    };
+    let v = view.message(3).await.unwrap();
     let read = (v.offset, u64::from(v.bytes), v.available_at);
     assert_eq!((read, v.state), (three, DeliveryState::Pending));
-    let cancelled = op(&e, by_id(2)).await;
-    assert_eq!(cancelled.unwrap_err(), NqRefusal::Reclaimed);
+    for gone in [2, 4] {
+        let read = view.message(gone).await.map(drop);
+        assert_eq!(read, Err(NqRefusal::Reclaimed), "{gone}");
+    }
 }
 
 /// A queue created again on the stream an earlier incarnation used starts its frontier at the
@@ -195,13 +185,8 @@ async fn a_failed_page_starts_at_a_cursor_past_ten_thousand_rows() {
         batch.put(keys::by_time(&HASH, keys::FAILED, c, offset), []);
     }
     db.write(batch).await.unwrap();
-    let list = NqOp::ListFailed {
-        after: Some((c, 10_020)),
-        limit: 3,
-    };
-    let NqOut::Failed { items, next } = op(&e, list).await.unwrap() else {
-        panic!("a listing answered otherwise")
-    };
+    let view = e.queue_snapshot(HASH).await.unwrap();
+    let (items, next) = view.failed(Some((c, 10_020)), 3).await.unwrap();
     let offsets: Vec<u64> = items.iter().map(|v| v.offset).collect();
     let want = (vec![10_021, 10_022, 10_023], Some((c, 10_023)));
     assert_eq!((offsets, next), want);

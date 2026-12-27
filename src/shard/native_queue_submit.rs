@@ -2,10 +2,12 @@
 //! §5): each operation is one `CommitOp::NativeQueue` the committer runs
 //! in its commit group and answers on its own channel. A request's
 //! operation is refused when the committer's queue is full; the shard's
-//! own maintenance waits for room.
+//! own maintenance waits for room. An operator's reads are not operations:
+//! they read the shard log beside the committer (`reads`).
 use tokio::sync::{mpsc, oneshot};
 
 mod prepare;
+mod reads;
 
 use super::{CommitOp, ShardEngine};
 use crate::native_queue::{NqOp, NqRefusal, NqResult};

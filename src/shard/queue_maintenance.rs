@@ -391,11 +391,7 @@ impl ShardEngine {
             return swept;
         };
         let first = first.clone();
-        let from = crate::native_queue::PrepareFrom::Frontier;
-        let prepared = match self
-            .prepare_queue_pages(hash, from, SWEEP_PREPARE_BYTES)
-            .await
-        {
+        let prepared = match self.prepare_queue_pages(hash, SWEEP_PREPARE_BYTES).await {
             Ok((pages, _)) => pages,
             Err(error) => {
                 tracing::warn!(shard = %self.prefix, "queue lane unreadable: {error}");

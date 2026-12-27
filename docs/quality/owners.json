@@ -1314,14 +1314,6 @@
     },
     {
       "category": "macro-dsl",
-      "count": 4,
-      "owner": "crate::a_view_a_seal_races_at_every_attempt_answers_503_read_failed",
-      "path": "src/dst/tests/queue_product.rs",
-      "reason": "The raced-seal DST (edge change #262): exact request documents and expected error codes of the queue routes; serde macro output is compiled and asserted by the queue DST.",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
       "count": 2,
       "owner": "crate::list",
       "path": "src/product/queues.rs",

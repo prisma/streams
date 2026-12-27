@@ -434,7 +434,7 @@ pub(super) async fn prepare_lane(
     let budget = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     let (pages, sealed) = t
         .engine
-        .prepare_queue_pages(t.hash, crate::native_queue::PrepareFrom::Frontier, budget)
+        .prepare_queue_pages(t.hash, budget)
         .await
         .map_err(|e| fail(FailureClass::Unavailable, "claim_read_failed", e))?;
     let bytes: u64 = pages.iter().map(|(_, raw)| raw.len() as u64).sum();

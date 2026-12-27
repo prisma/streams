@@ -1,0 +1,263 @@
+//! What an operator reads of a queue (`native_queue_submit::reads`): each
+//! view from one durable snapshot of the shard log, whatever the committer
+//! and the sealer do meanwhile, and the state row at the durable sequence.
+#![cfg(test)]
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use super::{HASH, claim, clocked, create, engine, failed, msg, op, send_op, settle};
+use crate::dst::{FaultProfile, FaultStore, ObjClass, StoreOp};
+use crate::native_queue::{
+    DeliveryState, DeliveryView, NqOp, NqRefusal, QueueConfig, SendMessage, SettleKind,
+};
+use crate::shard::{ShardConfig, ShardEngine};
+
+use DeliveryState::{Failed, Leased, Pending, Retrying};
+
+fn shown(items: &[DeliveryView]) -> Vec<(u64, DeliveryState)> {
+    items.iter().map(|v| (v.offset, v.state)).collect()
+}
+
+fn later(body: &str, at: i64) -> SendMessage {
+    SendMessage {
+        deliver_at: Some(at),
+        ..msg(body)
+    }
+}
+
+async fn seal(e: &Arc<ShardEngine>) {
+    let requested = crate::shard::seal::Trigger::Requested;
+    e.seal_once(requested).await.unwrap();
+    assert!(e.unsealed_page_for_tests(&HASH, 0).is_none(), "sealed");
+}
+
+/// **A view is one moment of the queue.** A snapshot of a queue holding a
+/// lease, a retry, a failure, a scheduled message and two untaken ones is
+/// taken; then its pages are sealed, its messages acked, cancelled, redriven
+/// and claimed, and another sent. The snapshot still lists the queue as it was,
+/// each message with its own page, unsealed when it looked and sealed now; the
+/// next snapshot lists what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_view_shows_one_moment_whatever_the_queue_does_after_it() {
+    let (e, _db, c) = clocked("nq-view-moment", QueueConfig::default()).await;
+    let sent = vec![msg("0"), msg("1"), msg("2"), later("3", c + 60_000)];
+    op(&e, send_op(sent)).await.unwrap();
+    let d = claim(&e, 3).await;
+    let retry = SettleKind::Retry {
+        delay_ms: Some(90_000),
+    };
+    let first = settle(vec![
+        (1, d[1].lease_gen, retry),
+        (2, d[2].lease_gen, SettleKind::Fail),
+    ]);
+    op(&e, first).await.unwrap();
+    op(&e, send_op(vec![msg("4"), msg("5")])).await.unwrap();
+    let pages: Vec<_> = (0..6)
+        .map(|offset| e.unsealed_page_for_tests(&HASH, offset).unwrap())
+        .collect();
+
+    let view = e.queue_snapshot(HASH).await.unwrap();
+    seal(&e).await;
+    op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Ack)]))
+        .await
+        .unwrap();
+    let offsets = vec![1, 3, 5];
+    op(&e, NqOp::Cancel { offsets }).await.unwrap();
+    let redrive = NqOp::Redrive {
+        offsets: vec![2],
+        all: false,
+        limit: 0,
+    };
+    op(&e, redrive).await.unwrap();
+    op(&e, send_op(vec![msg("6")])).await.unwrap();
+
+    let (items, next) = view.pending(None, 10).await.unwrap();
+    let was = [
+        (0, Leased),
+        (1, Retrying),
+        (2, Failed),
+        (3, Pending),
+        (4, Pending),
+        (5, Pending),
+    ];
+    assert_eq!((shown(&items), next), (was.to_vec(), None));
+    for item in &items {
+        let at = usize::try_from(item.offset).unwrap();
+        let page = view.page_of(item).await.unwrap();
+        assert_eq!(page.as_ref(), Some(&pages[at]), "the page of {at}");
+        let one = view.message(item.offset).await.unwrap();
+        assert_eq!((one.offset, one.state), was[at]);
+        let bytes = u32::try_from(pages[at].len()).unwrap();
+        assert_eq!((one.bytes, item.bytes), (bytes, bytes));
+    }
+    let (dead, _) = view.failed(None, 10).await.unwrap();
+    assert_eq!(shown(&dead), [(2, Failed)]);
+    assert_eq!(view.message(6).await.map(drop), Err(NqRefusal::Reclaimed));
+
+    let now = e.queue_snapshot(HASH).await.unwrap();
+    let (items, next) = now.pending(None, 10).await.unwrap();
+    let left = vec![(2, Retrying), (4, Pending), (6, Pending)];
+    assert_eq!((shown(&items), next), (left, None));
+    assert_eq!(now.message(5).await.map(drop), Err(NqRefusal::Reclaimed));
+    assert!(failed(&e).await.is_empty());
+}
+
+/// A pending page reads at most 1 MiB of sealed pages and ends where that
+/// read reached, however many it asked for; the unsealed messages after them
+/// come only once the pages before are through, so following the cursors shows
+/// every message once, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_pending_page_ends_where_its_sealed_read_reached() {
+    let (e, _db, _c) = clocked("nq-view-budget", QueueConfig::default()).await;
+    let body = |seed| msg(&super::reads::noise(120 * 1024, seed));
+    for seed in 0..12 {
+        op(&e, send_op(vec![body(seed)])).await.unwrap();
+    }
+    seal(&e).await;
+    op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
+    let view = e.queue_snapshot(HASH).await.unwrap();
+    let (mut seen, mut pages, mut after) = (Vec::new(), Vec::new(), None);
+    loop {
+        let (items, next) = view.pending(after, 100).await.unwrap();
+        pages.push(items.len());
+        seen.extend(items.iter().map(|v| v.offset));
+        if next.is_none() {
+            break;
+        }
+        assert_eq!(next, seen.last().copied(), "it continues after its last");
+        after = next;
+    }
+    assert_eq!(seen, (0..14).collect::<Vec<_>>());
+    assert_eq!(pages.len(), 2, "one budget is not enough: {pages:?}");
+}
+
+/// Cancelled and scheduled offsets do not count toward a page: one of three
+/// messages, asked for at a queue whose lane starts with four cancelled ones,
+/// finds the three after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_pending_page_passes_the_messages_cancelled_before_it() {
+    let (e, _db, _c) = clocked("nq-view-cancelled", QueueConfig::default()).await;
+    let sent = (0..8).map(|n| msg(&format!("{n}"))).collect();
+    op(&e, send_op(sent)).await.unwrap();
+    let offsets = (0..4).collect();
+    op(&e, NqOp::Cancel { offsets }).await.unwrap();
+    let view = e.queue_snapshot(HASH).await.unwrap();
+    let (items, next) = view.pending(None, 3).await.unwrap();
+    let three = vec![(4, Pending), (5, Pending), (6, Pending)];
+    assert_eq!((shown(&items), next), (three, Some(6)));
+    let (items, next) = view.pending(next, 3).await.unwrap();
+    assert_eq!((shown(&items), next), (vec![(7, Pending)], None));
+}
+
+/// **No read shows what is not durable, and none is torn waiting for it**
+/// (G1). While the store holds the WAL PUT of a send, the state row reads as
+/// it was before the send, at once, and a view waits; once the PUT lands the
+/// view shows the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn an_unflushed_send_is_in_no_view_until_it_is_durable() {
+    let name = "nq-view-durable";
+    let memory = Arc::new(object_store::memory::InMemory::new());
+    let store = FaultStore::new(memory, 2027, FaultProfile::clean());
+    let settings = slatedb::config::Settings {
+        flush_interval: Some(Duration::from_millis(5)),
+        ..Default::default()
+    };
+    let db = crate::keyspace::db_builder(name, store.clone()).with_settings(settings);
+    let db = Arc::new(db.build().await.unwrap());
+    let config = ShardConfig::default();
+    let log = store.clone();
+    let e = ShardEngine::start(name.into(), db, log, config, None, Default::default());
+    create(&e, QueueConfig::default()).await;
+    op(&e, send_op(vec![msg("a")])).await.unwrap();
+
+    let held = store.hold_class(StoreOp::Put, ObjClass::Wal, 1);
+    let mut sent = Box::pin(op(&e, send_op(vec![msg("b")])));
+    let mut view = Box::pin(async {
+        while held.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        e.queue_snapshot(HASH).await
+    });
+    let both = futures_util::future::select(&mut sent, &mut view);
+    let early = tokio::time::timeout(Duration::from_millis(300), both).await;
+    assert!(early.is_err(), "neither is answered before the PUT lands");
+    let state = e.queue_state(HASH).await.unwrap();
+    assert_eq!(state.queued_messages, 1, "the durable row");
+    store.release_hold();
+    let (sent, view) = futures_util::future::join(sent, view).await;
+    sent.unwrap();
+    let (items, _) = view.unwrap().pending(None, 10).await.unwrap();
+    assert_eq!(shown(&items), [(0, Pending), (1, Pending)]);
+    assert_eq!(e.queue_state(HASH).await.unwrap().queued_messages, 2);
+}
+
+/// Every read after a reply shows what the reply said, the state row too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_read_after_a_reply_shows_what_it_said() {
+    let (e, _db) = engine("nq-view-replies").await;
+    create(&e, QueueConfig::default()).await;
+    for n in 0..20 {
+        op(&e, send_op(vec![msg("m")])).await.unwrap();
+        let state = e.queue_state(HASH).await.unwrap();
+        assert_eq!((state.queued_messages, state.leased), (1, 0), "sent {n}");
+        let d = claim(&e, 1).await;
+        assert_eq!(e.queue_state(HASH).await.unwrap().leased, 1, "leased {n}");
+        let view = e.queue_snapshot(HASH).await.unwrap();
+        assert_eq!(view.message(n).await.unwrap().state, Leased);
+        op(&e, settle(vec![(n, d[0].lease_gen, SettleKind::Ack)]))
+            .await
+            .unwrap();
+        assert_eq!(e.queue_state(HASH).await.unwrap().queued_messages, 0);
+        let view = e.queue_snapshot(HASH).await.unwrap();
+        assert_eq!(view.message(n).await.map(drop), Err(NqRefusal::Reclaimed));
+    }
+}
+
+/// A view does not wait on a flush nobody owes: with the pump flushing only
+/// for commit groups and the log's own timer an hour away, a batch written
+/// beside the committer is flushed for the view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_view_asks_for_the_flush_nobody_else_will() {
+    let name = "nq-view-flush";
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let settings = slatedb::config::Settings {
+        flush_interval: Some(Duration::from_secs(3_600)),
+        ..Default::default()
+    };
+    let db = crate::keyspace::db_builder(name, store.clone()).with_settings(settings);
+    let db = Arc::new(db.build().await.unwrap());
+    let config = ShardConfig {
+        wal_group_commit: true,
+        ..ShardConfig::default()
+    };
+    let (log, none) = (db.clone(), Default::default());
+    let e = ShardEngine::start(name.into(), log, store, config, None, none);
+    create(&e, QueueConfig::default()).await;
+    let beside = slatedb::config::WriteOptions::default();
+    let mut batch = slatedb::WriteBatch::new();
+    batch.put(crate::shard::tail_key(&[1; 16]), b"beside");
+    db.write_with_options(batch, &beside).await.unwrap();
+    let view = tokio::time::timeout(Duration::from_secs(10), e.queue_snapshot(HASH));
+    let view = view.await.expect("flushed").unwrap();
+    assert_eq!(shown(&view.pending(None, 10).await.unwrap().0), []);
+}
+
+/// A queue that is not there, one being deleted and a shard that closed: the
+/// state row of a deleting queue is still read, since its stats resume its
+/// cleanup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_view_of_a_missing_a_deleting_or_a_closed_queue_is_refused() {
+    let (e, _db) = engine("nq-view-refused").await;
+    let state = |s: Result<crate::native_queue::rows::StateRow, _>| s.map(|s| s.deleting);
+    let refused = |e| async move { ShardEngine::queue_snapshot(e, HASH).await.err() };
+    assert_eq!(state(e.queue_state(HASH).await), Err(NqRefusal::NotFound));
+    assert_eq!(refused(&e).await, Some(NqRefusal::NotFound));
+    create(&e, QueueConfig::default()).await;
+    assert_eq!(refused(&e).await, None);
+    op(&e, NqOp::BeginDelete).await.unwrap();
+    assert_eq!(state(e.queue_state(HASH).await), Ok(true));
+    assert_eq!(refused(&e).await, Some(NqRefusal::Deleting));
+    e.begin_close();
+    assert!(matches!(refused(&e).await, Some(NqRefusal::Internal(_))));
+}

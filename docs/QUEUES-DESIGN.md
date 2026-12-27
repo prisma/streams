@@ -268,10 +268,9 @@ final (F12).
 **Where a walk's pages come from.** The committer serves the lane from the
 pages it holds: the handle's unsealed pages and the group's own. Once a seal
 takes a queue's pages the committer holds none of them, and no store read
-for a queue body runs in the committer: a claim's handler, a peek, a read by
-id and the sweeper read the sealed pages they may need through the stream
-read path (G2) and pass them in their operation
-(`shard/native_queue_submit/prepare.rs`). The committer serves a prepared
+for a queue body runs in the committer: a claim's handler and the sweeper
+read the sealed pages they may need through the stream read path (G2) and
+pass them in their operation (`shard/native_queue_submit/prepare.rs`). The committer serves a prepared
 page only at its own frontier, which only moves on, and drops the rest; a
 walk stops at the first offset it holds no page for, so it never steps over
 a message. A sweep whose lane is due below the sealed boundary answers
@@ -490,8 +489,12 @@ returns `{redriven, remaining, stoppedAt: "capacity"}`.
 - **Peek**: open deliveries, unresolved scheduled messages and the lane's
   untaken messages from the frontier, by offset, paginated, without leasing;
   needs the key; `queues.inspect`. On a sealed queue a page ends where its
-  handler's read of sealed pages reached, with a cursor; a view a seal races
-  three times answers `503 read_failed` (edge #262).
+  handler's read of sealed pages reached, with a cursor (edge #262).
+
+Reading is not the committer's work: the stats, the failed and pending views
+and a message by id read the shard log beside it, the views from one snapshot
+once everything in it is durable (`shard::native_queue_submit::reads`, edge
+#322).
 
 ### 6.8 The maintenance sweep
 

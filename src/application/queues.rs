@@ -147,6 +147,7 @@ impl From<NqRefusal> for QueueFailure {
                     "the queue's shard is at its committer capacity; nothing was written; retry",
                 )
             },
+            NqRefusal::ReadFailed(m) => fail(C::Unavailable, "read_failed", m),
             NqRefusal::Format(m) => QueueFailure {
                 retryable: false,
                 ..fail(C::Internal, "queue_format", m)
@@ -344,15 +345,28 @@ impl QueueService {
         Ok(QueueKey { key, epoch, subkey })
     }
 
+    /// Read the queue beside its committer, bounded as an operation in it
+    /// is.
+    async fn read<T>(
+        &self,
+        read: impl Future<Output = Result<T, NqRefusal>>,
+    ) -> Result<T, QueueFailure> {
+        match tokio::time::timeout(QUEUE_OP_TIMEOUT, read).await {
+            Ok(answer) => Ok(answer?),
+            Err(_elapsed) => Err(fail(
+                FailureClass::Unavailable,
+                "queue_timeout",
+                "the queue was not read in time; retry",
+            )),
+        }
+    }
+
     /// The queue's state row: configuration, counts and counters.
     pub(crate) async fn state(
         &self,
         t: &QueueTarget,
     ) -> Result<crate::native_queue::rows::StateRow, QueueFailure> {
-        match self.op(t, NqOp::Get).await? {
-            NqOut::Stats(row) => Ok(*row),
-            other => Err(unexpected(&other)),
-        }
+        self.read(t.engine.queue_state(t.hash)).await
     }
 
     /// Create the queue's stream (the product creation path, the queue
