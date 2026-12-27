@@ -5,7 +5,8 @@
 //   collect.mjs mark   --dir ARM --tag TAG --pid PID [--s3 URL] [--server URL --auth-file F]
 //       snapshots s3lite's /_s3lite/stats2 and /_s3lite/stats (and the
 //       server's /v1/debug/store) into ARM/snaps/TAG-*.json and appends
-//       {tag, t, cpu_s, rss_kb} for the server process to ARM/marks.jsonl
+//       {tag, t, cpu_s, rss_kb} for the server process to ARM/marks.jsonl,
+//       with the server's git commit and each shard's commit-pump counters
 //   collect.mjs sample --dir ARM --pid PID [--s3 URL] [--interval-s 10] [--live-every 6]
 //       until SIGTERM (or the process exits): the server's CPU-seconds and
 //       RSS every interval, and the bucket's live bytes every live-every
@@ -139,6 +140,17 @@ async function getJson(url, headers = {}) {
   }
 }
 
+/** The first value of `key` anywhere in a JSON document, or null. */
+function findKey(doc, key) {
+  if (doc === null || typeof doc !== 'object') return null;
+  if (key in doc) return doc[key];
+  for (const v of Object.values(doc)) {
+    const found = findKey(v, key);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
 const bearer = (f) => ({ authorization: `Bearer ${readFileSync(f['auth-file'], 'utf8').trim()}` });
 
 /** The field source: --cpu-log with --server and --auth-file; else --pid. */
@@ -186,7 +198,14 @@ function fieldMarkCpu(f, dir, t, s) {
   return { cpu_s: s.cpu_s, cpu_source: 'log', cpu_t: s.cpu_t, cpu_boots: s.cpu_boots };
 }
 
-async function mark(f) {
+/** Each shard's cumulative commit-pump counters from /v1/debug/timings, or null. */
+export function pumpCounters(timings) {
+  const shards = Object.entries(timings ?? {}).filter(([, s]) => Number.isFinite(s?.pump?.flushes));
+  const of = ({ flushes, flushed_reqs: reqs = 0, flushed_bytes: bytes = 0 }) => ({ flushes, reqs, bytes });
+  return shards.length ? Object.fromEntries(shards.map(([k, s]) => [k, of(s.pump)])) : null;
+}
+
+export async function mark(f) {
   const dir = f.dir;
   const tag = f.tag;
   if (!dir || !tag) throw new Error('mark needs --dir --tag and --pid, or --cpu-log with --server --auth-file');
@@ -212,6 +231,8 @@ async function mark(f) {
   if (f.server && f['auth-file']) {
     const store = await getJson(`${f.server}/v1/debug/store`, bearer(f));
     writeFileSync(join(dir, 'snaps', `${tag}-store.json`), `${JSON.stringify(store)}\n`);
+    line.pump = pumpCounters(await getJson(`${f.server}/v1/debug/timings`, bearer(f)));
+    line.git_commit = findKey(await getJson(`${f.server}/v1/debug/load`, bearer(f)), 'git_commit');
   }
   appendFileSync(join(dir, 'marks.jsonl'), `${JSON.stringify(line)}\n`);
   const boots = line.cpu_boots ? ` boots=${Object.keys(line.cpu_boots).length}` : '';
@@ -253,10 +274,10 @@ async function sample(f) {
   }
 }
 
-const readJsonl = (p) => (existsSync(p)
+export const readJsonl = (p) => (existsSync(p)
   ? readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
   : []);
-const readJson = (p) => (existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) : null);
+export const readJson = (p) => (existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) : null);
 
 /** An arm directory: marks with their snapshots, samples, the replay's files. */
 export function loadArm(dir) {
@@ -303,11 +324,29 @@ function sameShape(a, b, label, warnings) {
   });
 }
 
-/** run-ab.sh's QUEUE_SHARDS for an arm (its arm.json), or null when unrecorded. */
-const armShards = (dir) => {
-  const n = readJson(join(dir, 'arm.json'))?.shards;
+/** A whole number run-ab.sh recorded for an arm (its arm.json), or null. */
+const armSetting = (dir, key) => {
+  const n = readJson(join(dir, 'arm.json'))?.[key];
   return Number.isInteger(n) ? n : null;
 };
+
+/** The server settings besides the shard count that a priced pair must share. */
+const POSTURE = ['tokio_workers', 'admit_rss_shed_mb'];
+
+/**
+ * The posture both arms ran (arm.json). B - A across two postures is not a
+ * marginal cost (void); an arm without the record is unknown (warned).
+ */
+function posture(f, reasons, warnings) {
+  const server = {};
+  for (const key of POSTURE) {
+    const [a, b] = [armSetting(f.a, key), armSetting(f.b, key)];
+    server[key] = a === b ? a : null;
+    if (a === null || b === null) warnings.push(`A/B: ${key} unknown (not in arm.json)`);
+    else if (a !== b) reasons.push(`A/B: arm A ran with ${key} ${a}, arm B with ${b}`);
+  }
+  return server;
+}
 
 /**
  * The shard count the priced figure ran on. B - A across two counts is not a
@@ -315,7 +354,8 @@ const armShards = (dir) => {
  * (warned); an arm without the record is unknown (warned).
  */
 function shardCount(f, reasons, warnings) {
-  const by = { a: armShards(f.a), b: armShards(f.b), sa: f.sa ? armShards(f.sa) : null, sb: f.sb ? armShards(f.sb) : null };
+  const of = (dir) => (dir ? armSetting(dir, 'shards') : null);
+  const by = { a: of(f.a), b: of(f.b), sa: of(f.sa), sb: of(f.sb) };
   const pair = (x, y, label) => {
     if (x === null || y === null) {
       warnings.push(`${label}: shard count unknown (no arm.json shards)`);
@@ -334,6 +374,10 @@ function shardCount(f, reasons, warnings) {
   }
   return { shards, shards_by_arm: by };
 }
+
+const peakRss = (windows) => windows.reduce((m, w) => (w.rss_peak_bytes === null ? m : Math.max(m ?? 0, w.rss_peak_bytes)), null);
+
+const armPump = (arm) => P.pumpLoad(arm.marks.get('start'), arm.marks.get('end'));
 
 function replayValidity(arm, label, reasons) {
   const s = arm.summary;
@@ -378,6 +422,10 @@ export function price(f) {
     },
   });
   Object.assign(costs, shardCount(f, reasons, warnings));
+  costs.server = posture(f, reasons, warnings);
+  costs.per_message = { marginal: P.perMessage(wa, wb), arm_b: P.perMessage(null, wb) };
+  costs.pump = { a: armPump(a), b: armPump(b) };
+  costs.rss_peak_bytes = { a: peakRss(wa), b: peakRss(wb) };
   costs.void = reasons.length > 0;
   costs.void_reasons = reasons;
   costs.warnings = warnings;
@@ -419,6 +467,11 @@ export function idle(f) {
   };
 }
 
+/** One line of each shard's commit pump (prices.mjs pumpLoad). */
+export const printPump = (shards) => Object.entries(shards).map(([shard, p]) =>
+  `shard ${shard || '-'} ${p.flushes_per_s.toFixed(1)}/s (${(100 * p.load).toFixed(0)}% of the gap's rate; ` +
+  `${p.reqs_per_flush.toFixed(1)} requests, ${(p.bytes_per_flush / 1024).toFixed(0)} KiB each)`).join('; ');
+
 function printCosts(c) {
   const usd = (x) => (x === null ? 'n/a' : `$${x.toFixed(2)}`);
   const lines = [
@@ -432,6 +485,13 @@ function printCosts(c) {
   for (const [k, t] of Object.entries(c.terms.marginal)) lines.push(`    ${k.padEnd(12)} ${usd(t.usd).padStart(10)}  ${Math.round(t.quantity).toLocaleString('en-US')} ${t.unit}`);
   const fs = c.terms.floor_share;
   lines.push(`    floor share  ${usd(fs.usd).padStart(10)}  max(cpu ${(fs.cpu_share * 100).toFixed(3)}%, mem ${(fs.mem_share * 100).toFixed(3)}%) of $${fs.floor_usd}`);
+  const m = c.per_message.marginal;
+  if (m) {
+    lines.push(`  per 1,000 messages sent (B - A, ${m.messages_per_s.toFixed(1)}/s): class A ${m.class_a_per_1k.toFixed(2)} (WAL ${m.wal_puts_per_1k.toFixed(2)}), ` +
+      `class B ${m.class_b_per_1k.toFixed(2)} (SST GET ${m.sst_gets_per_1k.toFixed(2)}), CPU ${m.cpu_ms_per_1k.toFixed(0)} ms; ${Math.round(m.put_bytes_per_message)} B in per message; ` +
+      `completed ${m.completed_per_s.toFixed(1)}/s; peak RSS ${c.rss_peak_bytes.b === null ? 'n/a' : `${Math.round(c.rss_peak_bytes.b / 2 ** 20)} MiB`}`);
+  }
+  for (const [arm, shards] of Object.entries(c.pump)) if (Object.keys(shards).length) lines.push(`  WAL flushes, arm ${arm.toUpperCase()}: ${printPump(shards)}`);
   const ratio = c.replayed_to_scenario;
   if (ratio !== null && (ratio < 0.9 || ratio > 1.1)) {
     lines.push(`  NOTE: the run sent ${ratio.toFixed(2)}x the scenario's average rate (a busiest-hour or quiet-hour shape): read per million on the messages it sent; its month is a rate-scaled ${ratio > 1 ? 'peak' : 'quiet'} month, not the scenario's`);

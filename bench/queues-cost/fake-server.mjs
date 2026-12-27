@@ -1,8 +1,10 @@
 // An in-memory stand-in for the server's /v1/queues routes (the subset of
 // ~/.streams-k2/analysis/queues/API.md the replay uses), for the replay's
 // own tests only: create, stats, send, batch send, claim with long poll,
-// settle (ack, retry, fail), lease expiry and attempt exhaustion. It is not
-// a model of the server's storage or cost and is never used in a run.
+// settle (ack, retry, fail), lease expiry and attempt exhaustion; and, for
+// coexist.mjs's tests, the failed view, cancel, and /v1/streams' create,
+// batch append and cursor reads. It is not a model of the server's storage
+// or cost and is never used in a run.
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -15,6 +17,9 @@ export function startFakeQueues(opts = {}) {
   const dropSeq = opts.dropSeq; // { queue, seq }: accept, answer 201, never store
   const queues = new Map();
   const leases = new Map(); // token -> message
+  const streams = new Map(); // name -> records
+
+  let pumpFlushes = 0;
 
   const now = () => Date.now();
   const json = (res, status, body) => {
@@ -103,10 +108,34 @@ export function startFakeQueues(opts = {}) {
     return 'ok';
   }
 
+  /** /v1/streams: create, `records:batch`, and reads of 10 records a page. */
+  function stream(req, res, url, body) {
+    const [, name, rest] = url.pathname.match(/^\/v1\/streams\/([^/]+)(.*)$/) ?? [];
+    if (req.method === 'PUT' && rest === '') {
+      if (!streams.has(name)) streams.set(name, []);
+      return json(res, 201, { name });
+    }
+    const records = streams.get(name);
+    if (!records) return err(res, 404, 'stream_not_found');
+    if (req.method === 'POST' && rest === '/records:batch') {
+      records.push(...body);
+      return json(res, 200, { count: body.length });
+    }
+    if (req.method !== 'GET' || rest !== '/records') return err(res, 404, 'not_found');
+    const from = Number(url.searchParams.get('cursor') ?? 0);
+    const to = Math.min(records.length, from + 10);
+    res.setHeader('streams-next-cursor', String(to));
+    res.setHeader('streams-up-to-date', String(to === records.length));
+    return json(res, 200, records.slice(from, to));
+  }
+
   async function handle(req, res, body) {
     if (req.headers.authorization !== `Bearer ${token}`) return err(res, 401, 'unauthorized');
     if (req.url === '/v1/debug/store') return json(res, 200, { fake: true });
+    if (req.url === '/v1/debug/timings') return json(res, 200, { '00': { pump: { flushes: ++pumpFlushes, flushed_reqs: 0, flushed_bytes: 0 } } });
+    if (req.url === '/v1/debug/load') return json(res, 200, { local: { git_commit: 'fake' } });
     const url = new URL(req.url, 'http://x');
+    if (url.pathname.startsWith('/v1/streams/')) return stream(req, res, url, body);
     const m = url.pathname.match(/^\/v1\/queues\/([^/:]+)(.*)$/);
     if (!m) return err(res, 404, 'not_found');
     const name = decodeURIComponent(m[1]);
@@ -155,6 +184,15 @@ export function startFakeQueues(opts = {}) {
     if (req.method === 'POST' && rest === '/groups/default:settle') {
       const results = body.ops.map((op) => ({ token: op.token, outcome: settle(q, op), acceptedLate: false }));
       return json(res, 200, { results });
+    }
+    if (req.method === 'GET' && rest === '/groups/default/failed') {
+      const failed = [...q.msgs.values()].filter((x) => x.state === 'failed').map((x) => x.id);
+      const after = url.searchParams.get('cursor');
+      const page = failed.slice(after ? failed.indexOf(after) + 1 : 0).slice(0, Number(url.searchParams.get('limit') ?? 100));
+      return json(res, 200, { messages: page.map((id) => ({ id })), next: page.length === Number(url.searchParams.get('limit')) ? page.at(-1) : null });
+    }
+    if (req.method === 'POST' && rest === ':cancel') {
+      return json(res, 200, { cancelled: body.ids.filter((id) => q.msgs.delete(id)).length });
     }
     return err(res, 404, 'not_found');
   }

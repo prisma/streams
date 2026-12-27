@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import * as P from './prices.mjs';
-import { idle, price, procSample } from './collect.mjs';
+import { idle, price, procSample, pumpCounters } from './collect.mjs';
 
 const scenario = JSON.parse(readFileSync(new URL('./scenario.json', import.meta.url), 'utf8'));
 const close = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
@@ -248,6 +248,66 @@ test('price: costs.json records the arms\' shard count, and refuses a pair run o
   const u = price({ a: join(root, 'A0'), b: join(root, 'B'), scale: '1' });
   assert.deepEqual([u.shards, u.void], [null, false]);
   assert.ok(u.warnings.includes('A/B: shard count unknown (no arm.json shards)'), JSON.stringify(u.warnings));
+});
+
+test('price: costs.json records the server posture, and refuses a pair run on different ones', () => {
+  const root = mkdtempSync(join(tmpdir(), 'qcost-'));
+  const arm = (name, settings, summary = null) => {
+    writeArm(join(root, name), { classA: 1000, cpuPerH: 360, rssKb: 400_000, liveBytes: 1e9, summary });
+    writeFileSync(join(root, name, 'arm.json'), JSON.stringify({ shards: 2, ...settings }));
+  };
+  const pair = (b) => price({ a: join(root, 'A'), b: join(root, b), scale: '1' });
+  arm('A', { tokio_workers: 2, admit_rss_shed_mb: 500 });
+  arm('B', { tokio_workers: 2, admit_rss_shed_mb: 500 }, okSummary);
+  assert.deepEqual([pair('B').server, pair('B').void, pair('B').warnings], [{ tokio_workers: 2, admit_rss_shed_mb: 500 }, false, []]);
+  arm('B20', { tokio_workers: 20, admit_rss_shed_mb: 500 }, okSummary);
+  const d = pair('B20');
+  assert.deepEqual([d.server, d.void_reasons], [
+    { tokio_workers: null, admit_rss_shed_mb: 500 }, ['A/B: arm A ran with tokio_workers 2, arm B with 20'],
+  ]);
+  // An arm from before the record: unknown, warned.
+  arm('B0', {}, okSummary);
+  const u = pair('B0');
+  assert.deepEqual([u.void, u.warnings], [false, [
+    'A/B: tokio_workers unknown (not in arm.json)', 'A/B: admit_rss_shed_mb unknown (not in arm.json)',
+  ]]);
+});
+
+test('pump load: each shard\'s flushes over what the gap allows, and what a flush carries', () => {
+  const timings = (...flushes) => Object.fromEntries(flushes.map((n, i) => [String(i), { pump: { flushes: n, flushed_reqs: 40 * n, flushed_bytes: 1000 * n, gathers_applied: 1 }, groups: [] }]));
+  assert.deepEqual(pumpCounters({ ...timings(3), x: {} }), { 0: { flushes: 3, reqs: 120, bytes: 3000 } });
+  assert.deepEqual([pumpCounters(null), pumpCounters({})], [null, null]);
+  const l = P.pumpLoad({ t: 0, pump: pumpCounters(timings(100, 0)) }, { t: 10_100, pump: pumpCounters(timings(150, 250)) });
+  close(l[0].load, 0.5, 1e-9, 'half the gap\'s rate');
+  // Self-funded flushes skip the gap: more than one a window.
+  close(l[1].load, 2.5, 1e-9, 'past the gap');
+  assert.deepEqual([l[1].reqs_per_flush, l[1].bytes_per_flush], [40, 1000]);
+  assert.deepEqual(P.pumpLoad({ t: 0, pump: null }, { t: 1, pump: null }), {});
+});
+
+test('per message: the arms\' rates apart, over the messages arm B sent', () => {
+  const cells = (wal, sst) => ({
+    'shard/wal/put': { '2xx': wal, 412: 7 }, 'shard/sst/get': { '2xx': sst }, 'hist/sst/get': { '2xx': 5 * sst }, 'shard/manifest/get': { '2xx': 9 },
+  });
+  const m = (t, wal, sst, puts) => ({ t, cpu_s: t / 10_000, rss_kb: 1024, stats2: { cells: cells(wal, sst), total: { class_a: 2 * wal, class_b: 10 * sst } }, stats: { put_bytes: puts } });
+  const samples = [{ t: 50_000, rss_kb: 3072 }, { t: 500_000, rss_kb: 9999 }];
+  const timeline = [{ t: 0, sent: 0, acked: 0, failed: 0 }, { t: 100_000, sent: 1000, acked: 700, failed: 100 }];
+  const a = P.windowTerms(m(0, 100, 0, 0), m(200_000, 1100, 200, 400_000), [], []);
+  const b = P.windowTerms(m(0, 0, 0, 0), m(100_000, 700, 300, 700_000), samples, timeline);
+  // Only answered requests count, and every tier's SSTs do.
+  assert.deepEqual([a.wal_puts, a.sst_gets, b.wal_puts, b.sst_gets], [1000, 1200, 700, 1800]);
+  // The peak within the window: the later sample is outside it.
+  assert.equal(b.rss_peak_bytes, 3 * 2 ** 20);
+  assert.equal(b.completed, 800);
+  const p = P.perMessage([a], [b]);
+  // B 7 WAL PUTs a second less A's 5, over 10 messages a second.
+  close(p.wal_puts_per_1k, 200, 1e-9, 'wal');
+  close(p.class_a_per_1k, 400, 1e-9, 'class a');
+  close(p.sst_gets_per_1k, 1200, 1e-9, 'sst');
+  close(p.put_bytes_per_message, (7000 - 2000) / 10, 1e-9, 'bytes');
+  close(p.completed_per_s, 8, 1e-9, 'completed');
+  close(P.perMessage(null, [b]).wal_puts_per_1k, 700, 1e-9, 'arm B alone');
+  assert.equal(P.perMessage(null, [a]), null);
 });
 
 test('idle: requests over the baseline fail the idle verdict', () => {

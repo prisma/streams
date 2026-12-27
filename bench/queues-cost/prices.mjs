@@ -111,6 +111,22 @@ export function tierDelta(a = {}, b = {}) {
 }
 
 /**
+ * Answered (2xx) requests b - a per s3lite ledger cell `tier/kind/op`, from
+ * two stats2 `cells` maps. A cell that did not move is left out.
+ */
+export function cellDelta(a = {}, b = {}) {
+  const out = {};
+  for (const cell of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    const n = (b[cell]?.['2xx'] ?? 0) - (a[cell]?.['2xx'] ?? 0);
+    if (n !== 0) out[cell] = n;
+  }
+  return out;
+}
+
+const cellSum = (cells, suffix) => Object.entries(cells ?? {})
+  .reduce((n, [cell, v]) => n + (cell.endsWith(suffix) ? v : 0), 0);
+
+/**
  * One measured window of one arm. from/to are marks: { t, cpu_s, stats2,
  * stats }; samples: [{ t, rss_kb, live_bytes }]; timeline: the replay's
  * cumulative [{ t, delivered_bytes, sent }] (empty for a baseline arm).
@@ -126,22 +142,75 @@ export function windowTerms(from, to, samples, timeline, cell = DEFAULT_CELL) {
     const v = m.stats2?.live_bytes?.total?.bytes;
     if (Number.isFinite(v)) live.push({ t: m.t, v });
   }
+  const cells = cellDelta(from.stats2?.cells, to.stats2?.cells);
+  const moved = (key) => cumAt(timeline, to.t, key) - cumAt(timeline, from.t, key);
+  const rss = [from, to, ...samples.filter((s) => s.t >= from.t && s.t <= to.t)].map((s) => s.rss_kb).filter(Number.isFinite);
   return {
     dur_s,
     class_a: tot(to, 'class_a') - tot(from, 'class_a'),
     class_b: tot(to, 'class_b') - tot(from, 'class_b'),
     by_tier: tierDelta(from.stats2?.by_tier, to.stats2?.by_tier),
+    wal_puts: cellSum(cells, '/wal/put'),
+    sst_gets: cellSum(cells, '/sst/get'),
     put_bytes: (to.stats?.put_bytes ?? 0) - (from.stats?.put_bytes ?? 0),
     cpu_s: Math.min(cpu, dur_s * cell.vcpus),
     cpu_s_uncapped: cpu,
-    egress_bytes: cumAt(timeline, to.t, 'delivered_bytes') - cumAt(timeline, from.t, 'delivered_bytes'),
-    messages: cumAt(timeline, to.t, 'sent') - cumAt(timeline, from.t, 'sent'),
+    egress_bytes: moved('delivered_bytes'),
+    messages: moved('sent'),
+    completed: moved('acked') + moved('failed'),
+    rss_peak_bytes: rss.length ? Math.max(...rss) * 1024 : null,
     rss_avg_bytes: timeAverage(samples.map((s) => ({ t: s.t, v: s.rss_kb * 1024 })), from.t, to.t, 'v'),
     live_avg_bytes: timeAverage(live, from.t, to.t, 'v'),
     // Zero when s3lite has no live-bytes census (an old build): storage
     // is then unmeasured, which collect.mjs warns about.
     live_samples: live.filter((p) => Number.isFinite(p.v)).length,
   };
+}
+
+/** The commit pump's start-to-start WAL gap: WAL_FLUSH_GAP_MS and its 1 ms gather. */
+export const PUMP_WINDOW_MS = 101;
+
+/**
+ * Each shard's commit pump between two marks. `load` is its flush rate over
+ * the rate the gap alone would allow. It exceeds 1 when flushes pay for
+ * themselves (src/shard/pump.rs: 32 requests or 128 KiB pending skip the
+ * gap), so at least 1 - 1/load of the flushes did.
+ */
+export function pumpLoad(from, to) {
+  const s = (to.t - from.t) / 1000;
+  return Object.fromEntries(Object.entries(to.pump ?? {}).map(([shard, end]) => {
+    const start = from.pump?.[shard] ?? { flushes: 0, reqs: 0, bytes: 0 };
+    const flushes = end.flushes - start.flushes;
+    const each = (k) => (flushes > 0 ? (end[k] - start[k]) / flushes : 0);
+    return [shard, {
+      flushes_per_s: flushes / s, load: (flushes * PUMP_WINDOW_MS) / (s * 1000), reqs_per_flush: each('reqs'), bytes_per_flush: each('bytes'),
+    }];
+  }));
+}
+
+const PER_MESSAGE = [
+  // [name, window quantity, multiplier per message sent]
+  ['class_a_per_1k', 'class_a', 1000],
+  ['wal_puts_per_1k', 'wal_puts', 1000],
+  ['class_b_per_1k', 'class_b', 1000],
+  ['sst_gets_per_1k', 'sst_gets', 1000],
+  ['put_bytes_per_message', 'put_bytes', 1],
+  ['cpu_ms_per_1k', 'cpu_s', 1_000_000],
+];
+
+/**
+ * What a message costs the store and the CPU: arm B's windows less arm A's
+ * (by rate, so unequal windows compare), over the messages B sent. `a` may
+ * be null for B's own totals. Null without messages.
+ */
+export function perMessage(a, b) {
+  const total = (windows, k) => windows.reduce((n, w) => n + (w[k] ?? 0), 0);
+  const rate = (windows, k) => total(windows, k) / total(windows, 'dur_s');
+  const messages = rate(b, 'messages');
+  if (!(messages > 0)) return null;
+  const out = { messages_per_s: messages, completed_per_s: rate(b, 'completed') };
+  for (const [name, k, by] of PER_MESSAGE) out[name] = ((rate(b, k) - (a ? rate(a, k) : 0)) * by) / messages;
+  return out;
 }
 
 /**
