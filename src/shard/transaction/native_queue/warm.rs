@@ -293,7 +293,7 @@ impl CommitTransaction<'_> {
     }
 
     /// The delivery rows a redrive of `limit` unnamed failed deliveries
-    /// reads (`nq_failed_offsets`), found by the failure index it walks.
+    /// reads (`nq_failed`), found by the failure index it walks.
     async fn warm_failed(target: &WarmTarget<'_>, limit: usize) -> Vec<Row> {
         let mut out = Vec::new();
         if limit == 0 {

@@ -175,3 +175,60 @@ async fn an_operator_verb_takes_at_most_a_thousand_ids() {
     assert_eq!(answer["cancelled"], 4, "two sent, two republished");
     engine_shutdown(&state).await;
 }
+
+/// One page of the queue's failed view: its message ids and its cursor.
+async fn failed_page(addr: Addr, queue: &str, query: &str) -> (Vec<String>, Option<String>) {
+    let path = format!("/v1/queues/{queue}/groups/default/failed?{query}");
+    let page = served(addr, 200, "GET", &path, "").await;
+    let ids = page["messages"].as_array().unwrap().iter();
+    let ids = ids.map(|m| m["id"].as_str().unwrap().to_owned());
+    (ids.collect(), page["next"].as_str().map(str::to_owned))
+}
+
+/// The failed view's cursor names a place in the view, not a message
+/// (edge change #320): after the message a page ended at is discarded, the
+/// next page starts right after where it was. Before, the cursor was that
+/// message's id, looked for among the rows, and once it was gone the page
+/// started from the front again. A cursor of another kind, another queue or
+/// no kind at all is `400 invalid_cursor`, and a page that ends at the last
+/// failed message has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn the_failed_view_continues_from_its_place_when_the_message_there_is_gone() {
+    let (state, addr) = http_rig(mem()).await;
+    for queue in ["dead", "other"] {
+        served(addr, 201, "PUT", &format!("/v1/queues/{queue}"), "").await;
+        let batch = r#"{"messages":[{"body":0},{"body":1},{"body":2},{"body":3}]}"#;
+        let path = format!("/v1/queues/{queue}/messages:batch");
+        served(addr, 201, "POST", &path, batch).await;
+        for (_, token) in claimed(addr, queue, 4).await {
+            settle(addr, queue, &token, r#""op":"fail""#).await;
+        }
+    }
+    let (all, end) = failed_page(addr, "dead", "limit=4").await;
+    assert_eq!(all.len(), 4);
+    let (first, next) = failed_page(addr, "dead", "limit=2").await;
+    assert_eq!(first, all[..2]);
+    let next = next.expect("two more");
+    let discard = format!(r#"{{"ids":["{}"]}}"#, all[1]);
+    let path = "/v1/queues/dead/groups/default:discard";
+    assert_eq!(
+        served(addr, 200, "POST", path, &discard).await["discarded"],
+        1
+    );
+    let rest = failed_page(addr, "dead", &format!("limit=2&cursor={next}")).await;
+    assert_eq!(rest.0, all[2..], "the two after it");
+    assert_eq!((rest.1, end), (None, None), "a full last page has no next");
+
+    assert!(next.starts_with("fc_"), "{next}");
+    let foreign = failed_page(addr, "other", "limit=1").await.1.unwrap();
+    for cursor in [all[0].as_str(), &foreign, "fc_0", &format!("{next}0")] {
+        let path = format!("/v1/queues/dead/groups/default/failed?cursor={cursor}");
+        let (status, answer) = ask(addr, "GET", &path, "").await;
+        assert_eq!(
+            (status, answer["error"]["code"].as_str()),
+            (400, Some("invalid_cursor")),
+            "{cursor}: {answer}"
+        );
+    }
+    engine_shutdown(&state).await;
+}

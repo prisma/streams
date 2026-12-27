@@ -191,8 +191,8 @@ impl CommitTransaction<'_> {
     ) -> NqResult {
         let (offsets, all, limit) = args;
         let offsets = if all {
-            self.nq_failed_offsets(&hash, st, None, limit.max(1))
-                .await?
+            let places = self.nq_failed(&hash, st, None, limit.max(1)).await?;
+            places.into_iter().map(|(_, offset)| offset).collect()
         } else {
             offsets
         };
@@ -259,51 +259,53 @@ impl CommitTransaction<'_> {
         Ok(NqOut::Count(n))
     }
 
-    async fn nq_failed_offsets(
+    /// Up to `limit` entries of the failure index past `after`, as their
+    /// (failedAt, offset), oldest first: one seek, however many lie before.
+    async fn nq_failed(
         &self,
         hash: &[u8; 16],
         st: &NativeStage,
-        after: Option<u64>,
+        after: Option<(i64, u64)>,
         limit: usize,
-    ) -> Result<Vec<u64>, NqRefusal> {
-        let prefix = keys::family(hash, keys::FAILED).len();
+    ) -> Result<Vec<(i64, u64)>, NqRefusal> {
+        let (mut from, to) = family_range(hash, keys::FAILED);
+        let prefix = from.len();
+        if let Some((at, offset)) = after {
+            // The first key past the entry's own.
+            from = keys::by_time(hash, keys::FAILED, at, offset);
+            from.push(0);
+        }
         let rows = self
-            .nq_scan(
-                st,
-                family_range(hash, keys::FAILED),
-                limit.saturating_add(after.map_or(0, |_| 10_000)),
-            )
+            .nq_scan(st, (from, to), limit)
             .await
             .map_err(NqRefusal::Internal)?;
-        let mut out: Vec<u64> = rows
+        Ok(rows
             .iter()
-            .filter_map(|(k, _)| keys::decode_time_key(prefix, k).map(|x| x.1))
-            .collect();
-        if let Some(pos) = after.and_then(|a| out.iter().position(|o| *o == a)) {
-            out.drain(..=pos);
-        }
-        out.truncate(limit);
-        Ok(out)
+            .filter_map(|(k, _)| keys::decode_time_key(prefix, k))
+            .collect())
     }
 
     pub(super) async fn nq_list_failed(
         &self,
         hash: [u8; 16],
         st: &NativeStage,
-        after: Option<u64>,
+        after: Option<(i64, u64)>,
         limit: usize,
     ) -> NqResult {
-        let offsets = self.nq_failed_offsets(&hash, st, after, limit).await?;
-        let mut items = Vec::with_capacity(offsets.len());
-        for off in &offsets {
-            if let Some(row) = self.nq_delivery(&hash, st, *off).await? {
-                items.push(view(*off, &row.facts(), Some(&row)));
+        // One entry past the page says whether another page follows.
+        let mut places = self
+            .nq_failed(&hash, st, after, limit.saturating_add(1))
+            .await?;
+        let more = places.len() > limit;
+        places.truncate(limit);
+        let mut items = Vec::with_capacity(places.len());
+        for (_, offset) in &places {
+            if let Some(row) = self.nq_delivery(&hash, st, *offset).await? {
+                items.push(view(*offset, &row.facts(), Some(&row)));
             }
         }
-        let next = (offsets.len() == limit)
-            .then(|| offsets.last().copied())
-            .flatten();
-        Ok(NqOut::Deliveries { items, next })
+        let next = places.last().copied().filter(|_| more);
+        Ok(NqOut::Failed { items, next })
     }
 
     /// Peek (§6.7): open deliveries, unresolved scheduled messages and the

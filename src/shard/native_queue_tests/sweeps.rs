@@ -271,7 +271,7 @@ async fn failures(e: &super::ShardEngine) -> Vec<(u64, &'static str)> {
         after: None,
         limit: 10,
     };
-    let NqOut::Deliveries { items, .. } = op(e, list).await.unwrap() else {
+    let NqOut::Failed { items, .. } = op(e, list).await.unwrap() else {
         panic!("a listing answered otherwise")
     };
     let cause = |v: &crate::native_queue::DeliveryView| v.failure.as_ref().map(|f| f.cause);
@@ -357,7 +357,7 @@ async fn a_sweep_that_fills_its_step_looks_again_in_a_second() {
     assert_eq!(swept(&e).await.0, Some(c + RETENTION + 1_000));
     let s = state(&db).await;
     assert_eq!((s.retrying, s.failed), (0, u64::try_from(n).unwrap()));
-    let NqOut::Deliveries { items, .. } = op(
+    let NqOut::Failed { items, .. } = op(
         &e,
         NqOp::ListFailed {
             after: None,

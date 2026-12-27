@@ -23,6 +23,37 @@ fn message_ids_and_lease_tokens_round_trip_and_refuse_another_incarnation() {
     assert_eq!(parse_lease_token(&hash, "msg_00"), None);
 }
 
+/// A failed view's cursor names a place under its own queue's incarnation:
+/// every other string, one of another length included, names none.
+#[test]
+fn a_failed_cursor_names_a_place_under_its_own_incarnation() {
+    use super::keys::{failed_cursor, parse_failed_cursor};
+    let hash = [7u8; 16];
+    let place = (1_798_377_141_423, 42);
+    let cursor = failed_cursor(&hash, place);
+    assert_eq!(cursor, "fc_0w3ge1r0000t5dx1ejqg00000000001a");
+    for at in [place, (0, 0), (i64::MAX, u64::MAX)] {
+        assert_eq!(
+            parse_failed_cursor(&hash, &failed_cursor(&hash, at)),
+            Some(at)
+        );
+    }
+    let mut other = hash;
+    other[15] = 8;
+    // The time's top bit set: past any an index entry can have.
+    let past = "fc_0w3ge1w0000000000000000000000000";
+    assert_eq!(parse_failed_cursor(&other, &cursor), None, "another queue");
+    for bad in [
+        &cursor[3..],
+        &cursor[..34],
+        &format!("{cursor}0"),
+        past,
+        &message_id(&hash, 42),
+    ] {
+        assert_eq!(parse_failed_cursor(&hash, bad), None, "{bad}");
+    }
+}
+
 /// The next due time is the earlier of the two floors that still count a
 /// live entry, the scheduled one never before the cursor; an index whose
 /// live count is zero, or whose floor says it is empty, does not count.

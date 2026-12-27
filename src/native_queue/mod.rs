@@ -328,7 +328,8 @@ pub(crate) enum NqOp {
         offsets: Vec<u64>,
     },
     ListFailed {
-        after: Option<u64>,
+        /// The place in the failure index (failedAt, offset) to start after.
+        after: Option<(i64, u64)>,
         limit: usize,
     },
     Peek {
@@ -484,6 +485,12 @@ pub(crate) enum NqOut {
     Deliveries {
         items: Vec<DeliveryView>,
         next: Option<u64>,
+    },
+    /// A page of the failed view, and the place it ended at when more
+    /// follows.
+    Failed {
+        items: Vec<DeliveryView>,
+        next: Option<(i64, u64)>,
     },
     Message(DeliveryView),
     Swept {

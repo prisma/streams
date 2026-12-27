@@ -3,8 +3,8 @@
 //! listed nor read nor cancelled a second time, and a queue created again starts its frontier
 //! past the earlier incarnation's offsets.
 #![cfg(test)]
-use super::{claim, clocked, create, engine, msg, op, send_op, state, stored};
-use crate::native_queue::{DeliveryState, NqOp, NqOut, NqRefusal, QueueConfig};
+use super::{HASH, claim, clocked, create, engine, msg, op, send_op, settle, state, stored};
+use crate::native_queue::{DeliveryState, NqOp, NqOut, NqRefusal, QueueConfig, SettleKind, keys};
 
 /// Four messages sent at the queue's clock: 0 is leased, so the frontier is at 1; 2 is cancelled
 /// untaken, then cancelled again. A peek lists 0 by its delivery and 1 and 3 from the lane, and a
@@ -173,4 +173,36 @@ async fn nq_batch_executes_mixed_ops_and_handles_refusals_truthfully() {
         bad,
         Err(crate::native_queue::NqRefusal::Internal(_))
     ));
+}
+
+/// A page of the failed view starts at its cursor however many failed
+/// messages lie before it. Before: a page read 10,000 rows from the front to
+/// find the message its cursor named, and one past those was not found, so
+/// the page began at the front again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_failed_page_starts_at_a_cursor_past_ten_thousand_rows() {
+    let (e, db, c) = clocked("nq-failed-deep", QueueConfig::default()).await;
+    op(&e, send_op(vec![msg("a")])).await.unwrap();
+    let d = claim(&e, 1).await;
+    op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Fail)]))
+        .await
+        .unwrap();
+    let raw = db.get(keys::by_offset(&HASH, keys::DELIVERY, 0)).await;
+    let raw = raw.unwrap().unwrap();
+    let mut batch = slatedb::WriteBatch::new();
+    for offset in 1..10_050 {
+        batch.put(keys::by_offset(&HASH, keys::DELIVERY, offset), &raw);
+        batch.put(keys::by_time(&HASH, keys::FAILED, c, offset), []);
+    }
+    db.write(batch).await.unwrap();
+    let list = NqOp::ListFailed {
+        after: Some((c, 10_020)),
+        limit: 3,
+    };
+    let NqOut::Failed { items, next } = op(&e, list).await.unwrap() else {
+        panic!("a listing answered otherwise")
+    };
+    let offsets: Vec<u64> = items.iter().map(|v| v.offset).collect();
+    let want = (vec![10_021, 10_022, 10_023], Some((c, 10_023)));
+    assert_eq!((offsets, next), want);
 }

@@ -9,7 +9,16 @@
 //! - under a hash of another incarnation (another low 32 bits) they name
 //!   nothing;
 //! - bytes naming another lane name nothing (only lane 0 exists).
-use super::{LANE, base32, lease_of, lease_raw, message_offset, message_raw, unbase32};
+//!
+//! The failed view's cursor (edge change #320) is an id of the same kind, a
+//! tag, a failure time and an offset, and the message-id harness checks it
+//! with the ids: its characters decode to its bytes, they name the place it
+//! was made for under its own hash (a negative time as zero, as the index
+//! stores it) and nothing under another incarnation, and a time with its top
+//! bit set, which no index entry has, names nothing.
+use super::{
+    LANE, base32, lease_of, lease_raw, message_offset, message_raw, place_of, place_raw, unbase32,
+};
 use crate::native_queue::Token;
 
 /// Any hash, and one that differs from it in its incarnation tag.
@@ -25,7 +34,7 @@ fn hashes() -> ([u8; 16], [u8; 16]) {
 }
 
 #[kani::proof]
-#[kani::unwind(30)]
+#[kani::unwind(34)]
 fn kani_111_a_message_id_names_its_offset_under_its_own_incarnation_only() {
     let (hash, other) = hashes();
     let offset: u64 = kani::any();
@@ -42,6 +51,30 @@ fn kani_111_a_message_id_names_its_offset_under_its_own_incarnation_only() {
     assert!(
         message_offset(&other, &raw).is_none(),
         "an id names nothing under another incarnation"
+    );
+    a_failed_cursor_names_its_place(&hash, &other, offset);
+}
+
+fn a_failed_cursor_names_its_place(hash: &[u8; 16], other: &[u8; 16], offset: u64) {
+    let failed_at: i64 = kani::any();
+    let mut raw = place_raw(hash, (failed_at, offset));
+    let chars: [u8; 32] = base32(&raw);
+    assert!(
+        unbase32::<20>(&chars) == Some(raw),
+        "a cursor's characters decode to its bytes"
+    );
+    assert!(
+        place_of(hash, &raw) == Some((failed_at.max(0), offset)),
+        "a cursor parses back to its place"
+    );
+    assert!(
+        place_of(other, &raw).is_none(),
+        "a cursor names nothing under another incarnation"
+    );
+    raw[4] |= 0x80;
+    assert!(
+        place_of(hash, &raw).is_none(),
+        "a cursor past every index entry names nothing"
     );
 }
 

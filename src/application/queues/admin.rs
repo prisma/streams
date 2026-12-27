@@ -10,7 +10,7 @@ use super::{
     FailureClass, Message, QueueFailure, QueueKey, QueueService, QueueTarget, fail, unexpected,
 };
 use crate::native_queue::{
-    DeliveryState, DeliveryView, MAX_BATCH, NqOp, NqOut, PrepareFrom, QueueConfig,
+    DeliveryState, DeliveryView, MAX_BATCH, NqOp, NqOut, PrepareFrom, QueueConfig, keys,
 };
 
 /// The longest page of the failed and pending views.
@@ -62,8 +62,9 @@ pub(crate) struct Wakeup {
     version: u32,
 }
 
-/// Where a page starts: after the message `cursor` names, at most `limit`
-/// messages (100 by default, at most 1,000).
+/// Where a page starts: after what `cursor` names (a place in the failed
+/// view, a message in the pending one), at most `limit` messages (100 by
+/// default, at most 1,000).
 #[derive(Default)]
 pub(crate) struct PageAt {
     pub(crate) cursor: Option<String>,
@@ -139,8 +140,8 @@ impl QueueService {
         }
     }
 
-    /// A page of the failed (§7.2) or pending (§6.7) view, after the
-    /// message the cursor names, with each envelope opened by the key.
+    /// A page of the failed (§7.2) or pending (§6.7) view, from where the
+    /// cursor says, with each envelope opened by the key.
     pub(crate) async fn page(
         &self,
         t: &QueueTarget,
@@ -148,22 +149,17 @@ impl QueueService {
         view: View,
         at: PageAt,
     ) -> Result<MessagePage, QueueFailure> {
-        let after = match at.cursor {
-            Some(c) => Some(t.offsets(&[c]).pop().ok_or_else(|| {
-                fail(
-                    FailureClass::Invalid,
-                    "invalid_cursor",
-                    "cursor names no message of this queue",
-                )
-            })?),
-            None => None,
-        };
         let limit = at.limit.unwrap_or(100).clamp(1, MAX_PAGE);
-        let (items, next) = match view {
-            View::Failed => self.views(t, NqOp::ListFailed { after, limit }).await?,
-            View::Pending => self.pending(t, after, limit).await?,
+        let (items, next, bytes) = match view {
+            View::Failed => self.failed(t, at.cursor.as_deref(), limit).await?,
+            View::Pending => {
+                let after = at.cursor.map(|c| pending_cursor(t, c)).transpose()?;
+                let (items, next) = self.pending(t, after, limit).await?;
+                let (items, cut, bytes) = cap_page_bytes(items);
+                let last = items.last().map(|v| v.offset).filter(|_| cut);
+                (items, last.or(next).map(|o| t.id(o)), bytes)
+            }
         };
-        let (items, next, bytes) = cap_page_bytes(items, next);
         reserve_read_bytes(bytes).await?;
         let shown = Shown {
             failure: view == View::Failed,
@@ -176,10 +172,36 @@ impl QueueService {
                 messages.push(envelope::message(t, item, env, shown));
             }
         }
-        Ok(MessagePage {
-            messages,
-            next: next.map(|o| t.id(o)),
-        })
+        Ok(MessagePage { messages, next })
+    }
+
+    /// The failed view's page after the place `cursor` names, oldest failure
+    /// first: its deliveries, the cursor of the page after it, and its bytes.
+    async fn failed(
+        &self,
+        t: &QueueTarget,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<DeliveryView>, Option<String>, u64), QueueFailure> {
+        let place = |c| {
+            keys::parse_failed_cursor(&t.hash, c).ok_or_else(|| {
+                fail(
+                    FailureClass::Invalid,
+                    "invalid_cursor",
+                    "cursor is not a failed-list cursor of this queue",
+                )
+            })
+        };
+        let after = cursor.map(place).transpose()?;
+        let (items, next) = match self.op(t, NqOp::ListFailed { after, limit }).await? {
+            NqOut::Failed { items, next } => (items, next),
+            other => return Err(unexpected(&other)),
+        };
+        let (items, cut, bytes) = cap_page_bytes(items);
+        let last = items.last().filter(|_| cut);
+        let last = last.and_then(|v| Some((v.failure.as_ref()?.failed_at, v.offset)));
+        let next = last.or(next).map(|at| keys::failed_cursor(&t.hash, at));
+        Ok((items, next, bytes))
     }
 
     /// One message and its delivery: 404 `message_not_found` for an id of
@@ -215,18 +237,6 @@ impl QueueService {
         })
     }
 
-    /// The deliveries a view's operation answers, and its cursor.
-    async fn views(
-        &self,
-        t: &QueueTarget,
-        op: NqOp,
-    ) -> Result<(Vec<DeliveryView>, Option<u64>), QueueFailure> {
-        match self.op(t, op).await? {
-            NqOut::Deliveries { items, next } => Ok((items, next)),
-            other => Err(unexpected(&other)),
-        }
-    }
-
     /// The pending view's page after `after` (S3b-DESIGN §6.2): its untaken
     /// sealed pages are read here, at most `PEEK_PREPARE_BYTES` of them. The
     /// page is exact only up to the offset that read reached, so it ends
@@ -252,7 +262,10 @@ impl QueueService {
                 limit,
                 prepared,
             };
-            let (items, next) = self.views(t, op).await?;
+            let (items, next) = match self.op(t, op).await? {
+                NqOut::Deliveries { items, next } => (items, next),
+                other => return Err(unexpected(&other)),
+            };
             let raced = sealed_boundary(t).await? > through;
             if raced && retries < RESEAL_RETRIES {
                 retries += 1;
@@ -436,13 +449,21 @@ pub(super) fn check_ids(ids: &[String]) -> Result<(), QueueFailure> {
     ))
 }
 
+/// The offset a pending page starts after: a message id of this queue.
+fn pending_cursor(t: &QueueTarget, cursor: String) -> Result<u64, QueueFailure> {
+    t.offsets(&[cursor]).pop().ok_or_else(|| {
+        fail(
+            FailureClass::Invalid,
+            "invalid_cursor",
+            "cursor names no message of this queue",
+        )
+    })
+}
+
 /// Cap a page of deliveries to `ADMIN_PAGE_BYTES`, always taking at least
-/// one item so progress is guaranteed; if truncated, `next` points at the
-/// last kept offset so the caller continues from there.
-fn cap_page_bytes(
-    items: Vec<DeliveryView>,
-    next: Option<u64>,
-) -> (Vec<DeliveryView>, Option<u64>, u64) {
+/// one item so progress is guaranteed: the items kept, whether any was cut
+/// (the page then continues after the last one kept), and their bytes.
+fn cap_page_bytes(items: Vec<DeliveryView>) -> (Vec<DeliveryView>, bool, u64) {
     let total = items.len();
     let mut kept = Vec::with_capacity(total);
     let mut bytes = 0u64;
@@ -454,12 +475,8 @@ fn cap_page_bytes(
         bytes = bytes.saturating_add(size);
         kept.push(item);
     }
-    let next = if kept.len() < total {
-        kept.last().map(|v| v.offset)
-    } else {
-        next
-    };
-    (kept, next, bytes)
+    let cut = kept.len() < total;
+    (kept, cut, bytes)
 }
 
 /// Reserve `bytes` in the request's read-memory hold before loading admin

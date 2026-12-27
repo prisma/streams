@@ -231,6 +231,41 @@ fn lease_of(hash: &[u8; 16], raw: &[u8; 17]) -> Option<super::Token> {
     })
 }
 
+/// A failed view's cursor: `fc_` + base32 of (incarnation tag, failedAt,
+/// offset), the place in the failure index its page ended at. It names a
+/// place, not a message, so the next page starts there by one seek whatever
+/// became of the message (edge change #320).
+pub(crate) fn failed_cursor(hash: &[u8; 16], place: (i64, u64)) -> String {
+    id_string("fc_", &base32::<20, 32>(&place_raw(hash, place)))
+}
+
+pub(crate) fn parse_failed_cursor(hash: &[u8; 16], s: &str) -> Option<(i64, u64)> {
+    let chars: &[u8; 32] = s.strip_prefix("fc_")?.as_bytes().try_into().ok()?;
+    place_of(hash, &unbase32::<20>(chars)?)
+}
+
+/// A failed cursor's bytes: incarnation tag, failedAt (a negative time as
+/// zero, as `by_time` stores it), offset.
+fn place_raw(hash: &[u8; 16], place: (i64, u64)) -> [u8; 20] {
+    let (failed_at, offset) = place;
+    let mut raw = [0u8; 20];
+    raw[..4].copy_from_slice(&hash[12..]);
+    raw[4..12].copy_from_slice(&u64::try_from(failed_at).unwrap_or(0).to_be_bytes());
+    raw[12..].copy_from_slice(&offset.to_be_bytes());
+    raw
+}
+
+/// The place a failed cursor's bytes name under `hash`: none for another
+/// incarnation, or a time no index entry can have.
+fn place_of(hash: &[u8; 16], raw: &[u8; 20]) -> Option<(i64, u64)> {
+    if raw[..4] != hash[12..] {
+        return None;
+    }
+    let failed_at = u64::from_be_bytes(raw[4..12].try_into().ok()?);
+    let offset = u64::from_be_bytes(raw[12..].try_into().ok()?);
+    Some((i64::try_from(failed_at).ok()?, offset))
+}
+
 const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
 /// Each byte's value in `ALPHABET`, or `NOT_BASE32`: one table read per

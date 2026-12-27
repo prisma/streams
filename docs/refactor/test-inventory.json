@@ -13280,6 +13280,17 @@
     "scenarios": []
   },
   {
+    "name": "the_failed_view_continues_from_its_place_when_the_message_there_is_gone",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "e91f10b2d06acddb5492d444bf64ca47abe782ca4871af0f25ac00a32799db1d",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_views.rs",
+    "scenarios": []
+  },
+  {
     "name": "the_first_create_after_a_restart_weighs_11_whatever_names_the_project_held",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

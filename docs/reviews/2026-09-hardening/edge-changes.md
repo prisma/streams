@@ -4758,6 +4758,24 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-27 (question Q7, answer (a)) for the 1,000-id limit. The `ids` with `all` refusal is the wave blueprint's; it was written there as existing behaviour and is new.
 - **Check against commit:** written with the change.
 
+### #320 (this record's commit) — The failed view's cursor names a place in the view, so a page starts right after the last one at any depth
+
+- **Program item:** Queues 10x program, Wave Q1 (D1, owner question Q8).
+- **Surface:** product: the queue routes (§2.23); SDK `Queue.deadLetters({ cursor })`.
+- **Endpoint:** `GET /v1/queues/{name}/groups/default/failed` (`native_queue::keys::{failed_cursor, parse_failed_cursor}`).
+- **Condition:** a page read with `cursor`, and every page's `next`.
+- **Before:** the cursor was the last message's id (`msg_…`). The server read the failure index from the front, 10,000 rows and the page, and looked for that message among them. If the message had been discarded, redriven or had expired since, or lay past those 10,000 rows, it was not found and the page began at the front again: a pass over 12,000 failed messages at `limit=1000` listed 11,000 and ended (`docs/QUEUES-PRICING-BENCHMARK.md` §13.5). A full last page carried a `next` whose page was empty.
+- **After:** `next` is an opaque `fc_` cursor: base32 of (the queue's incarnation tag, failedAt, offset), 35 characters. The next page seeks to the entry after that place, whatever became of the message, and reads one row more than the page to know whether another follows: `next` is `null` on the last page, full or not. Any other cursor, a `msg_` id of an earlier page or another queue's cursor included, is `400 invalid_cursor`. The pending view keeps its `msg_` cursors.
+- **Retry semantics:** a page is repeatable. A listing in progress across the upgrade answers `400 invalid_cursor` once and starts again.
+- **Who is affected:** a client that stores `next` across the upgrade, builds a cursor from a message id, or parses it.
+- **Pinning tests:**
+  - `dst::dst_tests::queue_views::the_failed_view_continues_from_its_place_when_the_message_there_is_gone` (red before: the page after a discarded cursor message was the first and third failed messages, not the third and fourth).
+  - `shard::native_queue_tests::admin::a_failed_page_starts_at_a_cursor_past_ten_thousand_rows` (red before: `left: ([0, 1, 2], Some(2))`, `right: ([10021, 10022, 10023], Some(10023))`).
+  - `shard::native_queue_tests::budgets::failed_and_peeked_messages_page_by_offset_with_a_cursor_only_on_a_full_page`, `native_queue::tests::a_failed_cursor_names_a_place_under_its_own_incarnation`; KANI-111's message-id harness.
+- **Risk grade and reason:** low: the cursor was documented as opaque, and the old one lost its place silently.
+- **Status:** RATIFIED by the owner on 2026-12-27 (question Q8, answer (a)).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

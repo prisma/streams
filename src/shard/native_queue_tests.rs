@@ -376,7 +376,7 @@ async fn exhausted_attempts_fail_keylessly_and_redrive_starts_a_new_cycle() {
         .await
         .unwrap();
     }
-    let NqOut::Deliveries { items, .. } = op(
+    let NqOut::Failed { items, .. } = op(
         &e,
         NqOp::ListFailed {
             after: None,
@@ -833,7 +833,7 @@ async fn an_explicit_retry_past_retention_fails_and_a_scheduled_message_waits_fo
     )
     .await
     .unwrap();
-    let NqOut::Deliveries { items, .. } = op(
+    let NqOut::Failed { items, .. } = op(
         &e,
         NqOp::ListFailed {
             after: None,
