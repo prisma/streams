@@ -1,11 +1,24 @@
 // The queue handle's request shapes and the worker runner (QUEUES-DESIGN §9.1),
 // against a mocked fetch.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { HandlerAbortedError, RetryLater, StreamsError } from "../dist/index.js";
 import { KEY, cell, claims, deferred, json, parked, settledOk, settles, until, wireMessage } from "./queue-helpers.mjs";
 
 const sent = { id: "msg_1", enqueuedAt: 10, availableAt: 20, duplicate: false };
+
+// ---- stats --------------------------------------------------------------
+
+test("QueueStats declares the fields the server answers, and no oldestDueAgeMs", () => {
+  const types = readFileSync(new URL("../dist/queue.d.ts", import.meta.url), "utf8");
+  const body = /export interface QueueStats \{([\s\S]*?)\n\}/.exec(types)[1];
+  const fields = [...body.matchAll(/^ {4}(\w+):/gm)].map((m) => m[1]);
+  assert.deepEqual(fields, [
+    "due", "scheduled", "leased", "retrying", "failed", "nextAvailableAt", "paused", "retentionGap",
+    "queuedBytes", "queuedMessages", "counters",
+  ]);
+});
 
 // ---- send ---------------------------------------------------------------
 

@@ -13867,6 +13867,17 @@
     "scenarios": []
   },
   {
+    "name": "the_stats_say_when_the_next_message_falls_due",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "ef8efc60de7fe4c977db883f453fb94f1bc3c0937e7a7323db96df1d5ddf12f8",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_views.rs",
+    "scenarios": []
+  },
+  {
     "name": "the_survival_refusal_covers_reads_and_the_product_surface_at_the_default_caps",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

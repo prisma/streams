@@ -16,7 +16,7 @@ test("queue.ops posts send, settle, claim, and stats to :ops and parses claimed 
           op: "stats",
           stats: {
             due: 0, scheduled: 0, leased: 1, retrying: 0, failed: 0,
-            oldestDueAgeMs: null, nextAvailableAt: null, paused: false,
+            nextAvailableAt: null, paused: false,
             retentionGap: { count: 0 }, queuedBytes: 16, queuedMessages: 1,
             counters: {
               sent: 2, delivered: 2, acked: 1, retried: 0, failed: 0, expired: 0,

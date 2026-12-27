@@ -82,7 +82,8 @@ export interface QueueStats {
   leased: number;
   retrying: number;
   failed: number;
-  oldestDueAgeMs: number | null;
+  /** When the next scheduled or retrying message falls due (Unix ms; it can
+   * be in the past), or `null` when none is waiting for a time. */
   nextAvailableAt: number | null;
   paused: boolean;
   retentionGap: { count: number };

@@ -1022,8 +1022,8 @@ worker** is the pilot's simplest option, with its idle cost stated.
 ## 10. Telemetry
 
 - The group's `GET`: `due`, `scheduled`, `leased`, `retrying`, `failed`,
-  `oldestDueAgeMs`, `oldestFailedAgeMs`, `nextAvailableAt`, `paused`,
-  `retentionGap`, hard-expired, admission budget use, wake-up health
+  `nextAvailableAt` (when the first scheduled or retrying message falls due,
+  edge #318), `paused`, `retentionGap`, hard-expired, admission budget use, wake-up health
   (`lastNotifiedAt`, backoff, failures, `lastUsefulClaimAt`), dedup budget use,
   counters.
 - `/operator/data.json`: per-project queue totals, oldest-due age, failed

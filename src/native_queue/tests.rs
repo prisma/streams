@@ -23,6 +23,31 @@ fn message_ids_and_lease_tokens_round_trip_and_refuse_another_incarnation() {
     assert_eq!(parse_lease_token(&hash, "msg_00"), None);
 }
 
+/// The next due time is the earlier of the two floors that still count a
+/// live entry, the scheduled one never before the cursor; an index whose
+/// live count is zero, or whose floor says it is empty, does not count.
+#[test]
+fn the_next_due_time_is_the_earlier_live_floor() {
+    let mut s = StateRow::default();
+    assert_eq!(s.next_available_at(), None, "a new queue");
+    (s.floors.avail, s.floors.retries) = (60, 15);
+    assert_eq!(s.next_available_at(), None, "floors with nothing live");
+    s.scheduled = 1;
+    assert_eq!(s.next_available_at(), Some(60), "a scheduled message");
+    s.retrying = 1;
+    assert_eq!(s.next_available_at(), Some(15), "the retry is earlier");
+    s.floors.retries = 90;
+    assert_eq!(s.next_available_at(), Some(60), "the scheduled one is");
+    (s.cursor_at, s.cursor_started) = (75, true);
+    assert_eq!(s.next_available_at(), Some(75), "never before the cursor");
+    s.cursor_at = 10;
+    assert_eq!(s.next_available_at(), Some(60), "a cursor already passed");
+    s.floors.avail = i64::MAX;
+    assert_eq!(s.next_available_at(), Some(90), "the index is empty");
+    s.retrying = 0;
+    assert_eq!(s.next_available_at(), None, "no retry left");
+}
+
 /// Ids, lease receipts and dedup entries carry the message's lane (only
 /// lane 0 exists until a hot queue's lanes are built, SCALING-DESIGN §6.2),
 /// so a later lane needs no new format: an id of the laneless layout, or

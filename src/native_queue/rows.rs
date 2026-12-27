@@ -412,6 +412,27 @@ impl StateRow {
             roster_at,
         })
     }
+    /// When the queue's next message falls due by time alone: the earlier of
+    /// the first scheduled message past the cursor and the first retry, by
+    /// their indexes' floors, so never later than the truth and at worst a
+    /// time already passed (invariant F). `None` when neither index holds a
+    /// live entry. The lane's messages were due at their send and count in
+    /// `due`, not here.
+    pub(crate) fn next_available_at(&self) -> Option<i64> {
+        let known = |at: i64| (at != i64::MAX).then_some(at);
+        let scheduled = known(self.floors.avail)
+            .filter(|_| self.scheduled > 0)
+            .map(|at| {
+                if self.cursor_started {
+                    at.max(self.cursor_at)
+                } else {
+                    at
+                }
+            });
+        let retry = known(self.floors.retries).filter(|_| self.retrying > 0);
+        scheduled.into_iter().chain(retry).min()
+    }
+
     /// Next jitter sample in millionths (xorshift; the state row carries
     /// its state).
     pub(crate) fn next_jitter(&mut self) -> u64 {

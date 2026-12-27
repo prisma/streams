@@ -303,6 +303,9 @@ mod product_lifecycle;
 #[path = "tests/queue_product.rs"]
 mod queue_product;
 
+#[path = "tests/queue_views.rs"]
+mod queue_views;
+
 #[path = "tests/quota_enforcement.rs"]
 mod quota_enforcement;
 

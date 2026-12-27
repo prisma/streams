@@ -4728,6 +4728,21 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by owner approval of 32 MiB on 2026-12-24 (deferring 64 MiB until Linux aarch64 replay measurement), after Carbon Post-Review 3c APPROVE.
 - **Check against commit:** written with the change.
 
+### #318 (this record's commit) — A queue's stats say when its next message falls due, and no longer carry `oldestDueAgeMs`
+
+- **Program item:** Queues 10x program, Wave Q1 (L14, owner question Q9).
+- **Surface:** product: the queue routes (§2.23); SDK `QueueStats`.
+- **Endpoint:** `GET /v1/queues/{name}` `stats` (`application::queues::QueueStatsView`, `native_queue::rows::StateRow::next_available_at`); the `stats` step of `POST /v1/queues/{name}:ops`.
+- **Condition:** every stats answer.
+- **Before:** `oldestDueAgeMs` and `nextAvailableAt` were always `null`: neither was computed.
+- **After:** `nextAvailableAt` is the earlier of the first scheduled message and the first retry, in Unix ms, from the state row's index floors (no scan), and `null` when no scheduled or retrying message is left. It is a lower bound: after the earliest one is cancelled it can stay at the old time until the next claim or sweep reads the index, so it is never later than the truth and can be in the past. Messages due at their send are counted in `due`, not here. `oldestDueAgeMs` is gone from the answer and from the SDK's `QueueStats`. The wake-up notification's `oldestDueAgeMs`, which the sweep does compute, is unchanged.
+- **Retry semantics:** unchanged.
+- **Who is affected:** a client that reads `stats.oldestDueAgeMs` finds no field where it found `null`; TypeScript callers of it stop compiling.
+- **Pinning tests:** `dst::dst_tests::queue_views::the_stats_say_when_the_next_message_falls_due` (red before: `left: Null, right: 1798377141423`), `native_queue::tests::the_next_due_time_is_the_earlier_live_floor`, `sdk/scripts/queue.test.mjs` "QueueStats declares the fields the server answers, and no oldestDueAgeMs".
+- **Risk grade and reason:** low: one always-null field removed and one always-null field filled.
+- **Status:** RATIFIED by the owner on 2026-12-27 (question Q9, answer (a)).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).
