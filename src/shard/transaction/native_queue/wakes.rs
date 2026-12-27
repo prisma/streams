@@ -67,7 +67,10 @@ impl CommitTransaction<'_> {
             || s.failed >= s.cfg.max_failed_messages
             || self.nq_limited(st, queue_gauges::ACTIVE)
             || self.nq_limited(st, queue_gauges::FAILED);
-        let next = s.next_available_at();
+        let (due, next) = match s.next_available_at() {
+            Some(at) if at <= st.now => (true, None),
+            next => (s.frontier < local.fields.next, next),
+        };
         Claimable {
             held: s.paused || s.deleting,
             room: if capped {
@@ -75,8 +78,8 @@ impl CommitTransaction<'_> {
             } else {
                 group.saturating_sub(s.leased)
             },
-            due: s.frontier < local.fields.next || next.is_some_and(|at| at <= st.now),
-            next: next.filter(|at| *at > st.now),
+            due,
+            next,
             delivered: s.counters.delivered,
         }
     }

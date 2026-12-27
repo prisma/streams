@@ -228,7 +228,7 @@ impl StreamHandle {
             waiter.moved(&waiter.durable);
         }
         let owed = self.waiter.owed.swap(0, Ordering::AcqRel);
-        if owed > 0 {
+        if owed != 0 {
             self.waiter.engine.wake_claims(&self.hash, owed);
         }
     }
@@ -241,7 +241,7 @@ impl StreamHandle {
             QueueWake::Claims(n) => u64::from(n),
             QueueWake::All => EVERY_CLAIM,
         };
-        if claims > 0 {
+        if claims != 0 {
             self.waiter.owed.fetch_add(claims, Ordering::AcqRel);
         }
     }

@@ -318,6 +318,30 @@ async fn a_queues_rows_are_read_ahead_sixteen_at_a_time() {
     assert_eq!(held.most_in_flight(), AT_ONCE);
 }
 
+/// `redrive-all` read-ahead stops at `limit` failed rows rather than warming an
+/// extra row past the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_redrive_all_read_ahead_stops_at_its_limit() {
+    let name = "nq-warm-redrive-limit";
+    let (e, _store, _) = cold(name, Left::Failed).await;
+    let held = hold_native_row_reads(name);
+    held.release();
+    let (resp, _reply) = oneshot::channel();
+    let op = NqOp::Redrive {
+        offsets: Vec::new(),
+        all: true,
+        limit: 2,
+    };
+    let ops = [CommitOp::NativeQueue {
+        hash: HASH,
+        op,
+        resp,
+    }];
+    CommitTransaction::group_rows(&e, &ops).await.unwrap();
+    assert_eq!(held.total(), 2, "only `limit` delivery rows warmed");
+    e.await_terminated(Duration::from_secs(10)).await.unwrap();
+}
+
 /// A claim that settles reads its settles' rows ahead beside its own walk.
 #[test]
 fn a_claims_settles_are_read_ahead_with_it() {

@@ -109,10 +109,17 @@ async fn a_view_shows_one_moment_whatever_the_queue_does_after_it() {
 /// every message once, in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_pending_page_ends_where_its_sealed_read_reached() {
-    let (e, _db, _c) = clocked("nq-view-budget", QueueConfig::default()).await;
-    let body = |seed| msg(&super::reads::noise(120 * 1024, seed));
+    let (e, _db, c) = clocked("nq-view-budget", QueueConfig::default()).await;
     for seed in 0..12 {
-        op(&e, send_op(vec![body(seed)])).await.unwrap();
+        let payload = super::reads::noise(120 * 1024, seed);
+        // Schedule offsets around the 1 MiB sealed boundary so an existing
+        // `SCHEDULED_AT` row sits at the exact `reached` offset `end`.
+        let item = if (6..=10).contains(&seed) {
+            later(&payload, c + 60_000)
+        } else {
+            msg(&payload)
+        };
+        op(&e, send_op(vec![item])).await.unwrap();
     }
     seal(&e).await;
     op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
@@ -130,6 +137,29 @@ async fn a_pending_page_ends_where_its_sealed_read_reached() {
     }
     assert_eq!(seen, (0..14).collect::<Vec<_>>());
     assert_eq!(pages.len(), 2, "one budget is not enough: {pages:?}");
+}
+
+/// Walking untaken messages across a 4,096-offset range-row boundary loads the
+/// next range row so a cancellation in the second span is still skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_pending_page_reads_each_range_row_across_a_span_boundary() {
+    let (e, _db, _c) = clocked("nq-view-span", QueueConfig::default()).await;
+    for _ in 0..5 {
+        let batch = (0..1_000).map(|_| msg("x")).collect();
+        op(&e, send_op(batch)).await.unwrap();
+    }
+    op(
+        &e,
+        NqOp::Cancel {
+            offsets: vec![4_096],
+        },
+    )
+    .await
+    .unwrap();
+    let view = e.queue_snapshot(HASH).await.unwrap();
+    let (items, next) = view.pending(Some(4_094), 3).await.unwrap();
+    let want = vec![(4_095, Pending), (4_097, Pending), (4_098, Pending)];
+    assert_eq!((shown(&items), next), (want, Some(4_098)));
 }
 
 /// Cancelled and scheduled offsets do not count toward a page: one of three
@@ -258,6 +288,7 @@ async fn a_view_of_a_missing_a_deleting_or_a_closed_queue_is_refused() {
     op(&e, NqOp::BeginDelete).await.unwrap();
     assert_eq!(state(e.queue_state(HASH).await), Ok(true));
     assert_eq!(refused(&e).await, Some(NqRefusal::Deleting));
+    let _held = e.test_hold_commit().await;
     e.begin_close();
     assert!(matches!(refused(&e).await, Some(NqRefusal::Internal(_))));
 }

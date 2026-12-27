@@ -27,6 +27,7 @@ mod touched;
 mod trim;
 mod unlease;
 mod views;
+mod wakes;
 
 const HASH: [u8; 16] = [9; 16];
 /// The container the tests' queues belong to, as the shard's gauges key it.
