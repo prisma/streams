@@ -125,6 +125,13 @@ fn send_op(msgs: Vec<SendMessage>) -> NqOp {
     }
 }
 
+/// An operation that changes nothing: creating the queue that is there.
+async fn touch(e: &ShardEngine, cfg: QueueConfig) {
+    let container = CONTAINER;
+    let out = op(e, NqOp::Create { cfg, container }).await.unwrap();
+    assert!(matches!(out, NqOut::Config { created: false, .. }));
+}
+
 async fn create(e: &ShardEngine, cfg: QueueConfig) {
     let out = op(
         e,
@@ -152,6 +159,7 @@ async fn state(db: &Db) -> StateRow {
 
 fn claim_op(max: usize) -> NqOp {
     NqOp::Claim {
+        settle: Vec::new(),
         max,
         max_bytes: 1 << 20,
         lease_ms: Some(30_000),
@@ -422,6 +430,7 @@ async fn an_expired_lease_is_moved_by_the_sweep_and_a_late_extend_is_refused() {
     let d = match op(
         &e,
         NqOp::Claim {
+            settle: Vec::new(),
             max: 1,
             max_bytes: 1 << 20,
             lease_ms: Some(1_000),
@@ -538,6 +547,7 @@ async fn the_roster_driven_sweeper_moves_an_expired_lease_without_any_request() 
     match op(
         &e,
         NqOp::Claim {
+            settle: Vec::new(),
             max: 1,
             max_bytes: 1 << 20,
             lease_ms: Some(1_000),
@@ -854,6 +864,7 @@ async fn a_claim_respects_bytes_in_flight_and_pause() {
     let small = match op(
         &e,
         NqOp::Claim {
+            settle: Vec::new(),
             max: 10,
             max_bytes: 150,
             lease_ms: Some(30_000),
@@ -881,6 +892,7 @@ async fn a_claim_respects_bytes_in_flight_and_pause() {
     match op(
         &e,
         NqOp::Claim {
+            settle: Vec::new(),
             max: 10,
             max_bytes: 1 << 20,
             lease_ms: Some(30_000),

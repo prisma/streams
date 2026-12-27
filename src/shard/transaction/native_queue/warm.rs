@@ -63,7 +63,10 @@ impl NativeReads {
     /// Add what `op` will read.
     pub(in crate::shard::transaction) fn add(&mut self, op: &NqOp) {
         match op {
-            NqOp::Claim { max, .. } => self.claim = self.claim.max(*max),
+            NqOp::Claim { settle, max, .. } => {
+                self.claim = self.claim.max(*max);
+                self.messages(settle.iter().map(|item| item.token.offset));
+            }
             NqOp::Send { messages, .. } => {
                 let tags = messages.iter().filter_map(|m| m.dedup_tag);
                 self.rows.extend(tags.map(Row::Dedup));
@@ -83,11 +86,6 @@ impl NativeReads {
                 self.rows.extend(offsets.iter().copied().map(Row::Delivery));
             }
             NqOp::Sweep { .. } => self.sweep = true,
-            NqOp::Batch(ops) => {
-                for sub in ops {
-                    self.add(sub);
-                }
-            }
             _ => {}
         }
     }

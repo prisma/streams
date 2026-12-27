@@ -217,6 +217,16 @@ async fn native_group(
         .unwrap()
 }
 
+/// The queue's state row as a group that changes nothing leaves it resident.
+async fn touched_state(rig: &Rig, hash: [u8; 16]) -> crate::native_queue::rows::StateRow {
+    let again = crate::native_queue::NqOp::Create {
+        cfg: Default::default(),
+        container: [0; 16],
+    };
+    native_group(&rig.engine, hash, again).await.unwrap();
+    rig.engine.hot_native_state(&hash).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn native_queue_hot_rows_skip_store_reads_and_drop_on_reject() {
     use crate::native_queue::{
@@ -234,6 +244,7 @@ async fn native_queue_hot_rows_skip_store_reads_and_drop_on_reject() {
         key_version: 0,
     };
     let claim = || NqOp::Claim {
+        settle: Vec::new(),
         max: 1,
         max_bytes: 1 << 20,
         lease_ms: Some(30_000),
@@ -311,18 +322,13 @@ async fn native_queue_hot_rows_skip_store_reads_and_drop_on_reject() {
         .await;
     assert!(trip_reply.await.unwrap().is_err());
     assert!(nq_reply.await.unwrap().is_err());
-    let NqOut::Stats(stats) = native_group(&rig.engine, hash, NqOp::Get).await.unwrap() else {
-        panic!("expected stats");
-    };
+    let stats = touched_state(&rig, hash).await;
     assert_eq!(stats.counters.sent, 1);
     assert_eq!(stats.counters.acked, 1);
     assert_eq!(stats.queued_messages, 0);
     // Clearing hot native rows forces a clean reload from SlateDB.
     rig.engine.clear_hot_native();
-    let NqOut::Stats(reloaded) = native_group(&rig.engine, hash, NqOp::Get).await.unwrap() else {
-        panic!("expected stats after reload");
-    };
-    assert_eq!(reloaded, stats);
+    assert_eq!(touched_state(&rig, hash).await, stats);
     assert!(state_reads.total() >= 1);
     assert_pressure_binding(&rig.engine, &hash);
     rig.stop().await;
@@ -449,6 +455,7 @@ async fn claim_and_ack(rig: &Rig, hash: [u8; 16]) -> crate::native_queue::rows::
         .submit_native_queue(
             hash,
             NqOp::Claim {
+                settle: Vec::new(),
                 max: 1,
                 max_bytes: 1 << 20,
                 lease_ms: None,

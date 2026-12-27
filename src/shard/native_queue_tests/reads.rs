@@ -170,6 +170,7 @@ pub(super) fn noise(n: usize, seed: u32) -> String {
 /// `UNHELD_WITHIN`.
 async fn claim_within(e: &ShardEngine) -> Option<Vec<DeliveryView>> {
     let claim = NqOp::Claim {
+        settle: Vec::new(),
         max: CLAIM,
         max_bytes: 1 << 20,
         lease_ms: Some(30_000),
@@ -327,6 +328,7 @@ async fn a_cold_touch_reads_the_store_a_pinned_number_of_times() {
     );
     let (send, _) = reads_of(&store, &e, send_op(vec![msg("now")])).await;
     let claim = NqOp::Claim {
+        settle: Vec::new(),
         max: 1,
         max_bytes: 1 << 20,
         lease_ms: Some(30_000),

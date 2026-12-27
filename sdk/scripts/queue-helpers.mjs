@@ -48,37 +48,24 @@ export function cell(route, queueOptions = { encryptionKey: KEY }) {
   return { client, queue: client.queue("emails", queueOptions), requests };
 }
 
-/** Answer a combined `:ops` request using `onClaim` and `onSettle` handlers. */
-export async function opsResponse(request, onClaim, onSettle = settledOk) {
-  const results = [];
-  for (const step of request.body.ops) {
-    if (step.op === "settle") {
-      const res = await onSettle({ ...request, body: { ops: step.ops } });
-      results.push({ op: "settle", ...(await res.json()) });
-    } else if (step.op === "claim") {
-      const res = await onClaim({ ...request, body: step });
-      results.push({ op: "claim", ...(await res.json()) });
-    } else {
-      throw new Error(`unexpected ops step: ${step.op}`);
-    }
+/** Answer a claim with what `onClaim` says, and each settle it carries `ok`. */
+export async function claimedOk(request, onClaim) {
+  const answer = await (await onClaim(request)).json();
+  if (request.body.settle !== undefined) {
+    answer.settled = (await settledOk({ body: { ops: request.body.settle } }).json()).results;
   }
-  return json({ results });
+  return json(answer);
 }
 
+/** Every request that settles, as a settle: a claim's own settles included. */
 export const settles = (requests) => requests.flatMap((r) => {
   if (r.path.endsWith(":settle")) return [r];
-  if (r.path.endsWith(":ops")) {
-    return r.body.ops.filter((o) => o.op === "settle").map((o) => ({ ...r, body: { ops: o.ops } }));
-  }
+  if (r.path.endsWith(":claim") && r.body.settle !== undefined) return [{ ...r, body: { ops: r.body.settle } }];
   return [];
 });
-export const claims = (requests) => requests.flatMap((r) => {
-  if (r.path.endsWith(":claim")) return [r];
-  if (r.path.endsWith(":ops")) {
-    return r.body.ops.filter((o) => o.op === "claim").map(({ op: _op, ...rest }) => ({ ...r, body: rest }));
-  }
-  return [];
-});
+/** Every claim, without the settles it carries. */
+export const claims = (requests) => requests.filter((r) => r.path.endsWith(":claim"))
+  .map(({ body: { settle: _settle, ...body }, ...r }) => ({ ...r, body }));
 
 export function deferred() {
   let resolve;

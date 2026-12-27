@@ -6,6 +6,7 @@
 
 use super::fixture_cell::{Cell, CellSpec, error_code, journal, open_cell, project};
 use super::fixture_http::engine_shutdown;
+use crate::native_queue::{NqOp, NqOut};
 
 /// The rig's shed line (MiB), as `fair_shed.rs` sets it: an eighth over it
 /// leaves room for the absorber's reservation inside the hard line.
@@ -390,10 +391,10 @@ const COMMIT_QUEUE: usize = 2;
 /// A queue operation on a shard whose committer queue is full is answered
 /// at once, `503 shard_busy`, Retry-After 1, as an append meets a full
 /// queue at once, instead of waiting for room while holding its request:
-/// with the committer held after taking one of three reads of the queue's
-/// state, submitted to the engine directly so they fill its queue whatever
-/// the runner's pace, a send answers within 5 s (it would wait without
-/// bound before); once the committer is released the reads are answered
+/// with the committer held after taking one of three resumes of the queue,
+/// submitted to the engine directly so they fill its queue whatever the
+/// runner's pace, a send answers within 5 s (it would wait without
+/// bound before); once the committer is released the three are answered
 /// and the refused send stored nothing. Before: the send waited for room
 /// until the committer moved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
@@ -414,28 +415,28 @@ async fn a_queue_operation_on_a_full_committer_is_answered_at_once() {
         .await
         .unwrap();
     let held = engine.test_hold_commit().await;
-    let reads = (0..=COMMIT_QUEUE)
-        .map(|_| engine.submit_native_queue(seg.identity, crate::native_queue::NqOp::Get));
-    let pending = futures_util::future::join_all(reads);
+    let resumes = (0..=COMMIT_QUEUE)
+        .map(|_| engine.submit_native_queue(seg.identity, NqOp::Pause { paused: false }));
+    let pending = futures_util::future::join_all(resumes);
     let probe = async {
         tokio::time::timeout(std::time::Duration::from_secs(30), full(&engine))
             .await
-            .expect("the three reads fill the committer's queue");
+            .expect("the three resumes fill the committer's queue");
         let busy = send(&cell, 0, 99);
         let busy = tokio::time::timeout(std::time::Duration::from_secs(5), busy).await;
         drop(held);
         busy.map_err(|_| "no answer within 5 s")
     };
-    let (read, busy) = futures_util::future::join(pending, probe).await;
+    let (resumed, busy) = futures_util::future::join(pending, probe).await;
     assert_eq!(
         busy,
         Ok((503, Some("shard_busy".to_string()), Some("1".to_string())))
     );
-    let answered = read
+    let answered = resumed
         .iter()
-        .filter(|r| matches!(r, Ok(crate::native_queue::NqOut::Stats(_))))
+        .filter(|r| matches!(r, Ok(NqOut::Paused(false))))
         .count();
-    assert_eq!(answered, COMMIT_QUEUE + 1, "the queued reads are answered");
+    assert_eq!(answered, COMMIT_QUEUE + 1, "the queued ones are answered");
     assert_eq!(queued(&cell, 0).await, 0, "the refused send stored nothing");
     assert_eq!(send(&cell, 0, 1).await, SENT, "with room, a send is served");
     engine_shutdown(&cell.state).await;

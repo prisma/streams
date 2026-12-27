@@ -32,6 +32,7 @@ fn offsets(d: &[DeliveryView]) -> Vec<u64> {
 
 fn claim_op(max: usize, max_bytes: u64) -> NqOp {
     NqOp::Claim {
+        settle: Vec::new(),
         max,
         max_bytes,
         lease_ms: Some(LEASE),
@@ -401,7 +402,7 @@ async fn a_waiting_retry_is_swept_only_at_its_cycle_deadline() {
         keys::rostered(&db, &HASH).await.is_some(),
         "the failed message keeps the queue on the roster"
     );
-    op(&e, NqOp::Get).await.unwrap();
+    super::touch(&e, QueueConfig::default()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
@@ -413,6 +414,7 @@ async fn default_lease_claim_uses_queue_config_in_one_op() {
     let NqOut::Claimed { deliveries, .. } = op(
         &e,
         NqOp::Claim {
+            settle: Vec::new(),
             max: 1,
             max_bytes: 1 << 20,
             lease_ms: None,

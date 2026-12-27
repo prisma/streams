@@ -23,7 +23,8 @@ the same version, and published from that candidate's tarball.
 
 - Native queues SDK (`client.queue()`, `client.listQueues()`, `queue.create()`,
   `queue.get()`, `queue.update()`, `queue.delete()`, `queue.send()`,
-  `queue.sendBatch()`, `queue.claim()`, `queue.settle()`, `queue.process()`
+  `queue.sendBatch()`, `queue.claim()` (which can carry the settles of finished
+  work), `queue.settle()`, `queue.process()`
   with `RetryLater` and automatic backoff when the server reports
   `limited: "shard_queue_state"`, `queue.setWakeup()` / `queue.handleWakeup()`,
   plus `pause()`, `resume()`, `message()`, `deadLetters()`, `peek()`,

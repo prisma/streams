@@ -13,7 +13,8 @@
 // batches); per queue, consumer loops claim up to 10 (leaseMs 30000,
 // waitMs 20000), sleep a handler latency of 50-500 ms per batch, and settle
 // each message by its fate (ack, retry once, or retry to exhaustion), which
-// the body carries so any consumer can settle any message.
+// the body carries so any consumer can settle any message. A batch's settles
+// ride the loop's next claim, as the SDK's QueueRunner sends them.
 //
 // Exit status: 0 when the run is valid (no lost message, no unexpected
 // error, server counters equal ours), 1 when it is void, 2 on usage errors.
@@ -46,6 +47,8 @@ const USAGE = `usage: replay.mjs --auth-file F --key-file F [options]
                         queue = 2 x peak rate x S / claim max (more loops when larger)
   --lease-ms N          (30000)    --wait-ms N  long-poll wait (20000)
   --handler-ms LO,HI    handler latency per batch (50,500)
+  --settles claim|alone a batch's settles ride the loop's next claim, or are a request
+                        of their own (claim)
   --delay-scale X       scale fixed and retry delays; smoke tests only (1)
   --seed N              handler-latency PRNG seed (1)
   --progress-s N        progress line every N s on stderr (60)
@@ -59,7 +62,7 @@ export function parseArgs(argv) {
     scale: 1, compress: 1, profile: 'day', startHour: 0, burstAtS: 0, invoiceBurst: undefined,
     durationS: 60, drainS: 900, idle: false, only: null, prefix: 'qb-', finalOp: 'retry',
     sendConcurrency: 32, maxConsumers: 64, claimMax: 10, consumerBatchS: 0.35, leaseMs: 30_000, waitMs: 20_000,
-    handlerMs: [50, 500], delayScale: 1, seed: 1, progressS: 60, out: 'replay-summary.json',
+    handlerMs: [50, 500], settles: 'claim', delayScale: 1, seed: 1, progressS: 60, out: 'replay-summary.json',
     timeline: null, dryRun: false, authFile: process.env.QUEUES_AUTH_FILE, keyFile: process.env.QUEUES_KEY_FILE,
   };
   const num = (v, k) => {
@@ -97,6 +100,7 @@ export function parseArgs(argv) {
       case '--lease-ms': o.leaseMs = num(v(), a); break;
       case '--wait-ms': o.waitMs = num(v(), a); break;
       case '--handler-ms': o.handlerMs = v().split(',').map((x) => num(x, a)); break;
+      case '--settles': o.settles = v(); break;
       case '--delay-scale': o.delayScale = num(v(), a); break;
       case '--seed': o.seed = num(v(), a); break;
       case '--progress-s': o.progressS = num(v(), a); break;
@@ -109,6 +113,7 @@ export function parseArgs(argv) {
   }
   if (!['day', 'peak'].includes(o.profile)) throw new Error('--profile is day or peak');
   if (!['retry', 'fail'].includes(o.finalOp)) throw new Error('--final-op is retry or fail');
+  if (!['claim', 'alone'].includes(o.settles)) throw new Error('--settles is claim or alone');
   if (o.handlerMs.length !== 2 || o.handlerMs[0] > o.handlerMs[1]) throw new Error('--handler-ms LO,HI');
   return o;
 }
@@ -172,7 +177,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function newCounts() {
   return {
     sent: 0, send_requests: 0, delivered: 0, delivered_bytes: 0, acked: 0, retried: 0, failed: 0,
-    claims: 0, empty_claims: 0, stale: 0, expired: 0, throttled: 0, ambiguous: 0, refused: 0,
+    claims: 0, empty_claims: 0, settling_claims: 0, stale: 0, expired: 0, throttled: 0, ambiguous: 0, refused: 0,
     redelivered_after_terminal: 0, unknown_delivered: 0,
   };
 }
@@ -234,28 +239,45 @@ export async function runReplay(o, log = (s) => process.stderr.write(`${s}\n`)) 
   // ---- consumers ---------------------------------------------------------
   let stopConsumers = false;
   const claimAbort = new AbortController();
-  let settlesInFlight = 0;
+  // Batches delivered whose settles are not answered yet.
+  let owing = 0;
 
   async function consume(q) {
+    // The settles the next claim carries.
+    let carried = [];
     while (!stopConsumers) {
       let r;
       const issued = Date.now();
+      const settles = carried.length ? { settle: carried.map(settleOp) } : {};
       try {
-        const signal = AbortSignal.any([claimAbort.signal, AbortSignal.timeout(o.waitMs + 30_000)]);
+        // A claim that settles is never cut short: its answer says how.
+        const timeout = AbortSignal.timeout(o.waitMs + 30_000);
+        const signal = carried.length ? timeout : AbortSignal.any([claimAbort.signal, timeout]);
         r = await call('POST', `${q.path}/groups/default:claim`,
-          { max: o.claimMax, leaseMs: o.leaseMs, waitMs: o.waitMs }, { withKey: true, signal });
+          { max: o.claimMax, leaseMs: o.leaseMs, waitMs: o.waitMs, ...settles }, { withKey: true, signal });
       } catch (e) {
-        if (stopConsumers) break;
+        if (stopConsumers && !carried.length) break;
         error('claim_network', e);
         await sleep(1000);
         continue;
       }
       if (r.status !== 200) {
         error(`claim_${r.status}_${r.json?.error?.code ?? ''}`, JSON.stringify(r.json));
+        if (carried.length && !r.json?.error?.retryable) {
+          carried = [];
+          owing--;
+        }
         await sleep(1000);
         continue;
       }
       q.c.claims++;
+      const settled = carried.length > 0;
+      if (settled) {
+        q.c.settling_claims++;
+        record(q, carried, r.json?.settled);
+        carried = [];
+        owing--;
+      }
       const msgs = r.json?.messages ?? [];
       if (!msgs.length) {
         q.c.empty_claims++;
@@ -266,16 +288,31 @@ export async function runReplay(o, log = (s) => process.stderr.write(`${s}\n`)) 
       // already due when it was issued. `claim` includes the long poll's wait.
       // Only a first delivery says so: availableAt is the message's, and a
       // retry falls due later without changing it.
-      if (msgs.some((m) => m.attempt === 1 && m.availableAt <= issued)) hist.claim_ready.add(r.ms);
-      settlesInFlight++;
-      try {
-        await handleBatch(q, msgs, r.bytes);
-      } finally {
-        settlesInFlight--;
+      if (msgs.some((m) => m.attempt === 1 && m.availableAt <= issued)) {
+        hist.claim_ready.add(r.ms);
+        if (settled) hist.settle.add(r.ms);
       }
+      owing++;
+      const plans = await handleBatch(q, msgs, r.bytes);
+      if (o.settles === 'claim') carried = plans;
+      else {
+        await settle(q, plans);
+        owing--;
+      }
+    }
+    if (carried.length) {
+      await settle(q, carried);
+      owing--;
     }
   }
 
+  const settleOp = (p) => (p.op === 'ack'
+    ? { token: p.token, op: 'ack' }
+    : p.op === 'fail'
+      ? { token: p.token, op: 'fail', code: p.code }
+      : { token: p.token, op: 'retry', delayMs: p.delayMs, code: 'replay_retry' });
+
+  /** The batch's settles, once its handler is done. */
   async function handleBatch(q, msgs, bytes) {
     const now = Date.now();
     q.c.delivered += msgs.length;
@@ -305,11 +342,12 @@ export async function runReplay(o, log = (s) => process.stderr.write(`${s}\n`)) 
       return { ...s, token: m.token, seq };
     });
     await sleep(S.handlerLatency(random, o.handlerMs[0], o.handlerMs[1]));
-    const ops = plans.map((p) => (p.op === 'ack'
-      ? { token: p.token, op: 'ack' }
-      : p.op === 'fail'
-        ? { token: p.token, op: 'fail', code: p.code }
-        : { token: p.token, op: 'retry', delayMs: p.delayMs, code: 'replay_retry' }));
+    return plans;
+  }
+
+  /** `plans` settled in a request of their own. */
+  async function settle(q, plans) {
+    const ops = plans.map(settleOp);
     for (let tries = 0; ; tries++) {
       let r;
       try {
@@ -331,27 +369,31 @@ export async function runReplay(o, log = (s) => process.stderr.write(`${s}\n`)) 
         }
         return;
       }
-      const results = r.json?.results ?? [];
-      plans.forEach((p, i) => {
-        const outcome = results[i]?.outcome;
-        if (outcome !== 'ok') {
-          if (outcome === 'stale') q.c.stale++;
-          else if (outcome === 'expired') q.c.expired++;
-          error(`settle_outcome_${outcome}`, `${q.name} seq ${p.seq}`);
-          return;
-        }
-        if (p.seq === null) return;
-        if (!p.final) q.c.retried++;
-        else if (p.terminal === 'acked') {
-          q.c.acked++;
-          q.track.set(p.seq, ST.ACKED);
-        } else {
-          q.c.failed++;
-          q.track.set(p.seq, ST.FAILED);
-        }
-      });
+      record(q, plans, r.json?.results);
       return;
     }
+  }
+
+  /** Count what the server answered for each of `plans`. */
+  function record(q, plans, results) {
+    plans.forEach((p, i) => {
+      const outcome = results?.[i]?.outcome;
+      if (outcome !== 'ok') {
+        if (outcome === 'stale') q.c.stale++;
+        else if (outcome === 'expired') q.c.expired++;
+        error(`settle_outcome_${outcome}`, `${q.name} seq ${p.seq}`);
+        return;
+      }
+      if (p.seq === null) return;
+      if (!p.final) q.c.retried++;
+      else if (p.terminal === 'acked') {
+        q.c.acked++;
+        q.track.set(p.seq, ST.ACKED);
+      } else {
+        q.c.failed++;
+        q.track.set(p.seq, ST.FAILED);
+      }
+    });
   }
 
   const consumers = [];
@@ -512,7 +554,7 @@ export async function runReplay(o, log = (s) => process.stderr.write(`${s}\n`)) 
     while (Date.now() < deadline && !stopProducing) {
       const st = await serverStats();
       const quiet = st.every((s) => s && s.due === 0 && s.leased === 0 && (s.retrying ?? 0) === 0);
-      if (quiet && settlesInFlight === 0) {
+      if (quiet && owing === 0) {
         drain.state = 'quiet';
         break;
       }
@@ -612,7 +654,7 @@ export function verify(qs, finalStats, ctx) {
       base: o.base, scale: o.scale, compress: o.compress, profile: o.profile, start_hour: o.startHour,
       burst_at_s: o.burstAtS, invoice_burst: ctx.plan.queues.some((q) => q.components.some((c) => c.kind === 'monthStart')),
       duration_s: o.durationS, drain_s: o.drainS, final_op: o.finalOp, claim_max: o.claimMax, consumer_batch_s: o.consumerBatchS,
-      lease_ms: o.leaseMs, wait_ms: o.waitMs, handler_ms: o.handlerMs, delay_scale: o.delayScale,
+      lease_ms: o.leaseMs, wait_ms: o.waitMs, handler_ms: o.handlerMs, settles: o.settles, delay_scale: o.delayScale,
       seed: o.seed, only: o.only, prefix: o.prefix,
     },
     started_at: new Date(ctx.t0).toISOString(),

@@ -594,7 +594,7 @@ fn requested_wait(uri: &Uri) -> Duration {
     let waits = query.split('&').any(|pair| pair == "live=long-poll")
         || path
             .rsplit_once(':')
-            .is_some_and(|(_, verb)| matches!(verb, "long-poll" | "pull" | "claim" | "ops"));
+            .is_some_and(|(_, verb)| matches!(verb, "long-poll" | "pull" | "claim"));
     if !waits {
         return Duration::ZERO;
     }
@@ -737,7 +737,6 @@ mod tests {
             ("/v1/streams/a/records:long-poll?waitMs=99000", secs(25)),
             ("/v1/streams/a/consumers/c:pull", secs(25)),
             ("/v1/queues/q/groups/default:claim", secs(25)),
-            ("/v1/queues/q:ops", secs(25)),
             ("/v1/queues/q/messages", secs(0)),
             ("/v1/streams/keys/k?timeoutMs=100", secs(0)),
         ];

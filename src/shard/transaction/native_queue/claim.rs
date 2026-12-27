@@ -128,6 +128,7 @@ impl Kept {
             paused: self == Self::Paused,
             limited: self == Self::Limited,
             next_due_at: None,
+            settled: Vec::new(),
         }
     }
 }
@@ -222,6 +223,7 @@ impl CommitTransaction<'_> {
             deliveries: out,
             paused: false,
             limited: false,
+            settled: Vec::new(),
         })
     }
 

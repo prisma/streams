@@ -172,6 +172,11 @@ export interface ClaimOptions {
   lease?: Duration;
   /** Park up to this long (≤ 25,000 ms) while nothing is due. */
   waitMs?: number;
+  /** Settle these leases first (≤ 1,000 operations), in the same request and
+   * the same durable write as the claim's first look: `settled` answers them.
+   * They stand whatever the claim then finds, a refusal after them included;
+   * sent again, they are `stale`. */
+  settle?: SettleOp[];
   signal?: AbortSignal;
 }
 
@@ -183,6 +188,8 @@ export interface ClaimResult<T> {
    * empty, nothing was stored, and a later claim is served once the
    * project's open or failed deliveries shrink. */
   limited?: "shard_queue_state";
+  /** The outcomes of the claim's `settle`, one per operation in its order. */
+  settled?: SettleOutcome[];
 }
 
 export type SettleOp =
@@ -192,21 +199,6 @@ export type SettleOp =
   | { token: string; op: "fail"; code?: string; error?: string }
   | { token: string; op: "discard"; code?: string }
   | { token: string; op: "release" };
-
-/** One operation inside `Queue.ops()` (`POST /v1/queues/{name}:ops`). */
-export type QueueBatchOp<T> =
-  | { op: "send"; messages: SendItem<T>[] }
-  | { op: "settle"; ops: SettleOp[] }
-  | ({ op: "claim" } & Omit<ClaimOptions, "signal">)
-  | { op: "stats" };
-
-/** One result returned by `Queue.ops()` in request order. */
-export type QueueBatchResult<T> =
-  | { op: "send"; results: SendResult[] }
-  | { op: "settle"; results: SettleOutcome[] }
-  | ({ op: "claim" } & ClaimResult<T>)
-  | { op: "stats"; stats: QueueStats }
-  | { op: "error"; error: { code: string; message: string; retryable: boolean } };
 
 export interface SettleOutcome {
   token: string;
@@ -444,12 +436,15 @@ export class Queue<T = unknown> {
       maxBytes: options.maxBytes,
       leaseMs: options.lease === undefined ? undefined : durationMs(options.lease, "lease"),
       waitMs: options.waitMs,
+      settle: options.settle,
     };
-    const body = await this.json<{ messages: RawMessage[]; paused?: boolean; limited?: "shard_queue_state" }>(
-      "POST", this.group(":claim"), { ...JSON_TYPE, ...this.kh("claim") }, JSON.stringify(doc), false,
+    const body = await this.json<{
+      messages: RawMessage[]; paused?: boolean; limited?: "shard_queue_state"; settled?: SettleOutcome[];
+    }>("POST", this.group(":claim"), { ...JSON_TYPE, ...this.kh("claim") }, JSON.stringify(doc), false,
       options.signal);
     const result: ClaimResult<T> = { messages: body.messages.map((raw) => this.claimed(raw)), paused: body.paused === true };
     if (body.limited !== undefined) result.limited = body.limited;
+    if (body.settled !== undefined) result.settled = body.settled;
     return result;
   }
 
@@ -462,57 +457,6 @@ export class Queue<T = unknown> {
     const body = await this.json<{ results: SettleOutcome[] }>("POST", this.group(":settle"), headers,
       JSON.stringify({ ops }));
     return body.results;
-  }
-
-  /** Runs up to 16 operations (`send`, `settle`, `claim`, `stats`) against this
-   * queue in one HTTP request and one committer turn (`POST /v1/queues/{name}:ops`). */
-  async ops(
-    ops: QueueBatchOp<T>[],
-    options: { signal?: AbortSignal } = {},
-  ): Promise<QueueBatchResult<T>[]> {
-    const needsKey = ops.some((op) =>
-      op.op === "send"
-      || op.op === "claim"
-      || (op.op === "settle" && op.ops.some((s) => "error" in s && s.error !== undefined)));
-    const once = ops.some((op) => op.op === "send" && op.messages.some((m) => m.dedupKey === undefined));
-    const wire = ops.map((op) => {
-      if (op.op === "send") return { op: "send", messages: op.messages.map(sendDoc) };
-      if (op.op === "claim") {
-        return {
-          op: "claim",
-          max: op.max,
-          maxBytes: op.maxBytes,
-          leaseMs: op.lease === undefined ? undefined : durationMs(op.lease, "lease"),
-          waitMs: op.waitMs,
-        };
-      }
-      return op;
-    });
-    const headers = needsKey ? { ...JSON_TYPE, ...this.kh("queue ops") } : JSON_TYPE;
-    type RawOpOut =
-      | { op: "send"; results: SendResult[] }
-      | { op: "settle"; results: SettleOutcome[] }
-      | { op: "claim"; messages: RawMessage[]; paused?: boolean; limited?: "shard_queue_state" }
-      | { op: "stats"; stats: QueueStats }
-      | { op: "error"; error: { code: string; message: string; retryable: boolean } };
-    const body = await this.json<{ results: RawOpOut[] }>(
-      "POST",
-      `${this.path()}:ops`,
-      headers,
-      JSON.stringify({ ops: wire }),
-      once,
-      options.signal,
-    );
-    return body.results.map((item): QueueBatchResult<T> => {
-      if (item.op !== "claim") return item;
-      const claimed: { op: "claim" } & ClaimResult<T> = {
-        op: "claim",
-        messages: item.messages.map((raw) => this.claimed(raw)),
-        paused: item.paused === true,
-      };
-      if (item.limited !== undefined) claimed.limited = item.limited;
-      return claimed;
-    });
   }
 
   /** Runs `handler` on claimed messages until `stop()` (§9.1). */

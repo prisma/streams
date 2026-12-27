@@ -47,7 +47,7 @@ test('a compressed day slice replays, settles every fate and verifies clean', as
       assert.equal(q.server.counters.acked, q.acked, q.name);
       assert.equal(q.pending, q.server.due + q.server.scheduled + q.server.leased + q.server.retrying, q.name);
     }
-    assert.ok(s.latency_ms.send.n > 0 && s.latency_ms.settle.n > 0);
+    assert.ok(s.latency_ms.send.n > 0 && s.totals.settling_claims > 0);
     // Every claim that leased something is timed; empty claims park.
     assert.equal(s.latency_ms.claim.n, s.totals.claims - s.totals.empty_claims);
     // The timeline starts at zero and ends at the summary's totals.
@@ -59,6 +59,30 @@ test('a compressed day slice replays, settles every fate and verifies clean', as
   } finally {
     await fake.close();
   }
+});
+
+test('a batch\'s settles ride the loop\'s next claim, or go alone when asked to', async () => {
+  // One consumer at 250 ms a batch, sends every 100 ms: every batch is settled
+  // by the claim after it, and most of those claims find work already due.
+  const loop = ['--only', 'mkp-vercel-send-billing-data', '--profile', 'peak', '--scale', '10',
+    '--max-consumers', '1', '--handler-ms', '250,250', '--duration-s', '2'];
+  const ran = {};
+  for (const settles of ['claim', 'alone']) {
+    const fake = await startFakeQueues();
+    try {
+      const s = await runReplay(opts(fake, [...loop, '--settles', settles]), quiet);
+      assert.deepEqual(s.void_reasons, [], settles);
+      assert.ok(s.totals.acked > 0 && s.totals.acked === s.totals.sent, JSON.stringify(s.totals));
+      assert.ok(s.latency_ms.settle.n > 0, JSON.stringify(s.latency_ms));
+      ran[settles] = { batches: s.totals.claims - s.totals.empty_claims, carried: s.totals.settling_claims, requests: { ...fake.requests } };
+    } finally {
+      await fake.close();
+    }
+  }
+  assert.equal(ran.claim.carried, ran.claim.batches);
+  assert.equal(ran.claim.requests['/groups/default:settle'], undefined);
+  assert.equal(ran.alone.carried, 0);
+  assert.equal(ran.alone.requests['/groups/default:settle'], ran.alone.batches);
 });
 
 test('a claim of work already due is timed apart from the long poll\'s wait', async () => {
@@ -153,6 +177,7 @@ test('arguments parse and refuse nonsense', () => {
   assert.equal(parseArgs(['--scale', '10']).scale, 10);
   assert.deepEqual(parseArgs(['--handler-ms', '50,500']).handlerMs, [50, 500]);
   assert.throws(() => parseArgs(['--profile', 'week']), /day or peak/);
+  assert.throws(() => parseArgs(['--settles', 'batch']), /claim or alone/);
   assert.throws(() => parseArgs(['--scale']), /needs a value/);
   assert.throws(() => parseArgs(['--bogus']), /unknown argument/);
 });

@@ -763,6 +763,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::queue_claims",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "Claims of a native queue that settle earlier leases in the same request, over real HTTP rigs (Queues 10x Wave Q1, edge change #321): the settles commit first whatever the claim finds, refuse the claim whole when invalid, and meet a settle's gates; compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/queue_claims.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::queue_waits",
       "path": "src/dst/dst_tests.rs",
       "reason": "Long-poll claims of a native queue over real HTTP rigs (Queues 10x Wave Q1, edge change #323): which parked claims a send, a settle, a due time, a pause and a close wake, counted at the committer; compiler and the full DST suite exercise the module.",
@@ -1325,54 +1333,6 @@
       "count": 2,
       "owner": "crate::list",
       "path": "src/product/queues.rs",
-      "reason": "The queue routes' JSON answer documents (docs/QUEUES-DESIGN.md section 11, WIRE-MATRIX section 2.23, edge change #186); serde macro output, pinned by the queue_product DST.",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 2,
-      "owner": "crate::queue",
-      "path": "src/product/queues/handlers.rs",
-      "reason": "The queue routes' JSON answer documents (docs/QUEUES-DESIGN.md section 11, WIRE-MATRIX section 2.23, edge change #186); serde macro output, pinned by the queue_product DST.",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::create",
-      "path": "src/product/queues/handlers.rs",
-      "reason": "The queue routes' JSON answer documents (docs/QUEUES-DESIGN.md section 11, WIRE-MATRIX section 2.23, edge change #186); serde macro output, pinned by the queue_product DST.",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::stats",
-      "path": "src/product/queues/handlers.rs",
-      "reason": "The queue routes' JSON answer documents (docs/QUEUES-DESIGN.md section 11, WIRE-MATRIX section 2.23, edge change #186); serde macro output, pinned by the queue_product DST.",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 1,
-      "owner": "crate::send",
-      "path": "src/product/queues/handlers.rs",
-      "reason": "The queue routes' JSON answer documents (docs/QUEUES-DESIGN.md section 11, WIRE-MATRIX section 2.23, edge change #186); serde macro output, pinned by the queue_product DST.",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 3,
-      "owner": "crate::verb_call",
-      "path": "src/product/queues/handlers.rs",
-      "reason": "The queue routes' JSON answer documents (docs/QUEUES-DESIGN.md section 11, WIRE-MATRIX section 2.23, edge change #186); serde macro output, pinned by the queue_product DST.",
-      "syntax": "serde_json::json"
-    },
-    {
-      "category": "macro-dsl",
-      "count": 2,
-      "owner": "crate::republish",
-      "path": "src/product/queues/handlers.rs",
       "reason": "The queue routes' JSON answer documents (docs/QUEUES-DESIGN.md section 11, WIRE-MATRIX section 2.23, edge change #186); serde macro output, pinned by the queue_product DST.",
       "syntax": "serde_json::json"
     },

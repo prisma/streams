@@ -321,7 +321,13 @@ creation, `429 queue_capacity` and D21 are not built (SCALING-DECISIONS Q11).
 
 ### 6.1 Claim
 
-`claim(group, max, maxBytes, leaseMs, waitMs)` runs in two steps.
+`claim(group, max, maxBytes, leaseMs, waitMs, settle?)` runs in two steps.
+A worker settles what it finished and claims its next work in one request:
+the operations in `settle` (§6.2) run in the claim's first committer
+operation, before it leases, so they make room under `maxInFlight` for what it
+takes and share its commit group and its WAL flush. They are durable before
+the claim waits, and stand whatever becomes of it; the answer lists them in
+`settled` (edge #321, which withdrew the `:ops` batch verb of #289).
 
 **Before the committer (with the key):** when the lane's head is sealed, the
 claim's handler reads the sealed pages from the stored frontier on (up to
@@ -952,7 +958,9 @@ await worker.stop();
 ```
 
 - Claims `min(free slots, maxBatch)` with long-poll and `maxBytes`; settles as
-  handlers finish, coalescing within 250 ms (a crash there redelivers);
+  handlers finish, coalescing within 250 ms (a crash there redelivers), with
+  the next claim when one goes out first (`combineSettleAndClaim`, on by
+  default); a claim that fails leaves its settles to the next request;
   extends at half the lease. An extend answered `expired` or `stale` fires the
   handler's `AbortSignal`. `stop()` stops claiming, waits for started
   handlers (settling aborted ones as `retry`) and `release`s never-started
@@ -1055,7 +1063,7 @@ worker** is the pilot's simplest option, with its idle cost stated.
 | `POST /v1/queues/{name}/messages` · `messages:batch` | send (batch: atomic, ≤ 1,000 messages within the body limit) |
 | `GET /v1/queues/{name}/messages/{id}` | envelope and delivery state (needs the key; `404 reclaimed` once retired) |
 | `PUT …/groups/default` · `GET` | group config (`maxAttempts`, `backoff`, `leaseMs`, `maxBatch`, `maxInFlight`, `rate`, wake-up subscription) |
-| `POST …/groups/default:claim` · `:settle` | claim; ack / retry / extend / fail / discard / release |
+| `POST …/groups/default:claim` · `:settle` | claim, with the settles of finished work (`settle`, edge #321); ack / retry / extend / fail / discard / release |
 | `POST …/groups/default:pause` · `:resume` · `POST /v1/queues/{name}:cancel` | operator actions (≤ 1,000 ids a request, as `:redrive`, `:discard` and `:republish`: edge #319) |
 | `GET …/groups/default/failed` · `POST …:redrive` · `:discard` | dead-letter view (paginated) and recovery |
 | `POST /v1/queues/{name}:republish` | republish failed messages as new ones |

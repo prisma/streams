@@ -2,7 +2,8 @@
 //! ends the lease (the lease generation rises), so a replayed settle finds
 //! a different generation and is `stale`. A settle after the deadline is
 //! accepted while the sweep has not yet moved the lease, marked late; an
-//! extend after the deadline is refused `expired`.
+//! extend after the deadline is refused `expired`. A claim's own settles run
+//! here too, before it leases.
 use super::stage::NativeStage;
 use super::*;
 use crate::native_queue::rows::{Cause, DState, DeliveryRow};
@@ -17,13 +18,15 @@ impl CommitTransaction<'_> {
         st: &mut NativeStage,
         items: Vec<SettleItem>,
         t: i64,
-    ) -> NqResult {
+    ) -> Result<Vec<SettleResult>, NqRefusal> {
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             out.push(self.nq_settle_one(&hash, st, item, t).await?);
         }
-        Self::nq_tick(st, t);
-        Ok(NqOut::Settled(out))
+        if !out.is_empty() {
+            Self::nq_tick(st, t);
+        }
+        Ok(out)
     }
 
     async fn nq_settle_one(

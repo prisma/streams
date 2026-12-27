@@ -21,22 +21,20 @@
 //! line a send or a settle is refused before its body is read, as an
 //! append is; claims, the other verbs and the reads are not. And at the
 //! in-flight write cap a send or a settle is refused once its body is
-//! buffered, as an append is (`admit_write_inflight`).
+//! buffered, as an append is (`admit_write_inflight`). A claim that carries
+//! settles meets a settle's gates, once its body says so (edge change #321).
 
-use axum::body::Body;
 use axum::http::Method;
 use axum::response::Response;
-use bytes::Bytes;
 
 use super::super::append_error::render_product_append_error;
 use super::super::read_memory::{SHED_DISCARD_WAIT, blamed_refusal, memory_pressure};
 use super::super::{AppState, project_memory_gate};
 use super::Resource;
+use super::document::Document;
 use crate::admission::body::BodyRefusal;
 use crate::application::append::{AppendCode, AppendFailure, FailureClass as AppendFailureClass};
-use crate::application::queues::{
-    FailureClass, OpsInput, QueueOpInput, SettleInput, SettleVerb, fail,
-};
+use crate::application::queues::{FailureClass, SettleVerb, fail};
 use crate::auth::RequestPrincipal;
 use crate::quota::BufferedBodyGuard;
 
@@ -47,22 +45,30 @@ pub(super) fn judge(state: &AppState, principal: Option<&RequestPrincipal>) {
     crate::admission::park::judge_load(state.config.cli.project_share_k);
 }
 
+/// A request's body as its handler takes it: its document, its length, and its
+/// charge to its project's buffered-body pressure while the guard is held.
+pub(super) struct Body {
+    pub(super) document: Document,
+    pub(super) bytes: usize,
+    pub(super) charge: Option<BufferedBodyGuard>,
+}
+
 /// The request's body, buffered whole up to the request-body limit and
-/// charged to its project while the guard is held, or the refusal to
-/// answer: before the body, a blamed project's, a write (`POST`) of a
-/// project over its memory line (429 `container_memory_pressure`, as an
-/// append's) or a send or settle the RSS write gate sheds (`rss_shed`),
-/// each with the body read and dropped first; while buffering,
-/// 429 `container_memory_pressure` when the body would take its project past
-/// the line, or 413 `too_large`; once buffered, a send or settle the
-/// in-flight write gate refuses (`inflight_refused`).
+/// decoded, or the refusal to answer: before the body, a blamed project's, a
+/// write (`POST`) of a project over its memory line (429
+/// `container_memory_pressure`, as an append's) or a send or settle the RSS
+/// write gate sheds (`rss_shed`), each with the body read and dropped first;
+/// while buffering, 429 `container_memory_pressure` when the body would take
+/// its project past the line, or 413 `too_large`; once decoded, what the gates
+/// that depend on it refuse (`settle_shed`) and a send or settle the in-flight
+/// write gate refuses (`inflight_refused`).
 pub(super) async fn body(
     state: &AppState,
     principal: Option<&RequestPrincipal>,
     method: &Method,
     resource: &Resource,
-    incoming: Body,
-) -> Result<(Bytes, Option<BufferedBodyGuard>), Box<Response>> {
+    incoming: axum::body::Body,
+) -> Result<Body, Box<Response>> {
     let limit = state.config.cli.max_request_body_bytes;
     let refusal = blamed_refusal(state, principal).or_else(|| {
         (method == Method::POST)
@@ -93,23 +99,61 @@ pub(super) async fn body(
             BodyRefusal::MemoryPressure => memory_pressure(principal.map(|p| &p.project_id)),
         })
     })?;
-    let refusal = match extend_shed(state, resource, &buffered.0).await {
+    let (raw, charge) = buffered;
+    let document = Document::decode(resource, method, &raw);
+    let settles = settles(&document);
+    let refusal = match settle_shed(state, resource, settles).await {
         Some(refusal) => Some(refusal),
-        None => inflight_refused(state, resource).await,
+        None => inflight_refused(state, resource, settles).await,
     };
     match refusal {
         Some(refusal) => Err(Box::new(refusal)),
-        None => Ok(buffered),
+        None => Ok(Body {
+            document,
+            bytes: raw.len(),
+            charge,
+        }),
     }
 }
 
-/// The in-flight write gate's refusal of a send or a settle, as an append
-/// meets it once its body is buffered (`AdmissionController::
-/// admit_write_inflight`, edge changes #79 and #185: 429 `rate_limited`,
-/// Retry-After 1, after a 25 ms tarpit; a spared project passes up to the
-/// cap x 5/4).
-async fn inflight_refused(state: &AppState, resource: &Resource) -> Option<Response> {
-    if !writes_like_append(resource) || state.admission.admit_write_inflight().is_ok() {
+/// What a request's settle operations do to the leases they name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settling {
+    /// It carries none, or none that decodes (its handler's 400).
+    Nothing,
+    /// Each ends its lease: they drain the queue.
+    Ends,
+    /// One extends its lease, which keeps its message in memory.
+    Extends,
+}
+
+fn settles(document: &Document) -> Settling {
+    let ops = match document {
+        Document::Settle(Ok(input)) => &input.ops[..],
+        Document::Claim(Ok(input)) => input.settle.as_deref().unwrap_or_default(),
+        _ => &[],
+    };
+    if ops.iter().any(|op| op.op == SettleVerb::Extend) {
+        Settling::Extends
+    } else if ops.is_empty() {
+        Settling::Nothing
+    } else {
+        Settling::Ends
+    }
+}
+
+/// The in-flight write gate's refusal of a send or a settle, a claim's
+/// included, as an append meets it once its body is buffered
+/// (`AdmissionController::admit_write_inflight`, edge changes #79 and #185: 429
+/// `rate_limited`, Retry-After 1, after a 25 ms tarpit; a spared project passes
+/// up to the cap x 5/4).
+async fn inflight_refused(
+    state: &AppState,
+    resource: &Resource,
+    settles: Settling,
+) -> Option<Response> {
+    let writes = writes_like_append(resource) || settles != Settling::Nothing;
+    if !writes || state.admission.admit_write_inflight().is_ok() {
         return None;
     }
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -122,29 +166,23 @@ async fn inflight_refused(state: &AppState, resource: &Resource) -> Option<Respo
     Some(render_product_append_error(failure))
 }
 
-/// Whether the request writes as an append does: a send (one message or a
-/// batch), a settle, or a multi-op queue batch (`:ops`).
+/// Whether the request writes as an append does whatever its body says: a
+/// send (one message or a batch) or a settle.
 fn writes_like_append(resource: &Resource) -> bool {
     matches!(
         resource,
-        Resource::Messages
-            | Resource::MessagesBatch
-            | Resource::GroupVerb("settle")
-            | Resource::QueueVerb("ops")
+        Resource::Messages | Resource::MessagesBatch | Resource::GroupVerb("settle")
     )
 }
 
 /// The RSS write gate's refusal before the body, as an append meets it
 /// (`application::append::memory_gate`, edge changes #183 and #184: 429
 /// `rate_limited`, Retry-After 2, after the gate's tarpit; a spared project
-/// passes up to the hard line): of a send, and of a settle or `:ops` batch only
-/// past the hard line (`admit_lease_ending_write`, #191 as ruled), with any
-/// `send` or `extend` inside them judged once the body is read (`extend_shed`).
+/// passes up to the hard line): of a send, and of a settle only past the hard
+/// line (`admit_lease_ending_write`, #191 as ruled), since what it does to its
+/// leases is judged once its body is read (`settle_shed`).
 async fn rss_shed(state: &AppState, resource: &Resource) -> Option<Response> {
-    if matches!(
-        resource,
-        Resource::GroupVerb("settle") | Resource::QueueVerb("ops")
-    ) {
+    if matches!(resource, Resource::GroupVerb("settle")) {
         state.admission.admit_lease_ending_write().err()?;
         return Some(memory_refusal().await);
     }
@@ -156,35 +194,24 @@ async fn rss_shed(state: &AppState, resource: &Resource) -> Option<Response> {
     Some(render_product_append_error(failure))
 }
 
-/// The RSS write gate's refusal of a settle that extends a lease or an `:ops`
-/// batch that sends or extends, once its body is read: sends and extends add or
-/// keep memory under the append rule, whereas lease-ending settles and claims
-/// drain the queue up to the hard line. A body that does not parse is the
-/// handler's 400.
-async fn extend_shed(state: &AppState, resource: &Resource, body: &Bytes) -> Option<Response> {
-    let adds_or_extends = match resource {
-        Resource::GroupVerb("settle") => serde_json::from_slice::<SettleInput>(body)
-            .ok()?
-            .ops
-            .iter()
-            .any(|op| op.op == SettleVerb::Extend),
-        Resource::QueueVerb("ops") => serde_json::from_slice::<OpsInput>(body)
-            .ok()?
-            .ops
-            .iter()
-            .any(|op| match op {
-                QueueOpInput::Send { .. } => true,
-                QueueOpInput::Settle { ops } => ops.iter().any(|s| s.op == SettleVerb::Extend),
-                QueueOpInput::Claim(_) | QueueOpInput::Stats => false,
-            }),
-        _ => return None,
-    };
-    if !adds_or_extends {
+/// The RSS write gate's refusal of what a settle does, once its body is read:
+/// one that extends a lease keeps its message in memory and meets the append
+/// rule; one that only ends leases drains the queue and passes up to the hard
+/// line, which a claim's settles meet here and a settle met before its body.
+async fn settle_shed(state: &AppState, resource: &Resource, settles: Settling) -> Option<Response> {
+    if settles == Settling::Nothing {
         return None;
     }
-    let gate = crate::application::append::memory_gate(&state.admission);
-    let failure = gate.await.err()?;
-    Some(render_product_append_error(failure))
+    if settles == Settling::Extends {
+        let gate = crate::application::append::memory_gate(&state.admission);
+        let failure = gate.await.err()?;
+        return Some(render_product_append_error(failure));
+    }
+    if matches!(resource, Resource::GroupVerb("settle")) {
+        return None;
+    }
+    state.admission.admit_lease_ending_write().err()?;
+    Some(memory_refusal().await)
 }
 
 /// The RSS shed's answer, as `application::append::memory_gate` renders it

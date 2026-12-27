@@ -272,7 +272,6 @@ pub(crate) enum NqOp {
         /// The queue's container (`keys::container_key`).
         container: [u8; 16],
     },
-    Get,
     Update {
         group: GroupConfig,
         max_queued_bytes: Option<u64>,
@@ -287,7 +286,10 @@ pub(crate) enum NqOp {
         subkey: [u8; 32],
         key_version: u32,
     },
+    /// Settle `settle`, then lease due work into the room that made, in one
+    /// commit group.
     Claim {
+        settle: Vec<SettleItem>,
         max: usize,
         max_bytes: u64,
         lease_ms: Option<i64>,
@@ -330,9 +332,6 @@ pub(crate) enum NqOp {
         url: Option<String>,
         name: String,
     },
-    /// Multiple queue operations applied sequentially inside one committer turn
-    /// and one WAL durability barrier (`POST /v1/queues/{name}:ops`, edge #289).
-    Batch(Vec<NqOp>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -479,7 +478,6 @@ pub(crate) enum NqOut {
         cfg: QueueConfig,
         created: bool,
     },
-    Stats(Box<rows::StateRow>),
     Deleting,
     DeleteStepped {
         remaining: bool,
@@ -496,6 +494,8 @@ pub(crate) enum NqOut {
         /// now). `None`: only an operation that wakes parked claims can leave
         /// it something.
         next_due_at: Option<i64>,
+        /// The claim's own settles, in their order.
+        settled: Vec<SettleResult>,
     },
     Settled(Vec<SettleResult>),
     Paused(bool),
@@ -517,9 +517,6 @@ pub(crate) enum NqOut {
         url: Option<String>,
         version: u32,
     },
-    /// Ordered outcomes of `NqOp::Batch`; stops at the first mid-batch refusal
-    /// after earlier steps already staged writes.
-    Batch(Vec<NqResult>),
 }
 
 pub(crate) type NqResult = Result<NqOut, NqRefusal>;

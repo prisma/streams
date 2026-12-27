@@ -50,6 +50,7 @@ async fn other_queue(e: &ShardEngine) {
 /// A claim's deliveries and its `limited` flag.
 async fn claim_on(e: &ShardEngine, hash: [u8; 16], max: usize) -> (Vec<u64>, bool) {
     let claim = NqOp::Claim {
+        settle: Vec::new(),
         max,
         max_bytes: 1 << 20,
         lease_ms: Some(30_000),
@@ -313,7 +314,7 @@ async fn a_group_whose_batch_was_not_written_leaves_the_sums_as_the_rows_hold_th
     op(&e, send_op(vec![keyed("a", 1), keyed("b", 2)]))
         .await
         .unwrap();
-    op(&e, NqOp::Get).await.unwrap();
+    super::touch(&e, QueueConfig::default()).await;
     let gauges = &e.layout.queue_gauges;
     assert_eq!(
         gauges.staged_generation(),
@@ -323,7 +324,7 @@ async fn a_group_whose_batch_was_not_written_leaves_the_sums_as_the_rows_hold_th
     // As a group that staged a move and was rejected: nothing written.
     gauges.apply("test", CONTAINER, ([0; 5], [0, 0, 0, 1_000, 0]));
     assert_eq!(gauges.shard()[3], 1_336);
-    op(&e, NqOp::Get).await.unwrap();
+    super::touch(&e, QueueConfig::default()).await;
     assert_eq!(
         gauges.shard()[3],
         336,
@@ -331,7 +332,7 @@ async fn a_group_whose_batch_was_not_written_leaves_the_sums_as_the_rows_hold_th
     );
     op(&e, send_op(vec![keyed("c", 3)])).await.unwrap();
     assert_eq!(gauges.shard()[3], 504);
-    op(&e, NqOp::Get).await.unwrap();
+    super::touch(&e, QueueConfig::default()).await;
     assert_eq!(persisted(&db).await.shard()[3], 504, "the rows agree");
 }
 

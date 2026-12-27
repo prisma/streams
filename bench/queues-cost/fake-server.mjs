@@ -1,7 +1,7 @@
 // An in-memory stand-in for the server's /v1/queues routes (the subset of
 // ~/.streams-k2/analysis/queues/API.md the replay uses), for the replay's
-// own tests only: create, stats, send, batch send, claim with long poll,
-// settle (ack, retry, fail), lease expiry and attempt exhaustion; and, for
+// own tests only: create, stats, send, batch send, claim with long poll and
+// its own settles, settle (ack, retry, fail), lease expiry and attempt exhaustion; and, for
 // coexist.mjs's tests, the failed view, cancel, and /v1/streams' create,
 // batch append and cursor reads. It is not a model of the server's storage
 // or cost and is never used in a run.
@@ -19,6 +19,7 @@ export function startFakeQueues(opts = {}) {
   const leases = new Map(); // token -> message
   const streams = new Map(); // name -> records
 
+  const requests = {}; // POSTs a queue received, by the path after its name
   let pumpFlushes = 0;
 
   const now = () => Date.now();
@@ -108,6 +109,8 @@ export function startFakeQueues(opts = {}) {
     return 'ok';
   }
 
+  const settleAll = (q, ops) => ops.map((op) => ({ token: op.token, outcome: settle(q, op), acceptedLate: false }));
+
   /** /v1/streams: create, `records:batch`, and reads of 10 records a page. */
   function stream(req, res, url, body) {
     const [, name, rest] = url.pathname.match(/^\/v1\/streams\/([^/]+)(.*)$/) ?? [];
@@ -140,6 +143,7 @@ export function startFakeQueues(opts = {}) {
     if (!m) return err(res, 404, 'not_found');
     const name = decodeURIComponent(m[1]);
     const rest = m[2];
+    if (req.method === 'POST') requests[rest] = (requests[rest] ?? 0) + 1;
     const sentKey = req.headers['streams-encryption-key'];
     const hasKey = key === null ? Boolean(sentKey) : sentKey === key;
     if (req.method === 'PUT' && rest === '') {
@@ -165,6 +169,9 @@ export function startFakeQueues(opts = {}) {
     }
     if (req.method === 'POST' && rest === '/groups/default:claim') {
       if (!hasKey) return err(res, 400, 'encryption_key_required');
+      // The claim's own settles stand before it first looks, whatever it
+      // then finds.
+      const settled = body.settle ? { settled: settleAll(q, body.settle) } : {};
       const deadline = now() + Math.min(body.waitMs ?? 0, 25_000);
       let closed = false;
       res.on('close', () => { closed = true; });
@@ -176,14 +183,13 @@ export function startFakeQueues(opts = {}) {
             // a real server's would.
             return undefined;
           }
-          return json(res, 200, { messages: got, paused: false });
+          return json(res, 200, { messages: got, paused: false, ...settled });
         }
         await new Promise((r) => setTimeout(r, 10));
       }
     }
     if (req.method === 'POST' && rest === '/groups/default:settle') {
-      const results = body.ops.map((op) => ({ token: op.token, outcome: settle(q, op), acceptedLate: false }));
-      return json(res, 200, { results });
+      return json(res, 200, { results: settleAll(q, body.ops) });
     }
     if (req.method === 'GET' && rest === '/groups/default/failed') {
       const failed = [...q.msgs.values()].filter((x) => x.state === 'failed').map((x) => x.id);
@@ -215,7 +221,7 @@ export function startFakeQueues(opts = {}) {
     server.listen(opts.port ?? 0, opts.host ?? '127.0.0.1', () => {
       const { port } = server.address();
       resolve({
-        base: `http://127.0.0.1:${port}`, token, key, queues,
+        base: `http://127.0.0.1:${port}`, token, key, queues, requests,
         close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }),
       });
     });

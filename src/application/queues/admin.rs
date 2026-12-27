@@ -8,6 +8,7 @@ use super::envelope::{self, Shown};
 use super::{
     FailureClass, Message, QueueFailure, QueueKey, QueueService, QueueTarget, fail, unexpected,
 };
+use crate::native_queue::rows::{Counters, StateRow};
 use crate::native_queue::{DeliveryState, DeliveryView, MAX_BATCH, NqOp, NqOut, QueueConfig, keys};
 use crate::shard::record::RangeReadError;
 
@@ -18,7 +19,50 @@ const MAX_PAGE: usize = 1_000;
 /// default page).
 const ADMIN_PAGE_BYTES: u64 = 1 << 20;
 
-/// One page of messages and the id to continue after.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RetentionGapView {
+    pub(crate) count: u64,
+}
+
+/// A queue's counts and counters, as its state row has them.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QueueStatsView {
+    pub(crate) due: u64,
+    pub(crate) scheduled: u64,
+    pub(crate) leased: u64,
+    pub(crate) retrying: u64,
+    pub(crate) failed: u64,
+    pub(crate) next_available_at: Option<i64>,
+    pub(crate) paused: bool,
+    pub(crate) retention_gap: RetentionGapView,
+    pub(crate) queued_bytes: u64,
+    pub(crate) queued_messages: u64,
+    pub(crate) counters: Counters,
+}
+
+impl QueueStatsView {
+    pub(crate) fn of(s: &StateRow) -> Self {
+        let open = s.leased.saturating_add(s.retrying);
+        let waiting = open.saturating_add(s.scheduled);
+        Self {
+            due: s.queued_messages.saturating_sub(waiting),
+            scheduled: s.scheduled,
+            leased: s.leased,
+            retrying: s.retrying,
+            failed: s.failed,
+            next_available_at: s.next_available_at(),
+            paused: s.paused,
+            retention_gap: RetentionGapView { count: s.gap_count },
+            queued_bytes: s.queued_bytes,
+            queued_messages: s.queued_messages,
+            counters: s.counters.clone(),
+        }
+    }
+}
+
+/// One page of messages and the cursor to continue from.
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MessagePage {

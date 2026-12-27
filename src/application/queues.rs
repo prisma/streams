@@ -9,16 +9,14 @@ mod admin;
 mod deletion;
 mod delivery;
 mod envelope;
-mod ops;
 mod wire;
 
-pub(crate) use admin::{PageAt, View};
+pub(crate) use admin::{PageAt, QueueStatsView, View};
 pub(crate) use deletion::QueueDeletion;
 pub(crate) use envelope::Message;
-pub(crate) use ops::{QueueStatsView, summarize_ops};
 pub(crate) use wire::{
-    ClaimInput, IdsInput, OpsInput, QueueOpInput, RedriveInput, SendBatchInput, SendInput,
-    SettleInput, SettleVerb, WakeupInput,
+    ClaimInput, IdsInput, RedriveInput, SendBatchInput, SendInput, SettleInput, SettleVerb,
+    WakeupInput,
 };
 
 use std::sync::Arc;
@@ -312,7 +310,7 @@ impl QueueService {
     /// (`NqRefusal::Busy`) when the committer's queue is full, and bounded
     /// by `QUEUE_OP_TIMEOUT` (10 s).
     pub(crate) async fn op(&self, t: &QueueTarget, op: NqOp) -> Result<NqOut, QueueFailure> {
-        if op_sends(&op) {
+        if matches!(op, NqOp::Send { .. }) {
             self.admit_send(t).await?;
         }
         match tokio::time::timeout(
@@ -506,14 +504,6 @@ fn ownership(error: crate::shard_directory::ResolveError) -> QueueFailure {
             "shard_open",
             format!("open shard {prefix}: {error}"),
         ),
-    }
-}
-
-fn op_sends(op: &NqOp) -> bool {
-    match op {
-        NqOp::Send { .. } => true,
-        NqOp::Batch(ops) => ops.iter().any(op_sends),
-        _ => false,
     }
 }
 

@@ -276,6 +276,7 @@ async fn queue_claim_ack_one(
         .submit_native_queue(
             hash,
             NqOp::Claim {
+                settle: Vec::new(),
                 max: 1,
                 max_bytes: 1 << 20,
                 lease_ms: Some(30_000),
@@ -507,6 +508,7 @@ async fn a_seal_skips_only_resolved_prefixes_and_protects_live_references() {
         .submit_native_queue(
             h1,
             NqOp::Claim {
+                settle: Vec::new(),
                 max: 1,
                 max_bytes: 1 << 20,
                 lease_ms: Some(30_000),

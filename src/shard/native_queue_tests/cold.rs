@@ -82,6 +82,7 @@ async fn claim_each(e: &ShardEngine) -> Vec<Token> {
 
 fn claim_one() -> NqOp {
     NqOp::Claim {
+        settle: Vec::new(),
         max: 1,
         max_bytes: 1 << 20,
         lease_ms: Some(30_000),
@@ -614,7 +615,9 @@ async fn cold_native_queue_loads_queue_tail_key_before_stream_tail_key() {
     .await
     .unwrap();
 
-    let _ = on(&e, h, NqOp::Get).await;
+    let container = super::CONTAINER;
+    let cfg = QueueConfig::default();
+    on(&e, h, NqOp::Create { cfg, container }).await;
     let loaded = e.resident_handle(&h).expect("handle reloaded");
     assert_eq!(
         loaded.state.lock().unwrap().durable.next,

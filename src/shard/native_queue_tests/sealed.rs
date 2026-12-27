@@ -95,6 +95,7 @@ async fn a_preparation_starts_at_the_frontier_and_a_gap_in_it_ends_the_claim() {
     let (one, _) = e.prepare_queue_pages(HASH, 1).await.unwrap();
     assert_eq!(offsets(&one), [0], "one page, however small the budget");
     let claim = |prepared| NqOp::Claim {
+        settle: Vec::new(),
         max: 3,
         max_bytes: 1 << 20,
         lease_ms: Some(30_000),
@@ -209,6 +210,7 @@ async fn a_claim_in_its_seals_own_group_leases_no_page_the_seal_took() {
     let claimer = async {
         go_claim.notified().await;
         let claim = NqOp::Claim {
+            settle: Vec::new(),
             max: 2,
             max_bytes: 1 << 20,
             lease_ms: Some(30_000),

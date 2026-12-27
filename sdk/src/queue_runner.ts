@@ -9,9 +9,8 @@
  * module cycle at load time.
  */
 
-import { StreamsError } from "./index.js";
 import type {
-  ClaimOptions, ClaimResult, QueueBatchOp, QueueBatchResult, QueueMessage, SettleOp, SettleOutcome,
+  ClaimOptions, ClaimResult, QueueMessage, SettleOp, SettleOutcome,
 } from "./queue.js";
 
 // ---------------------------------------------------------------------
@@ -91,8 +90,8 @@ export interface WorkerOptions<T> {
   /** A claim's long poll (default 25,000 ms, at most 25,000). With 0, an
    * empty claim backs off 1 s doubling to 30 s before the next. */
   waitMs?: number;
-  /** Piggyback pending settles onto the next claim via `POST /v1/queues/{name}:ops`
-   * (default true). Reduces worker round-trips from 2 to 1 under continuous load. */
+  /** Send pending settles with the next claim (default true): one request and
+   * one durable write where there were two, under continuous load. */
   combineSettleAndClaim?: boolean;
   /** Called before the handler; an error it throws is the handler's. */
   onMessage?: (msg: QueueMessage<T>) => void | Promise<void>;
@@ -116,7 +115,6 @@ export interface Worker {
 export interface QueueOps<T> {
   claim(options: ClaimOptions): Promise<ClaimResult<T>>;
   settle(ops: SettleOp[]): Promise<SettleOutcome[]>;
-  ops?(ops: QueueBatchOp<T>[], options?: { signal?: AbortSignal }): Promise<QueueBatchResult<T>[]>;
 }
 
 /** Runner options with the queue's own `onInvalid`. */
@@ -196,22 +194,31 @@ export class SettleBatcher {
     });
   }
 
-  /** Takes any buffered settles without sending them, cancelling the coalesce
-   * timer so a combined `:ops` request can carry them alongside the next claim. */
+  /** Takes the settles waiting for their window, at most one request's, for
+   * a claim to carry. */
   takePending(): PendingOp[] {
-    if (this.pending.length === 0) return [];
-    clearTimeout(this.timer);
-    this.timer = undefined;
-    const batch = this.pending;
-    this.pending = [];
+    const batch = this.pending.splice(0, MAX_SETTLE_OPS);
+    if (this.pending.length === 0) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
     return batch;
   }
 
-  /** Restores previously taken settles (e.g. when shutdown aborts an in-flight
-   * combined `:ops` request) so `drain()` flushes them reliably via `:settle`. */
+  /** Puts back settles whose claim failed, first in line: another claim or
+   * the window that starts now takes them. */
   restore(ops: PendingOp[]): void {
     if (ops.length === 0) return;
     this.pending.unshift(...ops);
+    this.timer ??= setTimeout(() => this.flush(), COALESCE_MS);
+  }
+
+  /** Answers each settle of a request with its result. */
+  complete(batch: PendingOp[], results: SettleOutcome[]): void {
+    batch.forEach((p, i) => {
+      const positional = results[i];
+      p.resolve(positional?.token === p.op.token ? positional : results.find((r) => r.token === p.op.token));
+    });
   }
 
   flush(): void {
@@ -239,10 +246,7 @@ export class SettleBatcher {
       for (const p of batch) p.reject(error);
       return;
     }
-    batch.forEach((p, i) => {
-      const positional = results[i];
-      p.resolve(positional?.token === p.op.token ? positional : results.find((r) => r.token === p.op.token));
-    });
+    this.complete(batch, results);
   }
 }
 
@@ -368,61 +372,29 @@ class WorkerRun<T> implements Worker {
     else if (this.drain) void this.stopUntil(this.drain.stopAt);
   }
 
+  /** The next claim, carrying the settles waiting for their batch. A claim
+   * that fails may have settled them or not: they go back to the batch, whose
+   * next request (a claim or a settle) answers each, `stale` when it was
+   * already done. */
   private async claimNext(max: number, signal: AbortSignal): Promise<ClaimResult<T>> {
-    if ((this.options.combineSettleAndClaim ?? true) && this.queue.ops) {
-      const pending = this.batcher.takePending();
-      if (pending.length > 0) {
-        let out: QueueBatchResult<T>[];
-        try {
-          out = await this.queue.ops(
-            [
-              { op: "settle", ops: pending.map((p) => p.op) },
-              {
-                op: "claim",
-                max,
-                maxBytes: this.options.maxBytes,
-                lease: this.leaseMs,
-                waitMs: this.waitMs,
-              },
-            ],
-            { signal },
-          );
-        } catch (error) {
-          if (this.stopped) {
-            this.batcher.restore(pending);
-            throw error;
-          }
-          for (const p of pending) p.reject(error);
-          throw error;
-        }
-        const settleRes = out[0];
-        if (settleRes?.op === "settle") {
-          pending.forEach((p, i) => {
-            const pos = settleRes.results[i];
-            p.resolve(
-              pos?.token === p.op.token
-                ? pos
-                : settleRes.results.find((r) => r.token === p.op.token),
-            );
-          });
-        } else {
-          for (const p of pending) p.resolve(undefined);
-        }
-        const claimRes = out[1];
-        if (claimRes?.op === "claim") {
-          const res: ClaimResult<T> = { messages: claimRes.messages, paused: claimRes.paused };
-          if (claimRes.limited !== undefined) res.limited = claimRes.limited;
-          return res;
-        }
-        if (claimRes?.op === "error") {
-          throw new StreamsError(0, claimRes.error.code, claimRes.error.message, claimRes.error.retryable);
-        }
-        return { messages: [], paused: false };
+    const claim = { max, maxBytes: this.options.maxBytes, lease: this.leaseMs, waitMs: this.waitMs, signal };
+    const pending = (this.options.combineSettleAndClaim ?? true) ? this.batcher.takePending() : [];
+    if (pending.length === 0) return this.queue.claim(claim);
+    let result: ClaimResult<T>;
+    try {
+      result = await this.queue.claim({ ...claim, settle: pending.map((p) => p.op) });
+    } catch (error) {
+      if (errorCode(error, "") !== "invalid_settle") {
+        this.batcher.restore(pending);
+        throw error;
       }
+      // One of them can never be taken (a handler's own code, say): it is
+      // theirs to report, and the worker's to go on without.
+      for (const p of pending) p.reject(error);
+      return this.queue.claim(claim);
     }
-    return this.queue.claim({
-      max, maxBytes: this.options.maxBytes, lease: this.leaseMs, waitMs: this.waitMs, signal,
-    });
+    this.batcher.complete(pending, result.settled ?? []);
+    return result;
   }
 
   private drainOver(): boolean {

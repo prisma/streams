@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { HandlerAbortedError } from "../dist/index.js";
-import { cell, claims, deferred, json, opsResponse, settledOk, settles, wireMessage } from "./queue-helpers.mjs";
+import { cell, claimedOk, claims, deferred, json, settledOk, settles, wireMessage } from "./queue-helpers.mjs";
 
 const SECRET = "c2VjcmV0LWJ5dGVzLWZvci10aGUtd2FrZXVwLXRlc3Q"; // base64url
 const OTHER = "b3RoZXItc2VjcmV0LWJ5dGVz";
@@ -34,8 +34,7 @@ function drainCell(batch) {
   let claimed = 0;
   const onClaim = () => json({ messages: claimed++ === 0 ? batch : [] });
   return cell((r) => {
-    if (r.path.endsWith(":ops")) return opsResponse(r, onClaim);
-    return r.path.endsWith(":claim") ? onClaim() : settledOk(r);
+    return r.path.endsWith(":claim") ? claimedOk(r, onClaim) : settledOk(r);
   });
 }
 

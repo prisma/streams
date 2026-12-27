@@ -213,6 +213,7 @@ async fn a_claim_takes_due_retries_within_the_byte_limit_and_never_early_ones() 
     let two = one + stored(&e, 1);
     assert!(stored(&e, 2) > one);
     let take = |max_bytes: u64| NqOp::Claim {
+        settle: Vec::new(),
         max: 10,
         max_bytes,
         lease_ms: Some(30_000),
@@ -249,6 +250,7 @@ async fn a_claim_takes_due_retries_within_the_byte_limit_and_never_early_ones() 
 /// The offsets a claim of up to ten messages within `max_bytes` leases.
 async fn claim_within(e: &super::ShardEngine, max_bytes: u64) -> Vec<u64> {
     let take = NqOp::Claim {
+        settle: Vec::new(),
         max: 10,
         max_bytes,
         lease_ms: Some(30_000),

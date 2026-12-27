@@ -4267,6 +4267,7 @@ None of these changes alters a status or code on a path that worked before, and 
   - `sdk/scripts/queue-ops.test.mjs`.
 - **Risk reason:** low. Purely additive endpoint reusing the existing `nq_send`, `nq_settle`, `nq_claim`, `prepare_lane`, `reserve_leased`, and quota/overload gates without altering any existing route.
 - **Status:** RATIFIED by the owner on 2026-12-11 ("3. Combined claim+ack Wire Verb -> let's do this. Is there a more generic way to do it, such that you can do a request with multiple operations... Use your judgement and implement it in the best way possible.").
+- **Withdrawn** by edge change #321 (owner decision Q4(a), 2026-12-27): the verb and its SDK surface are removed, and a claim carries its worker's settles instead.
 - **Check against commit:** written with the change.
 
 ### #290 (this record's commit) — Consumer pull and settle-handoff read coverage lowered from 4 MiB to 2 MiB
@@ -4776,6 +4777,25 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-27 (question Q8, answer (a)).
 - **Check against commit:** written with the change.
 
+### #321 (this record's commit) — A claim settles finished work in the same request, and the `:ops` batch verb is gone
+
+- **Program item:** Queues 10x program, Wave Q1 (L13 and D5; owner decision Q4(a)). Withdraws edge change #289.
+- **Surface:** product: the queue routes (§2.23), and the SDK.
+- **Endpoint:** `POST /v1/queues/{name}/groups/default:claim` (`application::queues::delivery`, `product::queues::{document,overload}`, `NqOp::Claim` in `shard::transaction::native_queue`); `POST /v1/queues/{name}:ops`.
+- **Condition:** a claim with `settle: [{token, op, ...}]`; any request to `:ops`; a `POST` of a verb a queue does not have.
+- **Before:** a claim with `settle` was `400 invalid_body`. A worker settled and claimed in one request through `:ops`, a list of up to 16 sends, settles, claims and stats run in one committer turn, whose errors after the first operation came inline in a 200. A `POST` of an unknown verb (`{name}:nope`) was `405 method_not_allowed`.
+- **After:** a claim takes up to 1,000 settle operations, of the settle route's shape and with its `400 invalid_settle`, which refuses the claim whole. They run before the claim's first look, in one commit group and one WAL flush, so an ack at `maxInFlight` makes room for the message the claim takes. The answer carries `settled: [{token, outcome, acceptedLate}]` in their order, `[]` for an empty list; a claim without `settle` answers as before. They are durable before the claim waits. A claim that settles meets a settle's overload gates once its body is read: over the RSS shed line it passes up to an eighth past the line, one that extends a lease is refused as an append is, and at the in-flight write cap it is refused. `:ops` is gone: it, and any `POST` of a verb a queue does not have, is `404 unknown_route`, as an unknown verb of a group already was.
+- **Retry semantics:** a claim refused after its settles ran (`503 read_memory_busy`, `429 container_memory_pressure`, `503 claim_read_failed`, `queue_timeout`) leaves them done; sent again with the same settles, those answer `stale`, which changes nothing. An `extend` sent again extends again.
+- **Who is affected:** workers, one request and one WAL wait a round instead of two; the SDK's `QueueRunner` does it by default (`combineSettleAndClaim: true`), and keeps the settles of a failed claim for its next request. Callers of `:ops` and of the SDK's `Queue.ops()`, `QueueBatchOp` and `QueueBatchResult`, which are removed: no user has them.
+- **Pinning tests:**
+  - `dst::dst_tests::queue_claims::` (new): `a_claim_settles_first_and_takes_into_the_room_it_made`, `a_waiting_claim_has_settled_before_it_waits`, `a_claim_with_an_invalid_settle_does_nothing_and_a_paused_one_settles` (each red before: ``400 invalid_body``, ``unknown field `settle` ``), `a_refused_claims_settles_stand_and_are_stale_when_sent_again`, `a_claim_that_settles_meets_a_settles_gates` (red before: `400 invalid_body`), `the_ops_verb_is_gone` (red before: `/v1/queues/jobs:ops`, `left: (200, None, None)`, `right: (404, Some("unknown_route"), None)`).
+  - `shard::native_queue_tests::admin::a_claim_settles_and_leases_in_one_commit_group`.
+  - `sdk/scripts/queue-ops.test.mjs`, `sdk/scripts/queue-wakeup.test.mjs`.
+  - Removed with the verb: `product::queues::ops_tests`, `queue_segments::ops_*`, `nq_batch_executes_mixed_ops_and_handles_refusals_truthfully` (#289).
+- **Risk grade and reason:** medium: a route is removed and an unknown verb's status changes. The claim's leases and settles use the paths the two routes already use.
+- **Status:** RATIFIED by the owner on 2026-12-27 (Queues 10x Wave Q1, Q4(a)). The 404 of other unknown verbs, which the blueprint does not spell out, follows from its 404 of `:ops`.
+- **Check against commit:** written with the change.
+
 ### #322 (this record's commit) — An operator's reads of a queue do not pass through its shard's committer
 
 - **Program item:** Queues 10x program, Wave Q1 (L2). The wave's blueprint numbers the owner-decided edges #318-#321 and lists none for this item; this record states what a client can still observe of it.
@@ -4798,7 +4818,7 @@ None of these changes alters a status or code on a path that worked before, and 
 
 - **Program item:** Queues 10x program, Wave Q1 (L5). The wave's blueprint numbers the owner-decided edges #318-#321 and lists none for this item; this record states what a client can observe of it.
 - **Surface:** product: the queue routes (§2.23).
-- **Endpoint:** `POST /v1/queues/{name}/groups/default:claim` with `waitMs > 0`, and the trailing claim of `:ops` (`application::queues::delivery`, `shard::waiters`, `shard::transaction::native_queue::wakes`).
+- **Endpoint:** `POST /v1/queues/{name}/groups/default:claim` with `waitMs > 0`, (`application::queues::delivery`, `shard::waiters`, `shard::transaction::native_queue::wakes`).
 - **Condition:** a claim that found nothing and waits.
 - **Before:** the claim looked again when an operation of this process woke it, or after 5 s. Every send, every settle that ended a lease and every redrive woke every claim parked on the queue, each of which went through the committer again (3.5 to 4.5 claims for each of the replay's requests, `docs/QUEUES-PRICING-BENCHMARK.md` §13.2). Nothing woke it when a scheduled or retrying message fell due: 1.6 s late at p50 and 4.6 s at p99 on an idle queue (§13.4). A pause, a delete and the shard's close were noticed at the next look.
 - **After:** the claim's own answer tells it when the next scheduled or retrying message falls due, and it looks again then. A commit group wakes a parked claim for each message it made due (at most 64, and at most the leases `maxInFlight` leaves), as many as it freed at a cap with work waiting, one when its claims left work behind or when a message now falls due sooner, all of them at a pause, a resume or a delete, and none for an ack that makes nothing due. A claim that leaves while it was woken or while it is the one that knows the next due time hands its turn on. A pause answers `paused: true` and a delete `409 queue_deleting` at once; when the shard closes here (a fence, a move, a stop) the claim answers `503 queue_unavailable`, `Retry-After: 1`, the answer it gave at its next look, at once. A claim held back by the shard's queue state (`limited`) still looks again every 5 s.

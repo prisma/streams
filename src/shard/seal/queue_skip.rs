@@ -495,6 +495,7 @@ mod tests {
             .submit_native_queue(
                 h,
                 NqOp::Claim {
+                    settle: Vec::new(),
                     max: 1,
                     max_bytes: 1 << 20,
                     lease_ms: Some(30_000),

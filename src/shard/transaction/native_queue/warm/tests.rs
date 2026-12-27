@@ -134,6 +134,7 @@ fn send(messages: Vec<SendMessage>) -> NqOp {
 
 async fn lease(e: &ShardEngine, max: usize) -> Vec<DeliveryView> {
     let claim = NqOp::Claim {
+        settle: Vec::new(),
         max,
         max_bytes: 1 << 20,
         lease_ms: Some(600_000),
@@ -315,33 +316,26 @@ async fn a_queues_rows_are_read_ahead_sixteen_at_a_time() {
     assert_eq!(held.most_in_flight(), AT_ONCE);
 }
 
+/// A claim that settles reads its settles' rows ahead beside its own walk.
 #[test]
-fn batch_op_registers_child_claim_settle_and_sweep_reads() {
+fn a_claims_settles_are_read_ahead_with_it() {
     let mut reads = NativeReads::default();
-    let item = |offset, lease_gen, kind| SettleItem {
-        token: Token { offset, lease_gen },
-        kind,
+    let item = |offset| SettleItem {
+        token: Token {
+            offset,
+            lease_gen: 1,
+        },
+        kind: SettleKind::Ack,
         code: None,
     };
-    reads.add(&NqOp::Batch(vec![
-        NqOp::Settle {
-            items: vec![
-                item(7, 1, SettleKind::Ack),
-                item(12, 2, SettleKind::Release),
-            ],
-        },
-        NqOp::Claim {
-            max: 5,
-            max_bytes: 1024,
-            lease_ms: None,
-            prepared: Vec::new(),
-        },
-        NqOp::Sweep {
-            prepared: Vec::new(),
-        },
-    ]));
-    assert_eq!(reads.claim, 5);
+    reads.add(&NqOp::Claim {
+        settle: vec![item(7), item(12)],
+        max: 5,
+        max_bytes: 1024,
+        lease_ms: None,
+        prepared: Vec::new(),
+    });
+    assert_eq!((reads.claim, reads.sweep), (5, false));
     let rows = [Row::Delivery(7), Row::Delivery(12), Row::Range(0)];
     assert!(reads.rows.iter().eq(&rows), "both share a range row");
-    assert!(reads.sweep);
 }

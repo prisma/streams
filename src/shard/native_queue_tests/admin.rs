@@ -4,7 +4,10 @@
 //! past the earlier incarnation's offsets.
 #![cfg(test)]
 use super::{HASH, claim, clocked, create, engine, msg, op, send_op, settle, state, stored};
-use crate::native_queue::{DeliveryState, NqOp, NqOut, NqRefusal, QueueConfig, SettleKind, keys};
+use crate::native_queue::{
+    DeliveryState, DeliveryView, NqOp, NqOut, NqRefusal, QueueConfig, SettleItem, SettleKind,
+    SettleOutcome, Token, keys,
+};
 
 /// Four messages sent at the queue's clock: 0 is leased, so the frontier is at 1; 2 is cancelled
 /// untaken, then cancelled again. A peek lists 0 by its delivery and 1 and 3 from the lane, and a
@@ -87,84 +90,6 @@ async fn a_queue_created_again_starts_its_frontier_past_the_earlier_incarnations
     assert_eq!(d.iter().map(|v| v.offset).collect::<Vec<_>>(), vec![3]);
 }
 
-/// `NqOp::Batch` executes `Send`, `Claim`, `Settle`, and `Get` sequentially on
-/// one `NativeStage` within a single committer turn, returns first-op refusals
-/// directly, and stops cleanly with an inline error after earlier steps commit.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn nq_batch_executes_mixed_ops_and_handles_refusals_truthfully() {
-    let cfg = QueueConfig {
-        max_queued_messages: Some(2),
-        ..Default::default()
-    };
-    let (e, _db, _c) = clocked("nq-batch", cfg).await;
-
-    // Single turn: send 2, claim 1, read stats.
-    let batch = NqOp::Batch(vec![
-        send_op(vec![msg("one"), msg("two")]),
-        NqOp::Claim {
-            max: 1,
-            max_bytes: 1 << 20,
-            lease_ms: Some(30_000),
-            prepared: Vec::new(),
-        },
-        NqOp::Get,
-    ]);
-    let NqOut::Batch(results) = op(&e, batch).await.unwrap() else {
-        panic!("expected NqOut::Batch");
-    };
-    assert_eq!(results.len(), 3);
-    let first_delivery = match &results[1] {
-        Ok(NqOut::Claimed { deliveries, .. }) => {
-            assert_eq!(deliveries.len(), 1);
-            deliveries[0].clone()
-        }
-        other => panic!("expected claimed delivery: {other:?}"),
-    };
-    assert!(matches!(
-        &results[2],
-        Ok(NqOut::Stats(s)) if s.queued_messages == 2 && s.leased == 1
-    ));
-
-    // First-op refusal returns Err directly.
-    let first_err = op(&e, NqOp::Batch(vec![send_op(vec![msg("overflow")])])).await;
-    assert_eq!(
-        first_err.unwrap_err(),
-        crate::native_queue::NqRefusal::QueueFull
-    );
-
-    // Mid-batch refusal after settle commits returns Ok(Batch([Ok(Settled), Err(QueueFull)])).
-    // Settle acks offset 0 (leaving 1 queued), then sending 2 exceeds max_queued_messages=2.
-    let partial = NqOp::Batch(vec![
-        super::settle(vec![(
-            first_delivery.offset,
-            first_delivery.lease_gen,
-            crate::native_queue::SettleKind::Ack,
-        )]),
-        send_op(vec![msg("a"), msg("b")]),
-        NqOp::Get,
-    ]);
-    let NqOut::Batch(partial_res) = op(&e, partial).await.unwrap() else {
-        panic!("expected NqOut::Batch");
-    };
-    assert_eq!(
-        partial_res.len(),
-        2,
-        "later ops stop after mid-batch refusal"
-    );
-    assert!(matches!(&partial_res[0], Ok(NqOut::Settled(r)) if r.len() == 1));
-    assert_eq!(
-        partial_res[1].as_ref().unwrap_err(),
-        &crate::native_queue::NqRefusal::QueueFull
-    );
-
-    // Unsupported sub-op returns Internal error.
-    let bad = op(&e, NqOp::Batch(vec![NqOp::Pause { paused: true }])).await;
-    assert!(matches!(
-        bad,
-        Err(crate::native_queue::NqRefusal::Internal(_))
-    ));
-}
-
 /// A page of the failed view starts at its cursor however many failed
 /// messages lie before it. Before: a page read 10,000 rows from the front to
 /// find the message its cursor named, and one past those was not found, so
@@ -190,4 +115,56 @@ async fn a_failed_page_starts_at_a_cursor_past_ten_thousand_rows() {
     let offsets: Vec<u64> = items.iter().map(|v| v.offset).collect();
     let want = (vec![10_021, 10_022, 10_023], Some((c, 10_023)));
     assert_eq!((offsets, next), want);
+}
+
+/// **A claim that settles is one operation.** At `maxInFlight` 1, a claim that
+/// acks the held lease takes the next message in the same commit group, one
+/// write where a settle and a claim are two; a claim that settles and finds
+/// nothing still writes its settle, and one with nothing to settle or to find
+/// writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_claim_settles_and_leases_in_one_commit_group() {
+    let mut cfg = QueueConfig::default();
+    cfg.group.max_in_flight = 1;
+    let (e, db, _c) = clocked("nq-claim-settles", cfg).await;
+    op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
+    let groups = || e.timings.lock().unwrap().len();
+    let ack = |lease: &DeliveryView| SettleItem {
+        token: Token {
+            offset: lease.offset,
+            lease_gen: lease.lease_gen,
+        },
+        kind: SettleKind::Ack,
+        code: None,
+    };
+    let settling = |settle| NqOp::Claim {
+        settle,
+        max: 1,
+        max_bytes: 1 << 20,
+        lease_ms: Some(30_000),
+        prepared: Vec::new(),
+    };
+    let mut lease = claim(&e, 1).await.remove(0);
+    for (left, taken) in [(1, Some(1)), (0, None)] {
+        let before = groups();
+        let answer = op(&e, settling(vec![ack(&lease), ack(&lease)])).await;
+        let NqOut::Claimed {
+            deliveries,
+            settled,
+            ..
+        } = answer.unwrap()
+        else {
+            panic!("a claim answers deliveries")
+        };
+        let outcomes: Vec<_> = settled.iter().map(|r| r.outcome).collect();
+        assert_eq!(outcomes, [SettleOutcome::Ok, SettleOutcome::Stale]);
+        assert_eq!(deliveries.first().map(|d| d.offset), taken);
+        assert_eq!(groups() - before, 1, "one group, one WAL write");
+        let s = state(&db).await;
+        assert_eq!((s.queued_messages, s.leased), (left, left));
+        lease = deliveries.into_iter().next().unwrap_or(lease);
+    }
+    let before = groups();
+    op(&e, settling(Vec::new())).await.unwrap();
+    assert_eq!(groups(), before, "an empty claim writes nothing");
 }

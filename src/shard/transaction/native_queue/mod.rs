@@ -96,14 +96,11 @@ impl CommitTransaction<'_> {
         }
         let t = now_ms().max(st.state.clock);
         st.now = t;
-        if st.state.deleting
-            && !matches!(op, NqOp::DeleteStep { .. } | NqOp::Get | NqOp::BeginDelete)
-        {
+        if st.state.deleting && !matches!(op, NqOp::DeleteStep { .. } | NqOp::BeginDelete) {
             return Err(NqRefusal::Deleting);
         }
         match op {
             NqOp::Create { .. } => unreachable!("handled above"),
-            NqOp::Get => Ok(NqOut::Stats(Box::new(st.state.clone()))),
             NqOp::Update {
                 group,
                 max_queued_bytes,
@@ -120,15 +117,26 @@ impl CommitTransaction<'_> {
                     .await
             }
             NqOp::Claim {
+                settle,
                 max,
                 max_bytes,
                 lease_ms,
                 prepared,
             } => {
-                self.nq_claim(local, st, (max, max_bytes, lease_ms, prepared), t)
-                    .await
+                // First, so the claim leases into the room they make.
+                let done = self.nq_settle(hash, st, settle, t).await?;
+                let mut out = self
+                    .nq_claim(local, st, (max, max_bytes, lease_ms, prepared), t)
+                    .await;
+                if let Ok(NqOut::Claimed { settled, .. }) = &mut out {
+                    *settled = done;
+                }
+                out
             }
-            NqOp::Settle { items } => self.nq_settle(hash, st, items, t).await,
+            NqOp::Settle { items } => {
+                let settled = self.nq_settle(hash, st, items, t).await;
+                settled.map(NqOut::Settled)
+            }
             NqOp::Pause { paused } => {
                 st.state.paused = paused;
                 st.state_dirty = true;
@@ -173,57 +181,7 @@ impl CommitTransaction<'_> {
                     version: st.state.wakeup_version,
                 })
             }
-            NqOp::Batch(ops) => self.nq_batch(local, hash, st, (ops, t)).await,
         }
-    }
-
-    /// Execute a sequence of batchable queue operations (`Send`, `Claim`,
-    /// `Settle`, `Get`) on one `NativeStage` within a single commit group.
-    /// If the first op refuses, the whole batch returns that refusal; if a
-    /// later op refuses after earlier ops already staged writes in this
-    /// `WriteBatch`, that refusal is returned in `results` and later ops stop.
-    async fn nq_batch(
-        &mut self,
-        local: &mut StreamOverlay,
-        hash: [u8; 16],
-        st: &mut NativeStage,
-        batch: (Vec<NqOp>, i64),
-    ) -> NqResult {
-        let (ops, t) = batch;
-        let mut results = Vec::with_capacity(ops.len());
-        for op in ops {
-            let step = match op {
-                NqOp::Get => Ok(NqOut::Stats(Box::new(st.state.clone()))),
-                NqOp::Send {
-                    messages,
-                    subkey,
-                    key_version,
-                } => {
-                    self.nq_send(local, hash, st, (messages, subkey, key_version, t))
-                        .await
-                }
-                NqOp::Claim {
-                    max,
-                    max_bytes,
-                    lease_ms,
-                    prepared,
-                } => {
-                    self.nq_claim(local, st, (max, max_bytes, lease_ms, prepared), t)
-                        .await
-                }
-                NqOp::Settle { items } => self.nq_settle(hash, st, items, t).await,
-                _ => Err(NqRefusal::Internal("unsupported op in queue batch".into())),
-            };
-            match step {
-                Ok(out) => results.push(Ok(out)),
-                Err(refusal) if results.is_empty() => return Err(refusal),
-                Err(refusal) => {
-                    results.push(Err(refusal));
-                    break;
-                }
-            }
-        }
-        Ok(NqOut::Batch(results))
     }
 
     /// Advance the queue clock to `t` (§5.5); called by every operation

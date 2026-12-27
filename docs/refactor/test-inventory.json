@@ -463,6 +463,17 @@
     "scenarios": []
   },
   {
+    "name": "a_claim_settles_first_and_takes_into_the_room_it_made",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "2a2595c6b6b5b118c85ca01b67d8cbb38de68a3fafb20a799f24d62afeb14764",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_claims.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_claim_that_leaves_hands_the_next_due_time_on",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -471,6 +482,28 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/queue_waits.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_claim_that_settles_meets_a_settles_gates",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "1055e776429cf68f1c3d12dd5ef1659e876b253fb10986e8449cad85ab4ac0b9",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_claims.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_claim_with_an_invalid_settle_does_nothing_and_a_paused_one_settles",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "4d3afd9cdb251a9e38fde33a19504fe2c244283d2ffac242f30c53712a8d0b70",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_claims.rs",
     "scenarios": []
   },
   {
@@ -3908,7 +3941,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "cf3e7e5ef0af6cc627cd03e243ccea7f5a5eaf36579695fe97c85478e23aa16e",
+    "function_sha256": "8695f7c5ac9f8c828df3033e9ab6da1574e303397693b167ba924502e17b7d54",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/queue_overload.rs",
@@ -4299,6 +4332,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_closure_debts.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_refused_claims_settles_stand_and_are_stale_when_sent_again",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "6d988fa7ecbd898b32cbfec9267a87dc3e1583facef45c79144378b068d0add4",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_claims.rs",
     "scenarios": []
   },
   {
@@ -6310,6 +6354,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/live_wait.rs",
+    "scenarios": []
+  },
+  {
+    "name": "a_waiting_claim_has_settled_before_it_waits",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "4f7faf81fb0e7549d748a198be305ebe43eeb5677f83659d1cf1568ec5515d85",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_claims.rs",
     "scenarios": []
   },
   {
@@ -10331,61 +10386,6 @@
     "scenarios": []
   },
   {
-    "name": "ops_non_trailing_claim_failure_preserves_subsequent_committed_ops",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "8d7093e15707b74afe32088bc47bf58b0239853e43f73f1a4940d7bb134d87b3",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/queue_segments.rs",
-    "scenarios": []
-  },
-  {
-    "name": "ops_runs_send_claim_settle_and_stats_in_one_round_trip",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "8191e5f635ee618984822f05c8394409a19950c0a63de53da28f061643bb18ce",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/queue_segments.rs",
-    "scenarios": []
-  },
-  {
-    "name": "ops_settle_commits_before_long_poll_tail_claim_wakes",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "f1f306ae528b6209710e57a9916fcf3425c0989e3cc3f90cba880f60028085e9",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/queue_segments.rs",
-    "scenarios": []
-  },
-  {
-    "name": "ops_trailing_claim_failure_preserves_prior_results_and_avoids_self_wake",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "10d375d286f2ceab4cc62228ef1b2559248cb81a2e77f68fb1f8ae8ff63fdb8a",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/queue_segments.rs",
-    "scenarios": []
-  },
-  {
-    "name": "ops_validates_limits_and_reports_mid_batch_refusals",
-    "attributes": [
-      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
-    ],
-    "function_sha256": "5975b25cc64d2dc9de9f7fa3ce86350d2839739d840b8968fba9de094bf8315c",
-    "mechanisms": [],
-    "configuration": [],
-    "file": "src/dst/tests/queue_segments.rs",
-    "scenarios": []
-  },
-  {
     "name": "opted_out_foreign_product_stream_create_answers_retryable_not_stream_owner",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -13609,6 +13609,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/layout8_ranges.rs",
+    "scenarios": []
+  },
+  {
+    "name": "the_ops_verb_is_gone",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "ccd5c546b818a6eb620b3036da912e930bdf97addab2591e51be648dbfe74001",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_claims.rs",
     "scenarios": []
   },
   {

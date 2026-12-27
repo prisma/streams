@@ -528,6 +528,7 @@ async fn a_group_counts_only_the_requests_that_staged_a_write() {
         (CommitOp::NativeQueue { hash, op, resp }, reply)
     };
     let claim = || NqOp::Claim {
+        settle: Vec::new(),
         max: 1,
         max_bytes: 1 << 20,
         lease_ms: Some(30_000),

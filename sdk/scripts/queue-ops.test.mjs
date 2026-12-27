@@ -1,141 +1,111 @@
-// Multi-operation queue batches (`queue.ops()` and `process({ combineSettleAndClaim: true })`).
+// Claims that settle earlier leases in the same request (`queue.claim({ settle })`
+// and `process()`, which sends its pending settles with its next claim), and the
+// `:ops` verb they replace.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { KEY, cell, json, parked, until, wireMessage } from "./queue-helpers.mjs";
+import { StreamsError } from "../dist/index.js";
+import { KEY, cell, claims, json, parked, settledOk, settles, until, wireMessage } from "./queue-helpers.mjs";
 
-test("queue.ops posts send, settle, claim, and stats to :ops and parses claimed messages", async () => {
-  const { queue, requests } = cell((r) => {
-    assert.equal(r.method, "POST");
-    assert.equal(r.path, "/v1/queues/emails:ops");
-    return json({
-      results: [
-        { op: "settle", results: [{ token: "lt_0", outcome: "ok", acceptedLate: false }] },
-        { op: "send", results: [{ id: "msg_2", enqueuedAt: 10, availableAt: 10, duplicate: false }] },
-        { op: "claim", messages: [wireMessage(2, { n: 2 })], paused: false },
-        {
-          op: "stats",
-          stats: {
-            due: 0, scheduled: 0, leased: 1, retrying: 0, failed: 0,
-            nextAvailableAt: null, paused: false,
-            retentionGap: { count: 0 }, queuedBytes: 16, queuedMessages: 1,
-            counters: {
-              sent: 2, delivered: 2, acked: 1, retried: 0, failed: 0, expired: 0,
-              discarded: 0, redriven: 0, stale: 0, unreadable: 0, internalUnleases: 0,
-            },
-          },
-        },
-      ],
-    });
-  });
+const ok = (token) => ({ token, outcome: "ok", acceptedLate: false });
 
-  const out = await queue.ops([
-    { op: "settle", ops: [{ token: "lt_0", op: "ack" }] },
-    { op: "send", messages: [{ body: { n: 2 }, dedupKey: "k2" }] },
-    { op: "claim", max: 1, lease: "1m", waitMs: 0 },
-    { op: "stats" },
-  ]);
-
+test("queue.claim carries settle and answers settled beside the messages", async () => {
+  const settled = [ok("lt_0"), { token: "lt_9", outcome: "stale", acceptedLate: false }];
+  const { queue, requests } = cell(() => json({ messages: [wireMessage(2)], paused: false, settled }));
+  const settle = [{ token: "lt_0", op: "ack" }, { token: "lt_9", op: "retry", delayMs: 5 }];
+  const got = await queue.claim({ max: 1, lease: "1m", waitMs: 0, settle });
   assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, "/v1/queues/emails/groups/default:claim");
   assert.equal(requests[0].headers["streams-encryption-key"], KEY);
-  assert.deepEqual(requests[0].body.ops[2], { op: "claim", max: 1, leaseMs: 60_000, waitMs: 0 });
-  assert.equal(out[0].op, "settle");
-  assert.equal(out[1].op, "send");
-  assert.equal(out[2].op, "claim");
-  assert.deepEqual(out[2].messages[0].body, { n: 2 });
-  assert.equal(out[3].op, "stats");
-  assert.equal(out[3].stats.leased, 1);
+  assert.deepEqual(requests[0].body, { max: 1, leaseMs: 60_000, waitMs: 0, settle });
+  assert.deepEqual(got.settled, settled);
+  assert.deepEqual(got.messages[0].body, { n: 2 });
 });
 
-test("queue.ops omits the encryption key for keyless settle + stats", async () => {
-  const { queue, requests } = cell(
-    () => json({ results: [{ op: "settle", results: [] }, { op: "stats", stats: { due: 0 } }] }),
-    {},
-  );
-  await queue.ops([{ op: "settle", ops: [] }, { op: "stats" }]);
-  assert.equal("streams-encryption-key" in requests[0].headers, false);
+test("a claim without settle sends none and answers none", async () => {
+  const { queue, requests } = cell(() => json({ messages: [], paused: false }));
+  const got = await queue.claim({ waitMs: 0 });
+  assert.deepEqual(requests[0].body, { waitMs: 0 });
+  assert.equal("settled" in got, false);
 });
 
-test("process({ combineSettleAndClaim: true }) piggybacks pending ack onto the next claim via :ops", async () => {
+test("queue.ops is gone: no SDK request names :ops", async () => {
+  const { queue } = cell(() => json({}));
+  assert.equal(queue.ops, undefined);
+});
+
+/** A cell whose nth claim is answered by the nth of `answers`, later ones
+ * parked; a claim's settles are answered unless its answer refuses it. */
+function workerCell(...answers) {
   let step = 0;
-  const { queue, requests } = cell((r, signal) => {
-    if (r.path.endsWith(":claim")) {
-      assert.equal(step++, 0, "only initial cold claim uses :claim");
-      return json({ messages: [wireMessage(1, { n: 1 })] });
-    }
-    if (r.path.endsWith(":ops")) {
-      if (step++ === 1) {
-        return json({
-          results: [
-            { op: "settle", results: [{ token: "lt_1", outcome: "ok", acceptedLate: false }] },
-            { op: "claim", messages: [wireMessage(2, { n: 2 })], paused: false },
-          ],
-        });
-      }
-      return parked(signal);
-    }
-    if (r.path.endsWith(":settle")) {
-      return json({ results: r.body.ops.map((o) => ({ token: o.token, outcome: "ok", acceptedLate: false })) });
-    }
-    throw new Error(`unexpected ${r.method} ${r.path}`);
+  return cell((r, signal) => {
+    if (r.path.endsWith(":settle")) return settledOk(r);
+    if (!r.path.endsWith(":claim")) throw new Error(`unexpected ${r.method} ${r.path}`);
+    const answer = answers[step++];
+    if (answer === undefined) return parked(signal);
+    if (answer.error !== undefined) return json(answer, answer.error.status);
+    return json({ paused: false, ...answer, settled: r.body.settle?.map((op) => ok(op.token)) });
   });
+}
 
-  const seen = [];
-  const settled = [];
-  const errors = [];
-  const worker = queue.process(
-    async (msg) => { seen.push(msg.body.n); },
-    {
-      concurrency: 1,
-      onSettle: (msg, _op, outcome) => settled.push([msg.id, outcome.outcome]),
-      onError: (err) => errors.push(err),
-    },
-  );
-  await until(() => seen.length === 2 && settled.length >= 1);
+/** A worker of one handler at a time, and what it reported. */
+function run(queue, handler = () => {}) {
+  const seen = { handled: [], settled: [], errors: [] };
+  const worker = queue.process(async (msg) => { seen.handled.push(msg.body.n); return handler(msg); }, {
+    concurrency: 1,
+    onSettle: (msg, op, outcome) => seen.settled.push([msg.id, op.op, outcome.outcome]),
+    onError: (error) => seen.errors.push(error.code),
+  });
+  return { worker, seen };
+}
+
+test("process() sends the pending ack with its next claim and nothing with its first", async () => {
+  const { queue, requests } = workerCell({ messages: [wireMessage(1)] }, { messages: [wireMessage(2)] });
+  const { worker, seen } = run(queue);
+  await until(() => seen.handled.length === 2 && seen.settled.length === 1);
+  const sent = requests.map((r) => [r.path.split(":").at(-1), r.body.settle]);
+  assert.deepEqual(sent.slice(0, 2), [["claim", undefined], ["claim", [{ token: "lt_1", op: "ack" }]]]);
+  await until(() => claims(requests).length === 3);
   await worker.stop();
   await worker.closed;
-
-  assert.deepEqual(seen, [1, 2]);
-  assert.equal(settled.length, 2, "stop() must restore and drain aborted in-flight combined settles");
-  assert.equal(errors.length, 0, "clean stop() must not surface AbortError on combined :ops");
-  const opsReqs = requests.filter((r) => r.path.endsWith(":ops"));
-  assert.ok(opsReqs.length >= 1, "combined settle+claim used :ops");
-  assert.equal(opsReqs[0].body.ops[0].op, "settle");
-  assert.deepEqual(opsReqs[0].body.ops[0].ops, [{ token: "lt_1", op: "ack" }]);
-  assert.equal(opsReqs[0].body.ops[1].op, "claim");
+  // The third claim was parked with the second ack: stop() aborts it and
+  // settles again, since only the server knows whether it had.
+  assert.deepEqual(requests.at(-1).body, { ops: [{ token: "lt_2", op: "ack" }] });
+  assert.deepEqual(seen.settled, [["msg_1", "ack", "ok"], ["msg_2", "ack", "ok"]]);
+  assert.deepEqual(seen.errors, [], "a clean stop surfaces no abort");
 });
 
-test("process({ combineSettleAndClaim: true }) resolves settles and surfaces fatal claim error", async () => {
-  let step = 0;
-  const { queue } = cell((r) => {
-    if (r.path.endsWith(":claim")) {
-      assert.equal(step++, 0);
-      return json({ messages: [wireMessage(1, { n: 1 })] });
-    }
-    if (r.path.endsWith(":ops")) {
-      assert.equal(step++, 1);
-      return json({
-        results: [
-          { op: "settle", results: [{ token: "lt_1", outcome: "ok", acceptedLate: false }] },
-          { op: "error", error: { code: "queue_deleting", message: "deleting", retryable: false } },
-        ],
-      });
-    }
-    throw new Error(`unexpected ${r.method} ${r.path}`);
-  });
+test("a claim refused after its settles were sent sends them again, before its backoff is over", async () => {
+  const busy = { error: { code: "read_memory_busy", message: "busy", retryable: true, status: 503 } };
+  // The client's own four attempts, then the worker's.
+  const { queue, requests } = workerCell({ messages: [wireMessage(1)] }, busy, busy, busy, busy);
+  const { worker, seen } = run(queue);
+  await until(() => seen.errors.length === 1, 20_000);
+  const failed = Date.now();
+  await until(() => seen.settled.length === 1);
+  assert.ok(Date.now() - failed < 900, "the ack does not wait for the next claim");
+  assert.deepEqual(seen.settled, [["msg_1", "ack", "ok"]]);
+  assert.deepEqual(seen.errors, ["read_memory_busy"], "the settle itself did not fail");
+  assert.deepEqual(settles(requests).at(-1).body.ops, [{ token: "lt_1", op: "ack" }]);
+  await worker.stop();
+});
 
-  const settled = [];
-  const errors = [];
-  const worker = queue.process(
-    async () => {},
-    {
-      concurrency: 1,
-      combineSettleAndClaim: true,
-      onSettle: (msg, _op, outcome) => settled.push([msg.id, outcome.outcome]),
-      onError: (err) => errors.push(err),
-    },
-  );
-  await assert.rejects(worker.closed, (e) => e.code === "queue_deleting");
-  assert.equal(settled.length, 1);
-  assert.equal(errors.length, 1);
-  assert.equal(errors[0].code, "queue_deleting");
+test("a claim refused for good still settles, then stops the worker", async () => {
+  const gone = { error: { code: "queue_not_found", message: "gone", retryable: false, status: 404 } };
+  const { queue } = workerCell({ messages: [wireMessage(1)] }, gone);
+  const { worker, seen } = run(queue);
+  await assert.rejects(worker.closed, (e) => e instanceof StreamsError && e.code === "queue_not_found");
+  assert.deepEqual(seen.settled, [["msg_1", "ack", "ok"]]);
+  assert.deepEqual(seen.errors, ["queue_not_found"]);
+});
+
+test("a settle the server will not take is reported and the worker claims on without it", async () => {
+  const invalid = { error: { code: "invalid_settle", message: "code", retryable: false, status: 400 } };
+  const { queue, requests } = workerCell({ messages: [wireMessage(1)] }, invalid, { messages: [wireMessage(2)] });
+  const { worker, seen } = run(queue, (msg) => (msg.body.n === 1 ? msg.fail("Not A Code") : undefined));
+  await until(() => seen.handled.length === 2);
+  assert.deepEqual(seen.errors, ["invalid_settle"]);
+  assert.deepEqual(requests.slice(1, 3).map((r) => r.body.settle?.length), [1, undefined]);
+  await worker.stop();
+  await worker.closed;
+  assert.deepEqual(seen.settled, [["msg_2", "ack", "ok"]]);
 });

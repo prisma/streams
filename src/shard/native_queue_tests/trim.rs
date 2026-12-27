@@ -35,6 +35,7 @@ async fn send_sealed(e: &Arc<ShardEngine>, m: SendMessage) {
 async fn claim(e: &ShardEngine, max: usize) -> Vec<(u64, u32)> {
     let (prepared, _) = e.prepare_queue_pages(HASH, usize::MAX).await.unwrap();
     let claim = NqOp::Claim {
+        settle: Vec::new(),
         max,
         max_bytes: 1 << 20,
         lease_ms: Some(30_000),

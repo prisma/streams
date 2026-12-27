@@ -325,7 +325,10 @@ At the top of `<out>/`:
   concurrency (or 2), enough for twice the peak rate, and at most 64. Each
   loop claims up to 10 messages (`leaseMs` 30000, `waitMs` 20000), sleeps a
   handler latency drawn uniformly from 50-500 ms per batch, and settles the
-  batch in one request. Each message is settled by its fate:
+  batch with its next claim (`settle` on `:claim`, as the SDK's `QueueRunner`
+  sends it). `--settles alone` settles each batch in a request of its own
+  instead, for a server without edge #321 or to price the difference. Each
+  message is settled by its fate:
   - **ack**;
   - **retry once, then ack**: at the rate that reproduces 1.0032 deliveries
     per message;
@@ -353,9 +356,10 @@ At the top of `<out>/`:
     0.02 of the scenario's.
 - **Summary** (`replay-summary.json`) holds:
   - totals (`sent`, `delivered`, `acked`, `retried`, `failed`, `claims`,
-    `empty_claims`, `throttled`, `pending`, `lost`, ...);
-  - latency p50/p99 for `send`, `settle`, `claim` (which includes the long
-    poll's wait), `claim_ready` (claims issued when one of their messages was
+    `empty_claims`, `settling_claims`, `throttled`, `pending`, `lost`, ...);
+  - latency p50/p99 for `send`, `settle` (requests that settled and did not
+    wait for work: a settle alone, or a claim of work already due that carried
+    settles), `claim` (which includes the long poll's wait), `claim_ready` (claims issued when one of their messages was
     already due), `lag` (a first delivery's claim time minus `availableAt`),
     `lag_scheduled` (the same, for messages sent with a delay) and `send_lag`
     (schedule to send), over the whole run, warm-up and drain included;

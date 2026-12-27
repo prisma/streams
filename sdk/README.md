@@ -490,11 +490,12 @@ export default {
 
 Operator and inspection helpers on `Queue`: `get()`, `delete()`, `pause()`,
 `resume()`, `message(id)`, `deadLetters()`, `peek()`, `redrive()`, `discard()`,
-`cancel()`, `republish()`, `claim()`, `settle()`, `ops()`, `batcher()`, and
-`deleteWakeup()`. `process()` piggybacks pending settles onto the next claim via
-`POST /v1/queues/{name}:ops` by default (`combineSettleAndClaim: true`); for
-high-throughput producers, use `queue.batcher()` to coalesce concurrent `send()`
-calls into `messages:batch`.
+`cancel()`, `republish()`, `claim()`, `settle()`, `batcher()`, and
+`deleteWakeup()`. A claim can settle earlier leases first, in the same request
+and the same durable write: `claim({ settle: [{ token, op: "ack" }] })` answers
+their outcomes as `settled`. `process()` sends its pending settles that way by
+default (`combineSettleAndClaim: true`); for high-throughput producers, use
+`queue.batcher()` to coalesce concurrent `send()` calls into `messages:batch`.
 
 ## Usage
 

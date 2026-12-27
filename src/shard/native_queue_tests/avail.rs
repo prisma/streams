@@ -337,6 +337,7 @@ async fn a_delivery_ending_at_the_frontier_is_passed_by_the_next_claim() {
 /// A claim of `max` carrying `prepared` pages, as a handler submits it.
 fn claim_prepared(max: usize, prepared: Vec<(u64, bytes::Bytes)>) -> crate::native_queue::NqOp {
     crate::native_queue::NqOp::Claim {
+        settle: Vec::new(),
         max,
         max_bytes: 1 << 20,
         lease_ms: Some(30_000),

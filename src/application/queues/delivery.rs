@@ -10,15 +10,15 @@ use super::{
 };
 use crate::native_queue::{
     DeliveryView, MAX_BATCH, MAX_LEASE_MS, MIN_LEASE_MS, NqOp, NqOut, SendResult, SettleItem,
-    SettleKind, SettleOutcome, Token,
+    SettleKind, SettleOutcome, SettleResult, Token,
 };
 
 /// The longest a claim parks for work (§6.1, under the edge's 30 s).
-pub(super) const MAX_WAIT_MS: i64 = 25_000;
+const MAX_WAIT_MS: i64 = 25_000;
 const DEFAULT_MAX_BYTES: i64 = 1 << 20;
 const MAX_CLAIM_BYTES: i64 = 8 << 20;
 /// Settle operations in one request.
-pub(crate) const MAX_SETTLE_OPS: usize = 1_000;
+const MAX_SETTLE_OPS: usize = 1_000;
 const MAX_ERROR_TEXT: usize = 1_024;
 /// How often a claim the shard's queue state holds back looks again.
 const LIMITED_NAP: Duration = Duration::from_secs(5);
@@ -52,6 +52,10 @@ pub(crate) struct Claimed {
     /// nothing new (edge change #246); absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) limited: Option<&'static str>,
+    /// The claim's own settles, in their order; absent when it carried no
+    /// `settle` (edge change #321).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) settled: Option<Vec<Settled>>,
 }
 
 impl QueueService {
@@ -115,12 +119,18 @@ impl QueueService {
     /// (an empty claim writes nothing, so a parked claim costs no store
     /// writes). While it waits the request is parked (`admission::park`), as a
     /// read's wait is.
+    ///
+    /// Its own settles run first, with its first look at the queue, in one
+    /// commit group: they are durable before the claim waits, and stand
+    /// whatever it then finds. Sent again after a refusal, they are `stale`.
     pub(crate) async fn claim(
         &self,
         t: &QueueTarget,
         key: &QueueKey,
-        input: ClaimInput,
+        mut input: ClaimInput,
     ) -> Result<Claimed, QueueFailure> {
+        let settles = input.settle.take().map(|ops| Settles::parse(t, ops));
+        let (mut settles, mut settled) = (settles.transpose()?, None);
         let op = self.claim_op(&input)?;
         let wait = input.wait_ms.unwrap_or(0).clamp(0, MAX_WAIT_MS);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait.unsigned_abs());
@@ -137,7 +147,8 @@ impl QueueService {
                 n.enable();
             }
             let (prepared, through, hold) = prepare_lane(t, op.max_bytes, deadline).await?;
-            let answer = self.op(t, op.clone_claim(prepared)).await;
+            let settle = settles.as_mut().map(Settles::take_items);
+            let answer = self.op(t, op.look(prepared, settle)).await;
             // The prepared pages are the committer's now: their hold ends
             // here, before the reply's own reservation and before a park
             // (S3b-DESIGN §6.4).
@@ -148,7 +159,12 @@ impl QueueService {
                     paused,
                     limited,
                     next_due_at,
-                } => (deliveries, paused, limited, next_due_at),
+                    settled: results,
+                } => {
+                    let first = settles.take().map(|s| s.render(results));
+                    settled = first.or(settled);
+                    (deliveries, paused, limited, next_due_at)
+                }
                 other => return Err(unexpected(&other)),
             };
             turn.owed = parked.is_some() && next_due_at.is_some();
@@ -168,6 +184,7 @@ impl QueueService {
                     messages,
                     paused,
                     limited: limited.then_some("shard_queue_state"),
+                    settled,
                 });
             }
             let nap = nap(limited, next_due_at).min(deadline - now);
@@ -183,11 +200,7 @@ impl QueueService {
         }
     }
 
-    pub(super) async fn resealed_past(
-        &self,
-        t: &QueueTarget,
-        through: u64,
-    ) -> Result<bool, QueueFailure> {
+    async fn resealed_past(&self, t: &QueueTarget, through: u64) -> Result<bool, QueueFailure> {
         let sealed = t
             .engine
             .queue_sealed_boundary(t.hash)
@@ -196,7 +209,7 @@ impl QueueService {
         Ok(sealed > through)
     }
 
-    pub(super) fn claim_op(&self, input: &ClaimInput) -> Result<ClaimOp, QueueFailure> {
+    fn claim_op(&self, input: &ClaimInput) -> Result<ClaimOp, QueueFailure> {
         let negative = [input.max, input.max_bytes, input.lease_ms, input.wait_ms]
             .iter()
             .any(|v| v.is_some_and(|v| v < 0));
@@ -230,7 +243,7 @@ impl QueueService {
     /// refused: 429 `container_memory_pressure` at its project's line, 503
     /// `read_memory_busy` for the instance's read memory, both retryable
     /// after 1 s.
-    pub(super) async fn reserve_leased(
+    async fn reserve_leased(
         &self,
         t: &QueueTarget,
         deliveries: &[DeliveryView],
@@ -254,7 +267,7 @@ impl QueueService {
     /// envelope will not open fails alone as `unreadable` and the others
     /// are answered. A read the store does not answer gives every lease
     /// back without spending an attempt or a release and answers 503 (§6.1).
-    pub(super) async fn leased_messages(
+    async fn leased_messages(
         &self,
         t: &QueueTarget,
         key: &QueueKey,
@@ -304,35 +317,15 @@ impl QueueService {
         t: &QueueTarget,
         ops: Vec<SettleOp>,
     ) -> Result<Vec<Settled>, QueueFailure> {
-        if ops.len() > MAX_SETTLE_OPS {
-            return Err(fail(
-                FailureClass::Invalid,
-                "invalid_settle",
-                "a settle carries at most 1,000 operations",
-            ));
+        let mut settles = Settles::parse(t, ops)?;
+        let items = settles.take_items();
+        if items.is_empty() {
+            return Ok(settles.render(Vec::new()));
         }
-        let parsed = super::ops::parse_settle_ops(t, ops)?;
-        let results = if parsed.items.is_empty() {
-            Vec::new()
-        } else {
-            let settled = self
-                .op(
-                    t,
-                    NqOp::Settle {
-                        items: parsed.items,
-                    },
-                )
-                .await?;
-            match settled {
-                NqOut::Settled(results) => results,
-                other => return Err(unexpected(&other)),
-            }
-        };
-        Ok(super::ops::render_settled(
-            parsed.tokens,
-            parsed.parsed,
-            results,
-        ))
+        match self.op(t, NqOp::Settle { items }).await? {
+            NqOut::Settled(results) => Ok(settles.render(results)),
+            other => Err(unexpected(&other)),
+        }
     }
 
     /// Republish (§7.3): each named message's envelope, read with the
@@ -383,7 +376,7 @@ impl QueueService {
     }
 }
 
-pub(super) fn sent(t: &QueueTarget, r: &SendResult) -> Sent {
+fn sent(t: &QueueTarget, r: &SendResult) -> Sent {
     Sent {
         id: t.id(r.offset),
         enqueued_at: r.enqueued_at,
@@ -432,15 +425,22 @@ fn nap(limited: bool, next_due_at: Option<i64>) -> Duration {
 }
 
 /// A claim's committer arguments, reissued on each long-poll round.
-pub(super) struct ClaimOp {
-    pub(super) max: usize,
-    pub(super) max_bytes: u64,
-    pub(super) lease_ms: Option<i64>,
+struct ClaimOp {
+    max: usize,
+    max_bytes: u64,
+    lease_ms: Option<i64>,
 }
 
 impl ClaimOp {
-    pub(super) fn clone_claim(&self, prepared: Vec<(u64, bytes::Bytes)>) -> NqOp {
+    /// One look at the queue: with the lane's pages `prepared` for it and, on
+    /// the claim's first, the leases it settles.
+    fn look(
+        &self,
+        prepared: Vec<crate::native_queue::PreparedPage>,
+        settle: Option<Vec<SettleItem>>,
+    ) -> NqOp {
         NqOp::Claim {
+            settle: settle.unwrap_or_default(),
             max: self.max,
             max_bytes: self.max_bytes,
             lease_ms: self.lease_ms,
@@ -449,8 +449,59 @@ impl ClaimOp {
     }
 }
 
+/// A request's settle operations, checked: what the committer takes, and which
+/// answer each of the request's tokens gets.
+struct Settles {
+    items: Vec<SettleItem>,
+    /// Each operation's token, and whether it names a lease of this queue.
+    tokens: Vec<(String, bool)>,
+}
+
+impl Settles {
+    /// `invalid_settle` when any operation could never be taken: the request
+    /// is refused whole, before it settles or claims anything.
+    fn parse(t: &QueueTarget, ops: Vec<SettleOp>) -> Result<Self, QueueFailure> {
+        if ops.len() > MAX_SETTLE_OPS {
+            return Err(fail(
+                FailureClass::Invalid,
+                "invalid_settle",
+                "a settle carries at most 1,000 operations",
+            ));
+        }
+        let mut items = Vec::with_capacity(ops.len());
+        let mut tokens = Vec::with_capacity(ops.len());
+        for op in ops {
+            let lease = crate::native_queue::keys::parse_lease_token(&t.hash, &op.token);
+            if let Some(lease) = lease {
+                items.push(settle_item(lease, &op)?);
+            }
+            tokens.push((op.token, lease.is_some()));
+        }
+        Ok(Self { items, tokens })
+    }
+
+    fn take_items(&mut self) -> Vec<SettleItem> {
+        std::mem::take(&mut self.items)
+    }
+
+    /// The answers in request order; a token that names no lease here is
+    /// `stale`.
+    fn render(self, results: Vec<SettleResult>) -> Vec<Settled> {
+        let mut results = results.into_iter();
+        let answer = |(token, ours): (String, bool)| {
+            let r = ours.then(|| results.next()).flatten();
+            Settled {
+                token,
+                outcome: r.as_ref().map_or(SettleOutcome::Stale, |r| r.outcome),
+                accepted_late: r.is_some_and(|r| r.accepted_late),
+            }
+        };
+        self.tokens.into_iter().map(answer).collect()
+    }
+}
+
 /// The times one claim prepares again after a seal raced its preparation.
-pub(super) const RESEAL_RETRIES: u32 = 3;
+const RESEAL_RETRIES: u32 = 3;
 
 /// The lane's sealed pages a claim may lease (S3b-DESIGN §6.2), from the
 /// queue's frontier on, at most `max_bytes` of them; the sealed boundary they
@@ -458,7 +509,7 @@ pub(super) const RESEAL_RETRIES: u32 = 3;
 /// never the claim's budget. Room for them is waited for until `deadline`;
 /// with none by then the claim is refused as one whose leased messages find
 /// no room is (`503 read_memory_busy`), before it leases anything.
-pub(super) async fn prepare_lane(
+async fn prepare_lane(
     t: &QueueTarget,
     max_bytes: u64,
     deadline: tokio::time::Instant,
@@ -552,7 +603,7 @@ fn internal(view: &DeliveryView, kind: SettleKind) -> SettleItem {
 
 /// One operation for the committer: `code` is at most 64 characters of
 /// `[a-z0-9_.-]`, `error` text at most 1 KiB (§6.2).
-pub(super) fn settle_item(token: Token, op: &SettleOp) -> Result<SettleItem, QueueFailure> {
+fn settle_item(token: Token, op: &SettleOp) -> Result<SettleItem, QueueFailure> {
     let invalid = |m: &str| fail(FailureClass::Invalid, "invalid_settle", m);
     if op.code.as_deref().is_some_and(|c| !valid_code(c)) {
         return Err(invalid("code is at most 64 characters of [a-z0-9_.-]"));

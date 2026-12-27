@@ -94,7 +94,7 @@ async fn a_sweep_reports_the_exact_next_deadline_and_parks_the_roster_there() {
         "untaken: retention end"
     );
     assert_eq!(roster(&db).await, Some(c + RETENTION));
-    op(&e, NqOp::Get).await.unwrap();
+    super::touch(&e, QueueConfig::default()).await;
     assert_eq!(
         roster(&db).await,
         Some(c + RETENTION),

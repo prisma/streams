@@ -4,6 +4,7 @@
 //! queue is one stream of the queue kind), and the refusal of queue
 //! streams on the stream surfaces. `application::queues` owns the
 //! workflows; `handlers` renders them.
+mod document;
 mod guard;
 mod handlers;
 mod overload;
@@ -67,7 +68,7 @@ pub(crate) enum Resource {
     GroupView(&'static str),
 }
 
-const QUEUE_VERBS: [&str; 3] = ["cancel", "republish", "ops"];
+const QUEUE_VERBS: [&str; 2] = ["cancel", "republish"];
 const GROUP_VERBS: [&str; 6] = ["claim", "settle", "pause", "resume", "redrive", "discard"];
 const GROUP_VIEWS: [&str; 3] = ["failed", "pending", "wakeup"];
 
@@ -335,6 +336,11 @@ async fn queue_entry_inner(
         Err(r) => return *r,
     };
     let Some(demanded) = scopes(&resource, method) else {
+        // A verb the queue does not have reads as part of its name.
+        let verb = name.rsplit('/').next().is_some_and(|n| n.contains(':'));
+        if resource == Resource::Queue && method == Method::POST && verb {
+            return not_route("unknown_route", "no such queue operation");
+        }
         return super::perr(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
@@ -378,16 +384,20 @@ async fn queue_entry_inner(
         );
     }
     let (parts, incoming) = req.into_parts();
-    let (body, _body_charge) =
-        match overload::body(state, principal.as_ref(), method, &resource, incoming).await {
-            Ok(body) => body,
-            Err(r) => return *r,
-        };
+    let body = overload::body(state, principal.as_ref(), method, &resource, incoming);
+    let overload::Body {
+        document,
+        bytes,
+        charge: _body_charge,
+    } = match body.await {
+        Ok(body) => body,
+        Err(r) => return *r,
+    };
     // mt-lint: allow(stream-ref-construction): ingress — the queue route's name qualified with the verified principal's project, as product.rs does
     let sref = tenant_of(state, principal.as_ref()).stream_ref(&name);
     let resp = handlers::dispatch(
         state,
-        handlers::Request::new(sref, resource, method, parts, body),
+        handlers::Request::new(sref, resource, method, parts, (document, bytes)),
         principal.as_ref(),
     )
     .await;
@@ -399,5 +409,3 @@ async fn queue_entry_inner(
 
 #[cfg(test)]
 mod failure_tests;
-#[cfg(test)]
-mod ops_tests;
