@@ -5,7 +5,8 @@ use crate::keyspace::EntityHash;
 
 impl CommitTransaction<'_> {
     /// Leave every staged stream's native queue hot rows
-    /// on its handle (its billing meta rides its applied tail, layout 6 f3),
+    /// on its handle (its billing meta rides its applied tail, layout 6 f3)
+    /// with the wakes the group owes the queue's parked claims,
     /// note what each took for the next heartbeat (`resident::growth`), and
     /// settle staged queue gauge moves in memory. Called once the group
     /// can no longer be refused before its write: a failed write retires the
@@ -48,6 +49,9 @@ fn keep_stream_hot(
     debt: &mut crate::shard::layout::queue_debt::DebtBatch,
 ) {
     let native = local.queue.native.take();
+    if let Some(st) = &native {
+        local.handle.owe_claims(st.wake);
+    }
     local.handle.hot(|hot| {
         if let Some(st) = native {
             if st.exists {

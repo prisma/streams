@@ -205,6 +205,7 @@ impl CommitTransaction<'_> {
         local.fields.next = offset + 1;
         local.fields.logical += m.envelope.len() as u64;
         local.fields.ts = local.fields.ts.max(t);
+        st.became_due = st.became_due.saturating_add(u32::from(available_at <= t));
         st.state.queued_messages += 1;
         st.state.queued_bytes += u64::from(bytes);
         st.state.counters.sent += 1;

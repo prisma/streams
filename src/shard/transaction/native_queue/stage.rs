@@ -36,6 +36,14 @@ pub(in crate::shard::transaction) struct NativeStage {
     pub hints: crate::native_queue::hints::HintRanges,
     /// The sequences of this group's hint rows for the queue.
     pub hint_seqs: Vec<u64>,
+    /// The queue clock of the operation being staged.
+    pub now: i64,
+    /// The messages the group made due at once.
+    pub became_due: u32,
+    /// What a claim could find before the group's first operation, and the
+    /// parked claims the group so far leaves something for (`wakes`).
+    pub found: Option<super::wakes::Claimable>,
+    pub wake: crate::shard::waiters::QueueWake,
 }
 
 impl NativeStage {
@@ -114,6 +122,10 @@ impl NativeStage {
             loaded_frontier: 0,
             hints: crate::native_queue::hints::HintRanges::default(),
             hint_seqs: Vec::new(),
+            now: 0,
+            became_due: 0,
+            found: None,
+            wake: Default::default(),
         }
     }
 

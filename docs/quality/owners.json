@@ -763,6 +763,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::queue_waits",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "Long-poll claims of a native queue over real HTTP rigs (Queues 10x Wave Q1, edge change #323): which parked claims a send, a settle, a due time, a pause and a close wake, counted at the committer; compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/queue_waits.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::queue_overload",
       "path": "src/dst/dst_tests.rs",
       "reason": "Native queues under the cell's overload gates over real HTTP rigs (layout 6A package 1, DESIGN-6A section 4.1): fair shedding, the memory lines, the RSS shed, the in-flight write gate, a full committer, parked claims and a claim's read memory, each asserted on the wire answers and the queues' stored counts; compiler and the full DST suite exercise the module.",
@@ -5271,14 +5279,6 @@
       "path": "src/shard/transaction/native_queue/sweep.rs",
       "reason": "Native-queue module importing its parent's items with super::*, compiler checked; counted so no further glob is admitted.",
       "syntax": "compiler-resolved import; syntax cannot infer exports"
-    },
-    {
-      "category": "global",
-      "count": 1,
-      "owner": "crate::WAITERS",
-      "path": "src/native_queue/mod.rs",
-      "reason": "Process-wide parked-claim waiters per queue (§6.1): a send, settle or redrive in this process wakes the queue's long-poll claims; weak entries pruned on insert, so it holds no queue state and no memory past its waiters.",
-      "syntax": "std :: sync :: RwLock < std :: collections :: BTreeMap < [u8 ; 16] , std :: sync :: Weak < tokio :: sync :: Notify > > , >"
     },
     {
       "category": "macro-dsl",

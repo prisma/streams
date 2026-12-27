@@ -9,9 +9,8 @@
 //! - Validated upfront before touching the shard: 1..=16 ops, at most one
 //!   `claim`, `waitMs > 0` allowed only on the final op, total `send` messages
 //!   <= 1,000, total `settle` items <= 1,000.
-//! - Turn 1 commits every op atomically on one `NativeStage`. Any `send` or
-//!   lease-ending `settle` (`!Extend`) wakes parked long-poll claims on the
-//!   queue immediately after commit.
+//! - Turn 1 commits every op atomically on one `NativeStage`, whose group wakes
+//!   the parked claims it leaves something for.
 //! - If a trailing `claim` with `waitMs > 0` (or a raced seal) returns empty
 //!   and the queue is not paused, preceding writes are already durable and only
 //!   the trailing `claim` parks/retries until messages arrive or `waitMs`
@@ -34,9 +33,7 @@ use super::envelope;
 use super::wire::{QueueOpInput, SendInput, SettleOp};
 use super::{FailureClass, QueueFailure, QueueKey, QueueService, QueueTarget, fail, unexpected};
 use crate::native_queue::rows::{Counters, StateRow};
-use crate::native_queue::{
-    DeliveryView, MAX_BATCH, NqOp, NqOut, NqRefusal, SettleKind, SettleOutcome,
-};
+use crate::native_queue::{DeliveryView, MAX_BATCH, NqOp, NqOut, NqRefusal, SettleOutcome};
 
 /// Maximum operations in one `POST /v1/queues/{name}:ops` request.
 pub(crate) const MAX_BATCH_OPS: usize = 16;
@@ -143,7 +140,6 @@ enum PreparedStep {
     Settle {
         tokens: Vec<String>,
         parsed: Vec<bool>,
-        wakes: bool,
     },
     Claim(ClaimState),
     Stats,
@@ -169,7 +165,6 @@ struct FinishState<'a> {
     key: Option<&'a QueueKey>,
     raw: RawResults,
     first_woken: Option<Woken>,
-    wake_queue: bool,
 }
 
 struct FirstClaim {
@@ -263,7 +258,6 @@ pub(super) struct ParsedSettle {
     pub(super) items: Vec<crate::native_queue::SettleItem>,
     pub(super) tokens: Vec<String>,
     pub(super) parsed: Vec<bool>,
-    pub(super) wakes: bool,
 }
 
 pub(super) fn parse_settle_ops(
@@ -281,14 +275,10 @@ pub(super) fn parse_settle_ops(
         parsed.push(token.is_some());
         tokens.push(op.token);
     }
-    let wakes = items
-        .iter()
-        .any(|item| !matches!(item.kind, SettleKind::Extend { .. }));
     Ok(ParsedSettle {
         items,
         tokens,
         parsed,
-        wakes,
     })
 }
 
@@ -303,7 +293,6 @@ fn prepare_settle(
         PreparedStep::Settle {
             tokens: s.tokens,
             parsed: s.parsed,
-            wakes: s.wakes,
         },
     ))
 }
@@ -361,7 +350,6 @@ impl QueueService {
             key,
             raw,
             first_woken,
-            wake_queue: false,
         };
         self.finish_ops(prepared.steps, &mut state).await
     }
@@ -395,7 +383,7 @@ impl QueueService {
                     let wait_ms = input.wait_ms.unwrap_or(0).clamp(0, MAX_WAIT_MS);
                     let deadline =
                         tokio::time::Instant::now() + Duration::from_millis(wait_ms.unsigned_abs());
-                    let waiter = (wait_ms > 0).then(|| crate::native_queue::waiter(&t.hash));
+                    let waiter = (wait_ms > 0).then(|| t.engine.parked_claims(t.hash));
                     let (pages, through, h) = prepare_lane(t, claim.max_bytes, deadline).await?;
                     hold = h;
                     nq_ops.push(claim.clone_claim(pages));
@@ -441,9 +429,6 @@ impl QueueService {
                 break;
             }
         }
-        if st.wake_queue {
-            crate::native_queue::wake(&st.t.hash);
-        }
         Ok(outputs)
     }
 
@@ -454,11 +439,7 @@ impl QueueService {
         pos: (bool, bool),
     ) -> Result<Option<StepOut>, QueueFailure> {
         match step {
-            PreparedStep::Settle {
-                tokens,
-                parsed,
-                wakes,
-            } => finish_settle(tokens, parsed, wakes, st),
+            PreparedStep::Settle { tokens, parsed } => finish_settle(tokens, parsed, st),
             PreparedStep::Send => finish_send(st),
             PreparedStep::Stats => finish_stats(st),
             PreparedStep::Claim(claim) => self.finish_claim_step(claim, st, pos).await,
@@ -477,15 +458,8 @@ impl QueueService {
                 deliveries,
                 paused,
                 limited,
+                ..
             })) => {
-                // Only wake other waiters when Turn 1 did not drain the queue
-                // ahead of parking on `first_woken`, avoiding a self-wakeup
-                // that would immediately trigger a redundant second Claim turn.
-                let should_wake = std::mem::take(&mut st.wake_queue)
-                    && (!deliveries.is_empty() || claim.wait_ms == 0 || paused);
-                if should_wake {
-                    crate::native_queue::wake(&st.t.hash);
-                }
                 let has_other_committed = has_prior || st.raw.as_slice().iter().any(Result::is_ok);
                 let first = FirstClaim {
                     deliveries,
@@ -587,6 +561,7 @@ impl QueueService {
                 deliveries,
                 paused,
                 limited,
+                ..
             } => Ok((deliveries, paused, limited, through)),
             other => Err(unexpected(&other)),
         }
@@ -596,17 +571,13 @@ impl QueueService {
 fn finish_settle(
     tokens: Vec<String>,
     parsed: Vec<bool>,
-    wakes: bool,
     st: &mut FinishState<'_>,
 ) -> Result<Option<StepOut>, QueueFailure> {
     let settled = if !parsed.iter().any(|&ok| ok) {
         Vec::new()
     } else {
         match st.raw.next() {
-            Some(Ok(NqOut::Settled(r))) => {
-                st.wake_queue |= wakes;
-                r
-            }
+            Some(Ok(NqOut::Settled(r))) => r,
             Some(Err(refusal)) => {
                 return Ok(Some(StepOut {
                     output: op_error(refusal),
@@ -627,15 +598,12 @@ fn finish_settle(
 
 fn finish_send(st: &mut FinishState<'_>) -> Result<Option<StepOut>, QueueFailure> {
     match st.raw.next() {
-        Some(Ok(NqOut::Sent(r))) => {
-            st.wake_queue = true;
-            Ok(Some(StepOut {
-                output: QueueOpOutput::Send {
-                    results: r.iter().map(|s| sent(st.t, s)).collect(),
-                },
-                stop: false,
-            }))
-        }
+        Some(Ok(NqOut::Sent(r))) => Ok(Some(StepOut {
+            output: QueueOpOutput::Send {
+                results: r.iter().map(|s| sent(st.t, s)).collect(),
+            },
+            stop: false,
+        })),
         Some(Err(refusal)) => Ok(Some(StepOut {
             output: op_error(refusal),
             stop: true,
@@ -693,7 +661,7 @@ fn render_empty_settles(steps: Vec<PreparedStep>) -> Vec<QueueOpOutput> {
     steps
         .into_iter()
         .map(|step| match step {
-            PreparedStep::Settle { tokens, parsed, .. } => QueueOpOutput::Settle {
+            PreparedStep::Settle { tokens, parsed } => QueueOpOutput::Settle {
                 results: render_settled(tokens, parsed, Vec::new()),
             },
             _ => unreachable!("non-empty nq_ops when any non-settle step exists"),

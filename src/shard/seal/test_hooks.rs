@@ -110,6 +110,9 @@ pub(crate) struct SealHooks {
     pub(crate) get_bytes: AtomicU64,
     pub(crate) index_bytes: AtomicU64,
     pub(crate) index_gets: AtomicU64,
+    /// Claims a request submitted to the committer (a parked claim submits one
+    /// each time it looks again).
+    pub(crate) queue_claims: AtomicU64,
 }
 
 impl SealState {

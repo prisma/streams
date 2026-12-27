@@ -743,7 +743,7 @@ async fn ops_trailing_claim_failure_preserves_prior_results_and_avoids_self_wake
             .0,
         201
     );
-    let (_engine, hash) = queue_engine(&state, "opserr").await;
+    let (engine, hash) = queue_engine(&state, "opserr").await;
     for n in 1..=2 {
         let body = format!(r#"{{"body":{{"n":{n}}}}}"#);
         assert_eq!(
@@ -765,8 +765,8 @@ async fn ops_trailing_claim_failure_preserves_prior_results_and_avoids_self_wake
     let tok1 = c["messages"][0]["token"].as_str().unwrap().to_owned();
 
     // Observer waiter enabled before Turn 1: empty {settle(tok1), claim(waitMs)}
-    // must NOT fire wake(&hash) while parking.
-    let w = crate::native_queue::waiter(&hash);
+    // must not wake a parked claim while parking.
+    let w = engine.parked_claims(hash);
     let mut obs = Box::pin(w.notified_owned());
     obs.as_mut().enable();
     let ops_body = format!(
@@ -778,7 +778,7 @@ async fn ops_trailing_claim_failure_preserves_prior_results_and_avoids_self_wake
         // Wait 120ms for Turn 1 to commit and park; obs must not wake on Turn 1.
         let woke = tokio::time::timeout(std::time::Duration::from_millis(120), &mut obs).await;
         obs_woke_before_delete = woke.is_ok();
-        // Now delete the queue and wake the parked tail claim so it fails with
+        // Now delete the queue, which wakes the parked tail claim: it fails with
         // queue_deleting / queue_not_found after Turn 1's settle already committed.
         assert_eq!(
             ops_raw(addr, "DELETE", "/v1/queues/opserr", None, "")
@@ -786,7 +786,6 @@ async fn ops_trailing_claim_failure_preserves_prior_results_and_avoids_self_wake
                 .0,
             202
         );
-        crate::native_queue::wake(&hash);
     };
     let ((st, v), ()) = futures_util::future::join(worker, driver).await;
     assert!(

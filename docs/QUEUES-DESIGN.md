@@ -360,9 +360,19 @@ path. A page whose envelope does not open fails its delivery alone, cause
 `unreadable` (§7.1); a failed read releases those deliveries server-side
 with the attempt given back and answers 503, retryable.
 
-With nothing due and `waitMs > 0`, the claim parks until a send, settle, lease
-deadline or the next `availableAt`, up to 25 s. A paused group answers at once
-with `paused: true`. While it waits the request is parked in the live pool
+With nothing due and `waitMs > 0`, the claim parks, up to 25 s, until the next
+scheduled or retrying message falls due (its answer says when) or a commit
+group leaves something for it. The group decides whom it wakes from the queue
+as it found it and as it leaves it (`transaction::native_queue::wakes`): a
+claim for each message it made due, at most the leases `maxInFlight` leaves;
+as many as it freed when it brings the queue below a cap with work waiting;
+one when its claims left work, or when a message now falls due sooner than any
+parked claim was told; every one at a pause, a resume or a delete; none for an
+ack that makes nothing due. A claim that leaves while it was woken, or while it
+is the one that knows the next due time, hands its turn to another parked one.
+The wakes go out when the group is durable, and the engine's close wakes every
+parked claim (edge #323). A paused group answers at once with `paused: true`.
+While it waits the request is parked in the live pool
 and its project's share, out of the in-flight write gate's active count
 (edge change #194). A claim that leased messages reserves exactly their
 bytes in the instance's read memory and its project's read bytes before it

@@ -164,6 +164,7 @@ impl CommitTransaction<'_> {
         row.lease_gen = row.lease_gen.wrapping_add(1);
         row.due_at = due;
         st.state.floors.retry_cycle = st.state.floors.retry_cycle.min(row.cycle_deadline);
+        st.became_due = st.became_due.saturating_add(u32::from(due <= st.now));
         st.state_dirty = true;
         self.nq_put(
             st,

@@ -121,9 +121,7 @@ impl QueueService {
             all: input.all,
             limit: input.limit.unwrap_or(MAX_PAGE).clamp(1, MAX_PAGE),
         };
-        let out = self.op(t, op).await?;
-        crate::native_queue::wake(&t.hash);
-        match out {
+        match self.op(t, op).await? {
             NqOut::Redriven {
                 redriven,
                 remaining,

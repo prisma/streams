@@ -110,6 +110,28 @@ fn raise_floors(
     }
 }
 
+/// Why a claim looked for nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    Paused,
+    /// At one of the queue's own caps, or at its group's `maxInFlight`.
+    Full,
+    /// At the shard's active or failed line, over its container's share.
+    Limited,
+}
+
+impl Kept {
+    /// The answer of a claim kept from looking: only a wake can change it.
+    fn answer(self) -> NqOut {
+        NqOut::Claimed {
+            deliveries: Vec::new(),
+            paused: self == Self::Paused,
+            limited: self == Self::Limited,
+            next_due_at: None,
+        }
+    }
+}
+
 struct ClaimBudget {
     max: usize,
     max_bytes: u64,
@@ -148,11 +170,7 @@ impl CommitTransaction<'_> {
         );
         let (hash, next) = (local.handle.hash, local.fields.next);
         if st.state.paused {
-            return Ok(NqOut::Claimed {
-                deliveries: Vec::new(),
-                paused: true,
-                limited: false,
-            });
+            return Ok(Kept::Paused.answer());
         }
         let room = usize::try_from(
             u64::from(st.state.cfg.group.max_in_flight).saturating_sub(st.state.leased),
@@ -167,20 +185,12 @@ impl CommitTransaction<'_> {
         let capped = s.leased + s.retrying >= s.cfg.max_open_deliveries
             || s.failed >= s.cfg.max_failed_messages;
         if max == 0 || capped {
-            return Ok(NqOut::Claimed {
-                deliveries: Vec::new(),
-                paused: false,
-                limited: false,
-            });
+            return Ok(Kept::Full.answer());
         }
         // Over its container's share at the shard's active or failed line
         // (S3b-DESIGN §8.2-§8.3): nothing new, and the reply says why.
         if self.nq_limited(st, queue_gauges::ACTIVE) || self.nq_limited(st, queue_gauges::FAILED) {
-            return Ok(NqOut::Claimed {
-                deliveries: Vec::new(),
-                paused: false,
-                limited: true,
-            });
+            return Ok(Kept::Limited.answer());
         }
         let (candidates, after) = self.nq_candidates(local, st, (max, &prepared), t).await?;
         let mut budget = ClaimBudget {
@@ -205,7 +215,10 @@ impl CommitTransaction<'_> {
         if st.state_dirty || !out.is_empty() {
             Self::nq_tick(st, t);
         }
+        let left = self.nq_claimable(local, st);
+        let next_due_at = if left.due { Some(t) } else { left.next };
         Ok(NqOut::Claimed {
+            next_due_at: next_due_at.filter(|_| out.is_empty()),
             deliveries: out,
             paused: false,
             limited: false,

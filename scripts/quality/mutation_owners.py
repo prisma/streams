@@ -470,7 +470,7 @@ OWNERS = (
     # reads that a durable and an applied group wake.
     owner('shard_waiters', 'src/shard/waiters.rs',
           'shard::waiters:: dst_tests::parked_handles:: dst_tests::reads_ring:: '
-          'dst_tests::reads_applied::'),
+          'dst_tests::reads_applied:: dst_tests::queue_waits::'),
     owner('shard_resident', 'src/shard/resident.rs',
           'shard:: dst_tests::topology_policy::one_stream_carrying'),
     owner('transaction_publish', 'src/shard/transaction/publish.rs', 'shard::'),
@@ -497,6 +497,7 @@ OWNERS = (
     owner('nq_settle', 'src/shard/transaction/native_queue/settle.rs', 'native_queue'),
     owner('nq_stage', 'src/shard/transaction/native_queue/stage.rs', 'native_queue'),
     owner('nq_sweep', 'src/shard/transaction/native_queue/sweep.rs', 'native_queue'),
+    owner('nq_wakes', 'src/shard/transaction/native_queue/wakes.rs', 'native_queue queue_waits::'),
     owner('nq_warm', 'src/shard/transaction/native_queue/warm.rs', 'native_queue'),
     owner('transaction_tests', 'src/shard/transaction_tests.rs', 'shard::'),
     owner('task_lifecycle_tests', 'src/shard/task_lifecycle_tests.rs', 'shard::'),

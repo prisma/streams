@@ -15,6 +15,7 @@ mod send;
 mod settle;
 pub(super) mod stage;
 mod sweep;
+mod wakes;
 pub(super) mod warm;
 
 use stage::NativeStage;
@@ -60,6 +61,10 @@ impl CommitTransaction<'_> {
             },
         };
         let t = now_ms().max(st.state.clock);
+        st.now = t;
+        if st.found.is_none() {
+            st.found = Some(self.nq_claimable(local, &st));
+        }
         let out = self.nq_dispatch(local, hash, &mut st, op).await;
         if st.exists {
             let by = match &out {
@@ -70,6 +75,8 @@ impl CommitTransaction<'_> {
         }
         self.nq_flush_state(&hash, &mut st);
         self.nq_flush_hints(&hash, &mut st, local.fields.absorbed);
+        let left = self.nq_claimable(local, &st);
+        st.wake = st.found.unwrap_or(left).wakes(left, st.became_due);
         local.queue.native = Some(st);
         self.effects.native_acks.push((resp, out));
     }
@@ -88,6 +95,7 @@ impl CommitTransaction<'_> {
             return Err(NqRefusal::NotFound);
         }
         let t = now_ms().max(st.state.clock);
+        st.now = t;
         if st.state.deleting
             && !matches!(op, NqOp::DeleteStep { .. } | NqOp::Get | NqOp::BeginDelete)
         {

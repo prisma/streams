@@ -4794,6 +4794,27 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** awaiting the owner's ratification. The change itself is the wave's approved blueprint.
 - **Check against commit:** written with the change.
 
+### #323 (this record's commit) — A parked claim is answered when its message falls due, a pause, a delete and a close answer it at once, and a send wakes one claim a message
+
+- **Program item:** Queues 10x program, Wave Q1 (L5). The wave's blueprint numbers the owner-decided edges #318-#321 and lists none for this item; this record states what a client can observe of it.
+- **Surface:** product: the queue routes (§2.23).
+- **Endpoint:** `POST /v1/queues/{name}/groups/default:claim` with `waitMs > 0`, and the trailing claim of `:ops` (`application::queues::delivery`, `shard::waiters`, `shard::transaction::native_queue::wakes`).
+- **Condition:** a claim that found nothing and waits.
+- **Before:** the claim looked again when an operation of this process woke it, or after 5 s. Every send, every settle that ended a lease and every redrive woke every claim parked on the queue, each of which went through the committer again (3.5 to 4.5 claims for each of the replay's requests, `docs/QUEUES-PRICING-BENCHMARK.md` §13.2). Nothing woke it when a scheduled or retrying message fell due: 1.6 s late at p50 and 4.6 s at p99 on an idle queue (§13.4). A pause, a delete and the shard's close were noticed at the next look.
+- **After:** the claim's own answer tells it when the next scheduled or retrying message falls due, and it looks again then. A commit group wakes a parked claim for each message it made due (at most 64, and at most the leases `maxInFlight` leaves), as many as it freed at a cap with work waiting, one when its claims left work behind or when a message now falls due sooner, all of them at a pause, a resume or a delete, and none for an ack that makes nothing due. A claim that leaves while it was woken or while it is the one that knows the next due time hands its turn on. A pause answers `paused: true` and a delete `409 queue_deleting` at once; when the shard closes here (a fence, a move, a stop) the claim answers `503 queue_unavailable`, `Retry-After: 1`, the answer it gave at its next look, at once. A claim held back by the shard's queue state (`limited`) still looks again every 5 s.
+- **Retry semantics:** unchanged.
+- **Who is affected:** long-poll consumers, for the better: a scheduled or delayed message arrives at its time. Which of several parked claims a message reaches is not defined, as before; the longest parked is woken first.
+- **Pinning tests:** `dst::dst_tests::queue_waits::` (new):
+  - `a_send_wakes_a_claim_a_message_and_an_ack_wakes_none` (red before: `claims woken by one message`, `left: 16`, `right: 1`);
+  - `an_ack_at_max_in_flight_wakes_one_claim_and_a_pause_all` (red before: `claims woken by one freed lease`, `left: 8`, `right: 1`);
+  - `a_parked_claim_takes_a_message_when_it_falls_due` (red before: `sent before it parked: 4643 ms late`);
+  - `a_claim_that_leaves_hands_the_next_due_time_on` (red before: `3830 ms late`);
+  - `a_batch_reaches_every_claim_that_can_take_part_of_it`;
+  - and `shard::transaction::native_queue::wakes::tests::a_group_wakes_the_claims_that_can_find_something`, `shard::waiters::tests::a_wake_reaches_the_claims_it_names_and_no_later_one`.
+- **Risk grade and reason:** medium: a lost wake is no longer repaired within 5 s, so each rule that wakes, and each claim that leaves, has to be right; the wakes ride the group's durable dispatch, not the handler that sent the operation, which may be gone.
+- **Status:** awaiting the owner's ratification. The change itself is the wave's approved blueprint.
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

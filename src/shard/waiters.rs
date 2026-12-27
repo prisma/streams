@@ -1,4 +1,5 @@
-//! What a stream's waiting readers wait on, apart from its handle.
+//! What a stream's waiting readers wait on, apart from its handle, and what a
+//! native queue's parked claims wait on.
 //!
 //! A `StreamWaiter` outlives the handle that fires it: a reader parks on the
 //! waiter alone, the handle can be evicted meanwhile, and the handle the next
@@ -11,6 +12,12 @@
 //! a reader waited since, not at all: the reader held a resident handle, so
 //! the load finds that one, or its eviction counted (`resident::evict`) and
 //! loads again.
+//!
+//! A queue's claims park on one `Notify`, which its engine keeps too: a queue
+//! is served by one engine, whose close wakes them all. The committer leaves
+//! what its group owes them on the queue stream's handle (`QueueWake`), and the
+//! group's durable dispatch pays it, so a claim is woken for what it may
+//! lease, never before, and no handler that went away can lose a wake.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,10 +25,27 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use tokio::sync::Notify;
 
-use super::StreamHandle;
+use super::{ShardEngine, StreamHandle};
 
 /// The dead entries a table may hold before the live ones are counted.
 const MIN_SWEEP: usize = 1_024;
+/// The most parked claims one group's durable dispatch wakes: what is left for
+/// more of them the woken ones hand on.
+const CLAIMS_WOKEN: usize = 64;
+/// `HandleWaiter::owed` from here on: every parked claim is owed a wake. No
+/// number of claims reaches it.
+const EVERY_CLAIM: u64 = 1 << 32;
+
+/// The parked claims of a queue a commit group leaves something for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum QueueWake {
+    #[default]
+    None,
+    /// This many, the longest parked first.
+    Claims(u32),
+    /// Every one: what a claim answers changed (a pause, a resume, a delete).
+    All,
+}
 
 /// One stream's wakes.
 #[derive(Debug, Default)]
@@ -58,53 +82,109 @@ impl StreamWaiter {
     }
 }
 
-/// An engine's waiters, by stream: those a handle or a waiting reader holds.
+/// An engine's waiters, by stream: those a handle or a waiting reader holds;
+/// and what the parked claims of each of its queues wait on, by queue.
 #[derive(Default)]
-pub(crate) struct StreamWaiters(Mutex<Table>);
+pub(crate) struct StreamWaiters {
+    streams: Mutex<Table<StreamWaiter>>,
+    claims: Mutex<Table<Notify>>,
+}
 
-#[derive(Default)]
-struct Table {
-    by_stream: HashMap<[u8; 16], Weak<StreamWaiter>>,
+/// Waiters by stream or queue, each held by those that wait on it.
+struct Table<W> {
+    by_hash: HashMap<[u8; 16], Weak<W>>,
     /// The size at which dead entries are dropped: a quarter over the live
     /// ones when they last were, so dropping them costs each new one little.
     sweep_at: usize,
 }
 
-impl Table {
-    fn held(&self, hash: &[u8; 16]) -> Option<Arc<StreamWaiter>> {
-        self.by_stream.get(hash)?.upgrade()
+impl<W> Default for Table<W> {
+    fn default() -> Self {
+        Self {
+            by_hash: HashMap::new(),
+            sweep_at: 0,
+        }
     }
 }
 
-impl StreamWaiters {
-    /// Every table operation leaves it whole, so a poisoned one is used.
-    fn table(&self) -> std::sync::MutexGuard<'_, Table> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+impl<W: Default> Table<W> {
+    fn held(&self, hash: &[u8; 16]) -> Option<Arc<W>> {
+        self.by_hash.get(hash)?.upgrade()
     }
 
     /// `hash`'s waiter: the one held, or a new one.
-    fn of(&self, hash: [u8; 16]) -> Arc<StreamWaiter> {
-        let mut table = self.table();
-        if let Some(held) = table.held(&hash) {
+    fn of(&mut self, hash: [u8; 16]) -> Arc<W> {
+        if let Some(held) = self.held(&hash) {
             return held;
         }
-        if table.by_stream.len() == table.sweep_at {
-            table.by_stream.retain(|_, w| w.strong_count() > 0);
-            let live = table.by_stream.len();
-            table.sweep_at = live + (live / 4).max(MIN_SWEEP);
+        if self.by_hash.len() == self.sweep_at {
+            self.by_hash.retain(|_, w| w.strong_count() > 0);
+            let live = self.by_hash.len();
+            self.sweep_at = live + (live / 4).max(MIN_SWEEP);
         }
-        let waiter = Arc::new(StreamWaiter::default());
-        table.by_stream.insert(hash, Arc::downgrade(&waiter));
+        let waiter = Arc::new(W::default());
+        self.by_hash.insert(hash, Arc::downgrade(&waiter));
         waiter
     }
 
-    /// Wake every waiting reader of the engine.
-    pub(super) fn wake_all(&self) {
-        for waiter in self.table().by_stream.values() {
-            if let Some(waiter) = waiter.upgrade() {
-                waiter.wake();
-            }
+    fn all(&self) -> Vec<Arc<W>> {
+        self.by_hash.values().filter_map(Weak::upgrade).collect()
+    }
+}
+
+/// Every table operation leaves it whole, so a poisoned one is used.
+fn lock<W>(table: &Mutex<Table<W>>) -> std::sync::MutexGuard<'_, Table<W>> {
+    table.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl StreamWaiters {
+    fn of(&self, hash: [u8; 16]) -> Arc<StreamWaiter> {
+        lock(&self.streams).of(hash)
+    }
+
+    /// Wake at most `claims` of those parked on the queue `hash`, and never
+    /// more than there are: a wake nobody waits for would send the next claim
+    /// to park back for nothing. Each parked claim holds its queue's `Notify`
+    /// once.
+    fn wake_claims(&self, hash: &[u8; 16], claims: u64) {
+        let Some(parked) = lock(&self.claims).held(hash) else {
+            return;
+        };
+        if claims >= EVERY_CLAIM {
+            parked.notify_waiters();
+            return;
         }
+        let waiting = Arc::strong_count(&parked) - 1;
+        let claims = usize::try_from(claims).unwrap_or(usize::MAX);
+        for _ in 0..claims.min(waiting).min(CLAIMS_WOKEN) {
+            parked.notify_one();
+        }
+    }
+
+    /// Wake every waiting reader and every parked claim of the engine.
+    pub(super) fn wake_all(&self) {
+        let (streams, claims) = (lock(&self.streams).all(), lock(&self.claims).all());
+        for waiter in streams {
+            waiter.wake();
+        }
+        for parked in claims {
+            parked.notify_waiters();
+        }
+    }
+}
+
+impl ShardEngine {
+    /// What a claim of the queue `hash` parks on. A claim registers with it
+    /// (`Notify::notified`, enabled) before it asks the committer, so whatever
+    /// a group leaves after the claim's own answer wakes it.
+    pub(crate) fn parked_claims(&self, hash: [u8; 16]) -> Arc<Notify> {
+        lock(&self.layout.waiters.claims).of(hash)
+    }
+
+    /// Wake one claim parked on the queue `hash`, in place of one that was to
+    /// look again and does not.
+    pub(crate) fn wake_a_claim(&self, hash: &[u8; 16]) {
+        self.layout.waiters.wake_claims(hash, 1);
     }
 }
 
@@ -113,15 +193,19 @@ pub(super) struct HandleWaiter {
     engine: Arc<StreamWaiters>,
     /// The waiter, once a reader waited on the stream.
     held: OnceLock<Arc<StreamWaiter>>,
+    /// The parked claims groups not yet durable owe a wake, for a queue's
+    /// stream: a number of them, or `EVERY_CLAIM` and more.
+    owed: AtomicU64,
 }
 
 impl HandleWaiter {
     /// For a new handle of `hash` in the engine of `waiters`.
     pub(super) fn of(waiters: &Arc<StreamWaiters>, hash: &[u8; 16]) -> Self {
-        let held = waiters.table().held(hash);
+        let held = lock(&waiters.streams).held(hash);
         Self {
             engine: waiters.clone(),
             held: held.map_or_else(OnceLock::new, OnceLock::from),
+            owed: AtomicU64::new(0),
         }
     }
 }
@@ -136,10 +220,29 @@ impl StreamHandle {
         waiter.held.get_or_init(|| waiter.engine.of(self.hash))
     }
 
-    /// A group with more than a seal of this stream is durable.
+    /// A group with more than a seal of this stream is durable. The claims
+    /// owed a wake by a later group are woken with its own: they wait for that
+    /// group's barrier in the committer instead of here.
     pub(super) fn wake_durable(&self) {
         if let Some(waiter) = self.waiter.held.get() {
             waiter.moved(&waiter.durable);
+        }
+        let owed = self.waiter.owed.swap(0, Ordering::AcqRel);
+        if owed > 0 {
+            self.waiter.engine.wake_claims(&self.hash, owed);
+        }
+    }
+
+    /// Owe this queue's parked claims `wake` once the group that leaves it is
+    /// durable.
+    pub(super) fn owe_claims(&self, wake: QueueWake) {
+        let claims = match wake {
+            QueueWake::None => 0,
+            QueueWake::Claims(n) => u64::from(n),
+            QueueWake::All => EVERY_CLAIM,
+        };
+        if claims > 0 {
+            self.waiter.owed.fetch_add(claims, Ordering::AcqRel);
         }
     }
 
@@ -158,7 +261,8 @@ mod tests {
 
     use futures_util::FutureExt;
 
-    use super::StreamWaiters;
+    use super::{EVERY_CLAIM, StreamWaiters};
+    use tokio::sync::Notify;
 
     fn stream(n: u128) -> [u8; 16] {
         n.to_be_bytes()
@@ -187,12 +291,58 @@ mod tests {
         let held: Vec<_> = (0..8_192).map(|n| waiters.of(stream(n))).collect();
         let sizes = (8_192..20_000).map(|n| {
             waiters.of(stream(n));
-            waiters.table().by_stream.len()
+            super::lock(&waiters.streams).by_hash.len()
         });
         assert_eq!(sizes.max(), Some(10_240));
         for (n, waiter) in (0..).zip(&held) {
             assert!(Arc::ptr_eq(waiter, &waiters.of(stream(n))), "stream {n}");
         }
+    }
+
+    /// `n` claims parked on the queue `hash`: each holds its queue's `Notify`.
+    fn claims(waiters: &StreamWaiters, hash: u128, n: usize) -> Vec<Arc<Notify>> {
+        let park = |_| super::lock(&waiters.claims).of(stream(hash));
+        (0..n).map(park).collect()
+    }
+
+    /// The claims a wake reached, of those registered on `parked`.
+    fn woken(parked: &[Arc<Notify>], wake: impl FnOnce()) -> Vec<bool> {
+        let mut waits: Vec<_> = parked.iter().map(|p| Box::pin(p.notified())).collect();
+        for wait in &mut waits {
+            assert!(!wait.as_mut().enable(), "no wake was left for a later one");
+        }
+        wake();
+        let woken = waits.iter_mut().map(|wait| wait.as_mut().enable());
+        woken.collect()
+    }
+
+    /// A wake reaches as many of the queue's parked claims as it names, the
+    /// longest parked first, at most 64, and leaves nothing for a later claim
+    /// when it names more than are parked; another queue's claims hear nothing.
+    #[test]
+    fn a_wake_reaches_the_claims_it_names_and_no_later_one() {
+        let waiters = StreamWaiters::default();
+        let parked = claims(&waiters, 1, 3);
+        let other = claims(&waiters, 2, 1);
+        let queue = stream(1);
+        let two = woken(&parked, || waiters.wake_claims(&queue, 2));
+        assert_eq!(two, [true, true, false]);
+        let all = woken(&parked, || waiters.wake_claims(&queue, 9));
+        assert_eq!(all, [true; 3]);
+        let none = woken(&other, || waiters.wake_claims(&queue, EVERY_CLAIM));
+        assert_eq!(none, [false]);
+        let every = woken(&parked, || waiters.wake_claims(&queue, EVERY_CLAIM + 1));
+        assert_eq!(every, [true; 3]);
+        let closing = [&parked[..], &other[..]].concat();
+        assert_eq!(woken(&closing, || waiters.wake_all()), [true; 4]);
+
+        let many = claims(&waiters, 3, 70);
+        let reached = woken(&many, || waiters.wake_claims(&stream(3), 1_000));
+        assert_eq!(reached.iter().filter(|w| **w).count(), 64);
+        drop(many);
+        waiters.wake_claims(&stream(3), 1);
+        let later = claims(&waiters, 3, 1);
+        assert_eq!(woken(&later, || ()), [false], "nobody was parked then");
     }
 
     /// **An evicted handle's waiter still wakes**: the handle the stream loads

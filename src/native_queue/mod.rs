@@ -491,6 +491,11 @@ pub(crate) enum NqOut {
         /// The queue's container is over its share at the shard's active or
         /// failed line (edge change #246): nothing new is leased.
         limited: bool,
+        /// For a claim that leased nothing: when one may find something
+        /// without being woken, by the queue's clock (a time already passed:
+        /// now). `None`: only an operation that wakes parked claims can leave
+        /// it something.
+        next_due_at: Option<i64>,
     },
     Settled(Vec<SettleResult>),
     Paused(bool),
@@ -582,44 +587,4 @@ pub(crate) fn backoff_ms(b: &Backoff, attempts: u32, rand: u64) -> i64 {
     let capped = u128::try_from(base.min(b.max_ms).max(0)).unwrap_or(0);
     let scaled = capped * u128::from(rand.min(JITTER_SCALE)) / u128::from(JITTER_SCALE);
     i64::try_from(scaled).unwrap_or(i64::MAX)
-}
-
-/// Parked claims of a queue in this process (§6.1): a send, redrive or
-/// lease-ending settle wakes them, so a long-poll claim waits on its queue
-/// instead of polling the committer. Uses `RwLock` so `wake` takes a shared
-/// read lock with zero exclusive contention on hot send/settle paths.
-static WAITERS: std::sync::RwLock<
-    std::collections::BTreeMap<[u8; 16], std::sync::Weak<tokio::sync::Notify>>,
-> = std::sync::RwLock::new(std::collections::BTreeMap::new());
-
-/// The queue's waiter, shared by every claim parked on it.
-pub(crate) fn waiter(hash: &[u8; 16]) -> std::sync::Arc<tokio::sync::Notify> {
-    if let Some(live) = WAITERS
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(hash)
-        .and_then(std::sync::Weak::upgrade)
-    {
-        return live;
-    }
-    let mut map = WAITERS
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(live) = map.get(hash).and_then(std::sync::Weak::upgrade) {
-        return live;
-    }
-    map.retain(|_, w| w.strong_count() > 0);
-    let fresh = std::sync::Arc::new(tokio::sync::Notify::new());
-    map.insert(*hash, std::sync::Arc::downgrade(&fresh));
-    fresh
-}
-
-/// Wake every claim parked on the queue.
-pub(crate) fn wake(hash: &[u8; 16]) {
-    let map = WAITERS
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(live) = map.get(hash).and_then(std::sync::Weak::upgrade) {
-        live.notify_waiters();
-    }
 }

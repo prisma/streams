@@ -37,6 +37,11 @@ impl ShardEngine {
         if self.is_closed() {
             return Err(moved());
         }
+        #[cfg(test)]
+        if matches!(op, NqOp::Claim { .. }) {
+            let claims = &self.layout.seal.hooks.queue_claims;
+            claims.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let (tx, rx) = oneshot::channel();
         self.tx
             .try_send(CommitOp::NativeQueue { hash, op, resp: tx })
@@ -47,6 +52,13 @@ impl ShardEngine {
         crate::topology::gate::parked::answered(rx, self)
             .await
             .map_err(|_| moved())?
+    }
+
+    /// Tests: the claims requests submitted to the committer so far.
+    #[cfg(test)]
+    pub(crate) fn queue_claims_for_tests(&self) -> u64 {
+        let claims = &self.layout.seal.hooks.queue_claims;
+        claims.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Free places in the committer's queue now.

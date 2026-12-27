@@ -20,6 +20,10 @@ const MAX_CLAIM_BYTES: i64 = 8 << 20;
 /// Settle operations in one request.
 pub(crate) const MAX_SETTLE_OPS: usize = 1_000;
 const MAX_ERROR_TEXT: usize = 1_024;
+/// How often a claim the shard's queue state holds back looks again.
+const LIMITED_NAP: Duration = Duration::from_secs(5);
+/// How soon a claim looks again for a message that is due already.
+const DUE_NAP: Duration = Duration::from_millis(20);
 
 /// One send's answer.
 #[derive(Serialize, Debug)]
@@ -100,20 +104,17 @@ impl QueueService {
             key_version: 0,
         };
         match self.op(t, op).await? {
-            NqOut::Sent(results) => {
-                crate::native_queue::wake(&t.hash);
-                Ok(results)
-            }
+            NqOut::Sent(results) => Ok(results),
             other => Err(unexpected(&other)),
         }
     }
 
-    /// Claim from the default group; with nothing due, park on the
-    /// queue's waiter until a send or settle in this process wakes it, at
-    /// most 5 s at a time for work that falls due by time, until `waitMs`
+    /// Claim from the default group. With nothing due, park until an
+    /// operation on the queue leaves something for a claim to find, until the
+    /// next scheduled or retrying message falls due, or until `waitMs` is over
     /// (an empty claim writes nothing, so a parked claim costs no store
-    /// writes). While it waits the request is parked (`admission::park`),
-    /// as a pull's wait is.
+    /// writes). While it waits the request is parked (`admission::park`), as a
+    /// read's wait is.
     pub(crate) async fn claim(
         &self,
         t: &QueueTarget,
@@ -123,12 +124,15 @@ impl QueueService {
         let op = self.claim_op(&input)?;
         let wait = input.wait_ms.unwrap_or(0).clamp(0, MAX_WAIT_MS);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait.unsigned_abs());
-        let waiter = (wait > 0).then(|| crate::native_queue::waiter(&t.hash));
+        // Declared first, so handed on last: this claim no longer counts among
+        // the parked ones then.
+        let mut turn = Turn { t, owed: false };
+        let parked = (wait > 0).then(|| t.engine.parked_claims(t.hash));
         let mut resealed = 0;
         loop {
-            // Registered before the claim when long-polling, so a send between
-            // the claim and the wait is not missed.
-            let mut woken = std::pin::pin!(waiter.as_deref().map(tokio::sync::Notify::notified));
+            // Registered before the claim when long-polling, so what a group
+            // leaves between the claim and the wait is not missed.
+            let mut woken = std::pin::pin!(parked.as_deref().map(tokio::sync::Notify::notified));
             if let Some(n) = woken.as_mut().as_pin_mut() {
                 n.enable();
             }
@@ -138,14 +142,16 @@ impl QueueService {
             // here, before the reply's own reservation and before a park
             // (S3b-DESIGN §6.4).
             drop(hold);
-            let (deliveries, paused, limited) = match answer? {
+            let (deliveries, paused, limited, next_due_at) = match answer? {
                 NqOut::Claimed {
                     deliveries,
                     paused,
                     limited,
-                } => (deliveries, paused, limited),
+                    next_due_at,
+                } => (deliveries, paused, limited, next_due_at),
                 other => return Err(unexpected(&other)),
             };
+            turn.owed = parked.is_some() && next_due_at.is_some();
             // A seal that committed after the preparation moved the lane's
             // head out of the committer's memory before it was prepared:
             // prepare again at once.
@@ -164,7 +170,7 @@ impl QueueService {
                     limited: limited.then_some("shard_queue_state"),
                 });
             }
-            let nap = Duration::from_secs(5).min(deadline - now);
+            let nap = nap(limited, next_due_at).min(deadline - now);
             // Parked while it waits (shared cells M1, layout 6A package 1):
             // out of the write gate's active count, in the live pool and its
             // project's share; a wait that finds no place waits active.
@@ -172,8 +178,7 @@ impl QueueService {
             if let Some(n) = woken.as_pin_mut()
                 && tokio::time::timeout(nap, n).await.is_ok()
             {
-                // Let the waking commit's other parked claims race fairly.
-                tokio::task::yield_now().await;
+                turn.owed = true;
             }
         }
     }
@@ -318,10 +323,6 @@ impl QueueService {
                     },
                 )
                 .await?;
-            // Any lease-ending settle frees an in-flight slot or requeues work.
-            if parsed.wakes {
-                crate::native_queue::wake(&t.hash);
-            }
             match settled {
                 NqOut::Settled(results) => results,
                 other => return Err(unexpected(&other)),
@@ -388,6 +389,45 @@ pub(super) fn sent(t: &QueueTarget, r: &SendResult) -> Sent {
         enqueued_at: r.enqueued_at,
         available_at: r.available_at,
         duplicate: r.duplicate,
+    }
+}
+
+/// A parked claim's turn at its queue: owed while the claim was woken and has
+/// not asked the committer since, or is the one that knows when the next
+/// message falls due. A claim that leaves its turn owed (its wait is over, its
+/// request went away, its claim was refused) hands it to another parked one,
+/// which nothing else would wake.
+struct Turn<'a> {
+    t: &'a QueueTarget,
+    owed: bool,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if self.owed {
+            self.t.engine.wake_a_claim(&self.t.hash);
+        }
+    }
+}
+
+/// How long a claim that found nothing waits before it looks again without a
+/// wake: until the next message falls due by the queue's clock. One the
+/// shard's queue state holds back looks again after `LIMITED_NAP`, since the
+/// queues that release that state are not its own and wake no claim of it.
+fn nap(limited: bool, next_due_at: Option<i64>) -> Duration {
+    if limited {
+        return LIMITED_NAP;
+    }
+    let Some(at) = next_due_at else {
+        return Duration::MAX;
+    };
+    let ahead = at.saturating_sub(crate::shard::now_ms());
+    match u64::try_from(ahead) {
+        // The clock rounds down: a millisecond more is never early.
+        Ok(ms) if ms > 0 => Duration::from_millis(ms.saturating_add(1)),
+        // Due, and yet not leased: a seal took its page, or the claim passed
+        // only what had expired. It goes on after a breath.
+        _ => DUE_NAP,
     }
 }
 
@@ -553,4 +593,27 @@ fn valid_code(code: &str) -> bool {
         && code.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
         })
+}
+
+#[cfg(test)]
+mod nap_tests {
+    use std::time::Duration;
+
+    use super::nap;
+
+    /// A parked claim that knows of nothing to come waits out its wait; one that
+    /// knows the next due time wakes just past it; one due already goes on after
+    /// a breath, never at once in a loop.
+    #[test]
+    fn a_parked_claim_naps_until_the_next_message_falls_due() {
+        assert_eq!(nap(false, None), Duration::MAX);
+        assert_eq!(nap(true, None), Duration::from_secs(5));
+        let now = crate::shard::now_ms();
+        let until = nap(false, Some(now + 60_000));
+        let near = Duration::from_secs(55)..=Duration::from_millis(60_001);
+        assert!(near.contains(&until), "{until:?}");
+        for at in [now, now - 60_000, 0] {
+            assert_eq!(nap(false, Some(at)), Duration::from_millis(20));
+        }
+    }
 }

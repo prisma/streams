@@ -306,6 +306,9 @@ mod queue_product;
 #[path = "tests/queue_views.rs"]
 mod queue_views;
 
+#[path = "tests/queue_waits.rs"]
+mod queue_waits;
+
 #[path = "tests/quota_enforcement.rs"]
 mod quota_enforcement;
 
