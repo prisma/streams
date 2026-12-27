@@ -193,7 +193,7 @@ export async function runReplay(o, log = (s) => process.stderr.write(`${s}\n`)) 
     errors.by_kind[kind] = (errors.by_kind[kind] ?? 0) + 1;
     if (errors.samples.length < 50) errors.samples.push({ t: Date.now(), kind, detail: String(detail).slice(0, 300) });
   };
-  const hist = { send: new Hist(), claim: new Hist(), settle: new Hist(), lag: new Hist(), send_lag: new Hist() };
+  const hist = { send: new Hist(), claim: new Hist(), claim_ready: new Hist(), settle: new Hist(), lag: new Hist(), lag_scheduled: new Hist(), send_lag: new Hist() };
   const random = S.rng(o.seed);
 
   async function call(method, path, body, { withKey = false, signal } = {}) {
@@ -239,6 +239,7 @@ export async function runReplay(o, log = (s) => process.stderr.write(`${s}\n`)) 
   async function consume(q) {
     while (!stopConsumers) {
       let r;
+      const issued = Date.now();
       try {
         const signal = AbortSignal.any([claimAbort.signal, AbortSignal.timeout(o.waitMs + 30_000)]);
         r = await call('POST', `${q.path}/groups/default:claim`,
@@ -261,6 +262,11 @@ export async function runReplay(o, log = (s) => process.stderr.write(`${s}\n`)) 
         continue;
       }
       hist.claim.add(r.ms);
+      // The time a claim takes when it need not wait: one of its messages was
+      // already due when it was issued. `claim` includes the long poll's wait.
+      // Only a first delivery says so: availableAt is the message's, and a
+      // retry falls due later without changing it.
+      if (msgs.some((m) => m.attempt === 1 && m.availableAt <= issued)) hist.claim_ready.add(r.ms);
       settlesInFlight++;
       try {
         await handleBatch(q, msgs, r.bytes);
@@ -276,7 +282,12 @@ export async function runReplay(o, log = (s) => process.stderr.write(`${s}\n`)) 
     q.c.delivered_bytes += bytes;
     if (o.idle) error('idle_delivery', `${q.name}: ${msgs.length} messages`);
     const plans = msgs.map((m) => {
-      hist.lag.add(Math.max(0, now - (m.availableAt ?? now)));
+      if (m.attempt === 1) {
+        const lag = Math.max(0, now - (m.availableAt ?? now));
+        hist.lag.add(lag);
+        // A message sent for later: no send wakes a parked claim for it.
+        if (m.availableAt > m.enqueuedAt) hist.lag_scheduled.add(lag);
+      }
       const seq = m.body?.s;
       if (m.body?.i !== q.plan.index || !Number.isInteger(seq)) {
         error('foreign_body', `${q.name}: ${JSON.stringify(m.body).slice(0, 100)}`);

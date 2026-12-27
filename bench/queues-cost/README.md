@@ -302,8 +302,11 @@ At the top of `<out>/`:
 - **Summary** (`replay-summary.json`) holds:
   - totals (`sent`, `delivered`, `acked`, `retried`, `failed`, `claims`,
     `empty_claims`, `throttled`, `pending`, `lost`, ...);
-  - latency p50/p99 for `send`, `settle`, `lag` (claim time minus
-    `availableAt`) and `send_lag` (schedule to send);
+  - latency p50/p99 for `send`, `settle`, `claim` (which includes the long
+    poll's wait), `claim_ready` (claims issued when one of their messages was
+    already due), `lag` (a first delivery's claim time minus `availableAt`),
+    `lag_scheduled` (the same, for messages sent with a delay) and `send_lag`
+    (schedule to send), over the whole run, warm-up and drain included;
   - per queue: its counts, the server's stats, the checks, and observed
     against expected rates.
 

@@ -61,6 +61,40 @@ test('a compressed day slice replays, settles every fate and verifies clean', as
   }
 });
 
+test('a claim of work already due is timed apart from the long poll\'s wait', async () => {
+  const fake = await startFakeQueues();
+  try {
+    // One consumer at 250 ms a batch, sends every 100 ms: claims after the
+    // first find work that arrived while the last batch was handled.
+    const s = await runReplay(opts(fake, ['--only', 'mkp-vercel-send-billing-data', '--profile', 'peak', '--scale', '10',
+      '--max-consumers', '1', '--handler-ms', '250,250', '--duration-s', '2']), quiet);
+    const { claim, claim_ready: ready } = s.latency_ms;
+    assert.equal(s.ok, true, s.void_reasons.join('; '));
+    assert.ok(ready.n >= 5 && ready.n < claim.n, JSON.stringify({ claim, ready }));
+    assert.ok(ready.p50 <= claim.p50, JSON.stringify({ claim, ready }));
+  } finally {
+    await fake.close();
+  }
+});
+
+test('lag is a first delivery\'s: a retry does not count from the message\'s availableAt', async () => {
+  const fake = await startFakeQueues();
+  try {
+    // The invoice queue: every message is sent for later (5 or 60 s, here
+    // 5 or 60 ms) and 36.5% take six attempts, 300 ms apart or more.
+    const s = await runReplay(opts(fake, ['--only', 'mkp-vercel-submit-invoice', '--handler-ms', '300,300']), quiet);
+    assert.equal(s.ok, true, s.void_reasons.join('; '));
+    const inv = s.queues.find((q) => q.name === 'qb-mkp-vercel-submit-invoice');
+    const { lag, lag_scheduled: scheduled } = s.latency_ms;
+    assert.ok(inv.failed >= 1 && inv.delivered > inv.sent, JSON.stringify(inv));
+    assert.deepEqual([lag.n, scheduled.n], [inv.sent, inv.sent]);
+    // Five retries at 300 ms a handler would put a sixth delivery past 1.5 s.
+    assert.ok(lag.max < 1000, JSON.stringify(lag));
+  } finally {
+    await fake.close();
+  }
+});
+
 test('a message the server drops is reported lost and voids the run', async () => {
   const fake = await startFakeQueues({ dropSeq: { queue: 'qb-mkp-vercel-send-billing-data', seq: 3 } });
   try {
