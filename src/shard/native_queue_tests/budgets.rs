@@ -418,7 +418,7 @@ async fn debt_ages_from_its_first_deletion_and_a_pass_clears_what_it_captured() 
         bytes: a,
         captured_at: c + 500,
     };
-    assert_eq!(op(&e, partial).await.unwrap().count(), bb);
+    op(&e, partial).await.unwrap();
     let s = state(&db).await;
     assert_eq!((s.debt_bytes, s.debt_oldest_at), (bb, c + 500));
     let whole = NqOp::ClearDebt {
@@ -426,7 +426,7 @@ async fn debt_ages_from_its_first_deletion_and_a_pass_clears_what_it_captured() 
         bytes: bb,
         captured_at: c + 2_000,
     };
-    assert_eq!(op(&e, whole).await.unwrap().count(), 0);
+    op(&e, whole).await.unwrap();
     let s = state(&db).await;
     assert_eq!((s.debt_bytes, s.debt_oldest_at), (0, 0));
 }

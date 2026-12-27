@@ -37,6 +37,7 @@ pub(crate) use sweep_custody::SweepCustody;
 pub(crate) mod telemetry_loop;
 pub(crate) use telemetry_loop::spawn_telemetry;
 pub(crate) mod project_usage;
+pub(crate) mod queue_ops;
 pub(crate) mod replaced;
 pub(crate) mod tail_usage;
 mod walk;
@@ -347,10 +348,9 @@ pub(crate) fn meter(state: &AppState, desc: &crate::registry::StreamDesc, delta:
     }
 }
 
-/// Metering events under enforce whose container is absent from the
-/// policy snapshot — exported in the ops snapshot as
-/// unowned_meter_events_total; a nonzero steady rate means the feed is
-/// lying or lagging.
+/// Metering events under enforce whose container is absent from the policy
+/// snapshot — exported in the ops snapshot as unowned_meter_events_total; a
+/// nonzero steady rate means the feed is lying or lagging.
 pub(crate) static UNOWNED_METER_EVENTS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -472,11 +472,11 @@ pub(crate) async fn drain_once(
     let cell = state.deployment.cell_id().as_str().to_string();
     let mut envelopes: Vec<UsageEnvelope> = Vec::new();
 
-    // 1. Read batches: seal, then SPOOL DURABLY before anything can
-    // forget them (round-21 blocker 3). The ledger is fed from the
-    // spool, and a spooled batch is deleted only after `_usage`
-    // acknowledged — a ledger outage accumulates on disk while the
-    // in-memory accumulator keeps rotating normally.
+    // 1. Read batches, the sweeps' queue operations among them: seal, then
+    // SPOOL DURABLY before anything can forget them (round-21 blocker 3). The
+    // ledger is fed from the spool, and a spooled batch is deleted only after
+    // `_usage` acknowledged: an outage accumulates on disk, not in memory.
+    queue_ops::meter_swept(state).await;
     state.billing.seal_aged_reads(READ_FLUSH_INTERVAL_MS);
     let mut spooled_keys: Vec<Vec<u8>> = Vec::new();
     let mut memless = state.billing.read_drain(0);

@@ -14,6 +14,7 @@ mod avail;
 mod budgets;
 mod caps;
 mod cold;
+mod ended_ops;
 mod floors;
 mod hints;
 mod interleave;
@@ -214,7 +215,7 @@ async fn a_sent_message_is_claimed_acked_and_its_rows_and_page_are_deleted() {
             .collect::<Vec<_>>(),
         vec![(0, 1, 1), (1, 1, 1)]
     );
-    let NqOut::Settled(r) = op(
+    let NqOut::Settled { results: r, .. } = op(
         &e,
         settle(vec![
             (0, 1, SettleKind::Ack),
@@ -242,7 +243,7 @@ async fn a_sent_message_is_claimed_acked_and_its_rows_and_page_are_deleted() {
     seen.sort_unstable();
     assert_eq!(seen, vec![(1, 2), (2, 1)]);
     // A replay of the first settle is stale and changes nothing.
-    let NqOut::Settled(r) = op(
+    let NqOut::Settled { results: r, .. } = op(
         &e,
         settle(vec![(0, 1, SettleKind::Ack), (1, 1, SettleKind::Ack)]),
     )
@@ -444,7 +445,7 @@ async fn an_expired_lease_is_moved_by_the_sweep_and_a_late_extend_is_refused() {
         _ => panic!(),
     };
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-    let NqOut::Settled(r) = op(
+    let NqOut::Settled { results: r, .. } = op(
         &e,
         settle(vec![(
             0,
@@ -474,9 +475,10 @@ async fn an_expired_lease_is_moved_by_the_sweep_and_a_late_extend_is_refused() {
     .unwrap();
     let s = state(&db).await;
     assert_eq!((s.leased, s.retrying), (0, 1));
-    let NqOut::Settled(r) = op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Ack)]))
-        .await
-        .unwrap()
+    let NqOut::Settled { results: r, .. } =
+        op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Ack)]))
+            .await
+            .unwrap()
     else {
         panic!()
     };
@@ -683,9 +685,10 @@ async fn cancel_deletes_untaken_and_held_messages_and_discard_deletes_only_faile
         .count(),
         2
     );
-    let NqOut::Settled(r) = op(&e, settle(vec![(0, held[0].lease_gen, SettleKind::Ack)]))
-        .await
-        .unwrap()
+    let NqOut::Settled { results: r, .. } =
+        op(&e, settle(vec![(0, held[0].lease_gen, SettleKind::Ack)]))
+            .await
+            .unwrap()
     else {
         panic!()
     };
@@ -773,7 +776,7 @@ async fn release_gives_the_attempt_back_twice_then_counts_and_extend_moves_the_d
     assert!(!d.is_empty(), "the retried message never came back");
     assert_eq!(d[0].attempt, 2);
     let before = d[0].lease_deadline;
-    let NqOut::Settled(r) = op(
+    let NqOut::Settled { results: r, .. } = op(
         &e,
         settle(vec![(
             0,

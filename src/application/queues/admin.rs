@@ -9,7 +9,9 @@ use super::{
     FailureClass, Message, QueueFailure, QueueKey, QueueService, QueueTarget, fail, unexpected,
 };
 use crate::native_queue::rows::{Counters, StateRow};
-use crate::native_queue::{DeliveryState, DeliveryView, MAX_BATCH, NqOp, NqOut, QueueConfig, keys};
+use crate::native_queue::{
+    DeliveryState, DeliveryView, MAX_BATCH, NqOp, NqOut, QueueConfig, keys, queue_ops_for_bytes,
+};
 use crate::shard::record::RangeReadError;
 
 /// The longest page of the failed and pending views.
@@ -142,7 +144,13 @@ impl QueueService {
             NqOp::Discard { offsets }
         };
         match self.op(t, op).await? {
-            NqOut::Count(n) => Ok(n),
+            NqOut::Ended {
+                messages,
+                ended_ops,
+            } => {
+                self.meter(t, ended_ops);
+                Ok(messages)
+            }
             other => Err(unexpected(&other)),
         }
     }
@@ -225,11 +233,14 @@ impl QueueService {
             ..Shown::default()
         };
         let mut messages = Vec::with_capacity(items.len());
+        let mut ops = 0;
         for item in &items {
             if let Some(env) = shown_envelope(t, key, item, snapshot.page_of(item).await)? {
+                ops += queue_ops_for_bytes(u64::from(item.bytes));
                 messages.push(envelope::message(t, item, env, shown));
             }
         }
+        self.meter(t, ops);
         Ok(MessagePage { messages, next })
     }
 
@@ -266,6 +277,7 @@ impl QueueService {
             failure: true,
             ..Shown::default()
         };
+        self.meter(t, queue_ops_for_bytes(u64::from(view.bytes)));
         Ok(MessageWithDelivery {
             message: envelope::message(t, &view, env, shown),
             delivery,

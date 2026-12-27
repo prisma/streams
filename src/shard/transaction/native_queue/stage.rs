@@ -40,6 +40,8 @@ pub(in crate::shard::transaction) struct NativeStage {
     pub now: i64,
     /// The messages the group made due at once.
     pub became_due: u32,
+    /// The queue operations of the messages the operation being staged ended.
+    pub ended_ops: u64,
     /// What a claim could find before the group's first operation, and the
     /// parked claims the group so far leaves something for (`wakes`).
     pub found: Option<super::wakes::Claimable>,
@@ -124,6 +126,7 @@ impl NativeStage {
             hint_seqs: Vec::new(),
             now: 0,
             became_due: 0,
+            ended_ops: 0,
             found: None,
             wake: Default::default(),
         }

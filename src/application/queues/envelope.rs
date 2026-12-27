@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::{FailureClass, QueueKey, QueueTarget, SendInput, fail};
-use crate::native_queue::{DeliveryState, DeliveryView, SendMessage};
+use crate::native_queue::{DeliveryState, DeliveryView, SendMessage, queue_ops_for_bytes};
 
 /// The record size limit an envelope must fit (413 `message_too_large`).
 pub(super) const MAX_ENVELOPE_BYTES: usize = 131_072;
@@ -308,7 +308,7 @@ pub(super) async fn read(
     t: &QueueTarget,
     key: &QueueKey,
     offset: u64,
-) -> Result<Option<Envelope>, ReadFailure> {
+) -> Result<Option<(Envelope, u64)>, ReadFailure> {
     use crate::shard::record::RangeReadError;
     let handle = t
         .engine
@@ -331,7 +331,11 @@ pub(super) async fn read(
     read.frames
         .iter()
         .find(|slice| slice.first() == offset)
-        .map(|slice| open(t, key, offset, slice.page().raw().clone()))
+        .map(|slice| {
+            let raw = slice.page().raw().clone();
+            let ops = queue_ops_for_bytes(raw.len() as u64);
+            open(t, key, offset, raw).map(|env| (env, ops))
+        })
         .transpose()
         .map_err(ReadFailure::Unreadable)
 }

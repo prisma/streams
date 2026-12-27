@@ -49,6 +49,7 @@ impl AppState {
             quotas: self.quotas.clone(),
             admission_config: self.config.admission.clone(),
             wake_root: self.catalog_cursor_key,
+            meter: crate::billing::queue_ops::QueueMeter::new(self),
         }
     }
 }

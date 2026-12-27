@@ -96,6 +96,7 @@ impl CommitTransaction<'_> {
         }
         let t = now_ms().max(st.state.clock);
         st.now = t;
+        st.ended_ops = 0;
         if st.state.deleting && !matches!(op, NqOp::DeleteStep { .. } | NqOp::BeginDelete) {
             return Err(NqRefusal::Deleting);
         }
@@ -128,14 +129,19 @@ impl CommitTransaction<'_> {
                 let mut out = self
                     .nq_claim(local, st, (max, max_bytes, lease_ms, prepared), t)
                     .await;
-                if let Ok(NqOut::Claimed { settled, .. }) = &mut out {
+                if let Ok(NqOut::Claimed {
+                    settled, ended_ops, ..
+                }) = &mut out
+                {
                     *settled = done;
+                    *ended_ops = st.ended_ops;
                 }
                 out
             }
             NqOp::Settle { items } => {
-                let settled = self.nq_settle(hash, st, items, t).await;
-                settled.map(NqOut::Settled)
+                let results = self.nq_settle(hash, st, items, t).await?;
+                let ended_ops = st.ended_ops;
+                Ok(NqOut::Settled { results, ended_ops })
             }
             NqOp::Pause { paused } => {
                 st.state.paused = paused;
@@ -169,7 +175,7 @@ impl CommitTransaction<'_> {
                     st.state.debt_oldest_at = st.state.debt_oldest_at.max(captured_at);
                 }
                 st.state_dirty = true;
-                Ok(NqOut::Count(st.state.debt_bytes))
+                Ok(NqOut::DebtCleared)
             }
             NqOp::SetWakeup { url, name } => {
                 st.state.wakeup_version = st.state.wakeup_version.wrapping_add(1);

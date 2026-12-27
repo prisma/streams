@@ -133,7 +133,7 @@ async fn r09_active_telemetry_cancels_entered_storage_and_preserves_debt() {
 /// How many `_ops_metrics` snapshots the rig has emitted: the rig's first
 /// drain round ends with one, so this is the mark that the loop has left
 /// its round and is waiting between ticks.
-async fn ops_metrics_records(state: &Arc<crate::http::AppState>) -> usize {
+pub(super) async fn ops_metrics_records(state: &Arc<crate::http::AppState>) -> usize {
     let key = state.billing.usage_key().unwrap();
     match crate::billing::system_read(state, crate::billing::OPS_METRICS_STREAM, &key, None)
         .await

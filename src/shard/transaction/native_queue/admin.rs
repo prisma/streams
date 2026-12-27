@@ -143,7 +143,10 @@ impl CommitTransaction<'_> {
             }
         }
         Self::nq_tick(st, t);
-        Ok(NqOut::Count(n))
+        Ok(NqOut::Ended {
+            messages: n,
+            ended_ops: st.ended_ops,
+        })
     }
 
     async fn nq_cancel_one(
@@ -254,7 +257,10 @@ impl CommitTransaction<'_> {
             n += 1;
         }
         Self::nq_tick(st, t);
-        Ok(NqOut::Count(n))
+        Ok(NqOut::Ended {
+            messages: n,
+            ended_ops: st.ended_ops,
+        })
     }
 
     /// The `limit` oldest failed deliveries.

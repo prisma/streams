@@ -11,7 +11,7 @@ use super::stage::NativeStage;
 use super::*;
 use crate::crypto_page::SealedPage;
 use crate::native_queue::rows::{decode_dedup, encode_dedup, encode_scheduled};
-use crate::native_queue::{SendMessage, SendResult};
+use crate::native_queue::{SendMessage, SendResult, queue_ops_for_bytes};
 use crate::shard::layout::queue_gauges;
 
 type SendArgs = (Vec<SendMessage>, [u8; 32], u32, i64);
@@ -116,6 +116,7 @@ impl CommitTransaction<'_> {
             enqueued_at: 0,
             available_at: 0,
             duplicate: true,
+            ops: 0,
         }))
     }
 
@@ -215,6 +216,7 @@ impl CommitTransaction<'_> {
             enqueued_at: t,
             available_at,
             duplicate: false,
+            ops: queue_ops_for_bytes(u64::from(bytes)),
         })
     }
 }

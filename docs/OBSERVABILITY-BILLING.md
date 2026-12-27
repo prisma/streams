@@ -222,8 +222,6 @@ This avoids double-billing copy-on-write data while preserving cost attribution.
 append_requests
 read_operations
 read_records
-queue_pull_operations
-queue_settle_operations
 watch_operations
 producer_duplicates
 rejected_requests_by_code
@@ -233,6 +231,41 @@ compression_ratio
 ```
 
 These may support future packaging, abuse detection, and support investigations but are not required invoice dimensions in v1.
+
+### 4.6 Queue operations
+
+A project is billed for its native queues in queue operations and in nothing
+else: what a queue stores, sends and returns is no ingest, read or storage of
+§4.1-§4.3 (edge change #325). An operation is 64 KiB, or part of it, of one
+message as it is stored (its sealed page, encrypted and compressed), each time
+the message is
+
+- **written**: each new message of a send, a batch or a republish; a duplicate
+  is none;
+- **returned**: each message of a claim, a `failed` or `pending` page or a
+  `GET` by id, and each message a republish reads; a message whose envelope
+  will not open is none in a claim, which does not return it;
+- **ended**: by an `ack` or a `discard`, a cancel, a discard of a failed
+  message, or its expiry unread or failed. One message ends once.
+
+So a message of up to 64 KiB sent, claimed and acked is 3 operations, and a
+retry adds 1. An empty claim, a settle that ends nothing (`retry`, `extend`,
+`release`, `fail`, a stale or expired token), a redrive, a refused request, the
+queue's own requests (create, update, delete, stats, list, pause, resume,
+wake-up) and the messages a deleted queue still held are none.
+
+- A request's operations are metered once what they counted is durable or in
+  its answer. The settles of a claim that is then refused stand, and count.
+- An untaken message a cancel names ends where the queue's frontier passes it:
+  the committer does not know the size of a page it no longer holds, so its
+  operation is counted by the claim or the sweep that passes it.
+- The sweep ends messages no request asks about. Its shard notes their
+  operations by the container digest in the queue's rows, in memory
+  (`shard::layout::swept_ops`); each usage drain names the project, from the
+  requests this instance metered or else from one listing of the catalog's
+  containers, and meters them (`billing::queue_ops`). A store that fails leaves
+  them noted. A process that dies, or a shard that moves away, before the next
+  drain (8 s) loses them: never billed twice, at most once.
 
 ---
 
@@ -252,7 +285,9 @@ These may support future packaging, abuse detection, and support investigations 
 | SSE/subscription | — | each emitted payload | — | subscribe |
 | consumer pull | — | delivered payload sum | — | pull |
 | consumer redelivery | — | delivered payload sum again | — | pull/redelivery |
-| settle/extend | — | 0 | — | queue op |
+| queue send, republish | 0 | 0 | 0 | queue op a chunk written |
+| queue claim, views, message by id | 0 | 0 | 0 | queue op a chunk returned |
+| queue ack, discard, cancel, expiry | 0 | 0 | 0 | queue op a chunk ended |
 | empty long-poll/HEAD | — | 0 | — | read op |
 | watch notification | — | 0 in v1 | — | watch op |
 | fork creation | 0 | — | 0 owned bytes | fork |

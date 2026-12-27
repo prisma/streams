@@ -13,6 +13,8 @@
 //!   collector's yield and the write shed it decides.
 //! - **The waiters** (`shard::waiters`): what each stream's parked readers
 //!   wait on, whether or not its handle is resident.
+//! - **The sweeps' queue operations** (`swept_ops`): what the messages the
+//!   sweeper ended count, by container, until the usage drain bills them.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -20,6 +22,7 @@ use std::sync::Mutex;
 pub(crate) mod l0_watermark;
 pub(crate) mod queue_debt;
 pub(crate) mod queue_gauges;
+pub(crate) mod swept_ops;
 
 /// The engine's layout 6 state.
 #[derive(Default)]
@@ -45,6 +48,8 @@ pub(crate) struct LayoutState {
     /// The next trim hint's sequence (`native_queue::hints`); 0 until the
     /// committer seeds it from the shard log.
     pub(crate) trim_seq: std::sync::atomic::AtomicU64,
+    /// What the sweeps owe the bill (`swept_ops`).
+    swept_ops: swept_ops::SweptOps,
     /// Where the log lives in the cell's topology, and the topology (S4 route A).
     place: Place,
 }

@@ -365,6 +365,7 @@ OWNERS = (
           'dst_tests::l0_watermark:: dst_tests::admission_maintenance::'),
     owner('shard_queue_gauges', 'src/shard/layout/queue_gauges.rs', 'shard::layout::queue_gauges:: native_queue_tests::slices:: dst_tests::queue_overload::one_project'),
     owner('shard_queue_debt', 'src/shard/layout/queue_debt.rs', 'shard::layout::queue_debt:: native_queue_collector_tests:: shard::resident_tests::'),
+    owner('shard_swept_ops', 'src/shard/layout/swept_ops.rs', 'dst_tests::billing_queue_operations::'),
     owner('shard_layout', 'src/shard/layout.rs', 'shard::project_usage:: dst_tests::billing_restart:: dst_tests::billing_usage:: shard::seal::gc_tests:: shard::seal::gc::root_tests:: shard::seal::stranded_tests::'),
     owner('bootstrap', 'src/bootstrap.rs', 'bootstrap::'),
     owner('bootstrap_allocator', 'src/bootstrap/allocator.rs', 'bootstrap::allocator:: bootstrap::service_runtime:: bootstrap::process_executor::'),
@@ -428,6 +429,8 @@ OWNERS = (
     # row on 2026-10-12 (OWNER-DECISIONS-2 X1 (b)).
     owner('registry_catalog', 'src/registry/catalog.rs',
           'registry::catalog:: dst_tests::shared_cell_capacity::'),
+    owner('registry_containers', 'src/registry/catalog/containers.rs',
+          'registry::catalog::containers:: dst_tests::billing_queue_operations::'),
     owner('commit_handoff', 'src/shard/commit_handoff.rs', 'shard::'),
     owner('commit_handoff_loom_tests', 'src/shard/commit_handoff/loom_tests.rs',
           'shard::commit_handoff::'),
@@ -478,7 +481,7 @@ OWNERS = (
           'shard::consumer_cursor_tests:: shard::transaction_tests:: shard::retirement_tests:: '
           'dst_tests::consumer_product::'),
     owner('commit_op', 'src/shard/commit_op.rs', 'shard::'),
-    owner('queue_maintenance', 'src/shard/queue_maintenance.rs', 'native_queue'),
+    owner('queue_maintenance', 'src/shard/queue_maintenance.rs', 'native_queue billing_queue_operations::'),
     owner('nq_submit', 'src/shard/native_queue_submit.rs', 'native_queue queue_overload::'),
     owner('nq_prepare', 'src/shard/native_queue_submit/prepare.rs', 'native_queue queue_product:: queue_overload::'),
     owner('nq_reads', 'src/shard/native_queue_submit/reads.rs', 'native_queue queue_product:: queue_views::'),
@@ -790,6 +793,8 @@ OWNERS = (
     # src/billing.rs (no line headroom); billing's filter selects its own
     # unit tests and the drain DSTs that drain oversized windows.
     owner('billing_read_records', 'src/billing/read_records.rs', 'billing'),
+    owner('billing_queue_ops', 'src/billing/queue_ops.rs',
+          'billing::queue_ops:: dst_tests::billing_queue_operations:: dst_tests::queue_claims::'),
     owner('billing_replaced', 'src/billing/replaced.rs',
           'dst_tests::billing_closure_debts:: dst_tests::billing_closure_owners:: '
           'dst_tests::billing_walk_custody:: dst_tests::billing_controller::'),

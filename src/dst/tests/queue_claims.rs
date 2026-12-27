@@ -96,6 +96,12 @@ async fn counts(cell: &Cell) -> (u64, u64, u64) {
     )
 }
 
+/// The queue operations the project is billed so far.
+fn queue_ops(cell: &Cell) -> u64 {
+    let rows = cell.state.billing.reads().snapshot_active();
+    rows.iter().map(|(_, delta)| delta.queue_operations).sum()
+}
+
 /// **A claim settles first.** At `maxInFlight` 1, a claim that acks the lease
 /// it holds takes the next message in the same request, and answers the ack
 /// beside it, a token of nothing as `stale`, in request order. An empty
@@ -187,6 +193,9 @@ async fn a_refused_claims_settles_stand_and_are_stale_when_sent_again() {
     assert_eq!((status, code.as_deref()), (503, Some("read_memory_busy")));
     assert_eq!(answer["error"]["retryable"], true);
     assert_eq!(counts(&cell).await, (0, 1, 1), "acked, and the lease back");
+    // Two sends, the claim that was answered, and the ack: billed though the
+    // claim it rode was refused, whose message was not returned (#325).
+    assert_eq!(queue_ops(&cell), 2 + 1 + 1);
     drop(held);
     admission.set_read_memory_capacity(1 << 30);
     let again = served(&cell, "POST", CLAIM, &body).await;

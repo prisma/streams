@@ -172,6 +172,9 @@ mod billing_readiness;
 #[path = "tests/billing_operation_counts.rs"]
 mod billing_operation_counts;
 
+#[path = "tests/billing_queue_operations.rs"]
+mod billing_queue_operations;
+
 #[path = "tests/billing_restart.rs"]
 mod billing_restart;
 

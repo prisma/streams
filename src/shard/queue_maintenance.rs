@@ -357,7 +357,10 @@ impl ShardEngine {
         let wakes: Vec<_> = futures_util::stream::iter(due)
             .map(|(hash, _)| async move { (hash, self.sweep_queue(hash).await) })
             .buffer_unordered(SWEEPS_AT_ONCE)
-            .filter_map(|(hash, swept)| async move { self.wake_of(hash, swept) })
+            .filter_map(|(hash, swept)| async move {
+                self.note_ended(&swept);
+                self.wake_of(hash, swept)
+            })
             .collect()
             .await;
         futures_util::stream::iter(wakes)
@@ -385,12 +388,13 @@ impl ShardEngine {
         let Ok(NqOut::Swept {
             lane_sealed: true,
             wake: first,
+            ended_ops: ended,
             ..
         }) = &swept
         else {
             return swept;
         };
-        let first = first.clone();
+        let (first, ended) = (first.clone(), *ended);
         let prepared = match self.prepare_queue_pages(hash, SWEEP_PREPARE_BYTES).await {
             Ok((pages, _)) => pages,
             Err(error) => {
@@ -406,12 +410,29 @@ impl ShardEngine {
                 next_deadline,
                 wake,
                 lane_sealed,
+                container,
+                ended_ops,
             }) => Ok(NqOut::Swept {
                 next_deadline,
                 wake: wake.or(first),
                 lane_sealed,
+                container,
+                ended_ops: ended.saturating_add(ended_ops),
             }),
             Ok(_) | Err(_) => swept,
+        }
+    }
+
+    /// The messages a sweep ended are its queue's container's to pay for (edge
+    /// change #325): the next usage drain does.
+    fn note_ended(&self, swept: &crate::native_queue::NqResult) {
+        if let Ok(crate::native_queue::NqOut::Swept {
+            container,
+            ended_ops: ended @ 1..,
+            ..
+        }) = swept
+        {
+            self.swept_ops().note(*container, *ended);
         }
     }
 

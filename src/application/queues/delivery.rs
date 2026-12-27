@@ -10,7 +10,7 @@ use super::{
 };
 use crate::native_queue::{
     DeliveryView, MAX_BATCH, MAX_LEASE_MS, MIN_LEASE_MS, NqOp, NqOut, SendResult, SettleItem,
-    SettleKind, SettleOutcome, SettleResult, Token,
+    SettleKind, SettleOutcome, SettleResult, Token, queue_ops_for_bytes,
 };
 
 /// The longest a claim parks for work (§6.1, under the edge's 30 s).
@@ -80,6 +80,7 @@ impl QueueService {
             messages.push(envelope::sealable(key, &env, true)?);
         }
         let results = self.send_sealed(t, key, messages).await?;
+        self.meter(t, results.iter().map(|r| r.ops).sum());
         Ok(results.iter().map(|r| sent(t, r)).collect())
     }
 
@@ -160,7 +161,9 @@ impl QueueService {
                     limited,
                     next_due_at,
                     settled: results,
+                    ended_ops,
                 } => {
+                    self.meter(t, ended_ops);
                     let first = settles.take().map(|s| s.render(results));
                     settled = first.or(settled);
                     (deliveries, paused, limited, next_due_at)
@@ -278,16 +281,19 @@ impl QueueService {
             ..Shown::default()
         };
         let mut messages = Vec::with_capacity(deliveries.len());
-        let mut unreadable = Vec::new();
+        let (mut ops, mut unreadable) = (0, Vec::new());
         for view in deliveries {
             let read = match &view.page {
                 Some(raw) => envelope::open(t, key, view.offset, raw.clone())
-                    .map(Some)
+                    .map(|env| Some((env, queue_ops_for_bytes(u64::from(view.bytes)))))
                     .map_err(envelope::ReadFailure::Unreadable),
                 None => envelope::read(t, key, view.offset).await,
             };
             match read {
-                Ok(Some(env)) => messages.push(envelope::message(t, view, env, shown)),
+                Ok(Some((env, read_ops))) => {
+                    ops += read_ops;
+                    messages.push(envelope::message(t, view, env, shown));
+                }
                 Ok(None) => {}
                 Err(envelope::ReadFailure::Unreadable(why)) => {
                     tracing::warn!(offset = view.offset, "queue message unreadable: {why}");
@@ -307,6 +313,7 @@ impl QueueService {
                 .collect();
             give_back(t, items).await?;
         }
+        self.meter(t, ops);
         Ok(messages)
     }
 
@@ -323,7 +330,10 @@ impl QueueService {
             return Ok(settles.render(Vec::new()));
         }
         match self.op(t, NqOp::Settle { items }).await? {
-            NqOut::Settled(results) => Ok(settles.render(results)),
+            NqOut::Settled { results, ended_ops } => {
+                self.meter(t, ended_ops);
+                Ok(settles.render(results))
+            }
             other => Err(unexpected(&other)),
         }
     }
@@ -339,7 +349,7 @@ impl QueueService {
     ) -> Result<Vec<(String, String)>, QueueFailure> {
         super::admin::check_ids(ids)?;
         let mut from = Vec::new();
-        let mut messages = Vec::new();
+        let (mut ops, mut messages) = (0, Vec::new());
         for offset in t.offsets(ids) {
             // A message whose envelope will not open cannot be republished:
             // it is left out of the answer, as a reclaimed one is.
@@ -354,9 +364,10 @@ impl QueueService {
                     ));
                 }
             };
-            let Some(mut env) = env else {
+            let Some((mut env, read_ops)) = env else {
                 continue;
             };
+            ops += read_ops;
             let id = t.id(offset);
             env.lineage.origin_id =
                 Some(env.lineage.origin_id.take().unwrap_or_else(|| id.clone()));
@@ -369,6 +380,7 @@ impl QueueService {
             return Ok(Vec::new());
         }
         let results = self.send_sealed(t, key, messages).await?;
+        self.meter(t, ops + results.iter().map(|r| r.ops).sum::<u64>());
         Ok(from
             .into_iter()
             .zip(results.iter().map(|r| t.id(r.offset)))

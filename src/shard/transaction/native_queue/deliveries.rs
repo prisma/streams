@@ -7,6 +7,7 @@
 //! there is no metadata row (S3b-DESIGN §3.2).
 use super::stage::NativeStage;
 use super::*;
+use crate::native_queue::queue_ops_for_bytes;
 use crate::native_queue::rows::{Cause, DState, DeliveryRow, MessageFacts, decode_scheduled};
 
 /// Fixed row charge for a message's delivery, index and scheduled rows
@@ -232,6 +233,7 @@ impl CommitTransaction<'_> {
             st.state.queued_messages = st.state.queued_messages.saturating_sub(1);
             st.state.queued_bytes = st.state.queued_bytes.saturating_sub(u64::from(row.bytes));
         }
+        st.ended_ops += queue_ops_for_bytes(u64::from(row.bytes));
         Self::nq_debt(st, ROW_CHARGE, t);
         Ok(())
     }
@@ -253,6 +255,7 @@ impl CommitTransaction<'_> {
         Self::nq_set_range(st, offset, range);
         st.state.queued_messages = st.state.queued_messages.saturating_sub(1);
         st.state.queued_bytes = st.state.queued_bytes.saturating_sub(u64::from(facts.bytes));
+        st.ended_ops += queue_ops_for_bytes(u64::from(facts.bytes));
         Self::nq_debt(st, ROW_CHARGE, t);
         Ok(())
     }

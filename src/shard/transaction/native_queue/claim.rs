@@ -17,9 +17,9 @@ use super::deliveries::first_delivery;
 use super::lane::LanePage;
 use super::stage::NativeStage;
 use super::*;
-use crate::native_queue::DeliveryView;
 use crate::native_queue::frontier::{AtFrontier, at_frontier};
 use crate::native_queue::rows::{Cause, DState, decode_scheduled};
+use crate::native_queue::{DeliveryView, queue_ops_for_bytes};
 use crate::shard::layout::queue_gauges;
 
 /// A due candidate.
@@ -129,6 +129,7 @@ impl Kept {
             limited: self == Self::Limited,
             next_due_at: None,
             settled: Vec::new(),
+            ended_ops: 0,
         }
     }
 }
@@ -224,6 +225,7 @@ impl CommitTransaction<'_> {
             paused: false,
             limited: false,
             settled: Vec::new(),
+            ended_ops: 0,
         })
     }
 
@@ -350,8 +352,8 @@ impl CommitTransaction<'_> {
     }
 
     /// What passing a page that is not leased does: a scheduled offset's
-    /// bit goes; a cancelled one's bytes leave the queued gauge; an expired
-    /// one enters the gap. The page itself stays in the queue's stream: its
+    /// bit goes; a cancelled one ends and its bytes leave the queued gauge; an
+    /// expired one ends in the gap. The page itself stays in the queue's stream: its
     /// chunk is retired once nothing in it is referenced (S3b-DESIGN §7.3).
     pub(super) fn nq_frontier_step(
         st: &mut NativeStage,
@@ -367,6 +369,7 @@ impl CommitTransaction<'_> {
                     .state
                     .queued_bytes
                     .saturating_sub(u64::from(page.bytes()));
+                st.ended_ops += queue_ops_for_bytes(u64::from(page.bytes()));
             }
             AtFrontier::Expired => {
                 st.state.gap_count += 1;
@@ -376,6 +379,7 @@ impl CommitTransaction<'_> {
                     .state
                     .queued_bytes
                     .saturating_sub(u64::from(page.bytes()));
+                st.ended_ops += queue_ops_for_bytes(u64::from(page.bytes()));
             }
             AtFrontier::Live => {}
         }

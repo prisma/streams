@@ -443,6 +443,9 @@ pub(crate) struct SendResult {
     pub enqueued_at: i64,
     pub available_at: i64,
     pub duplicate: bool,
+    /// The queue operations the write counts: none for a duplicate.
+    #[serde(skip)]
+    pub ops: u64,
 }
 
 /// Refusals a client sees as a specific code (§11).
@@ -496,10 +499,24 @@ pub(crate) enum NqOut {
         next_due_at: Option<i64>,
         /// The claim's own settles, in their order.
         settled: Vec<SettleResult>,
+        /// The queue operations of the messages it ended: those its settles
+        /// did, and the cancelled and expired ones it passed.
+        ended_ops: u64,
     },
-    Settled(Vec<SettleResult>),
+    Settled {
+        results: Vec<SettleResult>,
+        /// The queue operations of the messages they ended.
+        ended_ops: u64,
+    },
     Paused(bool),
-    Count(u64),
+    DebtCleared,
+    /// A cancel's or a discard's messages, and the queue operations of those
+    /// that ended: a cancelled one whose size only the frontier will know
+    /// counts when it passes.
+    Ended {
+        messages: u64,
+        ended_ops: u64,
+    },
     Redriven {
         redriven: u64,
         remaining: u64,
@@ -512,6 +529,10 @@ pub(crate) enum NqOut {
         /// boundary, whose pages the committer does not hold: a sweep with
         /// them prepared walks it (S3b-DESIGN §6.2).
         lane_sealed: bool,
+        /// The queue's container, and the queue operations of the messages the
+        /// sweep ended for it.
+        container: [u8; 16],
+        ended_ops: u64,
     },
     Wakeup {
         url: Option<String>,
@@ -526,7 +547,7 @@ impl NqOut {
     /// The count a counting reply carries.
     pub(crate) fn count(&self) -> u64 {
         match self {
-            NqOut::Count(n) => *n,
+            NqOut::Ended { messages, .. } => *messages,
             other => panic!("not a count: {other:?}"),
         }
     }
@@ -566,6 +587,14 @@ pub(crate) fn scan_options() -> slatedb::config::ScanOptions {
         max_fetch_tasks: SCAN_FETCHES,
         ..slatedb::config::ScanOptions::default()
     }
+}
+
+/// The queue operations a message stored as `bytes` counts for its project each
+/// time it is written, returned or ended (docs/OBSERVABILITY-BILLING.md §4.6):
+/// one for every 64 KiB or part of it.
+pub(crate) const fn queue_ops_for_bytes(bytes: u64) -> u64 {
+    let chunks = bytes.div_ceil(65_536);
+    if chunks == 0 { 1 } else { chunks }
 }
 
 /// Jitter denominator: `rand` is a fraction in millionths.

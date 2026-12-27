@@ -12,13 +12,13 @@ use std::sync::Arc;
 
 const EPOCH: &str = "00000000000000000000000000000001";
 
-fn registry() -> (Arc<dyn ObjectStore>, Registry) {
+pub(super) fn registry() -> (Arc<dyn ObjectStore>, Registry) {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let cell = crate::tenant::CellId::new("test-cell").unwrap();
     (store.clone(), Registry::new(store, &cell))
 }
 
-fn filed(project: &str, name: &str, deleted: bool) -> PersistedDescriptor {
+pub(super) fn filed(project: &str, name: &str, deleted: bool) -> PersistedDescriptor {
     let mut d = desc(name, EPOCH, deleted);
     d.project_id = crate::tenant::ProjectId::new(project).unwrap();
     d

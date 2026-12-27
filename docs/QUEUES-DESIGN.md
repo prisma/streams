@@ -1052,7 +1052,9 @@ worker** is the pilot's simplest option, with its idle cost stated.
   debt age, physical size, sweep lag, collection passes; cell-watch rules for
   failed growth, due work near `maxAge`, gaps, sweep lag and debt past its
   deadline, calibrated after the pilot.
-- Usage: queue operations metered as today, plus read and stored bytes.
+- Usage: queue operations alone, one for every 64 KiB or part of it of each
+  message written, returned or ended (OBSERVABILITY-BILLING §4.6, edge #325);
+  a queue's bytes are no ingest, read or storage.
 
 ## 11. HTTP surface
 

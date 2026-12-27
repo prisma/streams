@@ -273,8 +273,13 @@ impl MetricsEmission {
 const HANDOFF_MAX: Duration = Duration::from_secs(2);
 
 async fn terminal_round(state: &Arc<crate::http::AppState>, bound: Duration) {
-    state.billing.seal_aged_reads(0);
-    match tokio::time::timeout(bound, drain_once(state)).await {
+    let round = async {
+        // First, so the round's own seal takes what the last sweeps did.
+        super::queue_ops::meter_swept(state).await;
+        state.billing.seal_aged_reads(0);
+        drain_once(state).await
+    };
+    match tokio::time::timeout(bound, round).await {
         Ok(Ok(_)) => state
             .runtime
             .telemetry

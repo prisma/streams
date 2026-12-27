@@ -771,6 +771,14 @@
     {
       "category": "by-path-module",
       "count": 1,
+      "owner": "crate::billing_queue_operations",
+      "path": "src/dst/dst_tests.rs",
+      "reason": "What a native queue's project is billed, over real HTTP rigs (Queues 10x Wave Q1, edge change #325): the queue operations each request counts by the stored size of the messages it moved, and the usage answer of a queue whose messages expire in a sweep; compiler and the full DST suite exercise the module.",
+      "syntax": "path = \"tests/billing_queue_operations.rs\""
+    },
+    {
+      "category": "by-path-module",
+      "count": 1,
       "owner": "crate::queue_waits",
       "path": "src/dst/dst_tests.rs",
       "reason": "Long-poll claims of a native queue over real HTTP rigs (Queues 10x Wave Q1, edge change #323): which parked claims a send, a settle, a due time, a pause and a close wake, counted at the committer; compiler and the full DST suite exercise the module.",

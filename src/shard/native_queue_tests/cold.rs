@@ -300,7 +300,7 @@ async fn a_group_reads_its_cold_settles_rows_together() {
         "the settles' rows load together"
     );
     for answer in answers {
-        let Ok(NqOut::Settled(results)) = answer else {
+        let Ok(NqOut::Settled { results, .. }) = answer else {
             panic!("a settle answers results");
         };
         assert_eq!(results.len(), 1);

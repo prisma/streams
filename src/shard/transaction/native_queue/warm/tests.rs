@@ -256,8 +256,10 @@ async fn a_cold_operation_reads_no_table_while_it_stages() {
         let ((ahead, staging), answer) = staged(&e, &store, op).await;
         let done = match answer.unwrap() {
             NqOut::Sent(sent) => sent.iter().filter(|s| s.duplicate).count(),
-            NqOut::Settled(results) => results.len(),
-            NqOut::Count(n) | NqOut::Redriven { redriven: n, .. } => usize::try_from(n).unwrap(),
+            NqOut::Settled { results, .. } => results.len(),
+            NqOut::Ended { messages: n, .. } | NqOut::Redriven { redriven: n, .. } => {
+                usize::try_from(n).unwrap()
+            }
             other => panic!("{name} answered {other:?}"),
         };
         assert_eq!(done, MESSAGES, "{name} acted on every message");

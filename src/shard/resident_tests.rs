@@ -297,7 +297,7 @@ async fn native_queue_hot_rows_skip_store_reads_and_drop_on_reject() {
     };
     assert!(matches!(
         native_group(&rig.engine, hash, ack).await,
-        Ok(NqOut::Settled(ref v)) if v.len() == 1
+        Ok(NqOut::Settled { results: ref v, .. }) if v.len() == 1
     ));
     assert_eq!(rig.engine.layout.queue_gauges.staged_generation(), None);
     assert_eq!(

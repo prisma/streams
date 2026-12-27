@@ -1839,6 +1839,17 @@
     "scenarios": []
   },
   {
+    "name": "a_graceful_stop_bills_what_the_last_sweeps_ended",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "24c456791aae691eedfbc0444c96a2d8e1c4508bbb38b17c937ae621ac76f9e8",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_queue_operations.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_graceful_stop_cuts_a_wedged_terminal_round_at_five_seconds",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -3981,6 +3992,17 @@
     "scenarios": []
   },
   {
+    "name": "a_queues_bill_is_its_operations_and_its_expiry_is_billed_too",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "93dd428b9e5fd9d46b33a62da8aea29febc3e2487eecd624ca310b466aa2fe2d",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_queue_operations.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_queues_sends_parked_at_a_splits_barrier_leave_the_write_gate",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -4339,7 +4361,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "6d988fa7ecbd898b32cbfec9267a87dc3e1583facef45c79144378b068d0add4",
+    "function_sha256": "61abafb41efaee10fc9a0129de33f9cecfe11bca9c856c0123ae241b93903a5e",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/queue_claims.rs",
@@ -4554,6 +4576,17 @@
     "scenarios": [
       "QUE-011"
     ]
+  },
+  {
+    "name": "a_request_counts_the_messages_it_moved_by_their_size",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "c0a1bbbef4eb85da3801e99c157c4d810a9ce9757049d6995d86b9ef1d9ee584",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_queue_operations.rs",
+    "scenarios": []
   },
   {
     "name": "a_request_for_a_shard_merged_away_while_it_opens_is_served_by_the_merged_owner",
@@ -13167,6 +13200,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/runtime_sweep.rs",
+    "scenarios": []
+  },
+  {
+    "name": "swept_operations_wait_for_the_store_that_names_their_project",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "5ef3590f1ead1241a9b9ff6ea5feb03a238249684416c45be6f75300f4839088",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_queue_operations.rs",
     "scenarios": []
   },
   {

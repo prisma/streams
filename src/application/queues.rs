@@ -44,6 +44,8 @@ pub(crate) struct QueueService {
     /// The root of wake-up secrets (`native_queue::wakeup`), when the
     /// deployment holds one.
     pub(crate) wake_root: Option<[u8; 32]>,
+    /// Who pays for what the queues' requests move (edge change #325).
+    pub(crate) meter: crate::billing::queue_ops::QueueMeter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,6 +306,12 @@ impl QueueService {
             });
         }
         Ok(())
+    }
+
+    /// Bill the queue's project `ops` queue operations of a request, as soon as
+    /// what they counted is durable or in its answer.
+    fn meter(&self, t: &QueueTarget, ops: u64) {
+        self.meter.meter(&t.desc, ops);
     }
 
     /// Run a request's operation in the queue's committer: refused at once

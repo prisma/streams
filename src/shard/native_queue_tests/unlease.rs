@@ -24,9 +24,10 @@ async fn an_internal_unlease_gives_the_lease_back_and_spends_no_budget() {
     let (e, db, c) = clocked("nq-unlease", QueueConfig::default()).await;
     op(&e, send_op(vec![msg("a")])).await.unwrap();
     let d = claim(&e, 1).await;
-    let NqOut::Settled(r) = op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Unlease)]))
-        .await
-        .unwrap()
+    let NqOut::Settled { results: r, .. } =
+        op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Unlease)]))
+            .await
+            .unwrap()
     else {
         panic!()
     };

@@ -4850,6 +4850,24 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** awaiting the owner's ratification. The change itself is the wave's approved blueprint.
 - **Check against commit:** written with the change.
 
+### #325 (this record's commit) — A project is billed for its native queues, in queue operations and nothing else
+
+- **Program item:** Queues 10x program, Wave Q1 (D4; owner decision Q6(a)).
+- **Surface:** product: the usage answer (§2.21), and the `_usage` ledger behind it.
+- **Endpoint:** `GET /v1/containers/{project}/usage`, `queueOperations` (`billing::queue_ops`, `application::queues`, `shard::transaction::native_queue`, `shard::layout::swept_ops`).
+- **Condition:** a project with a native queue.
+- **Before:** `queueOperations` was 0 whatever a project's queues did, and no other figure had them: queues were not billed at all.
+- **After:** `queueOperations` counts one operation for every 64 KiB, or part of it, of each message as it is stored, each time the message is written (a new message of a send, a batch or a republish), returned (by a claim, a page of the failed or pending view, a read by id, or to a republish) or ended (an `ack` or a `discard`, a cancel, a discard of a failed message, or its expiry). Duplicates, empty claims, settles that end nothing, redrives, refusals and the queue's own requests count none. `ingestPayloadBytes`, `ingestRecords`, `readPayloadBytes`, `readRecords`, `readOperations`, `appendRequests` and the storage figures stay without queues, as they were (docs/OBSERVABILITY-BILLING.md §4.6).
+- **Retry semantics:** unchanged. A request sent again after an unknown outcome counts what the second one did: a duplicate send none, a stale settle none.
+- **Who is affected:** every project with a queue: its usage says what it used. No other project's figures move.
+- **Pinning tests:**
+  - `dst::dst_tests::billing_queue_operations::` (new): `a_request_counts_the_messages_it_moved_by_their_size` and `a_queues_bill_is_its_operations_and_its_expiry_is_billed_too` (each red before: `POST /v1/queues/jobs/messages counts 1`, `queue_operations: 0` where 1 is due), `swept_operations_wait_for_the_store_that_names_their_project`, `a_graceful_stop_bills_what_the_last_sweeps_ended`.
+  - `shard::native_queue_tests::ended_ops::` (new), `registry::catalog::containers::tests::a_container_key_is_answered_by_its_project`, and `queue_claims::a_refused_claims_settles_stand_and_are_stale_when_sent_again`, which asserts the refused claim's ack is billed.
+- **Risk grade and reason:** medium: it is what a customer pays. It is never more than what was done: an operation is counted once what it counts is durable or answered, and a count lost with a process, or with a shard that moves between two drains (8 s), is lost to us.
+- **Notes for the owner:** an untaken message a cancel names counts when the queue's frontier passes it, in the next claim or sweep, since the committer does not hold the size of a sealed page. An expiry counts in a claim that passes it as it does in the sweep. Messages a deleted queue still held count none.
+- **Status:** RATIFIED by the owner on 2026-12-27 (Queues 10x Wave Q1, Q6(a)).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).
