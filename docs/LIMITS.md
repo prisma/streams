@@ -35,17 +35,19 @@ with every answer and its retry rule is
   `ownedStoredBytesNow` and `max_stored_bytes` headroom when background
   reclamation completes (~10 minutes after deletion, or after the last fork
   referencing the source is deleted; edge change #315).
-- Native queues keep their own per-queue `maxQueuedBytes` (default 256 MiB)
-  and share the container's write/read/memory isolation (`queued_append_bytes`,
-  `append_bytes_per_sec`, `read_bytes_per_sec`, `max_stored_bytes`, memory
-  line, and shard maintenance/L0/wedge backpressure; edge changes #281–#282).
-  On a 1-shard shared cell, per-shard queue state is bounded at **512 MiB**
-  across its five slices (active 30%, failed/delayed/dedup 20% each, cleanup
-  10%) and per-queue scheduled inline pages at **16 MiB** (edge change #283);
+- A native queue has no backlog limit of its own by default: `maxQueuedBytes`
+  and `maxQueuedMessages` are optional guards the queue's owner sets on it,
+  at creation or by `PATCH` (`src/native_queue/mod.rs`, edge change #247). A
+  send past a set guard is `429 queue_full`; unset, nothing refuses for it.
+- Queues share the container's write/read/memory isolation
+  (`queued_append_bytes`, `append_bytes_per_sec`, `read_bytes_per_sec`,
+  `max_stored_bytes`, memory line, and shard maintenance/L0/wedge
+  backpressure; edge changes #281–#282). On a 1-shard shared cell, per-shard
+  queue state is bounded at **512 MiB** across its five slices (active 30%,
+  failed/delayed/dedup 20% each, cleanup 10%) and per-queue scheduled inline
+  pages at **16 MiB** (edge change #283);
   `GET /failed` and `GET /pending` cap materialized payloads at **1 MiB** per
   page with `next` cursor pagination.
-  (`src/native_queue/mod.rs`); a send past it is `429 queue_full`. It
-  stays until the queue-storage redesign.
 - A cell made from the profiles before 2026-11-03 keeps its recorded
   10 GiB default for its life: a cell's profile is fixed
   (deploy/cell-admin/README.md).
@@ -170,7 +172,7 @@ binds before either on a shared cell.
 | A project's memory line | `429 container_memory_pressure` | `Retry-After: 1` |
 | A stream's buckets, or its concurrent appends | product `429 rate_limited` (raw `limit_requests_per_sec`, `limit_records_per_sec`, `limit_bytes_per_sec`, `stream_overloaded`) | `Retry-After` when the server gives one: the bucket's computed wait, or 1 |
 | The cell's memory or in-flight shed | `429 rate_limited` | `Retry-After: 2` (memory) or `1` (in flight) |
-| A queue past its `maxQueuedBytes` | `429 queue_full` | retryable |
+| A queue past the `maxQueuedBytes` or `maxQueuedMessages` set on it (neither by default) | `429 queue_full` | retryable |
 | A stored-bytes cap an operator set | `429 stored_bytes_limit` | not retryable |
 
 The SDK retries every retryable answer with its `Retry-After`. The full

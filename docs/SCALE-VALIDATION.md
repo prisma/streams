@@ -32,8 +32,8 @@ Terms used below:
 
 | Rule | Value | Why |
 |---|---|---|
-| Shards per instance | 1 or 2 | every busy shard pays its own WAL PUTs, about 10 a second, whatever it carries (§4.3) |
-| WAL flush gap | 100 ms, the binary default (`WAL_FLUSH_GAP_MS`, `src/config/cli.rs`) | it caps a busy shard at 1000 / 101 ≈ 9.9 WAL objects a second (RUNBOOK §3.2) |
+| Shards per instance | 1 or 2 | every busy shard pays its own WAL PUTs: about 10 a second for load that does not fund its own flushes, more when it does (§4.3) |
+| WAL flush gap | 100 ms, the binary default (`WAL_FLUSH_GAP_MS`, `src/config/cli.rs`) | it caps a shard's sustained *unfunded* flushes at 1000 / 101 ≈ 9.9 WAL objects a second; a flush with 128 KiB of appends or 32 requests pending pays for itself and skips it, and up to 8 flushes burst (RUNBOOK §3.2) |
 | WAL PUTs in flight per shard | 1 | the group-commit pump flushes one WAL at a time; there are no pipelined WAL writes (`src/shard.rs`, the pump) |
 
 The first two rules exist to bound Tigris operation cost. A previous run of
@@ -480,8 +480,8 @@ messages, 3.018 operations a message (`docs/QUEUES-PRICING-BENCHMARK.md` §3;
 ### 3.2 Where to run them
 
 - **Locally** (the measured numbers): `bench/queues-cost/run-ab.sh` on the
-  costab rig, s3lite at 25 ms, 4 shards on one server
-  (`bench/queues-cost/README.md`, "The runs").
+  costab rig, s3lite at 25 ms, `QUEUE_SHARDS` shards on one server (2 by
+  default; `bench/queues-cost/README.md`, "The runs").
 - **On Compute**: one instance per queue run, never a fleet target (§1.6,
   queues are not forwarded), with `CPU_LOG_SECS=15` (§1.4). Run the replay
   from an in-region host. The rig's field mode (decision B6) replaces
@@ -516,10 +516,10 @@ kill $SAMPLER_PID $LOGS_PID
   (`bench/queues-cost/README.md`, "The runs").
 
 - **Shard count: the queue product is priced on 2 shards per instance**
-  (decision B5, §8 item 5; `docs/QUEUES-PRICING-BENCHMARK.md` §12). Every
-  measured queue figure so far ran `INITIAL_SHARDS=4` on one instance;
-  before the scan-fetch fix one shard saturated at 589 messages a second
-  with 1.8 s sends (§11 there). Three arms:
+  (decision B5, §8 item 5; `docs/QUEUES-PRICING-BENCHMARK.md` §12). The
+  figures of its §5 to §11 ran `INITIAL_SHARDS=4` on one instance; before
+  the scan-fetch fix one shard saturated at 589 messages a second with
+  1.8 s sends (§11 there). Three arms:
   - **2 shards, 100x: the gated arm.** If 2 shards do not hold 100x (hot
     drain under 95% of the due rate for 5 minutes, or send p99 over 1 s),
     the rate they hold is the product's per-tenant ceiling and the price
@@ -530,10 +530,11 @@ kill $SAMPLER_PID $LOGS_PID
     posture.
 
   The decision asks for a Mac rerun of 100x at 2 shards before the field
-  run, as its expected figure; while the 24 h soak holds the Mac it cannot
-  run, so the field run's 2-shard arm provides the figure. `run-ab.sh`
-  hard-codes `INITIAL_SHARDS=4`; its `QUEUE_SHARDS` variable (default 2,
-  recorded in each arm's `costs.json`) lands in a separate bench commit.
+  run, as its expected figure. It ran on 2026-12-27
+  (`docs/QUEUES-PRICING-BENCHMARK.md` §13.1): in a 90 s window two shards
+  held 100x, and so did one, with nothing refused or lost. `run-ab.sh`
+  sets `INITIAL_SHARDS` from `QUEUE_SHARDS` (default 2) and records it in
+  each arm's `arm.json` and in `costs.json`.
 - **1x and 10x are A/B pairs.** Arm A runs the co-tenant alone, arm B the
   co-tenant plus the replay; each arm on a fresh prefix, with the co-tenant's
   streams named the same in both arms (`run-ab.sh` `BASELINE_PREFIX`: a
@@ -681,15 +682,23 @@ per tenant  = instance month / N             (no floor share: the instance carri
 per million = month / (messages in the window × 2,592,000 / w) × 1e6
 ```
 
-**WAL PUTs per shard.** The pump starts a flush at most once per 101 ms
-(100 ms gap plus the 1 ms settle), only when a commit waits, with one PUT in
-flight. A busy shard therefore writes at most 1000 / 101 = 9.90 WAL objects
-a second, and fewer when the PUT takes longer than the gap (RUNBOOK §3.2).
+**WAL PUTs per shard.** The pump flushes only when a commit waits, with one
+PUT in flight. Flushes that do not pay for themselves start at most once per
+101 ms sustained (100 ms gap plus the 1 ms settle, after a burst of 8), so a
+shard under such load writes at most 1000 / 101 = 9.90 WAL objects a second,
+and fewer when the PUT takes longer than the gap (RUNBOOK §3.2). Since
+`ca1ab5d59` (2026-12-13) a flush with 128 KiB of appends or 32 requests
+pending is self-funded and skips the gap, so 9.90 is the cap of sustained
+unfunded flushes only: under the queue replay the busiest shard flushed 12.4
+to 31.8 times a second (`docs/QUEUES-PRICING-BENCHMARK.md` §13.2). The rows
+below were measured before that commit; the 9.9 bar of §6 (decision B1) also
+predates it and holds only for load that never funds its own flushes. Restating
+it is the owner's decision.
 
 | WAL PUTs per shard per second | PUTs a month | ab50 ($1.875/M) | owner ($3.75/M) | Source of the rate |
 |---:|---:|---:|---:|---|
 | 10.0 (planning figure) | 25,920,000 | **$48.60** | $97.20 | 10 × 86,400 × 30 |
-| 9.90 (the cap) | 25,663,366 | $48.12 | $96.24 | RUNBOOK §3.2 |
+| 9.90 (the sustained unfunded cap) | 25,663,366 | $48.12 | $96.24 | RUNBOOK §3.2 |
 | 9.67 (pump flushes, one shard, 200 S tenants; pre-`e1e7a45f4`/`da3008f56`; now expected equal) | 25,064,640 | $47.00 | $93.99 | 11,604 in 1,200 s (measured 2026-10-31, program notes) |
 | 10.71 (all shard WAL PUTs, same run; pre-`e1e7a45f4`/`da3008f56`; now expected equal) | 27,762,480 | $52.05 | $104.11 | 12,853 in 1,200 s (measured 2026-10-31, program notes) |
 | 9.71 (4 shards, queue 100x) | 25,174,260 | $47.20 | $94.40 | 139,857 an hour over 4 shards (`docs/QUEUES-PRICING-BENCHMARK.md` §11) |
