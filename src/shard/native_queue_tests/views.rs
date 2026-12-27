@@ -288,7 +288,16 @@ async fn a_view_of_a_missing_a_deleting_or_a_closed_queue_is_refused() {
     op(&e, NqOp::BeginDelete).await.unwrap();
     assert_eq!(state(e.queue_state(HASH).await), Ok(true));
     assert_eq!(refused(&e).await, Some(NqRefusal::Deleting));
-    let _held = e.test_hold_commit().await;
-    e.begin_close();
-    assert!(matches!(refused(&e).await, Some(NqRefusal::Internal(_))));
+    e.clear_hot_native();
+    let held = crate::shard::test_support::hold_native_state_reads("nq-view-refused");
+    let parked = op(&e, NqOp::BeginDelete);
+    let check = async {
+        while held.in_flight() == 0 {
+            tokio::task::yield_now().await;
+        }
+        e.begin_close();
+        assert!(matches!(refused(&e).await, Some(NqRefusal::Internal(_))));
+        held.release();
+    };
+    let (_, ()) = futures_util::future::join(parked, check).await;
 }

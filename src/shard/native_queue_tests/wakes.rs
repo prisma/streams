@@ -83,7 +83,9 @@ async fn a_send_and_a_retry_wake_by_due_time() {
     assert_eq!(n, 1, "first scheduled message wakes one");
     assert_eq!(next_due(&e).await, Some(soon), "future due is not now");
 
-    // Later scheduled message (`at > soon`): wakes none.
+    // Later scheduled message (`at > soon`): wakes none. Advance `frontier`
+    // past `s2` (`s.frontier == local.fields.next`) before testing retries so
+    // `after.due` comes solely from `next_available_at() <= st.now`.
     let n = woken(&e, 3, async {
         op(&e, send_op(vec![scheduled("s2", c + 120_000)]))
             .await
@@ -91,19 +93,30 @@ async fn a_send_and_a_retry_wake_by_due_time() {
     })
     .await;
     assert_eq!(n, 0, "later scheduled message wakes none");
+    assert_eq!(next_due(&e).await, Some(soon), "frontier past s2");
 
-    // Retry with `delay_ms = 0` (`due == c`, `room > 0`): wakes one.
+    // Retry both deliveries with `delay_ms = 0` (`due == c`, `room > 0`):
+    // wakes 2 (`count == 2`, whereas `if false` sets `after.due = false` and
+    // wakes only 1 via `sooner`; `deliveries.rs` `<= -> >` wakes 0).
     let retry_now = SettleKind::Retry { delay_ms: Some(0) };
     let n = woken(&e, 3, async {
-        op(&e, settle(vec![(d[0].offset, d[0].lease_gen, retry_now)]))
-            .await
-            .unwrap();
+        op(
+            &e,
+            settle(vec![
+                (d[0].offset, d[0].lease_gen, retry_now),
+                (d[1].offset, d[1].lease_gen, retry_now),
+            ]),
+        )
+        .await
+        .unwrap();
     })
     .await;
-    assert_eq!(n, 1, "immediate retry wakes one");
+    assert_eq!(n, 2, "two immediate retries wake two claims");
 
-    // Claim and ack the retried message, then retry the second later than `soon`: wakes none.
-    let again = claim(&e, 1).await;
+    // Claim both retried messages, ack the first, and retry the second later
+    // than `soon`: wakes none.
+    let again = claim(&e, 2).await;
+    assert_eq!(again.len(), 2);
     op(
         &e,
         settle(vec![(again[0].offset, again[0].lease_gen, SettleKind::Ack)]),
@@ -114,9 +127,12 @@ async fn a_send_and_a_retry_wake_by_due_time() {
         delay_ms: Some(120_000),
     };
     let n = woken(&e, 3, async {
-        op(&e, settle(vec![(d[1].offset, d[1].lease_gen, retry_later)]))
-            .await
-            .unwrap();
+        op(
+            &e,
+            settle(vec![(again[1].offset, again[1].lease_gen, retry_later)]),
+        )
+        .await
+        .unwrap();
     })
     .await;
     assert_eq!(n, 0, "later retry wakes none");
