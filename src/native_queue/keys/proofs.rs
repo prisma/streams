@@ -1,14 +1,17 @@
 //! Kani proofs for a queue's public ids: KANI-111 (S3b-DESIGN §3.2, §11.3).
 //! A message id carries the incarnation tag (the entity hash's low 32
 //! bits), the lane and the offset; a lease token adds the lease
-//! generation. Over any hash, offset and generation, on the ids'
-//! fixed-size cores (the `String` layer, a prefix and ASCII characters, is
-//! outside the proof; native_queue::tests pins ids character for character):
+//! generation and the lease's first deadline. Over any hash, offset,
+//! generation and deadline, on the ids' fixed-size cores (the `String` layer,
+//! a prefix and ASCII characters, is outside the proof; native_queue::tests
+//! pins ids character for character):
 //! - an id's base32 characters decode to exactly its bytes;
 //! - its bytes name exactly what the id was made for, under its own hash;
 //! - under a hash of another incarnation (another low 32 bits) they name
 //!   nothing;
-//! - bytes naming another lane name nothing (only lane 0 exists).
+//! - bytes naming another lane name nothing (only lane 0 exists);
+//! - a token's negative deadline is zero, as the lease index stores it, and
+//!   bytes with a deadline past every index entry (its top bit) name nothing.
 //!
 //! The failed view's cursor (edge change #320) is an id of the same kind, a
 //! tag, a failure time and an offset, and the message-id harness checks it
@@ -79,26 +82,36 @@ fn a_failed_cursor_names_its_place(hash: &[u8; 16], other: &[u8; 16], offset: u6
 }
 
 #[kani::proof]
-#[kani::unwind(30)]
+#[kani::unwind(42)]
 fn kani_111_a_lease_token_names_its_lease_under_its_own_incarnation_only() {
     let (hash, other) = hashes();
     let token = Token {
         offset: kani::any(),
         lease_gen: kani::any(),
+        initial_deadline: kani::any(),
     };
-    let raw = lease_raw(&hash, token);
-    let chars: [u8; 28] = base32(&raw);
+    let mut raw = lease_raw(&hash, token);
+    let chars: [u8; 40] = base32(&raw);
     assert!(
-        unbase32::<17>(&chars) == Some(raw),
+        unbase32::<25>(&chars) == Some(raw),
         "a token's characters decode to its bytes"
     );
+    let stored = Token {
+        initial_deadline: token.initial_deadline.max(0),
+        ..token
+    };
     assert!(
-        lease_of(&hash, &raw) == Some(token),
+        lease_of(&hash, &raw) == Some(stored),
         "a lease token parses back to its lease"
     );
     assert!(
         lease_of(&other, &raw).is_none(),
         "a token names nothing under another incarnation"
+    );
+    raw[17] |= 0x80;
+    assert!(
+        lease_of(&hash, &raw).is_none(),
+        "a token past every index entry names nothing"
     );
 }
 

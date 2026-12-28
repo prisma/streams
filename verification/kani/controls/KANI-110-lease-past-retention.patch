@@ -1,9 +1,9 @@
 diff --git a/src/native_queue/frontier.rs b/src/native_queue/frontier.rs
 --- a/src/native_queue/frontier.rs
 +++ b/src/native_queue/frontier.rs
-@@ -33,7 +33,7 @@
-         }
-     } else if range.cancel.contains(offset) {
+@@ -30,7 +30,7 @@
+         AtFrontier::Scheduled
+     } else if marks.cancelled {
          AtFrontier::Cancelled
 -    } else if ts.saturating_add(retention_ms) <= t {
 +    } else if false {

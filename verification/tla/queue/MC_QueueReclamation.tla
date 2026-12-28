@@ -9,11 +9,11 @@ EXTENDS QueueReclamation
 
 \* NC 1: retirement without the reference check: a chunk behind the frontier
 \* is given back while a delivery still holds it.
-MutUnreferenced(o) == TRUE
+MutUnreferenced(o, rows) == TRUE
 
-\* NC 2: retirement by coarse counts: only open deliveries are counted, so a
-\* scheduled message's bit no longer holds its chunk.
-MutUnreferencedCoarse(o) == o \notin (refs \ sched)
+\* NC 2: retirement by the taken messages' rows alone: a message still
+\* waiting for its time (an 'm' row) no longer holds its chunk.
+MutUnreferencedCoarse(o, rows) == o \notin rows.leases \cup rows.unl
 
 \* NC 3: purge_due acting on a Trimming row: a live queue's chunks below its
 \* frontier reclaimed as if it were dead.
@@ -36,9 +36,10 @@ MutEntryDropped(o) == o < reclaimed
 \* the purge's request and its reclaim counts the released chunks again.
 MutEntryDroppedTrimmingOnly(o) == o < reclaimed \/ (hstate = "Trimming" /\ o \in rel)
 
-\* NC 7: ClearDebt without the generation: a pass clears the whole debt,
-\* including what an ack recorded after the pass captured it.
-MutClearByGeneration == FALSE
+\* NC 7: the leases read before the snapshot that holds the other rows: a
+\* message claimed again in between is in neither, and its chunk is given back
+\* while it is leased.
+MutLeasesReadFirst == TRUE
 
 \* NC 8: the purge reading 'k' after its row deletes: every chunk the trim
 \* released is decremented a second time.

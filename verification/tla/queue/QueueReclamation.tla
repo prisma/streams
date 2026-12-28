@@ -14,10 +14,18 @@
 (* moves the frontier over sealed offsets, resolves one, or seals, writes  *)
 (* a hint naming them.                                                     *)
 (*                                                                         *)
+(* A reference is one row, which moves while the message lives, each time  *)
+(* in one batch (layout 11; `Moves` explores it): a scheduled message's    *)
+(* 'm' becomes a lease 'l' when it is claimed, a lease a 'd' row when it   *)
+(* is due again or failed, and a 'd' row a lease again.  A small scheduled *)
+(* message rides in its own rows and references no chunk.                  *)
+(*                                                                         *)
 (* The trim pass (gc/trim.rs) runs in steps a committer batch can fall      *)
 (* between: it takes `refs` and the hints after its cursor (at most        *)
-(* PassHints), reads the frontier (`TrimStart`), then each candidate's      *)
-(* references (`TrimCheck`, at most PassChunks), and commits one batch:    *)
+(* PassHints) and reads the durable frontier (`TrimStart`), then reads     *)
+(* every reference from one snapshot of the log taken after it             *)
+(* (seal/queue_refs.rs; `TrimCheck`, at most PassChunks chunks examined),  *)
+(* and commits one batch:                                                  *)
 (* the decrements, the prefix `reclaimed` and released offsets `rel` (the  *)
 (* 'H' Trimming row and 'k'), the hints it read deleted, the unexamined     *)
 (* hinted again, the cursor at the last hint it read.  A crash loses a     *)
@@ -41,14 +49,11 @@
 (* the entries, both in kept_entries' view.  No consolidation moves a      *)
 (* queue's chunk; the cleaner moves one into a new object only if it still *)
 (* counts when it commits, read again under `refs`.  A scheduled message's *)
-(* bit references it from its send                                        *)
-(* (`Rich` explores these).  An ack's deleted rows are debt until a        *)
-(* collector pass that captured them has rewritten the log and cleared     *)
-(* them by generation (`Debt` explores these).                             *)
+(* row references it from its send (`Rich` explores these).                *)
 (*                                                                         *)
 (* Mutation points (MC_QueueReclamation.tla): Unreferenced (controls 1     *)
 (* and 2), PurgeActsOn (3), QueueChunksMove (4), FrontierAtCommit (5),     *)
-(* EntryDropped (6), ClearByGeneration (7), KAtReclaim (8), StillLive (9,  *)
+(* EntryDropped (6), LeasesReadFirst (7), KAtReclaim (8), StillLive (9,    *)
 (* and its prefix twin), CursorAfter (10), ReclaimLast (11: the purge's    *)
 (* last step never taken, a stuck state Terminated must not mask).        *)
 (***************************************************************************)
@@ -64,18 +69,17 @@ CONSTANTS
     MaxCrashes,
     MaxHintId,    \* hint ids drawn at most (a state constraint)
     Rich,         \* scheduled sends, folds and the split's recount are explored
-    Debt,         \* acks' debt and the collector's passes are explored
+    Moves,        \* references move from row to row
     Cleaner       \* the cleaner's copies are explored
 
 ASSUME /\ N \in Nat \ {0} /\ MaxObjs \in Nat \ {0} /\ Shared \subseteq 1..MaxObjs
        /\ PassHints \in Nat \ {0} /\ PassChunks \in Nat \ {0}
        /\ MaxReads \in Nat /\ MaxCrashes \in Nat /\ MaxHintId \in Nat
-       /\ Rich \in BOOLEAN /\ Debt \in BOOLEAN /\ Cleaner \in BOOLEAN
+       /\ Rich \in BOOLEAN /\ Moves \in BOOLEAN /\ Cleaner \in BOOLEAN
 
 Offs == 0..(N-1)
 Objs == 1..MaxObjs
 NoPass == [phase |-> "none"]
-NoCap == [phase |-> "none"]
 NoClean == [phase |-> "none"]
 
 VARIABLES
@@ -87,16 +91,16 @@ VARIABLES
     tr,                            \* the trim pass in progress
     ph, phead, krel,               \* the purge: phase, head, the 'k' it read
     crashes,
-    sched,                         \* the references that are scheduled messages' bits
+    sched, unl,                    \* the references held by an 'm' row, and by a 'd'
+                                   \* row (retrying or failed); a lease's holds the rest
     idx,                           \* the offsets with an index entry ('K' or a run)
-    debt, dgen, dirty,             \* debt, its generation, rows deleted and not collected
-    cap,                           \* the collector's pass in progress
     cl, cleaned                    \* the cleaner's copy in progress; a ghost: one committed
 
 vars == <<next, frontier, refs, alive, sealed, objOf, nobj, R, deleted, pins,
           reads, hstate, reclaimed, rel, hints, nextHint, cursor, tr, ph,
-          phead, krel, crashes, sched, idx, debt, dgen, dirty, cap, cl, cleaned>>
+          phead, krel, crashes, sched, unl, idx, cl, cleaned>>
 
+Leases == refs \ (sched \cup unl)
 Needed(o) == alive /\ o < next /\ (o >= frontier \/ o \in refs)
 Released(o) == o < reclaimed \/ o \in rel
 Min(S) == CHOOSE x \in S : \A y \in S : x <= y
@@ -105,9 +109,12 @@ Neighbour(b) == IF b \in Shared THEN 1 ELSE 0
 LiveOf(b) == {o \in 0..(sealed-1) : objOf[o] = b /\ ~Released(o)}
 
 \* --- Mutation points (baseline definitions) --------------------------------
-\* Retire a candidate only when nothing references it: no open delivery and no
-\* unresolved scheduled bit (trim.rs queue_refs_in).
-Unreferenced(o) == o \notin refs
+\* Retire a candidate only when no row references it (queue_refs.rs
+\* first_in), as the pass's snapshot holds them: `rows` are its leases, its
+\* 'd' rows and its 'm' rows.
+Unreferenced(o, rows) == o \notin rows.leases \cup rows.unl \cup rows.sched
+\* The leases are read in the same snapshot as the other rows, not before it.
+LeasesReadFirst == FALSE
 \* The purge acts on Requested and Purged rows, never on Trimming (§7.4).
 PurgeActsOn(s) == s \in {"Requested", "Purged"}
 \* The frontier is read at the pass's start, before the references (§4.3).
@@ -131,9 +138,6 @@ ReclaimLast == TRUE
 \* dropped, below the prefix ('H') and inside the intervals ('k'), whatever
 \* the 'H' state ('k' outlives Trimming until the purge's last decrement).
 EntryDropped(o) == Released(o)
-\* A pass's clear keeps the debt recorded after its capture (ClearDebt's
-\* generation check).
-ClearByGeneration == TRUE
 
 TypeOK ==
     /\ next \in 0..N /\ frontier \in 0..N /\ refs \subseteq Offs
@@ -141,9 +145,8 @@ TypeOK ==
     /\ R \in [Objs -> Nat] /\ deleted \subseteq Objs /\ pins \in [Objs -> Nat]
     /\ hstate \in {"none", "Trimming", "Requested", "Purged"}
     /\ reclaimed \in 0..N /\ rel \subseteq Offs
-    /\ sched \subseteq refs /\ idx \subseteq Offs
-    /\ debt \in Nat /\ dgen \in Nat /\ dirty \subseteq Offs
-    /\ cap.phase \in {"none", "captured", "rewritten"}
+    /\ sched \subseteq refs /\ unl \subseteq refs /\ sched \cap unl = {}
+    /\ idx \subseteq Offs
     /\ cl.phase \in {"none", "copied"} /\ cleaned \in BOOLEAN
 
 Init ==
@@ -155,8 +158,7 @@ Init ==
     /\ hints = {} /\ nextHint = 1 /\ cursor = 0
     /\ tr = NoPass /\ ph = "none" /\ phead = 0 /\ krel = {}
     /\ crashes = 0
-    /\ sched = {} /\ idx = {}
-    /\ debt = 0 /\ dgen = 0 /\ dirty = {} /\ cap = NoCap
+    /\ sched = {} /\ unl = {} /\ idx = {}
     /\ cl = NoClean /\ cleaned = FALSE
 
 \* A hint naming [lo, hi) (nothing when empty).
@@ -168,8 +170,7 @@ Hint(lo, hi) ==
 
 Gc == <<R, deleted, pins, reads, hstate, reclaimed, rel, cursor, tr, ph, phead,
         krel, crashes>>
-Extra == <<sched, idx>>
-Coll == <<debt, dgen, dirty, cap>>
+Extra == <<sched, unl, idx>>
 
 \* ---------------------------------------------------------------------------
 \* The committer.
@@ -179,17 +180,15 @@ Send ==
     /\ next' = next + 1
     /\ UNCHANGED <<frontier, refs, alive, sealed, objOf, nobj, hints, nextHint>>
     /\ UNCHANGED Gc /\ UNCHANGED Extra
-    /\ UNCHANGED Coll
 
-\* A scheduled send: its bit references it from the send until it resolves;
-\* the frontier passes it without leasing it.
+\* A scheduled send: its 'm' row references it until a claim takes it or it
+\* ends; the frontier passes it without leasing it.
 SendScheduled ==
     /\ Rich /\ alive /\ next < N
     /\ refs' = refs \cup {next} /\ sched' = sched \cup {next}
     /\ next' = next + 1
-    /\ UNCHANGED <<frontier, alive, sealed, objOf, nobj, hints, nextHint, idx>>
+    /\ UNCHANGED <<frontier, alive, sealed, objOf, nobj, hints, nextHint, unl, idx>>
     /\ UNCHANGED Gc
-    /\ UNCHANGED Coll
 
 Seal ==
     /\ alive /\ sealed < next /\ nobj < MaxObjs
@@ -201,8 +200,7 @@ Seal ==
           /\ idx' = idx \cup {o \in Offs : sealed <= o /\ o < s}
           /\ Hint(sealed, s)
     /\ UNCHANGED <<next, frontier, refs, alive, deleted, pins, reads, hstate,
-                   reclaimed, rel, cursor, tr, ph, phead, krel, crashes, sched>>
-    /\ UNCHANGED Coll
+                   reclaimed, rel, cursor, tr, ph, phead, krel, crashes, sched, unl>>
 
 \* Skip-sealing a permanently resolved prefix (edge change #288): advances
 \* `sealed` over offsets already behind `frontier` and unreferenced, creating
@@ -213,33 +211,38 @@ SkipSeal ==
           /\ \A o \in sealed..(s - 1) : ~Needed(o)
           /\ sealed' = s
     /\ UNCHANGED <<next, frontier, refs, alive, objOf, nobj, hints, nextHint,
-                   sched, idx>>
+                   sched, unl, idx>>
     /\ UNCHANGED Gc
-    /\ UNCHANGED Coll
 
 \* The frontier steps over its offset, leasing it (a reference) or passing it.
 Step ==
     /\ alive /\ frontier < next
     /\ \E lease \in BOOLEAN :
-          /\ lease => frontier \notin sched
+          /\ lease => frontier \notin refs
           /\ refs' = IF lease THEN refs \cup {frontier} ELSE refs
     /\ frontier' = frontier + 1
     /\ IF frontier < sealed /\ objOf[frontier] # 0 THEN Hint(frontier, frontier + 1)
        ELSE UNCHANGED <<hints, nextHint>>
     /\ UNCHANGED <<next, alive, sealed, objOf, nobj>>
     /\ UNCHANGED Gc /\ UNCHANGED Extra
-    /\ UNCHANGED Coll
 
-\* A reference resolves (an ack, an expiry, a scheduled message's end); its
-\* deleted rows are debt (nq_debt: the bytes and the generation).
+\* A reference moves to another row, in one batch: a claim leases a scheduled
+\* or a retrying message, and a lease comes back or fails (a failed one is
+\* never leased again; here it may be, which only adds behaviours).
+Move(o) ==
+    /\ Moves /\ alive /\ o \in refs
+    /\ IF o \in Leases
+       THEN /\ unl' = unl \cup {o} /\ UNCHANGED sched
+       ELSE /\ unl' = unl \ {o} /\ sched' = sched \ {o}
+    /\ UNCHANGED <<next, frontier, refs, alive, sealed, objOf, nobj, hints, nextHint, idx>>
+    /\ UNCHANGED Gc
+
+\* A reference resolves (an ack, an expiry, a cancel).
 Resolve(o) ==
     /\ alive /\ o \in refs
-    /\ refs' = refs \ {o} /\ sched' = sched \ {o}
+    /\ refs' = refs \ {o} /\ sched' = sched \ {o} /\ unl' = unl \ {o}
     /\ IF o < sealed /\ objOf[o] # 0 THEN Hint(o, o + 1) ELSE UNCHANGED <<hints, nextHint>>
-    /\ IF Debt
-       THEN /\ debt' = debt + 1 /\ dgen' = dgen + 1 /\ dirty' = dirty \cup {o}
-       ELSE UNCHANGED <<debt, dgen, dirty>>
-    /\ UNCHANGED <<next, frontier, alive, sealed, objOf, nobj, idx, cap>>
+    /\ UNCHANGED <<next, frontier, alive, sealed, objOf, nobj, idx>>
     /\ UNCHANGED Gc
 
 \* The queue's delete fences it: nothing of it is needed any more.
@@ -248,10 +251,9 @@ Delete ==
     /\ alive' = FALSE
     /\ UNCHANGED <<next, frontier, refs, sealed, objOf, nobj, hints, nextHint>>
     /\ UNCHANGED Gc /\ UNCHANGED Extra
-    /\ UNCHANGED Coll
 
 Committer == <<next, frontier, refs, alive, sealed, objOf, nobj, hints, nextHint,
-               sched, idx>>
+               sched, unl, idx>>
 
 \* ---------------------------------------------------------------------------
 \* The trim pass (gc/trim.rs), under `refs`: the purge cannot run beside it.
@@ -270,25 +272,25 @@ TrimStart ==
            cands == {o \in named \cup ({reclaimed} \cap {x \in 0..(sealed-1) : objOf[x] # 0}) : ~Released(o)}
        IN /\ after # {}
           /\ tr' = [phase |-> "check", fs |-> frontier, taken |-> taken,
-                    todo |-> cands, done |-> 0, unref |-> {}, again |-> {}]
+                    todo |-> cands, unref |-> {}, again |-> {},
+                    early |-> IF LeasesReadFirst THEN Leases ELSE {}]
     /\ UNCHANGED <<ph, phead, krel>>
     /\ UNCHANGED Committer
     /\ UNCHANGED <<R, deleted, pins, reads, hstate, reclaimed, rel, cursor, crashes>>
-    /\ UNCHANGED Coll
 
-\* The next candidate, in offset order: examined while the cap allows, its
-\* references read now; else left for a new hint.
+\* The references, all read from one snapshot; the lowest PassChunks
+\* candidates are examined against it and the rest left for a new hint.
 TrimCheck ==
-    /\ tr.phase = "check" /\ tr.todo # {}
-    /\ LET o == Min(tr.todo)
-       IN IF tr.done >= PassChunks
-          THEN tr' = [tr EXCEPT !.todo = @ \ {o}, !.again = @ \cup {o}]
-          ELSE tr' = [tr EXCEPT !.todo = @ \ {o}, !.done = @ + 1,
-                         !.unref = IF Unreferenced(o) THEN @ \cup {o} ELSE @]
+    /\ tr.phase = "check"
+    /\ LET examined == Lowest(tr.todo, PassChunks)
+           rows == [leases |-> IF LeasesReadFirst THEN tr.early ELSE Leases,
+                    unl |-> unl, sched |-> sched]
+       IN tr' = [tr EXCEPT !.phase = "commit", !.todo = {}, !.early = {},
+                           !.unref = {o \in examined : Unreferenced(o, rows)},
+                           !.again = tr.todo \ examined]
     /\ UNCHANGED Committer
     /\ UNCHANGED <<R, deleted, pins, reads, hstate, reclaimed, rel, cursor, ph,
                    phead, krel, crashes>>
-    /\ UNCHANGED Coll
 
 \* The prefix from `r` once the released offsets `k` are absorbed.
 RECURSIVE Prefix(_, _)
@@ -300,7 +302,7 @@ Prefix(r, k) == IF r \in k THEN Prefix(r + 1, k) ELSE r
 Retired == {o \in tr.unref : o < IF FrontierAtCommit THEN frontier ELSE tr.fs}
 
 TrimCommit ==
-    /\ tr.phase = "check" /\ tr.todo = {}
+    /\ tr.phase = "commit"
     /\ LET k == rel \cup Retired
            r0 == Prefix(reclaimed, k)
            r == IF Retired # {}
@@ -324,8 +326,7 @@ TrimCommit ==
                   /\ UNCHANGED nextHint
     /\ tr' = NoPass
     /\ UNCHANGED <<next, frontier, refs, alive, sealed, objOf, nobj, deleted, pins,
-                   reads, ph, phead, krel, crashes, sched, idx>>
-    /\ UNCHANGED Coll
+                   reads, ph, phead, krel, crashes, sched, unl, idx>>
 
 \* ---------------------------------------------------------------------------
 \* The purge (§5.9; purge.rs), under `refs`: never beside a pass.
@@ -337,7 +338,6 @@ PurgeRequest ==
     /\ UNCHANGED <<phead, krel>>
     /\ UNCHANGED Committer
     /\ UNCHANGED <<R, deleted, pins, reads, reclaimed, rel, cursor, tr, crashes>>
-    /\ UNCHANGED Coll
 
 \* Step 1 (the committer): the tail goes; `head` is the sealed end.
 PurgeStep ==
@@ -346,7 +346,6 @@ PurgeStep ==
     /\ UNCHANGED krel
     /\ UNCHANGED Committer
     /\ UNCHANGED <<R, deleted, pins, reads, reclaimed, rel, cursor, tr, crashes>>
-    /\ UNCHANGED Coll
 
 \* A purge pass acting on a live queue's Trimming row (only a broken
 \* PurgeActsOn allows it): it reclaims [reclaimed, frontier) as if dead.
@@ -358,7 +357,6 @@ PurgeOnTrimming ==
           /\ reclaimed' = Max({reclaimed, frontier}) /\ rel' = {o \in rel : o >= frontier}
     /\ UNCHANGED <<hstate, cursor, tr, ph, phead, krel, deleted, pins, reads, crashes>>
     /\ UNCHANGED Committer
-    /\ UNCHANGED Coll
 
 \* Reclaim, first batch: 'k' read (F4: before the row deletes), the queue's
 \* rows deleted.
@@ -369,7 +367,6 @@ ReclaimRows ==
     /\ UNCHANGED <<phead>>
     /\ UNCHANGED Committer
     /\ UNCHANGED <<R, deleted, pins, reads, hstate, reclaimed, rel, cursor, tr, crashes>>
-    /\ UNCHANGED Coll
 
 \* Reclaim, last batch: every chunk in [reclaimed, head) outside the 'k' it
 \* read decremented; 'k' deleted with it; the prefix at head.
@@ -381,7 +378,6 @@ ReclaimDecrement ==
     /\ ph' = "done"
     /\ UNCHANGED <<phead, krel, hstate, cursor, tr, deleted, pins, reads, crashes>>
     /\ UNCHANGED Committer
-    /\ UNCHANGED Coll
 
 \* ---------------------------------------------------------------------------
 \* The index's other writers (fold.rs, consolidate.rs, the split's seed).
@@ -391,9 +387,9 @@ Fold ==
     /\ Rich
     /\ idx' = {o \in idx : ~EntryDropped(o)}
     /\ idx' # idx
-    /\ UNCHANGED <<next, frontier, refs, alive, sealed, objOf, nobj, hints, nextHint, sched>>
+    /\ UNCHANGED <<next, frontier, refs, alive, sealed, objOf, nobj, hints, nextHint,
+                   sched, unl>>
     /\ UNCHANGED Gc
-    /\ UNCHANGED Coll
 
 \* A consolidation or cleaner copy moves a chunk into a new object and
 \* counts the old one down, without reading 'k' (only a broken guard lets
@@ -405,10 +401,9 @@ Consolidate(o) ==
        /\ objOf' = [objOf EXCEPT ![o] = b]
        /\ R' = [R EXCEPT ![b] = 1, ![objOf[o]] = @ - 1]
        /\ nobj' = b
-    /\ UNCHANGED <<next, frontier, refs, alive, sealed, hints, nextHint, sched, idx>>
+    /\ UNCHANGED <<next, frontier, refs, alive, sealed, hints, nextHint, sched, unl, idx>>
     /\ UNCHANGED <<deleted, pins, reads, hstate, reclaimed, rel, cursor, tr, ph,
                    phead, krel, crashes>>
-    /\ UNCHANGED Coll
 
 \* A split's seed recomputes each object's count from the index entries
 \* (topology/sentinel.rs child_counts) in the index's view, so skipping the
@@ -424,7 +419,6 @@ Recount ==
     /\ UNCHANGED Committer
     /\ UNCHANGED <<deleted, pins, reads, hstate, reclaimed, rel, cursor, tr, ph,
                    phead, krel, crashes>>
-    /\ UNCHANGED Coll
 
 \* ---------------------------------------------------------------------------
 \* Reads and the collector.
@@ -436,7 +430,6 @@ ReadStart(o) ==
     /\ pins' = [pins EXCEPT ![objOf[o]] = @ + 1]
     /\ UNCHANGED Committer
     /\ UNCHANGED <<R, deleted, hstate, reclaimed, rel, cursor, tr, ph, phead, krel, crashes>>
-    /\ UNCHANGED Coll
 
 ReadEnd(r) ==
     /\ r \in reads
@@ -444,49 +437,19 @@ ReadEnd(r) ==
     /\ pins' = [pins EXCEPT ![r[2]] = @ - 1]
     /\ UNCHANGED Committer
     /\ UNCHANGED <<R, deleted, hstate, reclaimed, rel, cursor, tr, ph, phead, krel, crashes>>
-    /\ UNCHANGED Coll
 
 Collect(b) ==
     /\ b \in 1..nobj /\ b \notin deleted /\ R[b] = 0 /\ pins[b] = 0
     /\ deleted' = deleted \cup {b}
     /\ UNCHANGED Committer
     /\ UNCHANGED <<R, pins, reads, hstate, reclaimed, rel, cursor, tr, ph, phead, krel, crashes>>
-    /\ UNCHANGED Coll
 
-\* A crash loses the passes in progress (their batches were never written).
+\* A crash loses the pass in progress (its batch was never written).
 Crash ==
-    /\ crashes < MaxCrashes /\ (tr # NoPass \/ cap # NoCap)
-    /\ tr' = NoPass /\ cap' = NoCap /\ crashes' = crashes + 1
-    /\ UNCHANGED Committer /\ UNCHANGED <<debt, dgen, dirty>>
+    /\ crashes < MaxCrashes /\ tr # NoPass
+    /\ tr' = NoPass /\ crashes' = crashes + 1
+    /\ UNCHANGED Committer
     /\ UNCHANGED <<R, deleted, pins, reads, hstate, reclaimed, rel, cursor, ph, phead, krel>>
-
-\* ---------------------------------------------------------------------------
-\* The collector's pass over the debt (§7.5, §8.2; queue_maintenance.rs): it
-\* captures each queue's debt and generation, rewrites the shard log (which
-\* covers every deletion it captured), then clears through the committer.
-
-PassCapture ==
-    /\ Debt /\ cap = NoCap /\ debt > 0
-    /\ cap' = [phase |-> "captured", gen |-> dgen, bytes |-> debt, rows |-> dirty]
-    /\ UNCHANGED <<debt, dgen, dirty>>
-    /\ UNCHANGED Committer /\ UNCHANGED Gc
-
-PassRewrite ==
-    /\ cap.phase = "captured"
-    /\ dirty' = dirty \ cap.rows
-    /\ cap' = [cap EXCEPT !.phase = "rewritten"]
-    /\ UNCHANGED <<debt, dgen>>
-    /\ UNCHANGED Committer /\ UNCHANGED Gc
-
-\* ClearDebt: the whole debt when nothing was recorded since the capture,
-\* else the captured bytes (saturating).
-ClearDebt ==
-    /\ cap.phase = "rewritten"
-    /\ debt' = IF ClearByGeneration /\ dgen # cap.gen
-               THEN Max({0, debt - cap.bytes}) ELSE 0
-    /\ cap' = NoCap
-    /\ UNCHANGED <<dgen, dirty>>
-    /\ UNCHANGED Committer /\ UNCHANGED Gc
 
 \* ---------------------------------------------------------------------------
 \* The cleaner (gc/clean.rs; S3b part 2 step 4): it copies a live queue's
@@ -498,7 +461,7 @@ ClearDebt ==
 
 Unmoved == <<next, frontier, refs, alive, sealed, hints, nextHint, deleted, pins,
              reads, hstate, reclaimed, rel, cursor, tr, ph, phead, krel, crashes,
-             sched, idx, debt, dgen, dirty, cap>>
+             sched, unl, idx>>
 
 CleanGather(o) ==
     /\ Cleaner /\ cl = NoClean /\ nobj < MaxObjs
@@ -526,7 +489,8 @@ CleanAbandon ==
     /\ UNCHANGED Unmoved
 
 Base ==
-    \/ Send \/ SendScheduled \/ Seal \/ SkipSeal \/ Step \/ Delete \/ \E o \in Offs : Resolve(o)
+    \/ Send \/ SendScheduled \/ Seal \/ SkipSeal \/ Step \/ Delete
+    \/ \E o \in Offs : Move(o) \/ Resolve(o)
     \/ Fold \/ Recount \/ \E o \in Offs : Consolidate(o)
     \/ TrimStart \/ TrimCheck \/ TrimCommit
     \/ PurgeRequest \/ PurgeStep \/ PurgeOnTrimming \/ ReclaimRows \/ ReclaimDecrement
@@ -534,21 +498,19 @@ Base ==
     \/ \E r \in reads : ReadEnd(r)
     \/ \E b \in Objs : Collect(b)
     \/ Crash
-    \/ PassCapture \/ PassRewrite \/ ClearDebt
 
 Next ==
     \/ Base /\ UNCHANGED <<cl, cleaned>>
     \/ \E o \in Offs : CleanGather(o)
     \/ CleanCommit \/ CleanAbandon
 
-\* Settled, the only legitimate end: the queue deleted and purged, no trim,
-\* collector or cleaner pass in progress, no read running, no debt and no
-\* object left to collect.  A finished run stops there; TLC's deadlock check
+\* Settled, the only legitimate end: the queue deleted and purged, no trim
+\* or cleaner pass in progress, no read running and no object left to
+\* collect.  A finished run stops there; TLC's deadlock check
 \* reports any other state with no step (the history models' pattern:
 \* nothing here moves on its own, unlike TLA-046's clock).
 Settled ==
-    /\ ph = "done" /\ tr = NoPass /\ cap = NoCap /\ cl = NoClean /\ reads = {}
-    /\ debt = 0
+    /\ ph = "done" /\ tr = NoPass /\ cl = NoClean /\ reads = {}
     /\ \A b \in 1..nobj : b \in deleted \/ R[b] > 0 \/ pins[b] > 0
 Terminated == Settled /\ UNCHANGED vars
 
@@ -592,10 +554,6 @@ ReclaimedIsABoundary == reclaimed <= sealed
 \* The released offsets lie above the prefix, which has absorbed them.
 IntervalsDisjointAndAboveReclaimed ==
     \A o \in rel : o > reclaimed
-
-\* Every deletion no pass has covered is still owed: a clear gives up only
-\* the debt its pass captured and covered.
-DebtClearedOnlyAfterACoveringPass == Cardinality(dirty) <= debt
 
 \* No hint at or below the cursor waits (the cursor never passes one).
 CursorBehindEveryHint == \A h \in hints : h[1] > cursor

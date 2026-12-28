@@ -1566,8 +1566,7 @@
       "status": "pass-with-recorded-scope",
       "owner": "the native queue's frontier step (native_queue::frontier::at_frontier)",
       "source_paths": [
-        "src/native_queue/frontier.rs",
-        "src/native_queue/range.rs"
+        "src/native_queue/frontier.rs"
       ],
       "verification_paths": [
         "src/native_queue/frontier/proofs.rs"
@@ -1583,7 +1582,7 @@
         "ASM-KANI-SCOPE",
         "ASM-KANI-COMPILER"
       ],
-      "input_scope": "at_frontier over any page offset, send time, retention and clock (i64, the saturating retention end included) and any setting of the page's skip, cancel and sbits bits in an otherwise empty range row. Where the committer acts on the step (claim.rs nq_claim_lane and nq_frontier_step, sweep.rs nq_sweep_lane), and that the range row holds the page's bits, are outside the proof; TLA-046 models the walk, and shard::native_queue_tests pin it",
+      "input_scope": "at_frontier over any send time, retention and clock (i64, the saturating retention end included) and either setting of the two markers a page's offset may carry (scheduled 'p', cancelled 'c'). Where the committer acts on the step (claim.rs nq_claim_lane and nq_frontier_step, sweep.rs nq_sweep_lane), and that a page is given the markers stored under its offset (lane.rs nq_lane), are outside the proof; TLA-046 models the walk, and shard::native_queue_tests pin it",
       "regressions": [
         "shard::native_queue_tests::avail::a_claim_leases_the_lane_from_its_page_and_moves_the_frontier",
         "shard::native_queue_tests::sweeps::an_untaken_message_enters_the_gap_at_its_retention_end_exactly",
@@ -1615,7 +1614,7 @@
           "patch": "verification/kani/controls/KANI-110-cancel-before-skip.patch",
           "expect": {
             "result": "fail",
-            "property": "only a cancel bit, and no skip bit, passes it as cancelled"
+            "property": "only a cancelled marker, and no scheduled one, passes it as cancelled"
           }
         },
         {
@@ -1631,108 +1630,11 @@
       ]
     },
     {
-      "id": "KANI-109",
-      "kind": "kani",
-      "title": "Native queue range rows: a bitmap holds exactly its last set offsets, and its count and emptiness agree",
-      "status": "pass-with-recorded-scope",
-      "owner": "the native queue's range rows (native_queue::range::Bits set, clear, contains, count, is_empty; RangeRow::is_empty)",
-      "source_paths": [
-        "src/native_queue/range.rs"
-      ],
-      "verification_paths": [
-        "src/native_queue/range/proofs.rs"
-      ],
-      "requirements": [
-        "Q1",
-        "Q2"
-      ],
-      "models": [
-        "TLA-046"
-      ],
-      "assumptions": [
-        "ASM-KANI-SCOPE",
-        "ASM-KANI-COMPILER"
-      ],
-      "input_scope": "Bits over any three set or clear operations at any offsets of one row (any row of the u64 offset space) and any probe offset of the row (contents and emptiness); Bits::count against Bits::is_empty over any bitmap (all 4,096 bits); RangeRow::is_empty over any open and sched counts and any marking of one offset in each bitmap. Bits::count's exact value (equating a 4,096-bit popcount with symbolic offsets ran out CBMC's budget in every shape tried, 2026-11-11), the bitmap codec (Bits::put and read, the runs and raw forms) and the transaction code that keeps sched equal to the sbits count are outside the proof: native_queue::range::tests (every offset of a row alone, and 20,000 sets and clears against a per-bit model) and TLA-046's RangeRowsMatch pin them",
-      "regressions": [
-        "native_queue::range::tests::a_range_row_round_trips_in_the_shorter_form",
-        "native_queue::range::tests::a_range_row_refuses_what_it_did_not_write",
-        "native_queue::range::tests::offsets_map_to_rows_and_bits",
-        "native_queue::range::tests::count_is_the_number_of_offsets_held"
-      ],
-      "checks": [
-        {
-          "id": "KANI-109/bitmap",
-          "role": "baseline",
-          "harness": "native_queue::range::proofs::kani_109_a_bitmap_holds_exactly_the_offsets_its_last_operations_set",
-          "expect": {
-            "result": "pass"
-          }
-        },
-        {
-          "id": "KANI-109/empty",
-          "role": "baseline",
-          "harness": "native_queue::range::proofs::kani_109_a_range_row_is_empty_exactly_when_it_holds_nothing",
-          "expect": {
-            "result": "pass"
-          }
-        },
-        {
-          "id": "KANI-109/count",
-          "role": "baseline",
-          "harness": "native_queue::range::proofs::kani_109_a_bitmap_counts_nothing_exactly_when_it_is_empty",
-          "expect": {
-            "result": "pass"
-          }
-        },
-        {
-          "id": "KANI-109/nc-bits-alias-across-words",
-          "role": "negative-control",
-          "harness": "native_queue::range::proofs::kani_109_a_bitmap_holds_exactly_the_offsets_its_last_operations_set",
-          "patch": "verification/kani/controls/KANI-109-bits-alias-across-words.patch",
-          "expect": {
-            "result": "fail",
-            "property": "the bitmap holds exactly the offsets its last operations set"
-          }
-        },
-        {
-          "id": "KANI-109/nc-clear-keeps-the-bit",
-          "role": "negative-control",
-          "harness": "native_queue::range::proofs::kani_109_a_bitmap_holds_exactly_the_offsets_its_last_operations_set",
-          "patch": "verification/kani/controls/KANI-109-clear-keeps-the-bit.patch",
-          "expect": {
-            "result": "fail",
-            "property": "the bitmap holds exactly the offsets its last operations set"
-          }
-        },
-        {
-          "id": "KANI-109/nc-count-first-word",
-          "role": "negative-control",
-          "harness": "native_queue::range::proofs::kani_109_a_bitmap_counts_nothing_exactly_when_it_is_empty",
-          "patch": "verification/kani/controls/KANI-109-count-first-word.patch",
-          "expect": {
-            "result": "fail",
-            "property": "count is zero exactly when the bitmap is empty"
-          }
-        },
-        {
-          "id": "KANI-109/nc-empty-ignores-cancel",
-          "role": "negative-control",
-          "harness": "native_queue::range::proofs::kani_109_a_range_row_is_empty_exactly_when_it_holds_nothing",
-          "patch": "verification/kani/controls/KANI-109-empty-ignores-cancel.patch",
-          "expect": {
-            "result": "fail",
-            "property": "a row is empty exactly when it holds nothing"
-          }
-        }
-      ]
-    },
-    {
       "id": "KANI-111",
       "kind": "kani",
-      "title": "Native queue ids and fixed-layout entries: message ids, lease tokens, dedup and scheduled entries and trim hint keys round-trip and refuse what they did not write; hint ranges stay sorted, apart and within their spans",
+      "title": "Native queue ids and fixed-layout entries: message ids, lease tokens, failed cursors, dedup and scheduled entries and trim hint keys round-trip and refuse what they did not write; hint ranges stay sorted, apart and within their spans",
       "status": "pass-with-recorded-scope",
-      "owner": "the native queue's public ids (native_queue::keys message_id, parse_message_id, lease_token, parse_lease_token and their fixed-size cores message_raw, message_offset, lease_raw, lease_of, base32, unbase32) and fixed-layout entries (native_queue::rows encode_dedup, decode_dedup and its checked core dedup_fields, encode_scheduled, decode_scheduled) and the trim hints (native_queue::hints key, parse_key, HintRanges::add)",
+      "owner": "the native queue's public ids (native_queue::keys message_id, parse_message_id, lease_token, parse_lease_token, failed_cursor, parse_failed_cursor and their fixed-size cores message_raw, message_offset, lease_raw, lease_of, place_raw, place_of, base32, unbase32) and fixed-layout entries (native_queue::rows encode_dedup, decode_dedup and its checked core dedup_fields, encode_scheduled, decode_scheduled) and the trim hints (native_queue::hints key, parse_key, HintRanges::add)",
       "source_paths": [
         "src/native_queue/keys.rs",
         "src/native_queue/rows.rs",
@@ -1754,12 +1656,12 @@
         "ASM-KANI-SCOPE",
         "ASM-KANI-COMPILER"
       ],
-      "input_scope": "message ids and lease tokens on their fixed-size cores over any entity hash, offset and lease generation: their base32 characters decode to exactly their bytes, which name what they were made for, and nothing under any hash that differs in its incarnation tag (bytes 12-15) or (ids) at any lane but lane 0 (the String layer, the msg_/lt_ prefix and ASCII characters, is outside the proof: native_queue::tests pins ids and tokens character for character); the dedup entry over any offset, expiry and trailing byte, cut to any shorter length, one byte long or of any other lane, its refusals on the typed core dedup_fields (native_queue::tests pins decode_dedup's messages for them); the scheduled entry over any send time, stored length and availableAt at inline lengths 0 and 4, cut to any length below its 12 fixed bytes. The trim hint key over any sequence and queue hash, against any other tag byte; one hint-range addition of any non-empty range to any sorted, apart list of zero to three non-empty ranges (an inductive step from the empty list: it covers any number of additions while at most three ranges are held before each). The hint value codec returns format! errors and is outside the proof; native_queue::hints::tests pin it byte for byte with its refusals. The state row (StateRow, with its webhook strings) and the delivery row (DeliveryRow, with its code string) are outside the proof (UTF-8 validation and String error paths are beyond Kani here, verification/README.md); native_queue::tests pin their encodings and refusals byte for byte, the range row's codec likewise",
+      "input_scope": "message ids (13 bytes, 21 characters), lease tokens (25 bytes, 40 characters: the incarnation tag, the lane, the message's id, the lease generation and the lease's first deadline) and the failed view's cursors (20 bytes, 32 characters: the incarnation tag, failedAt and the offset) on their fixed-size cores over any entity hash, offset or id, lease generation, deadline and failure time: their base32 characters decode to exactly their bytes, which name what they were made for (a negative time as zero, as the time-ordered indexes store it), and nothing under any hash that differs in its incarnation tag (bytes 12-15), (ids) at any lane but lane 0 or (tokens and cursors) at a time with its top bit set, which no index entry has (the String layer, the msg_/lt_/fc_ prefix and ASCII characters, is outside the proof: native_queue::tests pins ids, tokens and cursors character for character); the dedup entry over any offset, expiry and trailing byte, cut to any shorter length, one byte long or of any other lane, its refusals on the typed core dedup_fields (native_queue::tests pins decode_dedup's messages for them); the scheduled entry over any send time, stored length and availableAt at inline lengths 0 and 4, cut to any length below its 12 fixed bytes. The trim hint key over any sequence and queue hash, against any other tag byte; one hint-range addition of any non-empty range to any sorted, apart list of zero to three non-empty ranges (an inductive step from the empty list: it covers any number of additions while at most three ranges are held before each). The hint value codec returns format! errors and is outside the proof; native_queue::hints::tests pin it byte for byte with its refusals. The state row (StateRow, with its webhook strings) and the delivery rows (native_queue::delivery Delivery and DeliveryRow, with their code string and page) are outside the proof (UTF-8 validation and String error paths are beyond Kani here, verification/README.md); native_queue::tests and native_queue::delivery::tests pin their encodings and refusals byte for byte",
       "regressions": [
         "native_queue::tests::every_queue_key_is_pinned",
         "native_queue::tests::the_queue_families_are_distinct",
         "native_queue::hints::tests::a_hint_key_sorts_by_gseq_and_names_its_queue",
-        "native_queue::hints::tests::ranges_coalesce_within_a_range_row_and_when_they_touch_never_across_spans"
+        "native_queue::hints::tests::ranges_coalesce_within_a_span_and_when_they_touch_never_across_spans"
       ],
       "checks": [
         {
@@ -3763,9 +3665,9 @@
     {
       "id": "TLA-046",
       "kind": "tla",
-      "title": "Native queue delivery on its stream's pages: the frontier, range rows, leases, settles, sweeps, poison bodies and the sealed lane served from prepared pages",
+      "title": "Native queue delivery on its stream's pages and in its own rows: the frontier and its markers, leases found by their receipts, settles, sweeps, small scheduled messages, poison bodies and the sealed lane served from prepared pages",
       "status": "pass-with-recorded-scope",
-      "owner": "the native queue's committer operations (send, claim with its lane frontier, settle, internal unlease, cancel, the sweeps) over the queue stream's pages (unsealed, or sealed and prepared by the handler), range rows, delivery rows and scheduled index, and the claim handler's hand-out, unreadable fail and internal unlease",
+      "owner": "the native queue's committer operations (send, claim with its lane frontier, settle, internal unlease, cancel, the sweeps) over the queue stream's pages (unsealed, or sealed and prepared by the handler), the frontier's marker rows, lease and delivery rows and scheduled index, and the claim handler's hand-out, unreadable fail and internal unlease",
       "source_paths": [
         "src/shard/transaction/native_queue/send.rs",
         "src/shard/transaction/native_queue/claim.rs",
@@ -3775,7 +3677,8 @@
         "src/shard/transaction/native_queue/deliveries.rs",
         "src/shard/transaction/native_queue/sweep.rs",
         "src/shard/transaction/native_queue/admin.rs",
-        "src/native_queue/range.rs",
+        "src/native_queue/delivery.rs",
+        "src/native_queue/keys.rs",
         "src/native_queue/rows.rs",
         "src/application/queues/delivery.rs",
         "src/shard/native_queue_submit/prepare.rs",
@@ -3809,9 +3712,14 @@
         "shard::native_queue_tests::release_gives_the_attempt_back_twice_then_counts_and_extend_moves_the_deadline",
         "shard::native_queue_tests::sweeps::an_untaken_message_enters_the_gap_at_its_retention_end_exactly",
         "shard::native_queue_tests::avail::a_sealed_lane_is_leased_from_the_pages_its_handler_prepared",
-        "shard::native_queue_tests::sealed::a_sealed_lane_expires_through_the_pages_its_sweeper_read"
+        "shard::native_queue_tests::sealed::a_sealed_lane_expires_through_the_pages_its_sweeper_read",
+        "shard::native_queue_tests::inline::a_small_scheduled_message_is_written_once_and_never_in_the_stream",
+        "shard::native_queue_tests::inline::a_lease_is_one_row_and_its_ack_leaves_none",
+        "shard::native_queue_tests::inline::a_token_settles_its_lease_wherever_extends_moved_it",
+        "shard::native_queue_tests::inline::an_extended_lease_leaves_its_redirect_to_whatever_ends_it",
+        "shard::native_queue_tests::inline::a_message_the_stream_never_held_keeps_its_page_until_it_ends"
       ],
-      "input_scope": "one queue in one shard log; 2 offsets in one range row of 2 (small) or two range rows of 1 (ranges), each with clock 0..3, retention 2, failure retention 1, lease 1, one body that never opens and one crash losing the handlers' replies; 3 offsets over two range rows of 2 with clock 0..2 and retention 1, no unreadable body and no crash (expanded); 2 attempts, 1 free release, an unlease limit of 2 (8 in code), claims of one message, bodies of one byte; every committer operation one durable group (ASM-QUEUE-REPLY-DURABLE); the client settles with the newest receipt it holds per offset; no dedup, no pause, no redrive, no budgets or slices, the queue stream sealed at any boundary up to the next send and a handler's prepared window read from the frontier of its time up to the boundary or fewer, reused later at any frontier; no page reclaimed (part 2 step 3's trim); I9 checked as its bound (leases of a poison body <= MaxAttempts + UnleaseLimit), not as liveness; safety only, no symmetry",
+      "input_scope": "one queue in one shard log; 2 offsets of its stream and no inline id, with clock 0..3, retention 2, failure retention 1, lease 1, one body that never opens and one crash losing the handlers' replies (small); 2 offsets and one inline id, a small scheduled message whose page rides in its own rows, with clock 0..2 and retention 1, no unreadable body and no crash (lanes); 3 offsets and no inline id with the same shorter clock (expanded); 2 attempts, 1 free release, an unlease limit of 2 (8 in code), claims of one message, bodies of one byte; every committer operation one durable group (ASM-QUEUE-REPLY-DURABLE); the client settles with any receipt it ever got, an ended lease's with any first deadline; a lease's row is found by its deadline and id, an extended one's through the redirect under its id; no dedup, no pause, no redrive, no budgets or slices, the queue stream sealed at any boundary up to the next send and a handler's prepared window read from the frontier of its time up to the boundary or fewer, reused later at any frontier; no page reclaimed (TLA-047); I9 checked as its bound (leases of a poison body <= MaxAttempts + UnleaseLimit), not as liveness; safety only, no symmetry",
       "checks": [
         {
           "id": "TLA-046/baseline-small",
@@ -3825,10 +3733,10 @@
           "timeout_seconds": 1800
         },
         {
-          "id": "TLA-046/baseline-ranges",
+          "id": "TLA-046/baseline-lanes",
           "role": "baseline",
           "spec": "verification/tla/queue/MC_QueueDelivery.tla",
-          "config": "verification/tla/queue/MC_QueueDelivery_ranges.cfg",
+          "config": "verification/tla/queue/MC_QueueDelivery_lanes.cfg",
           "expect": {
             "result": "pass"
           },
@@ -3844,16 +3752,16 @@
             "result": "pass"
           },
           "deadlock_check": false,
-          "timeout_seconds": 3600
+          "timeout_seconds": 7200
         },
         {
-          "id": "TLA-046/nc-lane-open",
+          "id": "TLA-046/nc-extend-redirects",
           "role": "negative-control",
           "spec": "verification/tla/queue/MC_QueueDelivery.tla",
-          "config": "verification/tla/queue/MC_QueueDelivery_nc_lane_open.cfg",
+          "config": "verification/tla/queue/MC_QueueDelivery_nc_extend_redirects.cfg",
           "expect": {
             "result": "violation",
-            "property": "RangeRowsMatch"
+            "property": "ReceiptFindsItsLease"
           },
           "deadlock_check": false
         },
@@ -3880,13 +3788,13 @@
           "deadlock_check": false
         },
         {
-          "id": "TLA-046/nc-scheduled-claim-sbits",
+          "id": "TLA-046/nc-skip-marks",
           "role": "negative-control",
           "spec": "verification/tla/queue/MC_QueueDelivery.tla",
-          "config": "verification/tla/queue/MC_QueueDelivery_nc_scheduled_claim_sbits.cfg",
+          "config": "verification/tla/queue/MC_QueueDelivery_nc_skip_marks.cfg",
           "expect": {
             "result": "violation",
-            "property": "RangeRowsMatch"
+            "property": "NothingLeasedEarly"
           },
           "deadlock_check": false
         },
@@ -3931,6 +3839,17 @@
           "expect": {
             "result": "violation",
             "property": "PoisonBounded"
+          },
+          "deadlock_check": false
+        },
+        {
+          "id": "TLA-046/nc-lease-carries-page",
+          "role": "negative-control",
+          "spec": "verification/tla/queue/MC_QueueDelivery.tla",
+          "config": "verification/tla/queue/MC_QueueDelivery_nc_lease_carries_page.cfg",
+          "expect": {
+            "result": "violation",
+            "property": "NoMessageLost"
           },
           "deadlock_check": false
         },
@@ -4001,6 +3920,28 @@
           "deadlock_check": false
         },
         {
+          "id": "TLA-046/witness-LeaseMoved",
+          "role": "witness",
+          "spec": "verification/tla/queue/MC_QueueDelivery.tla",
+          "config": "verification/tla/queue/MC_QueueDelivery_w_LeaseMoved.cfg",
+          "expect": {
+            "result": "violation",
+            "property": "Witness_LeaseMoved"
+          },
+          "deadlock_check": false
+        },
+        {
+          "id": "TLA-046/witness-InlineRetried",
+          "role": "witness",
+          "spec": "verification/tla/queue/MC_QueueDelivery.tla",
+          "config": "verification/tla/queue/MC_QueueDelivery_w_InlineRetried.cfg",
+          "expect": {
+            "result": "violation",
+            "property": "Witness_InlineRetried"
+          },
+          "deadlock_check": false
+        },
+        {
           "id": "TLA-046/witness-SealedPageLeased",
           "role": "witness",
           "spec": "verification/tla/queue/MC_QueueDelivery.tla",
@@ -4018,9 +3959,11 @@
       "kind": "tla",
       "title": "Native queue reclamation: a sealed chunk is given back only once nothing needs it, each object's count stays exact, no needed or shared object is deleted, and no hint is lost",
       "status": "pass-with-recorded-scope",
-      "owner": "the native queue's trim pass (gc/trim.rs) over its hints, Trimming row and released intervals, with the committer shrinking the queue's needed set and writing hints, the purge's request, step and F4-ordered reclaim, the index's view of a trimming queue (the folds' kept_entries and the split's recount), the copy's queue guard (a queue's chunks never join), sealed reads' pins, the collector, and its passes over the queues' debt, and the cleaner's copy of a trimmed queue's chunks (gc/clean.rs: its live set and its re-check under refs)",
+      "owner": "the native queue's trim pass (gc/trim.rs) over its hints, the queue's references in one snapshot of the shard log (queue_refs.rs), Trimming row and released intervals, with the committer shrinking the queue's needed set and writing hints, the purge's request, step and F4-ordered reclaim, the index's view of a trimming queue (the folds' kept_entries and the split's recount), the copy's queue guard (a queue's chunks never join), sealed reads' pins, the collector, the seal's skip of a resolved prefix (queue_skip.rs), and the cleaner's copy of a trimmed queue's chunks (gc/clean.rs: its live set and its re-check under refs)",
       "source_paths": [
         "src/shard/seal/gc/trim.rs",
+        "src/shard/seal/queue_refs.rs",
+        "src/shard/seal/queue_skip.rs",
         "src/native_queue/intervals.rs",
         "src/native_queue/hints.rs",
         "src/shard/transaction/native_queue/hints.rs",
@@ -4030,7 +3973,6 @@
         "src/shard/seal/fold.rs",
         "src/topology/sentinel.rs",
         "src/shard/transaction/native_queue/mod.rs",
-        "src/shard/queue_maintenance.rs",
         "src/shard/seal/gc/clean.rs",
         "src/shard/transaction/seal.rs",
         "src/topology/split.rs"
@@ -4053,18 +3995,21 @@
         "ASM-QUEUE-REPLY-DURABLE",
         "ASM-SEAL-OBJECT-IMMUTABLE"
       ],
-      "input_scope": "one queue in one shard log, one chunk per offset (a queue's chunks tile its offsets and never join); 3 offsets and two seals with object 1 shared with another stream's live chunk, one hint and two chunks a pass, one read, one crash losing a pass in progress, with scheduled sends, folds, the split's recount, a copy that a broken guard lets join a queue chunk, with small's bounds but no reads or crashes, the cleaner copying a live queue's chunk into a new object, its gather outside refs and its commit under refs re-reading the 'H' row and 'k', with room for one copy (clean); the same without reads or scheduled sends, with acks' debt and the collector's capture, rewrite and ClearDebt, a crash losing a pass (debt); 4 offsets and two seals with object 2 shared, two hints and two chunks a pass, one read, no crash, immediate sends only (expanded); hint ids bounded by a state constraint; the committer's batches durable as applied (ASM-QUEUE-REPLY-DURABLE); the trim and the purge mutually excluded by refs; the folds and the split's recount are modelled in one view, kept_entries' (the 'H' prefix and the 'k' intervals in every 'H' state, since 'k' outlives Trimming until the purge's last decrement), with the recount running between the purge's passes; this obligation is recorded once both apply it (today the fold reads 'k' only while Trimming, and child_counts counts every entry: package 5's chain fix adds the prefix, S3b's 'k' half follows with its red DST); the cleaner (control 9) is outside this model until part 2 step 4; safety only, EveryHintHandled checked as a safety property; deadlock checking on, with Settled (the queue deleted and purged, no pass or read in flight, no debt, nothing left to collect) the only legitimate end, taken by Terminated; NoStuck states the deadlock check as an invariant for its negative control",
+      "input_scope": "one queue in one shard log, one chunk per offset (a queue's chunks tile its offsets and never join); 3 offsets and two seals with object 1 shared with another stream's live chunk, one hint and two chunks a pass, one read, one crash losing a pass in progress, with scheduled sends, folds, the split's recount, a copy that a broken guard lets join a queue chunk, with small's bounds but no reads or crashes, the cleaner copying a live queue's chunk into a new object, its gather outside refs and its commit under refs re-reading the 'H' row and 'k', with room for one copy (clean); small's bounds without reads, each reference moving between its rows (a scheduled entry's, a lease's, a retrying or failed delivery's) while a pass reads the frontier and then every reference in one snapshot, a crash losing a pass (moves); 4 offsets and two seals with object 2 shared, two hints and two chunks a pass, one read, no crash, immediate sends only (expanded); hint ids bounded by a state constraint; the committer's batches durable as applied (ASM-QUEUE-REPLY-DURABLE); the trim and the purge mutually excluded by refs; the folds and the split's recount are modelled in one view, kept_entries' (the 'H' prefix and the 'k' intervals in every 'H' state, since 'k' outlives Trimming until the purge's last decrement), with the recount running between the purge's passes; safety only, EveryHintHandled checked as a safety property; deadlock checking on, with Settled (the queue deleted and purged, no pass or read in flight, nothing left to collect) the only legitimate end, taken by Terminated; NoStuck states the deadlock check as an invariant for its negative control",
       "regressions": [
         "shard::native_queue_tests::trim::a_pass_retires_exactly_the_unreferenced_chunks_behind_the_frontier",
         "shard::native_queue_tests::trim::released_chunks_above_a_held_one_form_an_interval_the_prefix_absorbs",
         "shard::native_queue_tests::trim::the_purge_leaves_a_trimming_queue_alone_until_a_request_which_keeps_its_prefix",
         "shard::native_queue_tests::hints::a_group_names_exactly_the_sealed_offsets_it_touched_in_one_hint_row",
         "shard::seal::gc::clean::queue_tests::a_never_trimmed_queues_chunks_are_copied_apart",
-        "shard::native_queue_tests::budgets::debt_ages_from_its_first_deletion_and_a_pass_clears_what_it_captured",
+        "shard::native_queue_tests::trim::a_chunk_is_held_to_the_latest_cycle_of_its_leases_and_deliveries",
+        "shard::seal::queue_skip::tests::the_resolved_prefix_ends_at_the_first_reference_of_any_kind",
+        "shard::seal::queue_skip::tests::a_message_that_rides_in_its_queue_row_holds_no_offset",
         "shard::native_queue_tests::trim::a_purge_decrements_no_chunk_the_trim_released",
         "shard::native_queue_tests::trim::a_deleted_queues_purge_reclaims_every_chunk_up_to_its_next_offset",
-        "shard::seal::gc::clean::queue_tests::the_cleaner_rewrites_the_objects_a_trimmed_queues_held_chunks_pin",
-        "shard::seal::gc::clean::queue_tests::a_trim_while_the_copy_waits_abandons_it",
+        "shard::seal::gc::clean::queue_tests::a_trimmed_queues_copy_holds_only_its_kept_chunk",
+        "shard::seal::gc::clean::queue_tests::a_trim_into_an_interval_while_the_copy_waits_abandons_it",
+        "shard::seal::gc::clean::queue_tests::a_trim_past_the_prefix_while_the_copy_waits_abandons_it",
         "topology::sentinel::tests::a_queues_trimmed_intervals_release_the_entries_inside_them"
       ],
       "checks": [
@@ -4089,10 +4034,10 @@
           "timeout_seconds": 3600
         },
         {
-          "id": "TLA-047/baseline-debt",
+          "id": "TLA-047/baseline-moves",
           "role": "baseline",
           "spec": "verification/tla/queue/MC_QueueReclamation.tla",
-          "config": "verification/tla/queue/MC_QueueReclamation_debt.cfg",
+          "config": "verification/tla/queue/MC_QueueReclamation_moves.cfg",
           "expect": {
             "result": "pass"
           },
@@ -4179,13 +4124,13 @@
           }
         },
         {
-          "id": "TLA-047/nc-clear-debt-without-generation",
+          "id": "TLA-047/nc-leases-read-first",
           "role": "negative-control",
           "spec": "verification/tla/queue/MC_QueueReclamation.tla",
-          "config": "verification/tla/queue/MC_QueueReclamation_nc_clear_debt_without_generation.cfg",
+          "config": "verification/tla/queue/MC_QueueReclamation_nc_leases_read_first.cfg",
           "expect": {
             "result": "violation",
-            "property": "DebtClearedOnlyAfterACoveringPass"
+            "property": "NoChunkTrimmedWhileReferencedOrAhead"
           }
         },
         {
