@@ -334,3 +334,56 @@ async fn walked(view: &QueueSnapshot<'_>, limit: usize) -> Vec<(u64, DeliverySta
         after = next;
     }
 }
+
+async fn settle_result(e: &ShardEngine, token: Token, kind: SettleKind) -> (SettleOutcome, bool) {
+    let item = SettleItem {
+        token,
+        kind,
+        code: None,
+    };
+    let answer = e
+        .submit_native_queue(HASH, NqOp::Settle { items: vec![item] })
+        .await;
+    match answer.unwrap() {
+        NqOut::Settled { results, .. } => (results[0].outcome, results[0].accepted_late),
+        other => panic!("a settle answered {other:?}"),
+    }
+}
+
+/// At `t == lease_deadline` a lease is still on time (`Extend` succeeds and
+/// `Ack` is not late); 1 ms later `Extend` returns `Expired` and `Ack` is
+/// accepted late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_settle_at_the_exact_deadline_is_on_time_and_one_ms_later_is_late() {
+    let (e, db, c) = clocked("nq-settle-deadline-boundary", QueueConfig::default()).await;
+    let sent = vec![msg("a"), msg("b"), msg("c"), msg("d")];
+    op(&e, send_op(sent)).await.unwrap();
+    let d = claim(&e, 4).await;
+    let deadline = c + 30_000;
+    assert_eq!(d[0].token().initial_deadline, deadline);
+
+    set_clock(&db, deadline).await;
+    let extend = SettleKind::Extend { lease_ms: 10_000 };
+    assert_eq!(
+        settle_result(&e, d[0].token(), extend).await,
+        (SettleOutcome::Ok, false),
+        "extend at exact deadline"
+    );
+    assert_eq!(
+        settle_result(&e, d[1].token(), SettleKind::Ack).await,
+        (SettleOutcome::Ok, false),
+        "ack at exact deadline is on time"
+    );
+
+    set_clock(&db, deadline + 1).await;
+    assert_eq!(
+        settle_result(&e, d[2].token(), extend).await,
+        (SettleOutcome::Expired, false),
+        "extend 1 ms past deadline expires"
+    );
+    assert_eq!(
+        settle_result(&e, d[3].token(), SettleKind::Ack).await,
+        (SettleOutcome::Ok, true),
+        "ack 1 ms past deadline is accepted late"
+    );
+}

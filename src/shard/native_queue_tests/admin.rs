@@ -72,6 +72,10 @@ async fn a_queue_created_again_starts_its_frontier_past_the_earlier_incarnations
         }
     }
     assert!(done, "the delete never finished");
+    let before = crate::shard::now_ms();
+    while crate::shard::now_ms() <= before {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
     create(&e, QueueConfig::default()).await;
     assert_eq!(
         state(&db).await.frontier,
@@ -79,7 +83,7 @@ async fn a_queue_created_again_starts_its_frontier_past_the_earlier_incarnations
         "the frontier starts at the stream's next offset"
     );
     let again = next_inline(&db).await;
-    assert!(again >= earlier, "{again} follows {earlier}");
+    assert!(again > earlier, "{again} follows {earlier}");
     op(&e, send_op(vec![msg("d")])).await.unwrap();
     let cancelled = op(&e, NqOp::Cancel { offsets: vec![1] }).await.unwrap();
     assert_eq!(

@@ -4880,7 +4880,7 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Who is affected:** a queue that runs at its dedup cap: it is refused less.
 - **Pinning tests:** `shard::native_queue_tests::dedup::the_dedup_budget_comes_back_as_the_windows_sixteenths_pass` (red before: `left: Err(DedupFull)`, `right: Ok([(3, false), (4, false)])`), `shard::native_queue_tests::dedup::a_dedup_key_costs_one_row_and_blocks_duplicates_for_its_window_exactly`, `native_queue::dedup_ring::`.
 - **Risk grade and reason:** low: no duplicate is taken that was not before, and the cap gives way earlier, never later.
-- **Status:** to be ratified by the owner (Queues 10x Wave Q2).
+- **Status:** RATIFIED by the owner on 2026-12-28 (Queues 10x Wave Q2, following Carbon Post-Review Q2 agreement).
 - **Check against commit:** written after the change, in the wave's layout commit.
 
 ### #327 (this record's commit) — A lease token says where its lease is, and a small scheduled message lives in its queue's rows alone, in stored layout 11
@@ -4897,7 +4897,7 @@ None of these changes alters a status or code on a path that worked before, and 
   - `native_queue::tests::` (ids and tokens character for character); `shard::native_queue_tests::inline::` (new), of which `a_small_scheduled_message_is_written_once_and_never_in_the_stream` (red before: `left: ['a', 'm', 's', 'x']`, `right: ['a', 'm', 's']`), `a_lease_is_one_row_and_its_ack_leaves_none` (red before: `left: ['d', 'l', 's', 'x']`, `right: ['l', 's']`), `a_token_settles_its_lease_wherever_extends_moved_it` and `the_pending_view_lists_both_kinds_of_message_once_across_its_pages`.
   - `dst::dst_tests::queue_views::a_scheduled_message_is_shown_and_republished_from_its_queue_row` (new); KANI-111's lease-token harness; TLA-046.
 - **Risk grade and reason:** low: tokens and ids are documented as opaque, no order across the two kinds was promised, and there are no users on layout 10.
-- **Status:** to be ratified by the owner (Queues 10x Wave Q2).
+- **Status:** RATIFIED by the owner on 2026-12-28 (Queues 10x Wave Q2, following Carbon Post-Review Q2 agreement).
 - **Check against commit:** written with the change.
 
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping

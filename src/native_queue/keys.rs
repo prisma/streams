@@ -3,7 +3,7 @@
 //! order is numeric order, and a queue's rows are one range beside its
 //! hash's other rows. A message is one page of the queue's stream (S3b part
 //! 2): its pending row while unsealed, a segment's chunk once sealed, so no
-//! family holds pages; the queue stream's tail is `shard::queue_tail_key`.
+//! family holds pages; the queue stream's tail is `shard::tail_key`.
 //! The shard-wide roster is under the sentinel (`roster`).
 
 /// The queue's state row: configuration, clock, cursor, frontier,

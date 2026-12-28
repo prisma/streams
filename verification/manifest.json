@@ -3752,6 +3752,8 @@
             "result": "pass"
           },
           "deadlock_check": false,
+          "workers": 4,
+          "heap": "8g",
           "timeout_seconds": 7200
         },
         {

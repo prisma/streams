@@ -74,13 +74,15 @@ CONSTANTS
     FailRetention,  \* failure retention; the hard expiry adds it to the retention end
     LeaseTime,      \* a claim's lease length
     MaxUnreadable,  \* bodies sent that never open
-    MaxCrashes      \* crashes that lose the handlers' replies in flight
+    MaxCrashes,     \* crashes that lose the handlers' replies in flight
+    MaxRedirects    \* simultaneous extended-lease redirects in 'd'
 
 ASSUME /\ N \in Nat \ {0} /\ M \in Nat
        /\ MaxAttempts \in Nat \ {0} /\ FreeReleases \in Nat
        /\ UnleaseLimit \in Nat \ {0} /\ MaxClock \in Nat
        /\ Retention \in Nat \ {0} /\ FailRetention \in Nat
        /\ LeaseTime \in Nat \ {0} /\ MaxUnreadable \in Nat /\ MaxCrashes \in Nat
+       /\ MaxRedirects \in Nat
 
 Offs == 0..(N-1)
 Ids == 0..(N+M-1)
@@ -152,10 +154,13 @@ GenOK(o, g, dl) ==
     \/ LeaseAt(o, dl) /\ d[o].gen = g
     \/ redir[o].st = "X" /\ LeaseAt(o, redir[o].until) /\ d[o].gen = g
 \* The first deadline a receipt of the generation `g` names beside it (keys.rs
-\* Token): its lease's while that lease is open.  Which one an ended lease had
-\* does not matter, so any is allowed.
+\* Token): its lease's while that lease is open; for a stale generation on an
+\* open lease, `d[o].until` witnesses `MutGenOK`; otherwise a single dummy value
+\* suffices since neither `GenOK` nor `MutGenOK` can hold.
 FirstDeadlines(o, g) ==
-    {dl \in 1..(MaxClock + LeaseTime) : d[o].st = "L" /\ d[o].gen = g => dl = d[o].init}
+    IF d[o].st # "L" THEN {1}
+    ELSE IF d[o].gen = g THEN {d[o].init}
+    ELSE {d[o].until}
 \* A lease of an inline message carries its page out of the entry it deletes.
 LeaseCarriesPage(o) == page
 \* An internal unlease leaves releases as they are.
@@ -484,6 +489,8 @@ Extend(t) ==
     LET row == [d[o] EXCEPT !.until = Min(clock + LeaseTime, HardExpiry(o))] IN
     /\ GenOK(o, t[2], t[3])
     /\ clock <= d[o].until
+    /\ redir[o].st = "X" \/ Cardinality({p \in Ids : redir[p].st = "X"}) < MaxRedirects
+    /\ redir[o] # [st |-> "X", gen |-> row.gen, until |-> row.until]
     /\ d' = [d EXCEPT ![o] = row]
     /\ redir' = ExtendRedirects(o, row)
     /\ Replay(o, t[2])
@@ -587,8 +594,9 @@ DeliveryStep ==
     \/ Claim
     \/ HandOut \/ FailUnreadable \/ UnleaseInternal \/ Crash
     \/ \E o \in Ids : \E g \in 1..tokens[o] : \E dl \in FirstDeadlines(o, g) :
-          LET t == <<o, g, dl>> IN
-          Ack(t) \/ Fail(t) \/ RetryNow(t) \/ Release(t) \/ Extend(t)
+          /\ GenOK(o, g, dl)
+          /\ LET t == <<o, g, dl>> IN
+             Ack(t) \/ Fail(t) \/ RetryNow(t) \/ Release(t) \/ Extend(t)
     \/ \E o \in Ids : Discard(o) \/ Cancel(o) \/ SweepLease(o) \/ SweepRetry(o)
                       \/ ExpireFailure(o)
     \/ ExpireScheduled
