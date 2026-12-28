@@ -2,18 +2,27 @@
 //! view from one durable snapshot of the shard log, whatever the committer
 //! and the sealer do meanwhile, and the state row at the durable sequence.
 #![cfg(test)]
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::{HASH, claim, clocked, create, engine, failed, msg, op, send_op, settle};
+use super::{HASH, REPLY_WITHIN, claim, clocked, create, engine, failed, msg, op, send_op, settle};
 use crate::dst::{FaultProfile, FaultStore, ObjClass, StoreOp};
 use crate::native_queue::{
-    DeliveryState, DeliveryView, NqOp, NqRefusal, QueueConfig, SendMessage, SettleKind,
+    DeliveryState, DeliveryView, NqOp, NqRefusal, QueueConfig, SendMessage, SettleKind, keys,
 };
+use crate::shard::native_queue_submit::QueueSnapshot;
 use crate::shard::{ShardConfig, ShardEngine};
 
 use DeliveryState::{Failed, Leased, Pending, Retrying};
+
+async fn snapshot(e: &ShardEngine) -> QueueSnapshot<'_> {
+    tokio::time::timeout(REPLY_WITHIN, e.queue_snapshot(HASH))
+        .await
+        .expect("snapshot timed out")
+        .unwrap()
+}
 
 fn shown(items: &[DeliveryView]) -> Vec<(u64, DeliveryState)> {
     items.iter().map(|v| (v.offset, v.state)).collect()
@@ -58,7 +67,7 @@ async fn a_view_shows_one_moment_whatever_the_queue_does_after_it() {
         .map(|offset| e.unsealed_page_for_tests(&HASH, offset).unwrap())
         .collect();
 
-    let view = e.queue_snapshot(HASH).await.unwrap();
+    let view = snapshot(&e).await;
     seal(&e).await;
     op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Ack)]))
         .await
@@ -83,6 +92,15 @@ async fn a_view_shows_one_moment_whatever_the_queue_does_after_it() {
         (5, Pending),
     ];
     assert_eq!((shown(&items), next), (was.to_vec(), None));
+    assert!(
+        items[3].page.is_none(),
+        "oversized scheduled page not inline"
+    );
+    assert_eq!(
+        items[4].page.as_ref(),
+        Some(&pages[4]),
+        "untaken page carried"
+    );
     for item in &items {
         let at = usize::try_from(item.offset).unwrap();
         let page = view.page_of(item).await.unwrap();
@@ -96,12 +114,33 @@ async fn a_view_shows_one_moment_whatever_the_queue_does_after_it() {
     assert_eq!(shown(&dead), [(2, Failed)]);
     assert_eq!(view.message(6).await.map(drop), Err(NqRefusal::Reclaimed));
 
-    let now = e.queue_snapshot(HASH).await.unwrap();
+    let now = snapshot(&e).await;
     let (items, next) = now.pending(None, 10).await.unwrap();
     let left = vec![(2, Retrying), (4, Pending), (6, Pending)];
     assert_eq!((shown(&items), next), (left, None));
+    assert_eq!(
+        now.message(6).await.unwrap().offset,
+        6,
+        "first unsealed page"
+    );
     assert_eq!(now.message(5).await.map(drop), Err(NqRefusal::Reclaimed));
     assert!(failed(&e).await.is_empty());
+}
+
+/// Walk `view.pending(_, 100)` to completion and return `(seen, page_lens)`.
+async fn walk_pending(view: &QueueSnapshot<'_>) -> (Vec<u64>, Vec<usize>) {
+    let (mut seen, mut pages, mut after) = (Vec::new(), Vec::new(), None);
+    loop {
+        let (items, next) = view.pending(after, 100).await.unwrap();
+        pages.push(items.len());
+        seen.extend(items.iter().map(|v| v.offset));
+        if next.is_none() {
+            return (seen, pages);
+        }
+        assert!(pages.len() < 16, "pagination did not end: {pages:?}");
+        assert_eq!(next, seen.last().copied(), "it continues after its last");
+        after = next;
+    }
 }
 
 /// A pending page reads at most 1 MiB of sealed pages and ends where that
@@ -113,9 +152,10 @@ async fn a_pending_page_ends_where_its_sealed_read_reached() {
     let (e, _db, c) = clocked("nq-view-budget", QueueConfig::default()).await;
     for seed in 0..12 {
         let payload = super::reads::noise(120 * 1024, seed);
-        // Schedule offsets around the 1 MiB sealed boundary so an existing
-        // `SCHEDULED_AT` row sits at the exact `reached` offset `end`.
-        let item = if (6..=10).contains(&seed) {
+        // Schedule every offset from 1..12 so whichever offset hits the 1 MiB
+        // sealed boundary already has a `SCHEDULED_AT` row in `items` (and its
+        // oversized body is not stored inline).
+        let item = if seed >= 1 {
             later(&payload, c + 60_000)
         } else {
             msg(&payload)
@@ -123,19 +163,15 @@ async fn a_pending_page_ends_where_its_sealed_read_reached() {
         op(&e, send_op(vec![item])).await.unwrap();
     }
     seal(&e).await;
+
+    let sealed_only = snapshot(&e).await;
+    let (seen, pages) = walk_pending(&sealed_only).await;
+    assert_eq!(seen, (0..12).collect::<Vec<_>>());
+    assert_eq!(pages.len(), 2, "one budget is not enough: {pages:?}");
+
     op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
-    let view = e.queue_snapshot(HASH).await.unwrap();
-    let (mut seen, mut pages, mut after) = (Vec::new(), Vec::new(), None);
-    loop {
-        let (items, next) = view.pending(after, 100).await.unwrap();
-        pages.push(items.len());
-        seen.extend(items.iter().map(|v| v.offset));
-        if next.is_none() {
-            break;
-        }
-        assert_eq!(next, seen.last().copied(), "it continues after its last");
-        after = next;
-    }
+    let view = snapshot(&e).await;
+    let (seen, pages) = walk_pending(&view).await;
     assert_eq!(seen, (0..14).collect::<Vec<_>>());
     assert_eq!(pages.len(), 2, "one budget is not enough: {pages:?}");
 }
@@ -157,7 +193,7 @@ async fn a_pending_page_skips_a_message_cancelled_far_into_the_lane() {
     )
     .await
     .unwrap();
-    let view = e.queue_snapshot(HASH).await.unwrap();
+    let view = snapshot(&e).await;
     let (items, next) = view.pending(Some(4_094), 3).await.unwrap();
     let want = vec![(4_095, Pending), (4_097, Pending), (4_098, Pending)];
     assert_eq!((shown(&items), next), (want, Some(4_098)));
@@ -173,12 +209,36 @@ async fn a_pending_page_passes_the_messages_cancelled_before_it() {
     op(&e, send_op(sent)).await.unwrap();
     let offsets = (0..4).collect();
     op(&e, NqOp::Cancel { offsets }).await.unwrap();
-    let view = e.queue_snapshot(HASH).await.unwrap();
+    let view = snapshot(&e).await;
     let (items, next) = view.pending(None, 3).await.unwrap();
     let three = vec![(4, Pending), (5, Pending), (6, Pending)];
     assert_eq!((shown(&items), next), (three, Some(6)));
     let (items, next) = view.pending(next, 3).await.unwrap();
     assert_eq!((shown(&items), next), (vec![(7, Pending)], None));
+}
+
+/// Both `untaken` and `rows` stop at their `limit` instead of scanning further.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn the_snapshot_stops_untaken_and_row_scans_at_their_limit() {
+    let (e, _db, _c) = clocked("nq-view-limits", QueueConfig::default()).await;
+    let sent = (0..5).map(|n| msg(&format!("{n}"))).collect();
+    op(&e, send_op(sent)).await.unwrap();
+    let view = snapshot(&e).await;
+    let mut items = BTreeMap::new();
+    let reached = view.untaken(0, 2, &mut items).await.unwrap();
+    assert_eq!(reached, Some(2), "untaken stopped after 2 messages");
+    assert_eq!(items.len(), 2);
+
+    let d = claim(&e, 3).await;
+    let fails = d
+        .iter()
+        .map(|v| (v.offset, v.lease_gen, SettleKind::Fail))
+        .collect();
+    op(&e, settle(fails)).await.unwrap();
+    let view = snapshot(&e).await;
+    let prefix = keys::family(&HASH, keys::FAILED);
+    let rows = view.rows(keys::FAILED, prefix, 2).await.unwrap();
+    assert_eq!(rows.len(), 2, "rows stopped at limit");
 }
 
 /// **No read shows what is not durable, and none is torn waiting for it**
@@ -216,7 +276,9 @@ async fn an_unflushed_send_is_in_no_view_until_it_is_durable() {
     let state = e.queue_state(HASH).await.unwrap();
     assert_eq!(state.queued_messages, 1, "the durable row");
     store.release_hold();
-    let (sent, view) = futures_util::future::join(sent, view).await;
+    let (sent, view) = tokio::time::timeout(REPLY_WITHIN, futures_util::future::join(sent, view))
+        .await
+        .expect("join timed out");
     sent.unwrap();
     let (items, _) = view.unwrap().pending(None, 10).await.unwrap();
     assert_eq!(shown(&items), [(0, Pending), (1, Pending)]);
@@ -234,13 +296,13 @@ async fn a_read_after_a_reply_shows_what_it_said() {
         assert_eq!((state.queued_messages, state.leased), (1, 0), "sent {n}");
         let d = claim(&e, 1).await;
         assert_eq!(e.queue_state(HASH).await.unwrap().leased, 1, "leased {n}");
-        let view = e.queue_snapshot(HASH).await.unwrap();
+        let view = snapshot(&e).await;
         assert_eq!(view.message(n).await.unwrap().state, Leased);
         op(&e, settle(vec![(n, d[0].lease_gen, SettleKind::Ack)]))
             .await
             .unwrap();
         assert_eq!(e.queue_state(HASH).await.unwrap().queued_messages, 0);
-        let view = e.queue_snapshot(HASH).await.unwrap();
+        let view = snapshot(&e).await;
         assert_eq!(view.message(n).await.map(drop), Err(NqRefusal::Reclaimed));
     }
 }
@@ -269,8 +331,7 @@ async fn a_view_asks_for_the_flush_nobody_else_will() {
     let mut batch = slatedb::WriteBatch::new();
     batch.put(crate::shard::tail_key(&[1; 16]), b"beside");
     db.write_with_options(batch, &beside).await.unwrap();
-    let view = tokio::time::timeout(Duration::from_secs(10), e.queue_snapshot(HASH));
-    let view = view.await.expect("flushed").unwrap();
+    let view = snapshot(&e).await;
     assert_eq!(shown(&view.pending(None, 10).await.unwrap().0), []);
 }
 
@@ -281,7 +342,12 @@ async fn a_view_asks_for_the_flush_nobody_else_will() {
 async fn a_view_of_a_missing_a_deleting_or_a_closed_queue_is_refused() {
     let (e, _db) = engine("nq-view-refused").await;
     let state = |s: Result<crate::native_queue::rows::StateRow, _>| s.map(|s| s.deleting);
-    let refused = |e| async move { ShardEngine::queue_snapshot(e, HASH).await.err() };
+    let refused = |e| async move {
+        tokio::time::timeout(REPLY_WITHIN, ShardEngine::queue_snapshot(e, HASH))
+            .await
+            .expect("snapshot timed out")
+            .err()
+    };
     assert_eq!(state(e.queue_state(HASH).await), Err(NqRefusal::NotFound));
     assert_eq!(refused(&e).await, Some(NqRefusal::NotFound));
     create(&e, QueueConfig::default()).await;

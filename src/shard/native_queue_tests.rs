@@ -375,10 +375,17 @@ async fn a_queue_tail_holds_its_unsealed_pages_and_the_index_names_it_until_its_
     op(&e, send_op(vec![msg("c")])).await.unwrap();
     assert!(tail_and_index(&db).await.1, "a send after the seal");
     op(&e, NqOp::BeginDelete).await.unwrap();
-    while !matches!(
-        op(&e, NqOp::DeleteStep { max_rows: 2 }).await.unwrap(),
-        NqOut::DeleteStepped { remaining: false }
-    ) {}
+    let mut done = false;
+    for _ in 0..100 {
+        if matches!(
+            op(&e, NqOp::DeleteStep { max_rows: 2 }).await.unwrap(),
+            NqOut::DeleteStepped { remaining: false }
+        ) {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "delete never finished");
     let (tail, indexed) = tail_and_index(&db).await;
     assert_eq!(
         (tail.next, tail.absorbed, tail.unabsorbed_bytes, indexed),

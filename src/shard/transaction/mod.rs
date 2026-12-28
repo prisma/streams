@@ -131,7 +131,9 @@ impl<'a> CommitTransaction<'a> {
         let wrote = std::mem::take(&mut self.extra_writes);
         let advanced = self.stage_op(op).await;
         self.reqs += u32::from(advanced || self.extra_writes);
-        self.extra_writes |= wrote;
+        if wrote {
+            self.extra_writes = true;
+        }
     }
     /// Stage one operation; whether it moved its stream's tail, a write
     /// `extra_writes` does not say.

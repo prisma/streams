@@ -587,7 +587,14 @@ async fn a_group_counts_only_the_requests_that_staged_a_write() {
     let ack = NqOp::Settle {
         items: vec![item(token)],
     };
-    let group = vec![queue(QUEUE, ack).0, queue(QUEUE, claim()).0];
+    let (ack_op, ack_reply) = queue(QUEUE, ack);
+    let group = vec![ack_op, queue(QUEUE, claim()).0];
     assert_eq!(paid_by(engine, group).await.0, 1, "the ack, not the claim");
+    ack_reply.await.unwrap().unwrap();
+    assert_eq!(
+        engine.queue_state(QUEUE).await.unwrap().leased,
+        0,
+        "the ack persisted beside the empty claim"
+    );
     engine.begin_close();
 }

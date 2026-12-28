@@ -111,6 +111,7 @@ impl ShardEngine {
     async fn durable_snapshot(&self) -> Result<Arc<DbSnapshot>, NqRefusal> {
         let log = self.db.snapshot().map_err(internal)?;
         let mut status = self.db.subscribe();
+        let mut flushed = false;
         loop {
             let (durable, closed) = {
                 let seen = status.borrow_and_update();
@@ -122,6 +123,9 @@ impl ShardEngine {
             if durable >= log.seq() {
                 return Ok(log);
             }
+            if flushed {
+                return Err(internal("snapshot did not become durable"));
+            }
             match tokio::time::timeout(FLUSH_WAIT, status.changed()).await {
                 Ok(changed) => changed.map_err(|_| moved())?,
                 Err(_elapsed) => {
@@ -129,6 +133,7 @@ impl ShardEngine {
                         flush_type: FlushType::Wal,
                     };
                     self.db.flush_with_options(wal).await.map_err(internal)?;
+                    flushed = true;
                 }
             }
         }
@@ -271,7 +276,7 @@ impl QueueSnapshot<'_> {
     /// Add the lane's untaken messages from `from` on to `items`, at most
     /// `limit`, each with its page: the first offset not walked, or `None`
     /// at the lane's end.
-    async fn untaken(
+    pub(in crate::shard) async fn untaken(
         &self,
         from: u64,
         limit: usize,
@@ -280,13 +285,14 @@ impl QueueSnapshot<'_> {
         let from = from.max(self.state.frontier);
         let stream = self.stream().await.map_err(internal)?;
         let sealed = if from < stream.sealed {
-            self.sealed(from, stream.sealed).await.map_err(unread)?
+            let sealed = self.sealed(from, stream.sealed).await.map_err(unread)?;
+            if sealed.first().is_none_or(|first| first.0 != from) {
+                return Err(NqRefusal::ReadFailed("a sealed page is missing".to_owned()));
+            }
+            sealed
         } else {
             Vec::new()
         };
-        if from < stream.sealed && sealed.first().is_none_or(|first| first.0 != from) {
-            return Err(NqRefusal::ReadFailed("a sealed page is missing".to_owned()));
-        }
         let unsealed = stream.unsealed.from(from);
         let unsealed = unsealed.map(|(offset, _, raw)| (*offset, raw.clone()));
         let pages: Vec<(u64, Bytes)> = sealed.into_iter().chain(unsealed).collect();
@@ -453,7 +459,7 @@ impl QueueSnapshot<'_> {
     }
 
     /// Up to `limit` rows of a family from the key `from` on.
-    async fn rows(
+    pub(in crate::shard) async fn rows(
         &self,
         family: u8,
         from: Vec<u8>,

@@ -530,10 +530,17 @@ async fn a_purge_decrements_no_chunk_the_trim_released() {
         "the trim released the queue's chunk"
     );
     op(&e, NqOp::BeginDelete).await.unwrap();
-    while !matches!(
-        op(&e, NqOp::DeleteStep { max_rows: 64 }).await.unwrap(),
-        NqOut::DeleteStepped { remaining: false }
-    ) {}
+    let mut done = false;
+    for _ in 0..100 {
+        if matches!(
+            op(&e, NqOp::DeleteStep { max_rows: 64 }).await.unwrap(),
+            NqOut::DeleteStepped { remaining: false }
+        ) {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "delete never finished");
     let kept = e.intervals(&HASH).await.unwrap();
     assert_eq!(kept, [iv(1, 1)], "the delete leaves 'k' to the purge");
     e.request_purge(HASH, 0).await.unwrap();
@@ -566,10 +573,17 @@ async fn delete_and_purge(
 ) -> crate::shard::seal::gc::purge::PurgeOutcome {
     let step = |op| e.submit_native_queue(hash, op);
     step(NqOp::BeginDelete).await.unwrap();
-    while !matches!(
-        step(NqOp::DeleteStep { max_rows: 64 }).await.unwrap(),
-        NqOut::DeleteStepped { remaining: false }
-    ) {}
+    let mut done = false;
+    for _ in 0..100 {
+        if matches!(
+            step(NqOp::DeleteStep { max_rows: 64 }).await.unwrap(),
+            NqOut::DeleteStepped { remaining: false }
+        ) {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "delete never finished");
     e.request_purge(hash, 0).await.unwrap();
     e.purge_stream_at(hash, u64::MAX).await.unwrap()
 }

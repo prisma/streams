@@ -331,6 +331,7 @@ async fn walked(view: &QueueSnapshot<'_>, limit: usize) -> Vec<(u64, DeliverySta
         if next.is_none() {
             return seen;
         }
+        assert!(seen.len() <= 32, "pending pagination did not end: {seen:?}");
         after = next;
     }
 }
