@@ -160,24 +160,6 @@ impl CommitTransaction<'_> {
             } => self.nq_redrive(hash, st, (offsets, all, limit), t).await,
             NqOp::Discard { offsets } => self.nq_discard(hash, st, offsets, t).await,
             NqOp::Sweep { prepared } => self.nq_sweep(local, st, &prepared, t).await,
-            NqOp::ClearDebt {
-                generation,
-                bytes,
-                captured_at,
-            } => {
-                if st.state.debt_generation == generation {
-                    st.state.debt_bytes = 0;
-                    st.state.debt_oldest_at = 0;
-                } else {
-                    // Debt recorded after the capture stays, aged from no
-                    // earlier than the capture: the pass covered everything
-                    // older.
-                    st.state.debt_bytes = st.state.debt_bytes.saturating_sub(bytes);
-                    st.state.debt_oldest_at = st.state.debt_oldest_at.max(captured_at);
-                }
-                st.state_dirty = true;
-                Ok(NqOut::DebtCleared)
-            }
             NqOp::SetWakeup { url, name } => {
                 st.state.wakeup_version = st.state.wakeup_version.wrapping_add(1);
                 st.state.wakeup_url = url.clone();
@@ -198,20 +180,9 @@ impl CommitTransaction<'_> {
         st.state_dirty = true;
     }
 
-    /// Record deleted bytes as collection debt (§8.2 stage 2).
-    pub(super) fn nq_debt(st: &mut NativeStage, bytes: u64, t: i64) {
-        if st.state.debt_bytes == 0 {
-            st.state.debt_oldest_at = t;
-        }
-        st.state.debt_bytes = st.state.debt_bytes.saturating_add(bytes);
-        st.state.debt_generation = st.state.debt_generation.wrapping_add(1);
-        st.state_dirty = true;
-    }
-
     /// The queue's roster row (§6.8): present while it has work that time
-    /// alone moves on or debt to collect, so the sweep and the collector
-    /// find it after a restart or move. Its key carries when the sweep
-    /// should look next. A sweep sets it to the deadline it computed; any
+    /// alone moves on, so the sweep finds it after a restart or move. Its
+    /// key carries when the sweep should look next. A sweep sets it to the deadline it computed; any
     /// other operation only brings it forward (a new earlier deadline),
     /// takes the queue off when nothing is pending, or puts it on. The state
     /// row records the deadline (`roster_at`) in the same batch, so a move
@@ -242,8 +213,8 @@ impl CommitTransaction<'_> {
     /// scans): the earliest of the deadline floors (lease expiry, a retry's
     /// cycle deadline, failure expiry, dedup expiry), the first untaken
     /// message's retention end and the next wake-up, or an hour out when
-    /// none applies (only debt, or counts no floor accounts for); `None` when the queue has nothing pending and no
-    /// debt. `sweep` is set when a sweep computes it: `Some(true)` when a
+    /// none applies (counts no floor accounts for); `None` when the queue
+    /// has nothing pending. `sweep` is set when a sweep computes it: `Some(true)` when a
     /// step filled its budget (look again in a second), and a term already
     /// due that only a claim moves (due retries past the sweep's page, a
     /// wake-up with nothing claimable) waits a minute rather than a second.
@@ -255,7 +226,7 @@ impl CommitTransaction<'_> {
             || s.failed > 0
             || s.dedup_entries > 0
             || s.deleting;
-        if !pending && s.debt_bytes == 0 {
+        if !pending {
             return None;
         }
         if sweep == Some(true) {

@@ -18,8 +18,7 @@ fn moved() -> NqRefusal {
 
 impl ShardEngine {
     /// Submit `op` for the queue `hash`, waiting for room in the
-    /// committer's queue: the shard's own sweeps and collector, which hold
-    /// no request.
+    /// committer's queue: the shard's own sweeps, which hold no request.
     pub(crate) async fn submit_native_queue(&self, hash: [u8; 16], op: NqOp) -> NqResult {
         let (tx, rx) = oneshot::channel();
         self.tx

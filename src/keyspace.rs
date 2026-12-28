@@ -12,8 +12,8 @@
 //!   names no entity, so the sentinel sorts after every entity's rows and
 //!   each of its tags is one prefix scan.
 //!
-//! One compaction tree holds every family; the queue collector compacts the
-//! whole log.
+//! One compaction tree holds every family, and the log's own scheduler compacts
+//! it.
 
 use std::sync::Arc;
 

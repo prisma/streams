@@ -354,7 +354,7 @@ pub(crate) async fn storage_worker_rounds_for_tests() -> Vec<u64> {
 
 /// Seals every open shard (layout 6): its unsealed pages go to a segment
 /// object and its memtable to an L0 table after an awaited WAL flush, so
-/// what the queue collector and the billing drain wrote once appends stopped
+/// what the queue sweeper and the billing drain wrote once appends stopped
 /// does not stay in memory at idle. The seal runs before the caches are
 /// emptied, so the blocks it caches on write go with them. A shard whose
 /// seal fails keeps its memtable and its unsealed pages; its sealer retries.

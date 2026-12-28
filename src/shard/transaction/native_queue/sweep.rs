@@ -177,7 +177,7 @@ impl CommitTransaction<'_> {
             let (facts, page) = decode_scheduled(at, &v).map_err(NqRefusal::Internal)?;
             st.state.gap_count += 1;
             st.state.counters.expired += 1;
-            self.nq_end_scheduled(hash, st, (off, &facts, !page.is_empty()), t)
+            self.nq_end_scheduled(hash, st, (off, &facts, !page.is_empty()))
                 .await?;
             moved += 1;
         }
@@ -247,8 +247,7 @@ impl CommitTransaction<'_> {
         for (_, off) in &due {
             if let Some(row) = self.nq_delivery(hash, st, *off).await? {
                 self.nq_unindex(hash, st, *off, &row);
-                self.nq_end_message(hash, st, (*off, &row), (false, t))
-                    .await?;
+                self.nq_end_message(hash, st, (*off, &row), false).await?;
                 st.state.counters.discarded += 1;
             }
         }
@@ -294,7 +293,6 @@ impl CommitTransaction<'_> {
             }
             self.nq_delete(st, k);
             st.state.dedup_entries = st.state.dedup_entries.saturating_sub(1);
-            Self::nq_debt(st, 64, t);
             moved += 1;
         }
         Ok(moved)

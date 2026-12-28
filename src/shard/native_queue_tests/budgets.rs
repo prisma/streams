@@ -393,45 +393,6 @@ async fn a_policy_retry_waits_its_jittered_backoff_and_fails_once_attempts_are_s
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn debt_ages_from_its_first_deletion_and_a_pass_clears_what_it_captured() {
-    let (e, db, c) = clocked("nq-debt", QueueConfig::default()).await;
-    op(&e, send_op(vec![msg("a"), msg("bb")])).await.unwrap();
-    // An ack deletes the message's rows: the row charge. Its page is the
-    // queue stream's, retired with its chunk, no row debt (S3b part 2).
-    let (a, bb) = (256, 256);
-    let d = claim(&e, 2).await;
-    op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Ack)]))
-        .await
-        .unwrap();
-    let first = state(&db).await;
-    assert_eq!((first.debt_bytes, first.debt_oldest_at), (a, c));
-    set_clock(&e, &db, c + 1_000).await;
-    op(&e, settle(vec![(1, d[1].lease_gen, SettleKind::Ack)]))
-        .await
-        .unwrap();
-    let both = state(&db).await;
-    assert_eq!((both.debt_bytes, both.debt_oldest_at), (a + bb, c));
-    // A pass that captured only the first deletion leaves the second, aged
-    // from no earlier than the capture.
-    let partial = NqOp::ClearDebt {
-        generation: first.debt_generation,
-        bytes: a,
-        captured_at: c + 500,
-    };
-    op(&e, partial).await.unwrap();
-    let s = state(&db).await;
-    assert_eq!((s.debt_bytes, s.debt_oldest_at), (bb, c + 500));
-    let whole = NqOp::ClearDebt {
-        generation: both.debt_generation,
-        bytes: bb,
-        captured_at: c + 2_000,
-    };
-    op(&e, whole).await.unwrap();
-    let s = state(&db).await;
-    assert_eq!((s.debt_bytes, s.debt_oldest_at), (0, 0));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_retry_scheduled_later_is_not_claimed_before_its_time_nor_failed_by_a_sweep() {
     let (e, db, c) = clocked("nq-retry-later", QueueConfig::default()).await;
     op(&e, send_op(vec![msg("a")])).await.unwrap();

@@ -135,7 +135,7 @@ async fn an_idle_instance_releases_its_caches_and_the_next_read_refills_them() {
     rig.shutdown().await;
 }
 
-/// What a shard writes once appends stop (the queue collector, the billing
+/// What a shard writes once appends stop (the queue sweeper, the billing
 /// drain) stays in its memtable at idle unless something flushes it. The idle
 /// release's seal flushes every shard's memtable to an L0 table before it
 /// empties the caches.

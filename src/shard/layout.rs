@@ -9,8 +9,8 @@
 //! - **The unsealed set**: every stream whose handle holds unsealed pages.
 //! - **The sealer's state** (`shard::seal`): its directory, triggers and
 //!   counters.
-//! - **The L0 watermark** (`l0_watermark`): the shard log's L0 count, the
-//!   collector's yield and the write shed it decides.
+//! - **The L0 watermark** (`l0_watermark`): the shard log's L0 count and the
+//!   write shed it decides.
 //! - **The waiters** (`shard::waiters`): what each stream's parked readers
 //!   wait on, whether or not its handle is resident.
 //! - **The sweeps' queue operations** (`swept_ops`): what the messages the
@@ -20,7 +20,6 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 pub(crate) mod l0_watermark;
-pub(crate) mod queue_debt;
 pub(crate) mod queue_gauges;
 pub(crate) mod swept_ops;
 
@@ -39,8 +38,6 @@ pub(crate) struct LayoutState {
     pub(crate) l0: l0_watermark::L0Watermark,
     /// The shard's queue-state gauges (`queue_gauges`).
     pub(crate) queue_gauges: queue_gauges::QueueGauges,
-    /// Conservative upper bound on the shard's undeleted queue debt (`queue_debt`).
-    pub(crate) queue_debt: queue_debt::QueueDebtSummary,
     /// What each stream took since the last heartbeat (`resident::growth`).
     pub(crate) append_growth: super::resident::growth::AppendGrowth,
     /// What each stream's waiting readers wait on (`shard::waiters`).

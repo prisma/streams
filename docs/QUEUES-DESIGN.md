@@ -466,7 +466,7 @@ groups stay untouched until then (D2).
   three the in-flight write gate once buffered, with the append's spared
   exceptions; and a request's committer operation is
   refused at once, 503 `shard_busy`, when the shard committer's queue is
-  full (the sweeps and collector still wait for room).
+  full (the sweeps still wait for room).
 - **Request rate** has a producer and a consumer term, sized separately
   (D10). Producers: sends ÷ messages per send (singletons make one request a
   message; `sendBatch` divides it). Consumers: throughput ÷ claim batch +
@@ -529,8 +529,7 @@ tasks, each in bounded batches (at most 256 entries a step):
    sweep answers `lane_sealed` and the sweeper passes the prepared pages
    (§5.6).
 4. **Failure expiry**: heads of `E` with `failureExpiresAt ≤ t` are discarded.
-5. **Dedup expiry**: dedup entries past their window are deleted, and the
-   deletion adds collection debt like any other (§8.2).
+5. **Dedup expiry**: dedup entries past their window are deleted.
 6. **Wake-up notification** (§9.2).
 
 Each step writes only when something moved; resolved messages' rows go in
@@ -641,8 +640,8 @@ nobody consumes within `maxAge` loses what it did not take, counted.
 
 ### 8.2 The reclamation lifecycle
 
-Reclamation is four stages for a queue's rows, each durable, each with its
-own completion test, and one for its pages (S3b; TLA-047).
+A queue's rows are deleted as their messages resolve and freed by the shard
+log's own compactor; its pages are freed chunk by chunk (S3b; TLA-047).
 
 **1. Resolution (logical, exactly once).** A message is resolved when it is
 acked, discarded, failure-expired, cancelled, hard-expired, or expired
@@ -654,12 +653,18 @@ stored size (I7) and deletes its rows, so no message resolves twice,
 including across a restart or move. `GET …/messages/{id}` answers `404
 reclaimed` for an offset behind the frontier that no row holds.
 
-**2. Row deletion and debt.** Every batch that deletes queue rows (a
-resolution, a dedup expiry, failure detail, the queue delete) adds their
-bytes to the queue's collection debt in its state row (`debt_bytes`,
-`debt_oldest_at`, `debt_generation`, the generation rising with each), so no
-tombstone is written without a collection obligation. The debt is rows only:
-a message's page is not a row (§5.6).
+**2. Row deletion.** Every batch that resolves a message deletes the rows it
+owns. A deleted row's space is freed when the shard log's size-tiered
+scheduler rewrites the runs that hold it. Until layout 11 the state row also
+counted deleted bytes as collection debt and a per-shard collector rewrote the
+whole log, every L0 and run into the last one, when the debt reached 256 MiB
+or a day (revisions 5-9 of this section). With queue and stream rows in one
+tree (layout 7) such a pass rewrote the stream rows too, held a compaction
+slot for minutes, and brought every queue back to the sweeper an hour after
+its last message for no work of its own. The scheduler compacts that tree as
+it fills, so the collector, its debt, its instance-wide permit and its yield
+to the L0 watermark are gone; a shard that takes no writes keeps the
+tombstones of its last ones, bounded by its L0s (§5.7).
 
 **Pages: the trim, the cleaner and the purge.** A sealed queue chunk
 `[f, l]` is retired when `l` lies behind the frontier, no delivery row lies
@@ -707,120 +712,6 @@ with no lock against the committer.
   (F4): decremented twice, an object shared with another stream would reach
   zero while that stream still needs it.
 
-**3. Compaction (physical rewrite).** Deleted keys still occupy SSTs until a
-compaction drops their tombstones together with the versions they suppress.
-The shard database runs SlateDB's embedded compactor and garbage collector on
-the owner (`src/config/validation.rs:26`); SPEC D17's separate compactor
-service does not exist. The embedded size-tiered scheduler compacts only when
-enough L0 files or similar runs accumulate, and drops tombstones only when
-writing the last run, so a quiet shard never collects. The design adds a
-**queue collection scheduler** per shard:
-
-- **Trigger by amount or age, with a floor**: start a pass when a shard's
-  pending bytes pass a threshold or garbage fraction (efficient under load),
-  or when its oldest outstanding work reaches the **launch age** *and* the
-  pending bytes reach a minimum pass size (progress when quiet). Below that
-  minimum the age trigger waits up to a maximum interval of hours: every claim
-  and settle deletes something, so without the floor a shard with a trickle of
-  queue traffic would rewrite its bottom run every launch age (96 times a day
-  at one message a minute). Passes a day and bytes a pass are Q0 measurements
-  that feed the unit cost.
-- **Launch age and completion deadline are different numbers.** The
-  completion deadline (target 60 minutes from deletion) bounds when the
-  objects must be gone; the launch age must leave room for deletion, flush,
-  compaction, checkpoint protection and GC inside it. Q0 measures a pass's
-  duration and sets the launch age to `deadline − p99 pass duration − margin`
-  (first estimate 15 minutes).
-- **Layout 7 (2026-10-30, the lead's ruling under the owner's delegation;
-  QUEUE-TREE-DECISION appendix A):** queue and stream rows share one tree, so
-  a pass rewrites the whole shard log, and the trigger is only the amount
-  (256 MiB of debt on the shard) or the maximum interval (24 h): the launch
-  age, the 16 MiB floor and the twentieth-of-the-log floor are gone, because
-  each pass now also rewrites the stream rows (about 0.13 GB on a 200-S
-  cell, 0.6 GB on an M×2 cell at the step-2 seal cadence). The completion
-  deadline is therefore 24 h for debt below 256 MiB, and a shard's bytes
-  awaiting reclamation stay under 256 MiB plus what accrues during one pass,
-  so the physical bound of §5.7 does not grow.
-- **Coverage rule.** A pass covers a defined set of work, and the deletions
-  that implement it, before it clears anything:
-  1. capture the debt generation `g` and its pending bytes: every deletion
-     already in the debt is covered (a resolving batch deletes its rows and
-     records their debt together, so nothing waits between the two);
-  2. flush the **memtable**, `flush_with_options(FlushType::MemTable)` as the
-     ticker does (`src/shard.rs:1583-1590`; `Db::flush()` flushes only the WAL
-     when the WAL is on, `slatedb/src/db.rs:1779-1789`), and read the boundary
-     from `Db::manifest()` when it returns;
-  3. submit one spec through `Admin::submit_compaction` (`admin.rs:195-209`):
-     `CompactionSpec::for_segment(root, every boundary L0 in tree order plus
-     every sorted run, destination = the lowest run id)`
-     (`compactor_state.rs:140-146`). Tombstones drop only when the destination
-     is the tree's last run (`compaction_worker.rs:478-484`,
-     `retention_iterator.rs:192-200`) and no version is newer than the
-     snapshot floor, which is the last flushed sequence when no snapshot,
-     transaction, reader or checkpoint is held, as on the shard log.
-     An Admin submission is not checked against live jobs at all (only the
-     scheduler's own proposals are, `compactor_state.rs:1029-1041`), and a
-     submitted spec that shares its destination with a running job panics
-     the compaction worker (`compactor_executor.rs:893`; the 100x capacity
-     run of 2026-10-24 closed a shard 66 times that way). So a pass submits
-     only into a compactor that holds no live job (read from the stored
-     compactor state every 250 ms, up to 60 s, the spec built from that
-     stored manifest), submits once, and on a refusal, a failure or a
-     timeout returns and starts over at the next tick; a job the scheduler
-     starts between that read and the submission can still collide until
-     SlateDB rejects such a submission (an upstream fix is drafted);
-  4. clear debt up to `g` only when stage 4 completes for that compaction,
-     checked by a HEAD per superseded SST, never a LIST; the clear keeps
-     what was recorded after the capture (`ClearDebt` by generation).
-  Work captured later stays outstanding for the next pass, and a pass is not
-  complete until stage 4, so residency (below) holds until then.
-- **A pass must finish before writers stall.** `compactor_max_concurrent` is
-  1 (`src/config/cli.rs:530`) and a pass occupies that slot; under appends a
-  flush makes an L0 file about every 5 s and the flush stalls at
-  `l0_max_ssts` = 32 (`cli.rs:528`). A pass therefore has about `(32 − L0s it
-  names) × 5 s` before appends block, which bounds the bottom run a pass may
-  rewrite (about 4.5 GB at 30 MB/s) and so the per-shard bound (§5.7). Raising
-  compaction concurrency is a performance decision for the owner. Q0 measures
-  pass duration against L0 count and gates on zero L0 stalls.
-- **Plan that reaches L0**: `CompactionRequest::Full` and `FullSegment`
-  exclude L0 at the pinned SlateDB (`compactor.rs:165, 226-243`, so writers are not
-  stalled), so "flush, then request Full" does not collect tombstones still
-  in L0. The plan is a staged explicit compaction (`CompactionRequest::Spec`):
-  merge the deletion-bearing L0 SSTs into a sorted run, then rewrite through
-  the bottom run. Q0 chooses and validates it under concurrent writes.
-- **One pass at a time per instance**: SlateDB's compactor and GC run per
-  database, so the application can budget only its own submissions; queue
-  passes take an instance-wide permit, and the size-tiered schedulers of the
-  other databases run as today.
-- **Residency**: outstanding queue debt and roster deadlines are debt to the
-  billing sweep (§6.8). A shard the sweep opened is evicted after its quantum
-  whatever its debt, and the compactor resumes a submitted pass when the
-  shard reopens (`compactor_state_protocols.rs`), so the 60-minute completion
-  target holds for resident shards; on a rotated shard collection completes
-  within its rotations.
-
-**4. Garbage collection (physical deletion of objects).** At the pinned
-SlateDB a compacted SST is deleted only when it is older than the cutoff
-`min(min_age, compaction low watermark, newest L0 time)`
-(`garbage_collector/compacted_gc.rs:243-249`) and unreferenced. With L0
-empty, which a pass leaves it, "newest L0 time" falls back to the newest L0
-the pass itself consumed (`:184-200`), and that SST fails the strict `<`
-until a later flush, which on a quiet shard never comes (the ticker flushes
-only when appends changed, `src/shard.rs:1575-1590`). The low watermark also
-waits for any long scheduler job that overlaps the pass. **Completion rule
-(D22):** stage 4 is complete when every superseded SST is gone except the one
-named by `last_compacted_l0_sst_view_id`, a residual of at most one L0 file
-(8 MiB) inside Q0's 64 MiB allowance; the alternative, a one-line SlateDB
-patch (`<=` in the empty-L0 branch), would stale every formal receipt and is
-the owner's to choose only if Q0 shows the residual matters. GC runs on the
-owner with the real intervals (`GC_QUIET_INTERVAL` 600 s,
-`src/config/model.rs:127`; compacted `min_age` 300 s), so a pass completes
-about 15 minutes after its compaction; checkpoint and recovery protections
-are unchanged.
-
-**The last rows.** Deleting a queue's last rows (state, group, roster)
-itself creates debt, which the shard's collector carries for the next pass.
-
 **Queue delete.** Deleting a queue is a queue-specific lifecycle, not only a
 registry tombstone (`src/application/creation/deletion.rs`):
 
@@ -829,41 +720,17 @@ registry tombstone (`src/application/creation/deletion.rs`):
    `queue_deleting`), claims answer 409 `queue_deleting`, and every open lease
    is fenced (settles answer `stale`).
 2. `DeleteStep`s, bounded and resumable, delete every queue row family but
-   the released intervals `'k'`; each adds to the debt. The last deletes the
+   the released intervals `'k'`. The last deletes the
    state row and the roster row, and the queue stream's pending row with its
    unsealed pages.
 3. The stream is tombstoned, conditional on the same incarnation (a queue
    recreated under the same name is a new incarnation and is untouched).
 4. The purge, keyed by storage hash, then reclaims the queue's sealed chunks
-   in F4's order (above), and the collection of its rows (stages 3 and 4)
-   continues after the tombstone.
+   in F4's order (above).
 
 This answers READINESS TLA-019-F3 for queues: sealed chunks are reclaimed by
 the purge in F4's order, forks are refused, a queue has no billing row,
-deletes are bounded and resumable, and quiet-shard collection is stage 4.
-
-**The queue tree (layout 6).** Queue rows live in their own LSM segment of
-the shard log, `'Q' ‖ generation` (`src/keyspace.rs`; generation 0 only), so
-a collection pass reads and rewrites only queue data and the stream tree's
-compactions never wait on queue churn. The size-tiered scheduler never
-compacts the queue tree (`native_queue::compaction_guard`); the collector
-owns it twice over:
-
-- **L0 merges** (`shard::queue_maintenance::l0_merge`): once the tree holds
-  16 L0s (half the 32-L0 line), one merge takes every L0 and the newest runs
-  no larger than twice what it already holds, so runs stay geometric. It
-  submits only into a compactor with no live queue-tree job, does not poll
-  the job, and looks again after 10 s if the merged L0s are still there (a
-  refused or failed merge is retried then); a fresh destination sits 16 run
-  ids above the scheduler's next, so a stream-tree job planned at the same
-  moment never takes the same id.
-- **Debt passes** (stages 3 and 4 above), which also split a pass whose L0s
-  and rewrite time at the measured rate would reach the 32-L0 line: the L0s
-  into a fresh run first, then every run into the last run.
-
-Measured on a mixed cell (spike A2, Class A/B at half list): the queue tree
-costs $0.25 (10x) to $0.72 (1x) per shard-month at a 10 s flush cadence; a
-queue-only shard writes no stream-tree L0.
+deletes are bounded and resumable.
 
 **Escalation if shared compaction is too costly.** If the queue tree's passes
 still miss their deadline within latency and memory budgets: a separate queue
@@ -875,9 +742,9 @@ scheduling and GC requirements.
 Three quantities are kept apart:
 
 - **Live bytes**: what exists and is counted against capacity.
-- **Bytes awaiting reclamation**: the rows' deletion debt, reported per
-  queue and shard, and sealed chunks no trim has retired yet; the platform's
-  cost, bounded by the completion deadline and the trim's passes.
+- **Bytes awaiting reclamation**: deleted rows no compaction has rewritten
+  yet and sealed chunks no trim has retired yet; the platform's cost, bounded
+  by the log's L0s and runs and by the trim's passes.
 - **Physical storage**: the shard database's object-store size, reported on
   `/operator/data.json`.
 
@@ -887,10 +754,10 @@ retirement:
 | State | Accounting and cleanup |
 |---|---|
 | message pages (the queue stream's) | counted in the queued gauge at stored size from the send, taken off at resolution; physically collected by the trim and the purge (§8.2) |
-| message-owned rows (delivery rows and their indexes, scheduled entries and their by-offset rows, failure detail) | counted from write in their category (§5.7); deleted at resolution; deletion creates debt |
-| dedup entries | counted from write against the queue's dedup budget (§8.4) and the stored-bytes cap until their own deletion at the window's end, whether or not the message is done; deletion creates debt |
-| queue-wide rows (state, group, roster, debt rows) | a fixed charge per queue for the queue's life |
-| range rows, hints, released intervals, the Trimming row and collection bookkeeping | platform overhead, bounded by the completion deadline and the trim, not billed |
+| message-owned rows (delivery rows and their indexes, scheduled entries and their by-offset rows, failure detail) | counted from write in their category (§5.7); deleted at resolution |
+| dedup entries | counted from write against the queue's dedup budget (§8.4) and the stored-bytes cap until their own deletion at the window's end, whether or not the message is done |
+| queue-wide rows (state, roster) | a fixed charge per queue for the queue's life |
+| range rows, hints, released intervals, the Trimming row | platform overhead, bounded by the trim, not billed |
 
 Billing for a completed message stops at its retirement; independently
 retained dedup state is still accounted while it exists (whether its price is

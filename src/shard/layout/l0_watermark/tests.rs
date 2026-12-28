@@ -4,7 +4,7 @@
 
 use super::{L0Watermark, Marks, next_shed};
 
-/// At the line the shard log runs with (32), the collector yields at 16 and
+/// At the line the shard log runs with (32), the cleaner stands down at 16 and
 /// the shed engages at 24 and releases below 16.
 #[test]
 fn the_marks_of_the_production_line_are_16_24_and_16() {
@@ -79,20 +79,17 @@ fn the_shed_engages_at_high_and_releases_below_low() {
     }
 }
 
-/// An engine's watermark: no decision before its first reading; the
-/// collector yields from the yield mark; the shed engages once per
-/// crossing, counts it, and releases below the low mark.
+/// An engine's watermark: no decision before its first reading; the shed
+/// engages once per crossing, counts it, and releases below the low mark. The
+/// retired collector's count stays on the surface, at zero.
 #[test]
 fn an_engines_watermark_decides_from_its_readings() {
     let w = L0Watermark::default();
     w.set_line(8);
     assert_eq!(w.marks(), Marks::of(8));
-    assert!(!w.collector_yields(), "no reading yet");
     assert!(!w.shedding());
     w.observe(3);
-    assert!(!w.collector_yields(), "3 is below the yield mark (4)");
     w.observe(4);
-    assert!(w.collector_yields(), "the yield mark");
     assert!(!w.shedding(), "4 is below the high mark (6)");
     w.observe(6);
     assert!(w.shedding(), "the high mark");
@@ -101,7 +98,6 @@ fn an_engines_watermark_decides_from_its_readings() {
     assert!(w.shedding(), "held down to the low mark");
     w.observe(3);
     assert!(!w.shedding(), "released below the low mark");
-    assert!(!w.collector_yields());
     w.observe(6);
     let v = w.json();
     assert_eq!(
@@ -119,7 +115,7 @@ fn an_engines_watermark_decides_from_its_readings() {
             &serde_json::json!(7),
             &serde_json::json!(true),
             &serde_json::json!(2),
-            &serde_json::json!(1),
+            &serde_json::json!(0),
             &serde_json::json!(6),
             &serde_json::json!(8),
         )
@@ -138,10 +134,9 @@ fn an_engine_without_its_own_line_reads_the_process_line() {
     );
 }
 
-/// The segment cleaner reads the yield mark from the same readings as the
-/// queue collector, without counting a yield.
+/// The segment cleaner stands down from the yield mark on.
 #[test]
-fn the_cleaner_reads_the_yield_mark_without_counting_it() {
+fn the_cleaner_reads_the_yield_mark() {
     let w = L0Watermark::default();
     w.set_line(8);
     assert!(!w.at_yield_mark(), "no reading yet");
@@ -149,9 +144,4 @@ fn the_cleaner_reads_the_yield_mark_without_counting_it() {
     assert!(!w.at_yield_mark(), "3 is below the yield mark (4)");
     w.observe(4);
     assert!(w.at_yield_mark(), "the yield mark");
-    assert_eq!(
-        w.yields.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "not counted"
-    );
 }

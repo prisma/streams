@@ -354,17 +354,15 @@ OWNERS = (
     owner('spill_budget', 'src/spill/budget.rs', 'config::tests::layout6_index_and_read_budgets spill::cache_tests:: shard::seal::memory_tests:: shard::seal::fold_tests::'),
     owner('transaction_seal', 'src/shard/transaction/seal.rs', 'shard::seal:: shard::commit_plan::'),
     # The L0 watermark (edge #234): its marks, the tick, the shed and the
-    # collector's yield, and the debug view that reports it; the split's settle line and the
+    # cleaner's yield mark, and the debug view that reports it; the split's settle line and the
     # L0 counts its phase line carries (F5 part 1b).
     owner('shard_l0_watermark', 'src/shard/layout/l0_watermark.rs',
           'shard::layout::l0_watermark:: dst_tests::l0_watermark:: '
-          'native_queue_collection_yields_while_the_l0s_are_at_the_yield_mark '
           'bootstrap::tests::the_shard_logs_l0_line_reaches_the_l0_watermark '
           'dst_tests::split_compacting::a_split_of_a_compacting_parent_with_l0_room'),
     owner('http_maintenance_view', 'src/http/maintenance_view.rs',
           'dst_tests::l0_watermark:: dst_tests::admission_maintenance::'),
     owner('shard_queue_gauges', 'src/shard/layout/queue_gauges.rs', 'shard::layout::queue_gauges:: native_queue_tests::slices:: dst_tests::queue_overload::one_project'),
-    owner('shard_queue_debt', 'src/shard/layout/queue_debt.rs', 'shard::layout::queue_debt:: native_queue_collector_tests:: shard::resident_tests::'),
     owner('shard_swept_ops', 'src/shard/layout/swept_ops.rs', 'dst_tests::billing_queue_operations::'),
     owner('shard_layout', 'src/shard/layout.rs', 'shard::project_usage:: dst_tests::billing_restart:: dst_tests::billing_usage:: shard::seal::gc_tests:: shard::seal::gc::root_tests:: shard::seal::stranded_tests::'),
     owner('bootstrap', 'src/bootstrap.rs', 'bootstrap::'),

@@ -14,6 +14,7 @@ mod avail;
 mod budgets;
 mod caps;
 mod cold;
+mod compaction;
 mod ended_ops;
 mod floors;
 mod hints;
@@ -266,10 +267,6 @@ async fn a_sent_message_is_claimed_acked_and_its_rows_and_page_are_deleted() {
             s.counters.stale
         ),
         (2, 2, 1, 2)
-    );
-    assert!(
-        s.debt_bytes > 0,
-        "the deleting batch records collection debt"
     );
 }
 

@@ -230,7 +230,6 @@
     "shard_open_index": 131,
     "shard_project_usage": 68,
     "shard_pump": 40,
-    "shard_queue_debt": 24,
     "shard_queue_gauges": 153,
     "shard_resident": 69,
     "shard_resident_evict": 63,

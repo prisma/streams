@@ -2,17 +2,12 @@
 //! each moves a delivery between leased, retrying and failed and keeps its
 //! index entries (`L`, `R`, `F`, `E`), its range row's references and the
 //! queue's counts in step, and ends a message by deleting every row it owns
-//! in the same batch, which records the deleted bytes as collection debt
-//! (§8.2). A message's facts ride its delivery row or its scheduled entry:
+//! in the same batch. A message's facts ride its delivery row or its scheduled entry:
 //! there is no metadata row (S3b-DESIGN §3.2).
 use super::stage::NativeStage;
 use super::*;
 use crate::native_queue::queue_ops_for_bytes;
 use crate::native_queue::rows::{Cause, DState, DeliveryRow, MessageFacts, decode_scheduled};
-
-/// Fixed row charge for a message's delivery, index and scheduled rows
-/// (§8.3), added to the debt when it ends.
-pub(super) const ROW_CHARGE: u64 = 256;
 
 /// A scheduled message as its entry holds it.
 pub(super) struct Scheduled {
@@ -217,10 +212,9 @@ impl CommitTransaction<'_> {
         hash: &[u8; 16],
         st: &mut NativeStage,
         message: (u64, &DeliveryRow),
-        undone: (bool, i64),
+        undone: bool,
     ) -> Result<(), NqRefusal> {
         let (offset, row) = message;
-        let (undone, t) = undone;
         st.hints.add(offset, offset + 1);
         self.nq_delete(st, keys::by_offset(hash, keys::DELIVERY, offset));
         let mut range = self.nq_range(hash, st, offset).await?;
@@ -234,7 +228,6 @@ impl CommitTransaction<'_> {
             st.state.queued_bytes = st.state.queued_bytes.saturating_sub(u64::from(row.bytes));
         }
         st.ended_ops += queue_ops_for_bytes(u64::from(row.bytes));
-        Self::nq_debt(st, ROW_CHARGE, t);
         Ok(())
     }
 
@@ -246,7 +239,6 @@ impl CommitTransaction<'_> {
         hash: &[u8; 16],
         st: &mut NativeStage,
         message: (u64, &MessageFacts, bool),
-        t: i64,
     ) -> Result<(), NqRefusal> {
         let (offset, facts, inline) = message;
         st.hints.add(offset, offset + 1);
@@ -256,7 +248,6 @@ impl CommitTransaction<'_> {
         st.state.queued_messages = st.state.queued_messages.saturating_sub(1);
         st.state.queued_bytes = st.state.queued_bytes.saturating_sub(u64::from(facts.bytes));
         st.ended_ops += queue_ops_for_bytes(u64::from(facts.bytes));
-        Self::nq_debt(st, ROW_CHARGE, t);
         Ok(())
     }
 

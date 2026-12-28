@@ -139,7 +139,7 @@ impl CommitTransaction<'_> {
         let (t, next) = clock;
         let mut n = 0u64;
         for off in offsets {
-            if self.nq_cancel_one(&hash, st, off, (t, next)).await? {
+            if self.nq_cancel_one(&hash, st, off, next).await? {
                 st.state.counters.cancelled += 1;
                 n += 1;
             }
@@ -156,18 +156,16 @@ impl CommitTransaction<'_> {
         hash: &[u8; 16],
         st: &mut NativeStage,
         off: u64,
-        clock: (i64, u64),
+        next: u64,
     ) -> Result<bool, NqRefusal> {
-        let (t, next) = clock;
         if let Some(row) = self.nq_delivery(hash, st, off).await? {
             self.nq_unindex(hash, st, off, &row);
             let undone = row.state != DState::Failed;
-            self.nq_end_message(hash, st, (off, &row), (undone, t))
-                .await?;
+            self.nq_end_message(hash, st, (off, &row), undone).await?;
             return Ok(true);
         }
         if let Some(sched) = self.nq_scheduled(hash, st, off).await? {
-            self.nq_end_scheduled(hash, st, (off, &sched.facts, sched.inline), t)
+            self.nq_end_scheduled(hash, st, (off, &sched.facts, sched.inline))
                 .await?;
             return Ok(true);
         }
@@ -253,8 +251,7 @@ impl CommitTransaction<'_> {
                 continue;
             }
             self.nq_unindex(&hash, st, off, &row);
-            self.nq_end_message(&hash, st, (off, &row), (false, t))
-                .await?;
+            self.nq_end_message(&hash, st, (off, &row), false).await?;
             st.state.counters.discarded += 1;
             n += 1;
         }

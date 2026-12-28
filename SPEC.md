@@ -166,8 +166,8 @@ FF×16 G / I / H / X / ...         garbage rows (`G`), run-index pointers (`I`),
                                   indexes (`src/keyspace.rs`, sentinel `FF×16` sorts
                                   after every entity's rows)
 ```
-One compaction tree holds every family; the queue collector compacts the
-whole log, and a queue's sealed pages are reclaimed chunk by chunk by GC
+One compaction tree holds every family, compacted by the log's own scheduler,
+and a queue's sealed pages are reclaimed chunk by chunk by GC
 trim (`src/shard/seal/gc/trim.rs`, docs/QUEUES-DESIGN.md §8.2).
 
 Segment objects (one per seal, `src/spill/object.rs`): chunks of one

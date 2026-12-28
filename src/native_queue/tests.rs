@@ -250,9 +250,6 @@ fn populated_state() -> StateRow {
         unreadable: 2_000_012,
         internal_unleases: 2_000_013,
     };
-    s.debt_bytes = 3_000_001;
-    s.debt_oldest_at = 1_760_000_000_009;
-    s.debt_generation = 3_000_002;
     s.wakeup_url = Some("https://example.com/hooks/queue-wakeup-1".into());
     s.wakeup_name = "stripe-webhooks-production-0001".into();
     s.wakeup_version = 15;
@@ -280,16 +277,16 @@ fn the_state_row_is_a_fixed_binary_layout_that_round_trips_exactly() {
     let raw = row.encode();
     assert_eq!(
         raw.len(),
-        556,
+        532,
         "4 version + 112 cfg + 40 clock/cursor/frontier/lane expiry + 1 flags + 80 counts \
-         + 104 counters + 24 debt + (4 + 16) project + (4 + 40) url + (4 + 31) name \
-         + 4 wakeup version + 24 notify + 8 jitter + 48 floors + 8 roster = 556"
+         + 104 counters + (4 + 16) project + (4 + 40) url + (4 + 31) name \
+         + 4 wakeup version + 24 notify + 8 jitter + 48 floors + 8 roster = 532"
     );
     assert_eq!(raw[..4], [5, 0, 0, 0], "the layout's version leads the row");
     assert_eq!(
-        raw[365..385],
+        raw[341..361],
         *b"\x10\0\0\0project-sixteen-",
-        "the project after the flags, the counts, the counters and the debt"
+        "the project after the flags, the counts and the counters"
     );
     assert_eq!(row.container(), keys::container_key("project-sixteen-"));
     assert_eq!(
@@ -323,7 +320,7 @@ fn the_state_row_is_a_fixed_binary_layout_that_round_trips_exactly() {
         "a stored row names its project"
     );
     let mut not_utf8 = raw.clone();
-    not_utf8[385 + 4 + 40 + 4] = 0xFF;
+    not_utf8[361 + 4 + 40 + 4] = 0xFF;
     assert_eq!(
         StateRow::decode(&not_utf8),
         Err("queue row: not UTF-8".to_owned()),
@@ -357,7 +354,7 @@ fn state_row_flags_and_optional_fields_round_trip_distinctly() {
     let flags: Vec<u8> = encoded.iter().map(|raw| raw[156]).collect();
     assert_eq!(flags, [0, 0b1_1000, 0b10, 0b100]);
     let lens: Vec<usize> = encoded.iter().map(Vec::len).collect();
-    let base = 457 + 16 + 31;
+    let base = 433 + 16 + 31;
     assert_eq!(lens, [base, base + 4 + 8, base, base]);
     for (s, raw) in variants.iter().zip(&encoded) {
         assert_eq!(&StateRow::decode(raw).unwrap(), s);

@@ -21,25 +21,23 @@ fn clear_counts(s: &mut StateRow) {
     s.failed = 0;
     s.dedup_entries = 0;
     s.deleting = false;
-    s.debt_bytes = 0;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn the_roster_holds_a_queue_while_any_one_count_or_its_debt_is_pending() {
+async fn the_roster_holds_a_queue_while_any_one_count_is_pending() {
     let (e, db, c) = clocked("nq-roster-counts", QueueConfig::default()).await;
     assert_eq!(
         roster(&db).await,
         None,
         "a new empty queue is off the roster"
     );
-    let cases: [Pending; 7] = [
+    let cases: [Pending; 6] = [
         ("queued", |s| s.queued_messages = 1),
         ("leased", |s| s.leased = 1),
         ("retrying", |s| s.retrying = 1),
         ("failed", |s| s.failed = 1),
         ("dedup", |s| s.dedup_entries = 1),
         ("deleting", |s| s.deleting = true),
-        ("debt", |s| s.debt_bytes = 1),
     ];
     for (what, set) in cases {
         edit_state(&e, &db, set).await;
@@ -109,9 +107,11 @@ async fn a_sweep_reports_the_exact_next_deadline_and_parks_the_roster_there() {
     op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Ack)]))
         .await
         .unwrap();
-    // Only debt remains: nothing time moves, so the roster looks in an hour.
-    assert_eq!(swept(&e).await.0, Some(c + HOUR_MS));
-    assert_eq!(roster(&db).await, Some(c + HOUR_MS));
+    // The rows a done message leaves deleted are the compactor's: the ack
+    // itself takes the queue off the roster, and no sweep comes back to it.
+    assert_eq!(roster(&db).await, None, "nothing pending");
+    assert_eq!(swept(&e).await.0, None);
+    assert_eq!(roster(&db).await, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
@@ -190,11 +190,7 @@ async fn an_untaken_message_enters_the_gap_at_its_retention_end_exactly() {
     assert_eq!(swept(&e).await.0, Some(c + RETENTION));
     assert_eq!(state(&db).await.gap_count, 0, "a millisecond early: kept");
     set_clock(&e, &db, c + RETENTION).await;
-    assert_eq!(
-        swept(&e).await.0,
-        None,
-        "nothing is left: an untaken message had no row, so its expiry leaves no debt"
-    );
+    assert_eq!(swept(&e).await.0, None, "nothing is left");
     let s = state(&db).await;
     assert_eq!(
         (s.gap_count, s.counters.expired, s.queued_messages),
@@ -219,11 +215,7 @@ async fn a_failed_message_is_discarded_at_its_failure_expiry_exactly() {
     assert_eq!(swept(&e).await.0, Some(expiry));
     assert_eq!(state(&db).await.failed, 1, "a millisecond early: kept");
     set_clock(&e, &db, expiry).await;
-    assert_eq!(
-        swept(&e).await.0,
-        Some(expiry + HOUR_MS),
-        "only debt is left"
-    );
+    assert_eq!(swept(&e).await.0, None, "nothing is left");
     let s = state(&db).await;
     assert_eq!((s.failed, s.counters.discarded), (0, 1));
     let row = keys::by_offset(&HASH, keys::DELIVERY, 0);
@@ -363,6 +355,9 @@ async fn dedup_and_retention_sweeps_that_fill_their_step_look_again_in_a_second(
         ..msg("m")
     });
     op(&e, send_op(tagged.collect())).await.unwrap();
+    op(&e, send_op(vec![msg("one past the step")]))
+        .await
+        .unwrap();
     set_clock(&e, &db, c + DAY_MS).await;
     assert_eq!(swept(&e).await.0, Some(c + DAY_MS + 1_000), "dedup step");
     assert_eq!(state(&db).await.dedup_entries, 0);
@@ -370,6 +365,7 @@ async fn dedup_and_retention_sweeps_that_fill_their_step_look_again_in_a_second(
     let untaken = swept(&e).await.0;
     assert_eq!(untaken, Some(c + RETENTION + 1_000), "untaken step");
     assert_eq!(state(&db).await.gap_count, u64::try_from(n).unwrap());
+    assert_eq!(swept(&e).await.0, None, "the last one; nothing pending");
 }
 
 /// A sweep before the lane's expiry leaves the lane as it stands; one after it walks the lane,
@@ -402,7 +398,7 @@ async fn a_sweep_walks_the_lane_only_once_its_expiry_is_due() {
 
 /// A sweep whose untaken step expires a full step of scheduled messages (only scheduled ones were
 /// sent, so the lane has no expiry and that step alone moves) gives back their inline bytes and
-/// looks again in a second.
+/// looks again in a second; the one that ends the last message leaves the roster.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_sweep_expiring_a_full_step_of_scheduled_messages_looks_again_in_a_second() {
     let (e, db, c) = clocked("nq-sweep-full-untaken", QueueConfig::default()).await;
@@ -414,8 +410,14 @@ async fn a_sweep_expiring_a_full_step_of_scheduled_messages_looks_again_in_a_sec
         };
         op(&e, send_op((0..64).map(due).collect())).await.unwrap();
     }
+    let step = state(&db).await.inline_bytes;
+    let last = SendMessage {
+        deliver_at: Some(at),
+        ..msg("last")
+    };
+    op(&e, send_op(vec![last])).await.unwrap();
     let sent = state(&db).await;
-    assert_eq!((sent.lane_expire_at, sent.scheduled), (0, 256));
+    assert_eq!((sent.lane_expire_at, sent.scheduled), (0, 257));
     assert!(sent.inline_bytes > 0, "their pages ride inline");
     let t = at + RETENTION;
     set_clock(&e, &db, t).await;
@@ -423,6 +425,10 @@ async fn a_sweep_expiring_a_full_step_of_scheduled_messages_looks_again_in_a_sec
     assert_eq!(next, Some(t + 1_000), "a full step looks again in a second");
     let s = state(&db).await;
     let counts = (s.gap_count, s.counters.expired, s.scheduled, s.inline_bytes);
-    assert_eq!(counts, (256, 256, 0, 0));
-    assert_eq!((s.queued_messages, s.queued_bytes), (0, 0));
+    let one = sent.inline_bytes - step;
+    assert_eq!(counts, (256, 256, 1, one));
+    assert_eq!((s.queued_messages, s.queued_bytes), (1, one));
+    assert_eq!(swept(&e).await.0, None, "nothing pending");
+    let s = state(&db).await;
+    assert_eq!((s.scheduled, s.inline_bytes, s.queued_bytes), (0, 0, 0));
 }

@@ -323,13 +323,6 @@ pub(crate) enum NqOp {
         /// sweep answered `lane_sealed` (as `Claim`'s).
         prepared: Vec<(u64, bytes::Bytes)>,
     },
-    /// A collection pass covered the debt up to `generation` (§8.2): clear
-    /// it, keeping any debt recorded after the pass captured it.
-    ClearDebt {
-        generation: u64,
-        bytes: u64,
-        captured_at: i64,
-    },
     SetWakeup {
         url: Option<String>,
         name: String,
@@ -511,7 +504,6 @@ pub(crate) enum NqOut {
         ended_ops: u64,
     },
     Paused(bool),
-    DebtCleared,
     /// A cancel's or a discard's messages, and the queue operations of those
     /// that ended: a cancelled one whose size only the frontier will know
     /// counts when it passes.

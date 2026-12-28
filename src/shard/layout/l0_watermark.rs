@@ -3,8 +3,7 @@
 //! the shard (SlateDB), settles and the control plane included. Two marks
 //! below that line keep the shard clear of it:
 //!
-//! - **yield** (half the line): the queue collector starts no pass, so the
-//!   scheduler has the compaction slot to itself and drains the L0s;
+//! - **yield** (half the line): the segment cleaner stands down;
 //! - **high** (three quarters of the line): appends and queue sends get a
 //!   retryable 503 `shard_l0_backpressure` with a `Retry-After`; reads,
 //!   consumer pulls, settles, deletes and the control plane stay admitted.
@@ -28,11 +27,16 @@ pub(crate) const TICK: Duration = Duration::from_secs(1);
 /// The seconds a shed write is told to wait (`Retry-After`).
 pub(crate) const RETRY_AFTER_SECS: u64 = 2;
 
+/// The collection passes a shard did not start: none, since no queue
+/// collector is left to start one (layout 11). The operator surfaces keep
+/// the fields that counted them.
+const NO_COLLECTOR: u64 = 0;
+
 /// The marks of a line of `line` L0s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Marks {
     pub(crate) line: usize,
-    /// The collector yields at or above it.
+    /// The segment cleaner stands down at or above it.
     pub(crate) yield_at: usize,
     /// The shed engages at or above it.
     pub(crate) high: usize,
@@ -73,7 +77,6 @@ pub(crate) struct L0Watermark {
     read: AtomicBool,
     pub(crate) engages: AtomicU64,
     pub(crate) sheds: AtomicU64,
-    pub(crate) yields: AtomicU64,
     pub(crate) max_seen: AtomicUsize,
 }
 
@@ -123,18 +126,7 @@ impl L0Watermark {
         self.shed.load(Ordering::Relaxed)
     }
 
-    /// Whether the queue collector yields now (and counts it).
-    pub(crate) fn collector_yields(&self) -> bool {
-        let yields = self.read.load(Ordering::Relaxed)
-            && self.count.load(Ordering::Relaxed) >= self.marks().yield_at;
-        if yields {
-            self.yields.fetch_add(1, Ordering::Relaxed);
-        }
-        yields
-    }
-
-    /// Whether the shard log is at the yield mark now (the segment cleaner
-    /// stands down too; not counted).
+    /// Whether the shard log is at the yield mark now.
     pub(crate) fn at_yield_mark(&self) -> bool {
         self.read.load(Ordering::Relaxed)
             && self.count.load(Ordering::Relaxed) >= self.marks().yield_at
@@ -157,7 +149,7 @@ impl L0Watermark {
             "shedding": self.shedding(),
             "engages": n(&self.engages),
             "sheds": n(&self.sheds),
-            "collector_yields": n(&self.yields),
+            "collector_yields": NO_COLLECTOR,
         })
     }
 }
@@ -168,7 +160,7 @@ pub(crate) struct L0Gauge {
     pub(crate) shedding: bool,
     /// Writes shed since the engine opened.
     pub(crate) sheds: u64,
-    /// Collector passes not started since the engine opened.
+    /// Queue-collection passes not started since the engine opened.
     pub(crate) yields: u64,
 }
 
@@ -249,7 +241,7 @@ impl crate::shard::ShardEngine {
             count: l0.count(),
             shedding: l0.shedding(),
             sheds: l0.sheds.load(Ordering::Relaxed),
-            yields: l0.yields.load(Ordering::Relaxed),
+            yields: NO_COLLECTOR,
         }
     }
 }

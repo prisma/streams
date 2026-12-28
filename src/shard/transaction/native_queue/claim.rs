@@ -409,7 +409,7 @@ impl CommitTransaction<'_> {
         if facts.retention_end(&st.state.cfg) <= t {
             st.state.gap_count += 1;
             st.state.counters.expired += 1;
-            self.nq_end_scheduled(hash, st, (offset, &facts, !page.is_empty()), t)
+            self.nq_end_scheduled(hash, st, (offset, &facts, !page.is_empty()))
                 .await?;
             return Ok(None);
         }

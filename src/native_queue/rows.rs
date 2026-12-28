@@ -14,9 +14,8 @@
 //! 4 wakeup_url present, others zero); queued_messages, queued_bytes,
 //! leased, retrying, failed, dedup_entries, gap_count, scheduled u64; the 11
 //! counters
-//! (13) u64 in struct order; debt_bytes u64, debt_oldest_at i64,
-//! debt_generation u64; project_id (u32 length + UTF-8); wakeup_url (u32
-//! length + UTF-8) when present;
+//! (13) u64 in struct order; project_id (u32 length + UTF-8); wakeup_url
+//! (u32 length + UTF-8) when present;
 //! wakeup_name (u32 length + UTF-8); wakeup_version u32;
 //! last_useful_claim_at, last_notified_at, notify_backoff_ms i64; jitter
 //! u64; floors avail, leases, retries, fail_expiry, dedup_expiry,
@@ -31,7 +30,7 @@ use crate::tenant::ProjectId;
 pub(crate) const STATE_ROW_VERSION: u32 = 5;
 /// The state row's length without its variable parts (the project id, the
 /// wake-up URL and name bytes, the URL's length, `roster_at`).
-const STATE_ROW_FIXED: usize = 457;
+const STATE_ROW_FIXED: usize = 433;
 const FLAG_CURSOR_STARTED: u8 = 1;
 const FLAG_PAUSED: u8 = 1 << 1;
 const FLAG_DELETING: u8 = 1 << 2;
@@ -100,7 +99,7 @@ impl Counters {
     }
 }
 
-/// The queue's state row (§5.3, §5.5, §8.2): one per queue, written by
+/// The queue's state row (§5.3, §5.5): one per queue, written by
 /// every batch that changes queue state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct StateRow {
@@ -144,10 +143,6 @@ pub(crate) struct StateRow {
     /// that does not exist, which is never stored.
     pub project_id: Option<ProjectId>,
     pub counters: Counters,
-    /// Deletion debt (§8.2 stage 2): bytes deleted and not yet collected.
-    pub debt_bytes: u64,
-    pub debt_oldest_at: i64,
-    pub debt_generation: u64,
     /// Wake-up state (§9.2).
     pub wakeup_url: Option<String>,
     /// The queue's name, for notification bodies.
@@ -282,14 +277,6 @@ impl StateRow {
             .as_flattened(),
         );
         self.counters.put(&mut v);
-        v.extend_from_slice(
-            [
-                self.debt_bytes.to_le_bytes(),
-                self.debt_oldest_at.to_le_bytes(),
-                self.debt_generation.to_le_bytes(),
-            ]
-            .as_flattened(),
-        );
         put_str(&mut v, project);
         if let Some(url) = url {
             put_str(&mut v, url);
@@ -376,9 +363,6 @@ impl StateRow {
         let inline_bytes = r.u64()?;
         let range_bytes = r.u64()?;
         let counters = Counters::read(&mut r)?;
-        let debt_bytes = r.u64()?;
-        let debt_oldest_at = r.i64()?;
-        let debt_generation = r.u64()?;
         let project_id = ProjectId::new(&r.string()?);
         let project_id = project_id.map_err(|_| "queue state row: project")?;
         let wakeup_url = if flags & FLAG_WAKEUP_URL != 0 {
@@ -421,9 +405,6 @@ impl StateRow {
             range_bytes,
             project_id: Some(project_id),
             counters,
-            debt_bytes,
-            debt_oldest_at,
-            debt_generation,
             wakeup_url,
             wakeup_name,
             wakeup_version,

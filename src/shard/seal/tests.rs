@@ -676,7 +676,7 @@ async fn flushdrop() {
 /// **A forced flush drops the operands an applied seal shadowed**
 /// (REVIEW-6A F2): a seal applied but not durable (stopped after its
 /// commit, the shard's WAL PUTs parked from the commit on), then a forced
-/// memtable flush, as the deadline and the queue collector take it, with no
+/// memtable flush, as the deadline and a planned move take it, with no
 /// WAL flush of its own. The flush keeps versions only above the memtable's
 /// last sequence (slatedb/slatedb#2208), so the L0 holds at most 5% of the
 /// sealed page bytes, durable or not.

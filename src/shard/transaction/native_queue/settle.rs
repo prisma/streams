@@ -99,8 +99,7 @@ impl CommitTransaction<'_> {
                 } else {
                     st.state.counters.discarded += 1;
                 }
-                self.nq_end_message(hash, st, (offset, row), (true, t))
-                    .await?;
+                self.nq_end_message(hash, st, (offset, row), true).await?;
             }
             SettleKind::Fail => {
                 self.nq_fail(hash, st, (offset, row), (Cause::Explicit, item.code, t));

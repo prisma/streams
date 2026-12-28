@@ -100,6 +100,19 @@ async fn the_sweeper_reaches_every_rostered_queue_past_its_first_page() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn the_sweeper_stops_ticking_once_its_close_signal_is_raised() {
+    let (e, _db) = engine("nq-roster-tick").await;
+    let (tx, mut closed) = tokio::sync::watch::channel(false);
+    let mut interval = tokio::time::interval(Duration::from_millis(1));
+    assert!(e.queue_tick(&mut interval, &mut closed).await);
+    tx.send(true).unwrap();
+    assert!(
+        !e.queue_tick(&mut interval, &mut closed).await,
+        "a raised close signal stops the loop although the engine is open"
+    );
+}
+
 /// Put `hashes`' queues on the roster, due `at`, their state rows agreeing.
 async fn rostered_at(
     e: &crate::shard::ShardEngine,

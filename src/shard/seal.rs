@@ -32,8 +32,8 @@
 //! the memtable's own last sequence (slatedb/slatedb#2208), since its L0
 //! publishes once the WAL is durable through it. A remainder put drops the
 //! page operands below it at the flush, durable or not, so no flush (a
-//! seal's, a deadline's, the idle release's or the queue collector's)
-//! carries sealed pages into an L0 (TLA-016, SealSpill).
+//! seal's, a deadline's or the idle release's) carries sealed pages into an
+//! L0 (TLA-016, SealSpill).
 //!
 //! The loop (`seal_loop`) rebuilds the directory and loads every unsealed
 //! stream at open, then evaluates the triggers every `tick` and when a
@@ -925,8 +925,8 @@ impl ShardEngine {
         self.seal_state().flush_lock.lock().await
     }
 
-    /// A memtable flush another part of the engine asks for (the queue
-    /// collector), like every forced flush.
+    /// A memtable flush asked for from outside the engine (a planned move's
+    /// handoff), like every forced flush.
     pub(crate) async fn flush_memtable(&self) -> Result<(), String> {
         self.forced_flush().await
     }

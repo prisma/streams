@@ -7,7 +7,7 @@
 //! The shard-wide roster is under the sentinel (`roster`).
 
 /// The queue's state row: configuration, clock, cursor, frontier,
-/// counters, debt.
+/// counters.
 pub(crate) const STATE: u8 = b's';
 /// A scheduled message's `availableAt`, by offset: how a cancel or a read
 /// by id finds its scheduled entry. Only scheduled messages have one.

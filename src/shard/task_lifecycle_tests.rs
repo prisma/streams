@@ -130,7 +130,7 @@ async fn r17a_unexpected_required_engine_role_exit_fences_serving() {
         "acker",
         "pump",
         "queue-sweeper",
-        "queue-collector",
+        "seal-gc",
         "seal-fold",
         "sealer",
         "seal-deadlines",
