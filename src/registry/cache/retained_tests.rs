@@ -239,22 +239,17 @@ fn the_compaction_round_trips_every_field() {
     }
 }
 
-/// A production-shaped ordinary entry (hex epoch and fingerprint, base64
-/// verifier, quoted MD5 ETag) is charged at most 137 bytes, with a TTL or
-/// without, so the 64 MiB tier holds over 489,000 of either.
+/// A production-shaped ordinary entry (hex epoch and fingerprint, quoted MD5
+/// ETag) is charged 86 bytes, and one with a TTL its side-table row too.
 #[test]
-fn an_ordinary_entry_is_charged_at_most_137_bytes_with_or_without_a_ttl() {
-    use base64::Engine;
+fn an_ordinary_entry_is_charged_86_bytes_and_one_with_a_ttl_180() {
     let etag = "\"0123456789abcdef0123456789abcdef\"";
     let mut d = desc("sz", EPOCH, false);
     d.key_fingerprint = crate::crypto::hex(&[7u8; 16]);
-    d.watch_sig_key = Some(base64::engine::general_purpose::STANDARD.encode([9u8; 32]));
-    let plain = super::retained::charged(&d, etag);
-    assert!(plain <= 137, "charged {plain} bytes without a TTL");
+    assert_eq!(super::retained::charged(&d, etag), 86);
     d.ttl_secs = Some(3600);
     d.expires_at_ms = Some(1_790_000_003_600);
-    let ttl = super::retained::charged(&d, etag);
-    assert!(ttl <= 137, "charged {ttl} bytes with a TTL");
+    assert_eq!(super::retained::charged(&d, etag), 180);
 }
 
 /// Past its budget the tier sheds the least recently kept entries first:
@@ -264,7 +259,7 @@ fn an_ordinary_entry_is_charged_at_most_137_bytes_with_or_without_a_ttl() {
 #[tokio::test(crate = "crate::test_rt")]
 async fn past_its_budget_the_tier_sheds_the_least_recently_kept() {
     let (reg, store) = rig();
-    reg.retain_budget_for_tests(100 * super::retained::entry_size());
+    reg.retain_budget_for_tests(100 * one());
     let n = names("b", 400);
     for name in &n {
         reg.create(desc(name, EPOCH, false)).await.unwrap();
@@ -275,10 +270,7 @@ async fn past_its_budget_the_tier_sheds_the_least_recently_kept() {
     }
     let held = reg.retained_for_tests();
     assert!(held.0 > 0 && held.0 <= 100, "entries {held:?}");
-    assert!(
-        held.1 <= 100 * super::retained::entry_size(),
-        "bytes {held:?}"
-    );
+    assert!(held.1 <= 100 * one(), "bytes {held:?}");
     let before = store.reads();
     assert!(reg.get(&ts(&n[0])).await.unwrap().is_some());
     assert_eq!(
@@ -317,8 +309,8 @@ async fn a_lower_retain_budget_sheds_the_least_recently_kept() {
     );
     assert!(reg.retained_bytes() > 0, "the gauge reads the tier");
     assert_eq!(reg.retained_bytes(), reg.retained_for_tests().1);
-    reg.set_retain_budget(50 * super::retained::entry_size());
-    assert_eq!(reg.retain_budget(), 50 * super::retained::entry_size());
+    reg.set_retain_budget(50 * one());
+    assert_eq!(reg.retain_budget(), 50 * one());
     let held = reg.retained_for_tests();
     assert!(held.0 > 0 && held.0 <= 50, "entries {held:?}");
     let before = store.reads();
@@ -345,25 +337,23 @@ async fn a_lower_retain_budget_sheds_the_least_recently_kept() {
     assert_eq!(reg.cache.slots().retained.table_capacity(), (0, 0));
 }
 
-/// An entry is charged exactly: the entry, its 16-byte key and one control
-/// byte, plus each raw string's heap rounded up to 8. The production shapes
-/// (hex fingerprint, base64 verifier, quoted hex ETag) carry no heap.
+/// An entry is charged exactly: its slot, and with a field the slot does not
+/// hold its side-table row, the box of its rare fields and each string's heap
+/// rounded up to 8. The production shapes (hex fingerprint, quoted hex ETag)
+/// carry neither.
 #[test]
-fn an_entry_is_charged_exactly_its_size_key_control_byte_and_raw_heap() {
-    use base64::Engine;
-    let fixed = super::retained::entry_size() + 16 + 1;
+fn an_entry_is_charged_exactly_its_slot_its_row_and_its_strings() {
     let mut d = desc("ex", EPOCH, false);
     d.key_fingerprint = crate::crypto::hex(&[7u8; 16]);
-    d.watch_sig_key = Some(base64::engine::general_purpose::STANDARD.encode([9u8; 32]));
     let quoted = "\"0123456789abcdef0123456789abcdef\"";
-    assert_eq!(super::retained::charged(&d, quoted), fixed, "packed shapes");
+    assert_eq!(super::retained::charged(&d, quoted), one(), "packed shapes");
     d.key_fingerprint = "f".repeat(17);
     d.watch_sig_key = Some("w".repeat(3));
     d.seal_op = Some("s".repeat(33));
-    // 9 -> 16, 17 -> 24, 3 -> 8, 33 -> 40, plus the boxed Extra struct.
+    // 9 -> 16, 17 -> 24, 3 -> 8, 33 -> 40.
     assert_eq!(
         super::retained::charged(&d, "W/\"weak1\""),
-        fixed + super::retained::extra_size() + 16 + 24 + 8 + 40,
+        one() + super::retained::extra_charge(true) + 16 + 24 + 8 + 40,
         "raw strings"
     );
 }
@@ -386,10 +376,8 @@ fn a_short_verifier_and_uppercase_hex_round_trip_as_text() {
 }
 
 fn held(name: &str) -> crate::registry::CachedDesc {
-    use base64::Engine;
     let mut d = desc(name, EPOCH, false);
     d.key_fingerprint = crate::crypto::hex(&[7u8; 16]);
-    d.watch_sig_key = Some(base64::engine::general_purpose::STANDARD.encode([9u8; 32]));
     crate::registry::CachedDesc {
         desc: Some(crate::registry::StreamDesc::try_from(d).unwrap()),
         at: std::time::Instant::now(),
@@ -399,7 +387,7 @@ fn held(name: &str) -> crate::registry::CachedDesc {
 
 /// One entry's charge (every `held` entry is charged the same).
 fn one() -> usize {
-    super::retained::entry_size() + 16 + 1
+    86
 }
 
 /// The tier's byte ledger is exact through a keep, a keep that replaces,
@@ -424,22 +412,75 @@ fn the_ledger_is_exact_through_keep_replace_take_forget_and_an_exact_budget() {
     assert_eq!(tier.len(), 4, "a budget met exactly sheds nothing");
 }
 
-/// Over budget a keep sheds exactly the least recently kept eighth: of 16
-/// kept against room for 15, the two oldest go.
+/// Over budget a keep sheds the least recently kept entry alone, from a queue
+/// of the oldest sixteenth one pass finds: of 64 kept against room for 48 the
+/// 16 oldest go one at a time, and the tier stays full.
 #[test]
-fn a_keep_over_budget_sheds_exactly_the_oldest_eighth() {
-    let mut tier = super::retained::Retained::new(15 * one());
-    let names: Vec<String> = names("k", 16);
+fn a_keep_over_budget_sheds_the_oldest_from_a_queue_of_the_oldest_sixteenth() {
+    let mut tier = super::retained::Retained::new(48 * one());
+    let names: Vec<String> = names("k", 64);
+    for (i, name) in names.iter().enumerate() {
+        tier.keep(&ts(name), &held(name));
+        let kept = i + 1;
+        assert_eq!(
+            (tier.len(), tier.bytes()),
+            (kept.min(48), kept.min(48) * one()),
+            "after {kept} keeps"
+        );
+        // Each pass finds three (a sixteenth of 48); the keep takes one.
+        let queued = [2, 1, 0][kept.saturating_sub(49) % 3];
+        assert_eq!(
+            tier.shed_queue_len(),
+            if kept > 48 { queued } else { 0 },
+            "queued after {kept} keeps"
+        );
+    }
+    assert!(
+        tier.take(&ts(&names[15])).is_none(),
+        "sixteenth oldest shed"
+    );
+    assert!(tier.take(&ts(&names[16])).is_some(), "seventeenth kept");
+}
+
+/// An entry the queue names that was forgotten, or kept again in its old
+/// slot, since the pass is not what is shed: the next oldest goes.
+#[test]
+fn the_shed_queue_passes_over_an_entry_taken_or_kept_again_since() {
+    let mut tier = super::retained::Retained::new(64 * one());
+    let names: Vec<String> = names("q", 70);
+    for name in &names[..65] {
+        tier.keep(&ts(name), &held(name));
+    }
+    assert_eq!((tier.len(), tier.shed_queue_len()), (64, 3), "0 shed");
+    tier.forget(&ts(&names[1]));
+    tier.keep(&ts(&names[2]), &held(&names[2]));
+    tier.keep(&ts(&names[65]), &held(&names[65]));
+    assert_eq!((tier.len(), tier.shed_queue_len()), (64, 3), "full again");
+    tier.keep(&ts(&names[66]), &held(&names[66]));
+    assert_eq!((tier.len(), tier.shed_queue_len()), (64, 0));
+    assert!(tier.take(&ts(&names[3])).is_none(), "the next oldest shed");
+    for kept in [2, 4, 64, 65, 66] {
+        assert!(tier.take(&ts(&names[kept])).is_some(), "{kept} kept");
+    }
+}
+
+/// The keep counter wraps, and the oldest is still what is shed.
+#[test]
+fn the_oldest_is_shed_across_the_keep_counters_wrap() {
+    let mut tier = super::retained::Retained::new(4 * one());
+    tier.set_kept_for_tests(u32::MAX - 2);
+    let names: Vec<String> = names("w", 6);
     for name in &names {
         tier.keep(&ts(name), &held(name));
     }
-    assert_eq!((tier.len(), tier.bytes()), (14, 14 * one()));
-    assert!(tier.take(&ts(&names[0])).is_none(), "oldest shed");
-    assert!(tier.take(&ts(&names[1])).is_none(), "second oldest shed");
-    assert!(tier.take(&ts(&names[2])).is_some(), "third kept");
+    let held: Vec<bool> = names
+        .iter()
+        .map(|name| tier.take(&ts(name)).is_some())
+        .collect();
+    assert_eq!(held, [false, false, true, true, true, true]);
 }
 
-/// A lower budget sheds, an eighth at a time, until it is met: 16 entries
+/// A lower budget sheds, oldest first, until it is met: 16 entries
 /// against room for 5 leave exactly 5, the newest.
 #[test]
 fn a_lower_budget_sheds_down_to_exactly_the_budget() {
@@ -464,11 +505,7 @@ fn hex_fingerprints_and_etags_round_trip_every_byte_value() {
         let mut d = desc("hx", EPOCH, false);
         d.key_fingerprint = crate::crypto::hex(run);
         let etag = format!("\"{}\"", crate::crypto::hex(run));
-        assert_eq!(
-            super::retained::charged(&d, &etag),
-            super::retained::entry_size() + 16 + 1,
-            "packed: {etag}"
-        );
+        assert_eq!(super::retained::charged(&d, &etag), one(), "packed: {etag}");
         let (back, tag) = super::retained::round_trip(&d, &etag, &sref).expect("ordinary");
         assert_eq!(back.key_fingerprint, d.key_fingerprint);
         assert_eq!(tag, etag);
@@ -493,8 +530,16 @@ fn trim_and_shrink_sheds_to_target_prunes_interned_and_shrinks_capacity() {
     assert_eq!(freed, full_bytes - tier.bytes());
     assert!(tier.bytes() <= target);
     assert!(tier.len() <= 8 && tier.len() > 0);
-    let (cap_mid, _) = tier.table_capacity();
-    assert!(cap_mid <= cap_before);
+    assert_eq!((cap_before, tier.table_capacity().0), (32, 8), "slots");
+    assert_eq!(tier.shed_queue_len(), 0, "the queue names packed slots");
+    for i in 0..32 {
+        let name = format!("tr{i:05}");
+        let kept = tier.take(&ts(&name)).is_some();
+        assert_eq!(kept, i >= 24, "{name}: the newest eight");
+        if kept {
+            tier.keep(&ts(&name), &held(&name));
+        }
+    }
 
     let remaining = tier.bytes();
     assert_eq!(tier.trim_and_shrink(0), remaining);
@@ -574,7 +619,7 @@ fn content_type_interning_releases_reuses_and_falls_back_past_cap() {
     let before = overflow.bytes();
     let over_ct = "application/x-ct-1024";
     overflow.keep(&ts("ct-1024"), &make("ct-1024", over_ct));
-    let expected_extra = super::retained::extra_size() + over_ct.len().next_multiple_of(8);
+    let expected_extra = super::retained::extra_charge(true) + over_ct.len().next_multiple_of(8);
     assert_eq!(
         overflow.bytes() - before,
         one() + expected_extra,
@@ -599,12 +644,10 @@ fn content_type_interning_releases_reuses_and_falls_back_past_cap() {
 }
 
 #[test]
-fn each_extra_field_alone_prevents_empty_and_round_trips() {
-    use base64::Engine;
+fn each_rare_field_alone_is_held_and_round_trips() {
     let base = || {
         let mut d = desc("ext", EPOCH, false);
         d.key_fingerprint = crate::crypto::hex(&[7u8; 16]);
-        d.watch_sig_key = Some(base64::engine::general_purpose::STANDARD.encode([9u8; 32]));
         d
     };
     let canonical_etag = "\"0123456789abcdef0123456789abcdef\"";
@@ -612,7 +655,7 @@ fn each_extra_field_alone_prevents_empty_and_round_trips() {
         let sref = ts("ext");
         let charge = super::retained::charged(&d, etag);
         assert!(
-            charge >= one() + super::retained::extra_size(),
+            charge >= one() + super::retained::extra_charge(true),
             "{label}: expected Extra charge, got {charge}"
         );
         let (back, back_etag) = super::retained::round_trip(&d, etag, &sref).expect(label);
@@ -628,8 +671,8 @@ fn each_extra_field_alone_prevents_empty_and_round_trips() {
     d.key_fingerprint = "non-hex-fp".into();
     check(d, canonical_etag, "raw_key_fp");
     let mut d = base();
-    d.watch_sig_key = Some("short-sig".into());
-    check(d, canonical_etag, "raw_watch_sig_key");
+    d.watch_sig_key = Some("a watch's verifier".into());
+    check(d, canonical_etag, "watch_sig_key");
     let mut d = base();
     d.seal_op = Some("op-1".into());
     check(d, canonical_etag, "seal_op");
@@ -644,12 +687,11 @@ fn each_extra_field_alone_prevents_empty_and_round_trips() {
     check(d, canonical_etag, "seal_gen_counter");
 }
 
-/// A TTL is held inline: every expiry, and every TTL up to `u32::MAX`
-/// seconds, alone or together, round-trips (zero and the bounds included)
-/// charged as an entry without one. One second more goes to the heap,
-/// whichever expiry goes with it.
+/// Every expiry, and every TTL up to `u32::MAX` seconds, alone or together,
+/// round-trips (zero and the bounds included) in one side-table row. One
+/// second more goes to the box of rare fields, whichever expiry goes with it.
 #[test]
-fn a_ttl_round_trips_inline_up_to_u32_max_seconds_and_past_it_on_the_heap() {
+fn a_ttl_round_trips_in_its_row_up_to_u32_max_seconds_and_past_it_on_the_heap() {
     let sref = ts("ttl");
     let etag = "\"0123456789abcdef0123456789abcdef\"";
     let inline = u64::from(u32::MAX);
@@ -666,14 +708,13 @@ fn a_ttl_round_trips_inline_up_to_u32_max_seconds_and_past_it_on_the_heap() {
             d.key_fingerprint = crate::crypto::hex(&[7u8; 16]);
             d.expires_at_ms = expires_at_ms;
             d.ttl_secs = ttl_secs;
-            let heap = if ttl_secs.is_some_and(|secs| secs > inline) {
-                super::retained::extra_size()
-            } else {
-                0
+            let extra = match (expires_at_ms, ttl_secs) {
+                (None, None) => 0,
+                (_, ttl) => super::retained::extra_charge(ttl.is_some_and(|secs| secs > inline)),
             };
             assert_eq!(
                 super::retained::charged(&d, etag),
-                one() + heap,
+                one() + extra,
                 "charge of {ttl_secs:?} expiring at {expires_at_ms:?}"
             );
             let (back, _) = super::retained::round_trip(&d, etag, &sref).expect("ordinary");
@@ -683,4 +724,80 @@ fn a_ttl_round_trips_inline_up_to_u32_max_seconds_and_past_it_on_the_heap() {
             );
         }
     }
+}
+
+/// A full tier's memory is its budget: ordinary entries pack at 86 bytes
+/// each, spread over the buckets, and what the tier allocates for them never
+/// passes the budget, before a trim gives its slots back or after.
+#[test]
+fn a_full_tier_packs_86_bytes_an_entry_and_allocates_no_more_than_its_budget() {
+    const BUDGET: usize = 1 << 20;
+    let full = BUDGET / one();
+    let mut tier = super::retained::Retained::new(BUDGET);
+    let names = names("f", 13_000);
+    for name in &names {
+        tier.keep(&ts(name), &held(name));
+    }
+    assert_eq!(
+        (tier.len(), tier.footprint().min(BUDGET)),
+        (full, tier.footprint()),
+        "(entries, allocated bytes) of a full 1 MiB tier"
+    );
+    assert_eq!(tier.table_capacity().0, full, "reserved once, exactly");
+    // About 3,890 of the 4,096 buckets hold the 12,192 entries.
+    assert!(tier.buckets_used() > 3_500, "{}", tier.buckets_used());
+    tier.trim_and_shrink(BUDGET / 2);
+    assert_eq!((tier.len(), tier.table_capacity().0), (full / 2, full / 2));
+    for name in &names {
+        tier.keep(&ts(name), &held(name));
+    }
+    assert_eq!((tier.len(), tier.table_capacity().0), (full, full));
+    assert!(tier.footprint() <= BUDGET, "{}", tier.footprint());
+}
+
+/// The shared cell's 62 MiB holds 755,950 ordinary entries in 262,144 buckets,
+/// and their slots, links, heads and queue fit it, as they do any budget from
+/// a page on; a budget past 4 GiB counts for 4 GiB.
+#[test]
+fn a_budgets_slots_links_heads_and_queue_fit_it() {
+    let sized = super::retained::Retained::sized_for;
+    assert_eq!(sized(62 << 20), (755_950, 262_144));
+    for budget in (4 << 10..64 << 20).step_by(99_991) {
+        let (slots, buckets) = sized(budget);
+        let tables = slots * 84 + buckets * 4 + slots / 16 * 8;
+        assert!(tables <= budget, "{tables} bytes for {budget}");
+    }
+    let unbounded = super::retained::Retained::new(usize::MAX);
+    assert_eq!(unbounded.budget(), 4 << 30);
+}
+
+/// The side table holds a row for an entry with a TTL and for no other, and
+/// gives back what those entries left.
+#[test]
+fn the_side_table_holds_only_entries_with_extras_and_shrinks_after_them() {
+    let ttl = |name: &str| {
+        let mut d = desc(name, EPOCH, false);
+        d.key_fingerprint = crate::crypto::hex(&[7u8; 16]);
+        d.ttl_secs = Some(60);
+        crate::registry::CachedDesc {
+            desc: Some(crate::registry::StreamDesc::try_from(d).unwrap()),
+            ..held(name)
+        }
+    };
+    let mut tier =
+        super::retained::Retained::new(100 * (one() + super::retained::extra_charge(false)));
+    let names: Vec<String> = names("t", 400);
+    for name in &names[..100] {
+        tier.keep(&ts(name), &ttl(name));
+    }
+    assert_eq!((tier.len(), tier.extras().0), (100, 100));
+    assert_eq!(tier.shed_queue_len(), 0, "the budget is met exactly");
+    let (_, back) = tier.take(&ts(&names[50])).expect("kept");
+    assert_eq!(back.ttl_secs, Some(60));
+    assert_eq!(tier.extras().0, 99);
+    for name in &names[100..] {
+        tier.keep(&ts(name), &held(name));
+    }
+    assert_eq!(tier.extras(), (0, 0), "(rows, capacity)");
+    assert_eq!(tier.len(), 100 * 180 / 86);
 }
