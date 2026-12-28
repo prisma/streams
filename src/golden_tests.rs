@@ -382,7 +382,7 @@ mod descriptor_json {
         }
     }
 
-    const FULL_JSON: &str = r#"{"name":"orders","container_id":"proj-test","stream_epoch":"00112233445566778899aabbccddeeff","key_fingerprint":"fp-abc","created_ms":1700000000123,"expires_at_ms":1800000000000,"deleted":true,"soft_deleted":true,"logical_close_ms":1700100000000,"forked_from":{"source":"parent","source_epoch":"ffeeddccbbaa99887766554433221100","fork_offset":42,"fork_sub":3,"fork_id":"fork-1"},"fork_children":["child-1","child-2"],"init":{"request_hash":"rh-1","key_fingerprint":"kfp-1","claimed_ms":5},"content_type":"application/json","ttl_secs":3600,"segments":{"version":1,"next_seg_id":1,"segments":[{"seg_id":0,"lo":0,"hi":18446744073709551615,"shard_prefix":"shard-0","route_hash":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"created_ms":1700000000000,"predecessors":[],"sealed_ms":null,"sealed_next_offset":null}]},"sealed":true,"seal_gen_counter":7,"sealing":{"operation_id":"op-1","intent":{"kind":"final","routing_key":"rk","request_hash":"rq","final_committed":true},"claimed_ms":9,"claim_generation":2},"seal_op":"op-0","watch_definitions":[{"name":"w1","fields":["/a","/b"]}],"parent_ref_pending":true,"watch_sig_key":"wsk-1","layout_version":11}"#;
+    const FULL_JSON: &str = r#"{"name":"orders","container_id":"proj-test","stream_epoch":"00112233445566778899aabbccddeeff","key_fingerprint":"fp-abc","created_ms":1700000000123,"expires_at_ms":1800000000000,"deleted":true,"soft_deleted":true,"logical_close_ms":1700100000000,"forked_from":{"source":"parent","source_epoch":"ffeeddccbbaa99887766554433221100","fork_offset":42,"fork_sub":3,"fork_id":"fork-1"},"fork_children":["child-1","child-2"],"init":{"request_hash":"rh-1","key_fingerprint":"kfp-1","claimed_ms":5},"content_type":"application/json","ttl_secs":3600,"segments":{"version":1,"next_seg_id":1,"segments":[{"seg_id":0,"lo":0,"hi":18446744073709551615,"shard_prefix":"shard-0","route_hash":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"created_ms":1700000000000,"predecessors":[],"sealed_ms":null,"sealed_next_offset":null}]},"sealed":true,"seal_gen_counter":7,"sealing":{"operation_id":"op-1","intent":{"kind":"final","routing_key":"rk","request_hash":"rq","final_committed":true},"claimed_ms":9,"claim_generation":2},"seal_op":"op-0","watch_definitions":[{"name":"w1","fields":["/a","/b"]}],"parent_ref_pending":true,"watch_sig_key":"wsk-1","layout_version":12}"#;
 
     /// All optional/empty/defaultable fields at their defaults.
     fn minimal_desc() -> crate::registry::PersistedDescriptor {
@@ -421,7 +421,7 @@ mod descriptor_json {
     /// logical_close_ms, forked_from, fork_children, init,
     /// segments, sealing, seal_op, watch_definitions, parent_ref_pending,
     /// watch_sig_key.
-    const MINIMAL_JSON: &str = r#"{"name":"min","container_id":"proj-test","stream_epoch":"00000000000000000000000000000001","key_fingerprint":"fp","created_ms":1,"expires_at_ms":null,"deleted":false,"content_type":"application/octet-stream","ttl_secs":null,"sealed":false,"seal_gen_counter":0,"layout_version":11}"#;
+    const MINIMAL_JSON: &str = r#"{"name":"min","container_id":"proj-test","stream_epoch":"00000000000000000000000000000001","key_fingerprint":"fp","created_ms":1,"expires_at_ms":null,"deleted":false,"content_type":"application/octet-stream","ttl_secs":null,"sealed":false,"seal_gen_counter":0,"layout_version":12}"#;
 
     #[test]
     fn golden_layout8_descriptor_full_json() {
@@ -483,7 +483,7 @@ mod descriptor_json {
     #[test]
     fn golden_layout8_descriptor_foreign_layout_rejected() {
         // The production fail-closed path (registry::decode_desc): any
-        // layout_version != 11 is refused as unsupported_storage_layout,
+        // layout_version != 12 is refused as unsupported_storage_layout,
         // layout 9 (leased consumer groups) included.
         let with_layout = |layout: &str| {
             format!(
@@ -499,6 +499,7 @@ mod descriptor_json {
             with_layout(r#","layout_version":8"#),
             with_layout(r#","layout_version":9"#),
             with_layout(r#","layout_version":10"#),
+            with_layout(r#","layout_version":11"#),
             // No layout_version at all: serde default 0, also refused.
             with_layout(""),
         ] {
@@ -509,12 +510,12 @@ mod descriptor_json {
                 "wrong refusal: {msg}"
             );
         }
-        // The precise operator-facing text for the layout before 11.
-        let err = decode_desc(with_layout(r#","layout_version":10"#).as_bytes(), None)
-            .expect_err("layout 10 refused");
+        // The precise operator-facing text for the layout before 12.
+        let err = decode_desc(with_layout(r#","layout_version":11"#).as_bytes(), None)
+            .expect_err("layout 11 refused");
         assert!(
             err.to_string()
-                .contains("has layout 10 (this binary reads only 11)"),
+                .contains("has layout 11 (this binary reads only 12)"),
             "wrong refusal: {err}"
         );
     }

@@ -288,8 +288,8 @@ async fn an_append_the_split_held_is_acked_by_its_child_at_its_exact_offset() {
 /// more than its entries hold. The sum check of Preparing's own plan refuses it, before the gate and
 /// the barrier: the park is never reached, an append sent while the split runs is acked by the
 /// parent at the offset the stream then reports, the refusal names the object with its stored and
-/// summed counts, and the intent ends `RolledBack`. Again on a leaf whose queue has trimmed
-/// intervals (GATE-DECISION-f1b-trim-race's control): the check still runs, and still refuses.
+/// summed counts, and the intent ends `RolledBack`. Again on a leaf whose queue has a trimmed
+/// prefix (GATE-DECISION-f1b-trim-race's control): the check still runs, and still refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_split_whose_counts_do_not_sum_rolls_back_without_parking() {
     counts_do_not_sum("op-sum", false).await;

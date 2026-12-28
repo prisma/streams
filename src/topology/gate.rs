@@ -181,7 +181,7 @@ impl MaintenanceGate {
     }
 
     /// Tests: the next split of this engine stops once its Preparing read the parent's log (its
-    /// sentinel rows and its queues' intervals), until the test says go.
+    /// sentinel rows), until the test says go.
     #[cfg(test)]
     pub(crate) fn pause_after_reads(&self, point: PausePoint) {
         *self

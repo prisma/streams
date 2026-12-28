@@ -41,7 +41,6 @@ use std::time::{Duration, Instant};
 use futures_util::future::{Either, select};
 use slatedb::WriteBatch;
 
-use crate::native_queue::intervals::Released;
 use crate::shard::ShardEngine;
 use crate::spill::budget::{DIRECTORY_FOLD_BYTES, MERGE_BUFFER_BYTES, PROCESS_DIRECTORY_BYTES};
 use crate::spill::directory::{self, DirEntry};
@@ -477,13 +476,11 @@ impl ShardEngine {
     }
 
     /// What each of `hashes` that has an `'H'` row (a dead stream, or a
-    /// trimmed queue) released (`spill::gc`, `native_queue::intervals`): a
-    /// fold or merge drops the entries ending below its `reclaimed` offset
-    /// and, for a queue, those inside its released intervals, every one of
-    /// them already decremented. One point read per stream (an absent `'H'`
-    /// row costs a bloom probe; the gc's `head_reads`) and one prefix read
-    /// of the intervals of each with an `'H'` row, none on a shard with no
-    /// `'H'` row.
+    /// trimmed queue) released (`spill::gc`), in every state: a fold or merge
+    /// drops the entries ending below its `reclaimed` offset, every one of
+    /// them already decremented, and a split's recount does the same. One
+    /// point read per stream (an absent `'H'` row costs a bloom probe; the
+    /// gc's `head_reads`), none on a shard with no `'H'` row.
     pub(crate) async fn reclaimed_heads(
         &self,
         hashes: impl IntoIterator<Item = [u8; 16]>,
@@ -502,23 +499,10 @@ impl ShardEngine {
                 .await
                 .map_err(|e| FoldError::Store(e.to_string()))?;
             if let Some(h) = head {
-                out.insert(hash, self.released_of(&hash, &h).await?);
+                out.insert(hash, h.reclaimed);
             }
         }
         Ok(out)
-    }
-
-    /// What a stream with the `'H'` row `h` released: its prefix, and a
-    /// queue's intervals above it, in every state: a purge request keeps a
-    /// trimmed queue's `'k'` rows until the purge's last decrement, and a
-    /// split's recount applies them in every state too.
-    async fn released_of(
-        &self,
-        hash: &[u8; 16],
-        h: &crate::spill::gc::Head,
-    ) -> Result<Released, FoldError> {
-        let intervals = self.intervals(hash).await.map_err(FoldError::Store)?;
-        Ok(Released::new(h.reclaimed, &intervals))
     }
 
     /// F1: the oldest `max` directory rows and every orphan row; rows that
@@ -750,19 +734,18 @@ pub(super) fn fold_rule(period_due: bool, bytes: u64, process: u64, directory_by
         || (process >= PROCESS_DIRECTORY_BYTES && bytes >= DIRECTORY_FOLD_BYTES / 8)
 }
 
-/// What each stream with an `'H'` row released.
-pub(crate) type Reclaimed = BTreeMap<[u8; 16], Released>;
+/// The `reclaimed` offset of each stream with an `'H'` row: what it released.
+pub(crate) type Reclaimed = BTreeMap<[u8; 16], u64>;
 
-/// F2: one stream's entries, sorted for and stripped of contained ones, of
-/// those ending below its `reclaimed` offset and of those inside a queue's
-/// released intervals.
+/// F2: one stream's entries, sorted for and stripped of contained ones and of
+/// those ending below its `reclaimed` offset.
 pub(super) fn kept_entries(
     mut entries: Vec<DirEntry>,
-    released: Option<&Released>,
+    reclaimed: Option<&u64>,
 ) -> (Vec<DirEntry>, u64) {
     let before = entries.len();
-    if let Some(r) = released {
-        entries.retain(|e| e.last >= r.reclaimed && !r.inside(e.first, e.last));
+    if let Some(&r) = reclaimed {
+        entries.retain(|e| e.last >= r);
     }
     let dead = (before - entries.len()) as u64;
     sort_for_drop(&mut entries, span_of);

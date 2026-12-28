@@ -56,9 +56,8 @@ fn half_dead(object_len: u64, live_bytes: u64, live_chunks: u64, _saving_ms: u64
 
 /// The end of every DST here (the cleaner ruling of 2026-11-16): a cleaner
 /// pass runs, then every stored `'R'` row equals its object's chunks of the
-/// queue the index still counts (its live entries less what its `'H'` row and
-/// released intervals give back, the split's recount), and no decrement was
-/// refused as inexact.
+/// queue the index still counts (its live entries less what its `'H'` row gave
+/// back, the split's recount), and no decrement was refused as inexact.
 async fn cleaned_and_exact(engine: &Engine, hash: [u8; 16]) {
     engine.gc_state().configure(|s| {
         s.purge_delay = Duration::ZERO;
@@ -70,11 +69,9 @@ async fn cleaned_and_exact(engine: &Engine, hash: [u8; 16]) {
         .await
         .unwrap()
         .map_or(0, |h| h.reclaimed);
-    let trimmed = engine.intervals(&hash).await.unwrap();
-    let released = crate::native_queue::intervals::Released::new(reclaimed, &trimmed);
     let mut expected = std::collections::BTreeMap::new();
     for c in engine.live_chunks(hash).await.unwrap() {
-        if !released.holds(c.first, c.last) {
+        if c.last >= reclaimed {
             *expected.entry(c.object).or_insert(0u64) += 1;
         }
     }
@@ -196,9 +193,10 @@ async fn a_large_acked_backlog_is_given_back_to_its_last_object() {
     engine_shutdown(&state).await;
 }
 
-/// **DST 2: the first message failed, the rest acked** (§4.4): exactly one
-/// chunk stays pinned, the failed message's, and every other is given back.
-/// The cleaner then copies nothing: the failed chunk is alone in its object.
+/// **DST 2: one message failed, those before it acked** (§4.4): exactly one
+/// chunk stays pinned, the failed message's, and every one before it is given
+/// back. The cleaner then copies nothing: the failed chunk is alone in its
+/// object.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_failed_first_message_pins_exactly_its_own_chunk() {
     let (state, addr) = http_rig(mem()).await;
@@ -215,8 +213,8 @@ async fn a_failed_first_message_pins_exactly_its_own_chunk() {
     let chunks = engine.live_chunks(hash).await.unwrap();
     assert_eq!(chunks.len(), 4, "one chunk each");
     let leased = claim(addr, "pin", 4).await;
-    settle(addr, "pin", "fail", &[leased[0].1.clone()]).await;
-    let rest: Vec<Value> = leased[1..].iter().map(|l| l.1.clone()).collect();
+    settle(addr, "pin", "fail", &[leased[3].1.clone()]).await;
+    let rest: Vec<Value> = leased[..3].iter().map(|l| l.1.clone()).collect();
     settle(addr, "pin", "ack", &rest).await;
     assert_eq!(engine.trim_pass().await.unwrap().released, 3);
     let head = engine
@@ -224,10 +222,9 @@ async fn a_failed_first_message_pins_exactly_its_own_chunk() {
         .await
         .unwrap()
         .expect("a Trimming row");
-    let iv = crate::native_queue::intervals::Interval { first: 1, last: 3 };
     assert_eq!(
-        (head.reclaimed, engine.intervals(&hash).await.unwrap()),
-        (0, vec![iv]),
+        (head.head, head.reclaimed),
+        (4, 3),
         "the failed message's chunk holds the prefix; the rest are released"
     );
     let counted: std::collections::BTreeMap<_, _> = engine
@@ -241,7 +238,7 @@ async fn a_failed_first_message_pins_exactly_its_own_chunk() {
         .iter()
         .map(|c| counted.get(&c.object).copied().unwrap_or(0))
         .collect();
-    assert_eq!(live, [1, 0, 0, 0], "exactly one chunk pinned");
+    assert_eq!(live, [0, 0, 0, 1], "exactly one chunk pinned");
     cleaned_and_exact(&engine, hash).await;
     engine_shutdown(&state).await;
 }

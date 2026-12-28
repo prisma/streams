@@ -1,33 +1,11 @@
 #![cfg(test)]
 use std::sync::Arc;
 
-use super::advance_reclaimed_over_skip_gaps;
 use crate::native_queue::delivery::{Cause, DState, Delivery, encode_extended};
-use crate::native_queue::intervals::{Interval, Released};
 use crate::native_queue::keys;
 use crate::native_queue::rows::{MessageFacts, StateRow};
 use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage, SettleItem, SettleKind};
 use crate::shard::{ShardConfig, ShardEngine};
-use crate::spill::directory::{DirEntry, KeySummary};
-use crate::spill::object::ObjectId;
-
-fn chunk(first: u64, last: u64) -> DirEntry {
-    DirEntry {
-        first,
-        last,
-        object: ObjectId {
-            home: 0,
-            epoch: 1,
-            seq: 1,
-        },
-        chunk_off: 0,
-        chunk_len: 64,
-        page_count: 1,
-        max_ts_ms: 1,
-        anchors: Vec::new(),
-        keys: KeySummary::Keys(Vec::new()),
-    }
-}
 
 async fn engine_with_fault(
     name: &str,
@@ -73,38 +51,6 @@ async fn flush_wal(db: &slatedb::Db) {
     })
     .await
     .unwrap();
-}
-
-#[test]
-fn advance_reclaimed_collapses_leading_interior_and_trailing_skip_gaps() {
-    // Unsorted live input: [4, 4] listed before unreleased [3, 3].
-    let live = [chunk(4, 4), chunk(3, 3)];
-    let mut r = Released::new(0, &[Interval { first: 4, last: 4 }]);
-    advance_reclaimed_over_skip_gaps(&live, &mut r);
-    assert_eq!(r.reclaimed, 3);
-    assert_eq!(r.intervals(), [Interval { first: 4, last: 4 }]);
-
-    // Retiring [3, 3] now absorbs [4, 4] immediately.
-    r.release(3, 3);
-    advance_reclaimed_over_skip_gaps(&live, &mut r);
-    assert_eq!(r.reclaimed, 5);
-    assert!(r.intervals().is_empty());
-
-    // Interior skip-sealed gap [1, 4) between [0, 0] and already-retired [4, 4].
-    let live2 = [chunk(0, 0), chunk(4, 4)];
-    let mut r2 = Released::new(0, &[Interval { first: 4, last: 4 }]);
-    advance_reclaimed_over_skip_gaps(&live2, &mut r2);
-    assert_eq!(r2.reclaimed, 0);
-    r2.release(0, 0);
-    advance_reclaimed_over_skip_gaps(&live2, &mut r2);
-    assert_eq!(r2.reclaimed, 5);
-    assert!(r2.intervals().is_empty());
-
-    // Empty live set with no intervals is a no-op.
-    let mut r3 = Released::new(0, &[]);
-    advance_reclaimed_over_skip_gaps(&[], &mut r3);
-    assert_eq!(r3.reclaimed, 0);
-    assert!(r3.intervals().is_empty());
 }
 
 const H: [u8; 16] = [0x61; 16];

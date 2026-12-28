@@ -70,9 +70,9 @@ S3b-DESIGN §4.3, §5.9, §7.3, §7.4, §11.2).
 |---|---|
 | `Seal` (a new object per seal; `Shared` objects also hold another stream's chunk) | `shard/seal/steps.rs`; `transaction/seal.rs` `stage_seal_hint` |
 | `Step`, `Resolve`, `Delete`: the needed set shrinks; `Hint` | the committer's queue operations; `transaction/native_queue/hints.rs` `nq_flush_hints` |
-| `TrimStart` (the durable frontier first), `TrimCheck` (every reference from one snapshot, `LeasesReadFirst` point 7; `Unreferenced` point 1), `TrimCommit` (`CursorAfter` point 10) | `shard/seal/queue_refs.rs` `queue_refs`, `first_in`; `shard/seal/gc/trim.rs` `trim_pass`, `trim_queue`, `stage_trim_rows`; `native_queue/intervals.rs` `Released` |
-| `PurgeRequest`, `PurgeStep` (`PurgeActsOn` point 3), `PurgeOnTrimming` | `gc/purge.rs` `request_purge` (Trimming → Requested, prefix kept), `purge_due`, `purge_stream_at` |
-| `ReclaimRows` (`KAtReclaim` point 8), `ReclaimDecrement` | `gc/purge.rs` `reclaim_locked`: F4's order (package 6's change in step 5) |
+| `TrimStart` (the durable frontier first), `TrimCheck` (every reference from one snapshot, `LeasesReadFirst` point 7; `Unreferenced` point 1), `TrimCommit` (`CursorAfter` point 10) | `shard/seal/queue_refs.rs` `queue_refs`, `first_in`; `shard/seal/gc/trim.rs` `trim_pass`, `trim_queue` (`Examined`, `Retired`: the walk from the prefix), `stage_trim_rows` |
+| `PurgeRequest` (`RequestKeepsPrefix` point 8), `PurgeStep` (`PurgeActsOn` point 3), `PurgeOnTrimming` | `gc/purge.rs` `request_purge` (Trimming → Requested, prefix kept), `purge_due`, `purge_stream_at` |
+| `ReclaimRows`, `ReclaimDecrement` | `gc/purge.rs` `reclaim_locked`: the row deletes, then the chunks from the prefix on |
 | `SendScheduled` (a scheduled message's row references its page; `Unreferenced` point 2 counts taken messages only), `Move` | `queue_refs.rs` (the rows `'m'`, `'l'` and `'d'`), `transaction/native_queue/deliveries.rs` (each transition one batch) |
 | `SkipSeal` | `shard/seal/queue_skip.rs` `resolved_queue_prefix` (the same references) |
 | `Fold`, `Recount` (`EntryDropped` point 6) | `seal/fold.rs` `kept_entries` (the folds and merges); `topology/sentinel.rs` `child_counts` (the split's seed) |
@@ -81,7 +81,9 @@ S3b-DESIGN §4.3, §5.9, §7.3, §7.4, §11.2).
 | `ReadStart`/`ReadEnd`, `Collect`, `Crash` | sealed reads' pins (`gc::pin`); the collector; a lost pass |
 
 One chunk per offset: a queue's chunks tile its offsets and never join, so
-the released intervals are sets of offsets. The trim and the purge exclude
+what the trim released is the offsets below `reclaimed`. A pass walks from
+there and stops at the first chunk that must stay (`Retired`); one past it that
+nothing needs any more waits, with no hint of its own. The trim and the purge exclude
 each other through `refs`; the committer runs beside both. Point 5,
 `FrontierAtCommit`, moves the frontier read after the references. A reference
 moves between rows while its message lives, so the pass reads them all from one
@@ -90,27 +92,23 @@ and a message claimed again in between is in neither.
 
 The index (`idx`) holds an entry for each sealed chunk. The folds drop the
 released ones, and a split's seed recounts each object from the entries;
-both use one view, `EntryDropped` (`kept_entries`). The view covers the
-prefix and the `'k'` intervals in every `'H'` state, because `'k'` outlives
-Trimming until the purge's last decrement. A split may run between the
-purge's passes. Two controls break the view:
-- point 6 ignores `'k'`, so the recount counts a chunk the trim gave back;
-- its by-state variant reads `'k'` only while Trimming, so a split between
+both use one view, `EntryDropped` (`kept_entries`): the prefix, in every `'H'`
+state, because a purge request keeps it. A split may run between the purge's
+passes. Two controls break the view:
+- point 6 ignores the prefix, so the recount counts a chunk the trim gave back;
+- its by-state variant reads it only while Trimming, so a split between
   the purge's request and its reclaim counts the chunk again.
 
-The code applies this view: the fold reads `'k'` in every `'H'` state
-(`fold.rs` `released_of`), and the split's recount adds each queue's
-intervals to package 5's prefix (`sentinel::Released::add_intervals`, read
-in `split::plan`).
+Point 8 starts the prefix over at the purge's request: every chunk the trim
+gave back counts as unreleased again, and the reclaim would decrement it a
+second time (RefcountExact).
 
 Point 4 lets a consolidation move a queue's chunk into a new object and
-count the old one down without reading `'k'`. The cleaner copies a live queue
+count the old one down without reading `'H'`. The cleaner copies a live queue
 chunk into a new object only if it still counts when it commits, read again
-under `refs` (a live queue, its `'H'` row and `'k'`); point 9 reads the
-prefix and the `'H'` state again but the intervals its gather read, so a
-chunk the trim released into `'k'` meanwhile is moved and its old object
-counted down twice (RefcountExact); its twin reads `'k'` again but not the
-prefix, with the same result for a release at `reclaimed`.
+under `refs` (a live queue, its `'H'` row); point 9 reads the state again but
+not the prefix, so a chunk the trim released meanwhile is moved and its old
+object counted down twice (RefcountExact).
 
 TLA-047 checks deadlock with `Settled` as its only legitimate end: the queue
 deleted and purged, no trim or cleaner pass and no read in flight, nothing
@@ -123,9 +121,10 @@ invariant, `ENABLED Next \/ Settled`, since a negative control is recorded
 by the property it violates) reports it, so `Terminated` masks no stuck
 state.
 
-EveryHintHandled is checked as a safety property, not as liveness: a chunk
-that is no longer needed and not released is named by a hint after the
-cursor, or by the pass in progress.
+EveryHintHandled is checked as a safety property, not as liveness: the first
+chunk not released, once it is no longer needed, is named by a hint after the
+cursor, or by one the pass in progress took. The chunks after it wait for it, and
+the walk its hint starts takes them.
 
 Configurations:
 - `small`: 3 offsets, object 1 shared, one hint and two chunks a pass, one

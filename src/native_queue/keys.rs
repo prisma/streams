@@ -36,9 +36,6 @@ pub(crate) const FAILED: u8 = b'f';
 pub(crate) const FAIL_EXPIRY: u8 = b'e';
 /// Dedup entry: tag → offset and expiry, which the store drops at the expiry.
 pub(crate) const DEDUP: u8 = b'u';
-/// A released interval, by its `last` offset (part 2, gc-owned;
-/// `native_queue::intervals`).
-pub(crate) const RELEASED: u8 = b'k';
 
 /// A scheduled message small enough to ride in its queue row has no page in
 /// the queue's stream (`INLINE_PAGE_MAX`): its id is this bit and a count of the

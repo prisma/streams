@@ -367,14 +367,13 @@ async fn a_split_counts_no_chunk_a_trim_already_gave_back() {
     engine_shutdown(&cell.state).await;
 }
 
-/// **A split counts no chunk a trim released behind a held one** (S3b-DESIGN
+/// **A split counts no chunk a trim released before a held one** (S3b-DESIGN
 /// §7.4, the split's recount row): three messages sealed one by one give
-/// three chunks; all three are leased and the second and third acked, so the
-/// first holds its chunk at the queue's `reclaimed` and the trim releases the
-/// other two into a `'k'` interval, not past `reclaimed`. After a fold and the
-/// trim, `00` splits: the child that holds the queue counts no chunk the
-/// interval names, so each object's count in the child is at most the
-/// parent's after the trim.
+/// three chunks; all three are leased and the first two acked, so the trim
+/// releases theirs and stops at the third. After a fold and the trim, `00`
+/// splits: the child that holds the queue counts no chunk below `reclaimed`,
+/// though the run object the fold wrote still names them, so each object's
+/// count in the child is at most the parent's after the trim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_split_counts_no_chunk_a_trim_released_into_an_interval() {
     let cell = cell().await;
@@ -388,17 +387,13 @@ async fn a_split_counts_no_chunk_a_trim_released_into_an_interval() {
     let chunks = cell.parent.live_chunks(hash).await.unwrap();
     assert_eq!(chunks.len(), 3, "one chunk per seal: {chunks:?}");
     let leased = claim(&cell, &name, 3).await;
-    let acked = [leased[1].2.clone(), leased[2].2.clone()];
+    let acked = [leased[0].2.clone(), leased[1].2.clone()];
     assert_eq!(ack(&cell, &name, &acked).await, [json!("ok"), json!("ok")]);
     cell.parent.fold_once().await.expect("fold");
     let report = cell.parent.trim_pass().await.unwrap();
-    assert_eq!(report.released, 2, "the second and third chunks");
-    let iv = cell.parent.intervals(&hash).await.unwrap();
-    assert_eq!(
-        iv.len(),
-        1,
-        "one released interval behind the held chunk: {iv:?}"
-    );
+    assert_eq!(report.released, 2, "the first and second chunks");
+    let head = cell.parent.head_row(&hash).await.unwrap();
+    assert_eq!(head.map(|h| h.reclaimed), Some(2), "at the held chunk");
     let trimmed = counts(&cell.parent).await;
     let objects: std::collections::BTreeSet<ObjectId> = chunks.iter().map(|c| c.object).collect();
     super::merge_k::split_00(&cell.state, &cell.parent).await;
@@ -573,9 +568,9 @@ async fn a_cleaners_copy_of_a_queue_chunk_keeps_every_count_through_a_split_and_
     engine_shutdown(&cell.state).await;
 }
 
-/// A queue in `00` with five chunks (one message sealed per chunk), all five leased: the second and
-/// third acked, folded and trimmed once (a Trimming `'H'` row and one `'k'` interval behind the
-/// held first chunk), then the fourth and fifth acked, so the next trim pass releases two more.
+/// A queue in `00` with five chunks (one message sealed per chunk), all five leased: the first and
+/// second acked, folded and trimmed once (a Trimming `'H'` row at the held third chunk), then the
+/// third and fourth acked, so the next trim pass releases two more.
 pub(super) async fn trimmed_once_then_acked(cell: &Cell) -> String {
     cell.parent.gc_state().configure(|s| s.auto = false);
     let (name, hash, _) = queue_in_00(cell).await;
@@ -586,19 +581,16 @@ pub(super) async fn trimmed_once_then_acked(cell: &Cell) -> String {
     let leased = claim(cell, &name, 5).await;
     let tokens = |at: [usize; 2]| at.map(|i| leased[i].2.clone());
     let ok = [json!("ok"), json!("ok")];
-    assert_eq!(ack(cell, &name, &tokens([1, 2])).await, ok);
+    assert_eq!(ack(cell, &name, &tokens([0, 1])).await, ok);
     cell.parent.fold_once().await.expect("fold");
     assert_eq!(
         cell.parent.trim_pass().await.unwrap().released,
         2,
         "the first trim"
     );
-    assert_eq!(
-        cell.parent.intervals(&hash).await.unwrap().len(),
-        1,
-        "one interval"
-    );
-    assert_eq!(ack(cell, &name, &tokens([3, 4])).await, ok);
+    let head = cell.parent.head_row(&hash).await.unwrap();
+    assert_eq!(head.map(|h| h.reclaimed), Some(2), "at the held chunk");
+    assert_eq!(ack(cell, &name, &tokens([2, 3])).await, ok);
     while cell.parent.fold_once().await.expect("fold").more {}
     name
 }
@@ -653,7 +645,7 @@ async fn split_parked<F: std::future::Future<Output = ()>>(
 
 /// **A trim between Preparing's reads does not refuse the split** (GATE-DECISION-f1b-trim-race).
 /// A trimmed queue's next trim pass runs to completion right after Preparing read the parent's log,
-/// releasing two more chunks into its interval. Preparing's plan counts from what it read, at one
+/// releasing two more chunks. Preparing's plan counts from what it read, at one
 /// sequence, so its sum check passes: the split parks once and publishes, and the children's
 /// `'R'` rows sum to the parent's at the park, per object.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
@@ -698,7 +690,7 @@ async fn until_a_split_waits(engine: &crate::shard::ShardEngine) {
 }
 
 /// **A trim batch not yet durable does not refuse the split** (GATE-DECISION-f1b-trim-race). A
-/// trimmed queue's next trim pass writes its batch (its `'R'` decrements and its `'k'` interval)
+/// trimmed queue's next trim pass writes its batch (its `'R'` decrements and its `'H'` row)
 /// and holds before the WAL flush, so the log holds it in memory only, while Preparing reads the
 /// log and plans. Preparing reads both at one sequence, so its sum check passes; once the split
 /// waits for the gate the hold is released, the trim finishes, and the split parks once and

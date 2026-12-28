@@ -172,7 +172,7 @@ fn a_merge_drops_the_entries_a_later_chunk_contains_and_sums_its_inputs() {
     let p = &built.pointer;
     assert_eq!((p.level, p.runs, p.entries, p.seals), (1, 2, 2, 5));
     assert_eq!(p.orphans, o(3, 30));
-    let reclaimed = Reclaimed::from([(a, crate::native_queue::intervals::Released::new(8, &[]))]);
+    let reclaimed = Reclaimed::from([(a, 8)]);
     let built = merged(
         ObjectId {
             home: 0,

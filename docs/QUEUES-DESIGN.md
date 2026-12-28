@@ -5,7 +5,8 @@ model and reclamation: §5.1-§5.3, §5.5-§5.7, §6.1, §6.8, §7.1 and §8.2-�
 now describe the code as built (edges #246, #247, #262); the rest stands as
 revision 8 approved it.** Storage layout 11 (Queues 10x Wave Q2, 2026-12)
 changed the rows again: §5.1-§5.3, §5.6-§5.7, §6.1-§6.2, §6.7, §8.2 and §8.4
-describe it. Revision 8 (2026-10-23) approved the architecture
+describe it. Layout 12 (Wave Q3, 2026-12) gives a queue's chunks back from its
+front only (§8.2). Revision 8 (2026-10-23) approved the architecture
 and the Q0-first sequence (Q0, [QUEUES-PLAN.md](QUEUES-PLAN.md) §2, the first
 implementation package) and folds in Fable 5.1's review of revision 7
 (the SlateDB primitives of a collection pass, a quiet-shard GC completion rule,
@@ -683,9 +684,13 @@ to the L0 watermark are gone; a shard that takes no writes keeps the
 tombstones of its last ones, bounded by its L0s (§5.7).
 
 **Pages: the trim, the cleaner and the purge.** A sealed queue chunk
-`[f, l]` is retired when `l` lies behind the frontier and no message in it is
-leased, retrying, failed or scheduled: one unresolved message retains exactly
-its own chunk. Retirement is permanent. The queue's needed set only shrinks
+`[f, l]` is done when `l` lies behind the frontier and no message in it is
+leased, retrying, failed or scheduled, and it is retired once every chunk
+before it is: one unresolved message retains its own chunk and those after it,
+until it is acked or its failure retention ends. Until layout 12 a chunk past a
+held one was retired at once and recorded in an interval row (`'k'`); a shard of
+many trimmed queues then read those rows queue by queue, in every fold and in a
+split's pause. Retirement is permanent. The queue's needed set only shrinks
 (the frontier only moves on, a reference is only created at or past it, and an
 ended message never comes back), so the gc may retire anything outside one
 reading of it, with no lock against the committer. A reference moves from row to
@@ -699,34 +704,35 @@ the durable state row whose frontier bounds it (`shard/seal/queue_refs.rs`).
   every hint and the trim's cursor.
 - **The trim pass** (`shard/seal/gc/trim.rs`, a step of every gc pass) takes
   `refs`, scans the hints after its cursor `FF×16 ‖ 'L' ‖ 'Z'` (at most
-  4,096), reads each named queue's references, and writes one batch through `write_index_batch` under the
-  maintenance gate: the retired chunks' decrements; the queue's `'H'` row in
-  state **Trimming** with its prefix `reclaimed`; its released intervals above
-  the prefix (`'k'`, `h16 ‖ 'Q' ‖ 'k' ‖ last → first`); the hints it consumed
-  deleted and the chunks it left hinted again; the cursor. The objects then
-  follow the segment GC (stage 4).
-- **Every reader of `'H'` and `'k'`** applies the prefix and the intervals in
-  every `'H'` state (`'k'` outlives Trimming until the purge's last
-  decrement): the folds and merges drop released entries, a split's recount
-  counts none of them, `purge_due` skips a Trimming row, and a queue read
+  4,096), reads each named queue's references, walks its chunks from its prefix
+  up to the first that must stay (at most 4,096 chunks in all), and writes one
+  batch through `write_index_batch` under the maintenance gate: the retired
+  chunks' decrements; the queue's `'H'` row in state **Trimming** with its
+  prefix `reclaimed`; the hints it consumed deleted, and the chunk the budget
+  stopped it at hinted again; the cursor. A walk a held chunk stops leaves no
+  hint: what lets that chunk go hints it, and the next walk takes the ones
+  after it. The objects then follow the segment GC (stage 4).
+- **Every reader of `'H'`** applies the prefix in every `'H'` state (a purge
+  request keeps it): the folds and merges drop released entries, a split's
+  recount counts none of them, `purge_due` skips a Trimming row, and a queue read
   offers no chunk to consolidation (which edge change #316 removed for streams too).
 - **The cleaner** (`shard/seal/gc/clean.rs`) rewrites an object a live
   queue's chunks keep stored. A queue is a hash with a queue state row. Live
   (`'H'` absent or Trimming, not deleting), its live set is its live entries
-  less what its trim released, its `'H'` row and `'k'` read again under
+  less what its trim released, its `'H'` row read again under
   `refs` before the copy commits, and its chunks are never joined in the
   copy; Requested, Purged or deleting, it is the purge's. An object with a
-  free queue chunk waits for the trim. The saving counts a month when the
+  free queue chunk waits for the trim, and so for whatever holds a chunk
+  before it. The saving counts a month when the
   copy holds an ordinary chunk, else until its queue chunks' latest hold
   (an open delivery's hard expiry, a scheduled message's `now + 2 × retention +
   failure retention`, a chunk at or past the frontier's `now + retention +
   failure retention`), at most a month.
 - **A deleted queue's purge** puts its head at the stream's next offset and
-  deletes its tail, then reads `'k'` before it deletes a row or decrements
-  anything, decrements every chunk in `[reclaimed, head)` outside the
-  intervals, and deletes `'k'` in the batch that sets `reclaimed = head`
-  (F4): decremented twice, an object shared with another stream would reach
-  zero while that stream still needs it.
+  deletes its tail, then decrements every chunk in `[reclaimed, head)`, from
+  the prefix the trim reached, which the request kept (F4): decremented twice,
+  an object shared with another stream would reach zero while that stream still
+  needs it.
 
 **Queue delete.** Deleting a queue is a queue-specific lifecycle, not only a
 registry tombstone (`src/application/creation/deletion.rs`):
@@ -735,17 +741,17 @@ registry tombstone (`src/application/creation/deletion.rs`):
    for that incarnation. From then on sends and redrives are refused (409
    `queue_deleting`), claims answer 409 `queue_deleting`, and every open lease
    is fenced (settles answer `stale`).
-2. `DeleteStep`s, bounded and resumable, delete every queue row family but
-   the released intervals `'k'`. The last deletes the
+2. `DeleteStep`s, bounded and resumable, delete every queue row family. The
+   last deletes the
    state row and the roster row, and the queue stream's pending row with its
    unsealed pages.
 3. The stream is tombstoned, conditional on the same incarnation (a queue
    recreated under the same name is a new incarnation and is untouched).
 4. The purge, keyed by storage hash, then reclaims the queue's sealed chunks
-   in F4's order (above).
+   from its prefix on (above).
 
 This answers READINESS TLA-019-F3 for queues: sealed chunks are reclaimed by
-the purge in F4's order, forks are refused, a queue has no billing row,
+the purge, forks are refused, a queue has no billing row,
 deletes are bounded and resumable.
 
 **Escalation if shared compaction is too costly.** If the queue tree's passes
@@ -773,7 +779,7 @@ retirement:
 | message-owned rows (leases, delivery rows and their indexes, scheduled entries and their by-id rows, failure detail) | counted from write in their category (§5.7); deleted at resolution |
 | dedup entries | counted from write against the queue's dedup budget (§8.4) and the stored-bytes cap until their own deletion at the window's end, whether or not the message is done |
 | queue-wide rows (state, roster) | a fixed charge per queue for the queue's life |
-| markers, hints, released intervals, the Trimming row | platform overhead, bounded by the trim, not billed |
+| markers, hints, the Trimming row | platform overhead, bounded by the trim, not billed |
 
 Billing for a completed message stops at its retirement; independently
 retained dedup state is still accounted while it exists (whether its price is

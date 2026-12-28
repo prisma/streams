@@ -191,21 +191,22 @@ async fn a_never_trimmed_queues_chunks_are_copied_apart() {
 
 /// **T3: a trimmed queue's copy holds only what its trim kept.** One seal
 /// cuts eight queue messages into `[0, 3]` and `[4, 7]` beside the
-/// neighbour's; all eight are leased and `[4, 7]` acked, so the trim
-/// releases it into a `'k'` interval behind the held `[0, 3]`. Once the
-/// neighbour is purged, the pass copies `[0, 3]` alone and the old object's
-/// row reaches zero (the tip skipped the Trimming queue as pinned).
+/// neighbour's; all eight are leased and `[0, 3]` acked, so the trim moves
+/// `reclaimed` past it to the held `[4, 7]`. Once the neighbour is purged, the
+/// pass copies `[4, 7]` alone and the old object's row reaches zero (the tip
+/// skipped the Trimming queue as pinned).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_trimmed_queues_copy_holds_only_its_kept_chunk() {
     let (_rig, e) = rig("clean-q-trimmed", QueueConfig::default()).await;
     shared_seal(&e, 8).await;
     let old = queue_chunks(&e).await[0].0;
     let leased = claim(&e, 8).await;
-    ack(&e, &leased[4..]).await;
+    ack(&e, &leased[..4]).await;
     e.trim_pass().await.unwrap();
-    assert_eq!(e.intervals(&QUEUE).await.unwrap().len(), 1, "[4, 7] in 'k'");
+    let head = e.head_row(&QUEUE).await.unwrap();
+    assert_eq!(head, Some(gc::Head::trimming(8, 4)), "[0, 3] released");
     delete_and_purge(&e, NEIGHBOUR).await;
-    assert_eq!(counted(&e, old).await, 1, "kept by [0, 3]");
+    assert_eq!(counted(&e, old).await, 1, "kept by [4, 7]");
     let report = e.clean_pass().await.unwrap();
     let want = CleanReport {
         released: 1,
@@ -220,7 +221,7 @@ async fn a_trimmed_queues_copy_holds_only_its_kept_chunk() {
         .filter(|c| c.0 != old)
         .map(|c| c.1)
         .collect();
-    assert_eq!(moved, [(0, 3)]);
+    assert_eq!(moved, [(4, 7)]);
     e.begin_close();
 }
 
@@ -252,29 +253,11 @@ async fn race_a_trim(e: &Arc<ShardEngine>, release: &[Token]) -> CleanReport {
 
 /// **T4: a trim between the copy's PUT and `refs` abandons it** (pins:
 /// the tip never copies a queue chunk). Both shared objects are copied;
-/// meanwhile `[4, 7]` is acked and the trim releases it into an interval
-/// behind the held `[0, 3]`. Under `refs` the pass reads the intervals
-/// again, abandons the copy whole and decrements nothing: the old objects
-/// hold exactly the trim's one decrement (1 and 0), and the copy is an
-/// unnamed object the sweep deletes. Control: `counted` reading no `'k'`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_trim_into_an_interval_while_the_copy_waits_abandons_it() {
-    let (rig, e) = rig("clean-q-race-k", QueueConfig::default()).await;
-    let (old, leased) = two_held(&e).await;
-    let report = race_a_trim(&e, &leased[4..]).await;
-    assert!(report.abandoned, "{report:?}");
-    assert_eq!(
-        (counted(&e, old[0]).await, counted(&e, old[1]).await),
-        (1, 0)
-    );
-    assert_eq!(unnamed(&rig, &["hseg"]).await.len(), 1, "the copy");
-    e.begin_close();
-}
-
-/// **T4, by the prefix:** meanwhile `[0, 3]` is acked and the trim moves
-/// `reclaimed` past it. The pass abandons the copy; the old objects hold
-/// exactly the trim's decrement (0 and 1). Control: `counted` ignoring
-/// `reclaimed`.
+/// meanwhile `[0, 3]` is acked and the trim moves `reclaimed` past it. Under
+/// `refs` the pass reads the `'H'` row again, abandons the copy whole and
+/// decrements nothing: the old objects hold exactly the trim's one decrement
+/// (0 and 1), and the copy is an unnamed object the sweep deletes. Control:
+/// `counted` ignoring `reclaimed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_trim_past_the_prefix_while_the_copy_waits_abandons_it() {
     let (rig, e) = rig("clean-q-race-prefix", QueueConfig::default()).await;
@@ -289,18 +272,17 @@ async fn a_trim_past_the_prefix_while_the_copy_waits_abandons_it() {
     e.begin_close();
 }
 
-/// `two_held` on a Trimming queue: a third queue message sealed alone is
-/// leased and acked, so the trim releases it into an interval behind the
-/// held ones. The engine and its rig.
+/// `two_held` on a Trimming queue: a first message sealed alone is leased,
+/// acked and given back before the held ones are sent. The engine and its rig.
 async fn trimming(label: &str) -> (super::super::super::tests::Rig, Arc<ShardEngine>) {
     let (rig, e) = rig(label, QueueConfig::default()).await;
-    let _ = two_held(&e).await;
     op(&e, QUEUE, send(1, 16)).await;
     seal(&e).await;
     ack(&e, &claim(&e, 1).await).await;
     assert_eq!(e.trim_pass().await.unwrap().released, 1);
-    let head = e.head_row(&QUEUE).await.unwrap().unwrap();
-    assert_eq!(head.state, gc::HeadState::Trimming);
+    let head = e.head_row(&QUEUE).await.unwrap();
+    assert_eq!(head, Some(gc::Head::trimming(1, 1)));
+    let _ = two_held(&e).await;
     (rig, e)
 }
 

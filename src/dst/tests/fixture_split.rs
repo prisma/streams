@@ -159,8 +159,8 @@ pub(super) async fn records_and_next(
 }
 
 /// `a_split_whose_counts_do_not_sum_rolls_back_without_parking` as `op_id`; with a `trimming_queue`
-/// on the leaf (GATE-DECISION-f1b-trim-race, its control: the check runs on a shard whose queue has
-/// trimmed intervals too).
+/// on the leaf (GATE-DECISION-f1b-trim-race, its control: the check runs on a shard whose queue has a
+/// trimmed prefix too).
 pub(super) async fn counts_do_not_sum(op_id: &str, trimming_queue: bool) {
     use crate::spill::gc;
     let cell = cell().await;

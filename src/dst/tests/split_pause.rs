@@ -249,9 +249,9 @@ async fn leased_five(addr: std::net::SocketAddr, name: &str) -> Vec<Value> {
     tokens
 }
 
-/// Each of `names` sent five messages, each sealed apart, leased, and its second and third acked;
-/// the folds and trim passes run until none is left, so each queue's trim released two chunks into
-/// one interval.
+/// Each of `names` sent five messages, each sealed apart, leased, and its first two acked; the folds
+/// and trim passes run until none is left, so each queue's trim released two chunks and stands at
+/// the third.
 pub(super) async fn trimmed(cell: &super::fixture_split::Cell, names: &[String]) {
     let addr = cell.addr;
     for n in 0..5 {
@@ -268,7 +268,7 @@ pub(super) async fn trimmed(cell: &super::fixture_split::Cell, names: &[String])
     futures_util::stream::iter(names)
         .for_each_concurrent(AT_ONCE, |name| async move {
             let tokens = leased_five(addr, name).await;
-            let (one, two) = (&tokens[1], &tokens[2]);
+            let (one, two) = (&tokens[0], &tokens[1]);
             let ops =
                 format!(r#"{{"ops":[{{"token":{one},"op":"ack"}},{{"token":{two},"op":"ack"}}]}}"#);
             let path = format!("/v1/queues/{name}/groups/default:settle");
@@ -289,10 +289,10 @@ pub(super) async fn trimmed(cell: &super::fixture_split::Cell, names: &[String])
     assert_eq!(released, 2 * queues, "two chunks per queue");
 }
 
-/// **The pause of a parent with trimmed queues reads their intervals at once** (F5,
+/// **The pause of a parent with trimmed queues reads what they released in its one scan** (F5,
 /// GATE-DECISION-f5-pause-log-reads). The leaf `00` holds 400 queues, each with a completed trim
-/// pass (its `'H'` row and one `'k'` interval), in tables and cold. From the park to the topology
-/// CAS the split makes at most 64 store GETs, its pause read the 400 queues' intervals, and the
+/// pass (its `'H'` row, two chunks released), in tables and cold. From the park to the topology CAS
+/// the split makes at most 64 store GETs, its pause read the 400 queues' `'H'` rows, and the
 /// children's `'R'` rows sum to the parent's, per object.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn the_pause_of_a_parent_with_trimmed_queues_reads_its_intervals_at_once() {

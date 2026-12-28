@@ -11,7 +11,6 @@ pub(crate) mod dedup_ring;
 pub(crate) mod delivery;
 pub(crate) mod frontier;
 pub(crate) mod hints;
-pub(crate) mod intervals;
 pub(crate) mod keys;
 pub(crate) mod rows;
 #[cfg(test)]

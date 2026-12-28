@@ -3961,12 +3961,11 @@
       "kind": "tla",
       "title": "Native queue reclamation: a sealed chunk is given back only once nothing needs it, each object's count stays exact, no needed or shared object is deleted, and no hint is lost",
       "status": "pass-with-recorded-scope",
-      "owner": "the native queue's trim pass (gc/trim.rs) over its hints, the queue's references in one snapshot of the shard log (queue_refs.rs), Trimming row and released intervals, with the committer shrinking the queue's needed set and writing hints, the purge's request, step and F4-ordered reclaim, the index's view of a trimming queue (the folds' kept_entries and the split's recount), the copy's queue guard (a queue's chunks never join), sealed reads' pins, the collector, the seal's skip of a resolved prefix (queue_skip.rs), and the cleaner's copy of a trimmed queue's chunks (gc/clean.rs: its live set and its re-check under refs)",
+      "owner": "the native queue's trim pass (gc/trim.rs) over its hints, the queue's references in one snapshot of the shard log (queue_refs.rs) and Trimming row, whose prefix is all it released, with the committer shrinking the queue's needed set and writing hints, the purge's request, step and reclaim, the index's view of a trimming queue (the folds' kept_entries and the split's recount), the copy's queue guard (a queue's chunks never join), sealed reads' pins, the collector, the seal's skip of a resolved prefix (queue_skip.rs), and the cleaner's copy of a trimmed queue's chunks (gc/clean.rs: its live set and its re-check under refs)",
       "source_paths": [
         "src/shard/seal/gc/trim.rs",
         "src/shard/seal/queue_refs.rs",
         "src/shard/seal/queue_skip.rs",
-        "src/native_queue/intervals.rs",
         "src/native_queue/hints.rs",
         "src/shard/transaction/native_queue/hints.rs",
         "src/shard/seal/gc/purge.rs",
@@ -3997,10 +3996,10 @@
         "ASM-QUEUE-REPLY-DURABLE",
         "ASM-SEAL-OBJECT-IMMUTABLE"
       ],
-      "input_scope": "one queue in one shard log, one chunk per offset (a queue's chunks tile its offsets and never join); 3 offsets and two seals with object 1 shared with another stream's live chunk, one hint and two chunks a pass, one read, one crash losing a pass in progress, with scheduled sends, folds, the split's recount, a copy that a broken guard lets join a queue chunk, with small's bounds but no reads or crashes, the cleaner copying a live queue's chunk into a new object, its gather outside refs and its commit under refs re-reading the 'H' row and 'k', with room for one copy (clean); small's bounds without reads, each reference moving between its rows (a scheduled entry's, a lease's, a retrying or failed delivery's) while a pass reads the frontier and then every reference in one snapshot, a crash losing a pass (moves); 4 offsets and two seals with object 2 shared, two hints and two chunks a pass, one read, no crash, immediate sends only (expanded); hint ids bounded by a state constraint; the committer's batches durable as applied (ASM-QUEUE-REPLY-DURABLE); the trim and the purge mutually excluded by refs; the folds and the split's recount are modelled in one view, kept_entries' (the 'H' prefix and the 'k' intervals in every 'H' state, since 'k' outlives Trimming until the purge's last decrement), with the recount running between the purge's passes; safety only, EveryHintHandled checked as a safety property; deadlock checking on, with Settled (the queue deleted and purged, no pass or read in flight, nothing left to collect) the only legitimate end, taken by Terminated; NoStuck states the deadlock check as an invariant for its negative control",
+      "input_scope": "one queue in one shard log, one chunk per offset (a queue's chunks tile its offsets and never join); 3 offsets and two seals with object 1 shared with another stream's live chunk, one hint and two chunks a pass, one read, one crash losing a pass in progress, with scheduled sends, folds, the split's recount, a copy that a broken guard lets join a queue chunk, with small's bounds but no reads or crashes, the cleaner copying a live queue's chunk into a new object, its gather outside refs and its commit under refs re-reading the 'H' row, with room for one copy (clean); small's bounds without reads, each reference moving between its rows (a scheduled entry's, a lease's, a retrying or failed delivery's) while a pass reads the frontier and then every reference in one snapshot, a crash losing a pass (moves); 4 offsets and two seals with object 2 shared, two hints and two chunks a pass, one read, no crash, immediate sends only (expanded); hint ids bounded by a state constraint; the committer's batches durable as applied (ASM-QUEUE-REPLY-DURABLE); the trim and the purge mutually excluded by refs; the folds and the split's recount are modelled in one view, kept_entries' (the 'H' prefix in every 'H' state, since a purge request keeps it), with the recount running between the purge's passes; safety only, EveryHintHandled checked as a safety property of the queue's first unreleased chunk, the one the later ones wait for; a seal in flight (its entries published, its commit not durable) is outside the model; deadlock checking on, with Settled (the queue deleted and purged, no pass or read in flight, nothing left to collect) the only legitimate end, taken by Terminated; NoStuck states the deadlock check as an invariant for its negative control",
       "regressions": [
         "shard::native_queue_tests::trim::a_pass_retires_exactly_the_unreferenced_chunks_behind_the_frontier",
-        "shard::native_queue_tests::trim::released_chunks_above_a_held_one_form_an_interval_the_prefix_absorbs",
+        "shard::native_queue_tests::trim::held_prefix_blocks_later_acked_chunks_until_prefix_resolves",
         "shard::native_queue_tests::trim::the_purge_leaves_a_trimming_queue_alone_until_a_request_which_keeps_its_prefix",
         "shard::native_queue_tests::hints::a_group_names_exactly_the_sealed_offsets_it_touched_in_one_hint_row",
         "shard::seal::gc::clean::queue_tests::a_never_trimmed_queues_chunks_are_copied_apart",
@@ -4010,9 +4009,8 @@
         "shard::native_queue_tests::trim::a_purge_decrements_no_chunk_the_trim_released",
         "shard::native_queue_tests::trim::a_deleted_queues_purge_reclaims_every_chunk_up_to_its_next_offset",
         "shard::seal::gc::clean::queue_tests::a_trimmed_queues_copy_holds_only_its_kept_chunk",
-        "shard::seal::gc::clean::queue_tests::a_trim_into_an_interval_while_the_copy_waits_abandons_it",
         "shard::seal::gc::clean::queue_tests::a_trim_past_the_prefix_while_the_copy_waits_abandons_it",
-        "topology::sentinel::tests::a_queues_trimmed_intervals_release_the_entries_inside_them"
+        "topology::sentinel::tests::a_queues_trimmed_prefix_releases_the_entries_below_it"
       ],
       "checks": [
         {
@@ -4106,20 +4104,20 @@
           }
         },
         {
-          "id": "TLA-047/nc-fold-without-k",
+          "id": "TLA-047/nc-fold-without-prefix",
           "role": "negative-control",
           "spec": "verification/tla/queue/MC_QueueReclamation.tla",
-          "config": "verification/tla/queue/MC_QueueReclamation_nc_fold_without_k.cfg",
+          "config": "verification/tla/queue/MC_QueueReclamation_nc_fold_without_prefix.cfg",
           "expect": {
             "result": "violation",
             "property": "RefcountExact"
           }
         },
         {
-          "id": "TLA-047/nc-k-view-by-state",
+          "id": "TLA-047/nc-prefix-view-by-state",
           "role": "negative-control",
           "spec": "verification/tla/queue/MC_QueueReclamation.tla",
-          "config": "verification/tla/queue/MC_QueueReclamation_nc_k_view_by_state.cfg",
+          "config": "verification/tla/queue/MC_QueueReclamation_nc_prefix_view_by_state.cfg",
           "expect": {
             "result": "violation",
             "property": "RefcountExact"
@@ -4136,20 +4134,10 @@
           }
         },
         {
-          "id": "TLA-047/nc-k-after-rows",
+          "id": "TLA-047/nc-request-drops-prefix",
           "role": "negative-control",
           "spec": "verification/tla/queue/MC_QueueReclamation.tla",
-          "config": "verification/tla/queue/MC_QueueReclamation_nc_k_after_rows.cfg",
-          "expect": {
-            "result": "violation",
-            "property": "RefcountExact"
-          }
-        },
-        {
-          "id": "TLA-047/nc-still-live-cached",
-          "role": "negative-control",
-          "spec": "verification/tla/queue/MC_QueueReclamation.tla",
-          "config": "verification/tla/queue/MC_QueueReclamation_nc_still_live_cached.cfg",
+          "config": "verification/tla/queue/MC_QueueReclamation_nc_request_drops_prefix.cfg",
           "expect": {
             "result": "violation",
             "property": "RefcountExact"
@@ -4193,16 +4181,6 @@
           "expect": {
             "result": "violation",
             "property": "Witness_ChunkRetired"
-          }
-        },
-        {
-          "id": "TLA-047/witness-IntervalAboveHeld",
-          "role": "witness",
-          "spec": "verification/tla/queue/MC_QueueReclamation.tla",
-          "config": "verification/tla/queue/MC_QueueReclamation_w_IntervalAboveHeld.cfg",
-          "expect": {
-            "result": "violation",
-            "property": "Witness_IntervalAboveHeld"
           }
         },
         {

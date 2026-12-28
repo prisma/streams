@@ -21,7 +21,6 @@ use std::sync::atomic::Ordering;
 use slatedb::WriteBatch;
 
 use super::GcError;
-use crate::native_queue::intervals::{self, Interval, Released};
 use crate::shard::ShardEngine;
 use crate::shard::seal::SealCommit;
 use crate::spill::directory::DirEntry;
@@ -264,25 +263,22 @@ impl ShardEngine {
             .is_some_and(|h| h.state == HeadState::Purged))
     }
 
-    /// Step 2 (the caller holds `refs`): a trimmed queue's released
-    /// intervals read first (S3b-DESIGN §5.9, F4), the stream's remaining
-    /// rows deleted (`delete_stream_rows`) but its locator rows, which name
-    /// its folded chunks, then every unreclaimed chunk of `hash` ending below
-    /// `head` and lying in no interval decremented, in offset order, at most
-    /// `reclaim_batch` chunks per batch, each batch moving `reclaimed` past
-    /// its last chunk (the last to `head`, deleting the intervals and the
-    /// locators): a crash between batches resumes exactly where the last one
-    /// ended. A chunk in an interval was decremented by the trim:
-    /// decremented again, an object it shares with another stream would
-    /// reach zero while that stream still needs it.
+    /// Step 2 (the caller holds `refs`): the stream's remaining rows deleted
+    /// (`delete_stream_rows`) but its locator rows, which name its folded
+    /// chunks, then every chunk of `hash` from `reclaimed` on that ends below
+    /// `head` decremented, in offset order, at most `reclaim_batch` chunks per
+    /// batch, each batch moving `reclaimed` past its last chunk (the last to
+    /// `head`, deleting the locators): a crash between batches resumes exactly
+    /// where the last one ended. A queue's trim decremented the chunks below
+    /// the `reclaimed` its purge request kept: decremented again, an object one
+    /// of them shares with another stream would reach zero while that stream
+    /// still needs it.
     async fn reclaim_locked(&self, hash: [u8; 16], head: Head) -> Result<u64, GcError> {
         if !head.owes() {
             return Ok(0);
         }
-        let trimmed = self.intervals(&hash).await.map_err(GcError::Store)?;
-        let released = Released::new(head.reclaimed, &trimmed);
         self.delete_stream_rows(hash).await?;
-        let last = self.last_rows(&hash, &trimmed).await?;
+        let last = self.locator_keys(&hash).await?;
         let gc = self.gc_state();
         let batch_max = gc.settings().reclaim_batch.max(1);
         let live = self.live_chunks(hash).await?;
@@ -295,7 +291,6 @@ impl ShardEngine {
         let due: Vec<&DirEntry> = live
             .iter()
             .filter(|e| e.first >= head.reclaimed && e.last < head.head)
-            .filter(|e| !released.inside(e.first, e.last))
             .filter(counted)
             .collect();
         let mut done = head;
@@ -333,18 +328,11 @@ impl ShardEngine {
         Ok(chunks)
     }
 
-    /// The rows a reclaim deletes with its last decrements: the released
-    /// intervals `trimmed` and the stream's locators.
-    async fn last_rows(
-        &self,
-        hash: &[u8; 16],
-        trimmed: &[Interval],
-    ) -> Result<Vec<Vec<u8>>, GcError> {
+    /// The stream's locator rows, which a reclaim deletes with its last
+    /// decrements.
+    async fn locator_keys(&self, hash: &[u8; 16]) -> Result<Vec<Vec<u8>>, GcError> {
         let store = |e: slatedb::Error| GcError::Store(e.to_string());
-        let mut keys: Vec<Vec<u8>> = trimmed
-            .iter()
-            .map(|iv| intervals::key(hash, iv.last))
-            .collect();
+        let mut keys = Vec::new();
         let locators = catalog::prefix(hash);
         let mut rows = self
             .db
@@ -358,7 +346,7 @@ impl ShardEngine {
     }
 
     /// One reclaim batch: `decrements`, the `'H'` row at `head`, and the
-    /// deletes of the rows `gone` (`last_rows`, the last batch's).
+    /// deletes of the rows `gone` (`locator_keys`, the last batch's).
     async fn write_reclaim(
         &self,
         hash: [u8; 16],

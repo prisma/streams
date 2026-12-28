@@ -134,11 +134,11 @@ async fn a_split_started_with_a_birth_names_its_actor_for_both_children() {
 
 /// **A published split carries its phases in order** (GATE-DECISION-meas149-rerun-10000-2026-11-17,
 /// M). Leaf `00` split by `inst-a`: the published split's phases are the pause's, in order
-/// (`flush`, `checkpoint`, the log reads' `snapshot`, `sentinel` and `intervals`, `plan`, `lists`,
-/// `clones`, `'T'`, `births`, `cas`), then both children's opens (as each finished) and `drain`;
-/// the pause the split reports is at least the sum of the pause's phases, and the published split
-/// notes the rows and queues the pause read (F5's counts), which its log line prints after
-/// the phases.
+/// (`flush`, `checkpoint`, the log read's `snapshot` and `sentinel`, `plan`, `lists`, `clones`,
+/// `'T'`, `births`, `cas`), then both children's opens (as each finished) and `drain`; the pause the
+/// split reports is at least the sum of the pause's phases, and the published split notes the rows
+/// the pause read and the streams with an `'H'` row among them (F5's counts), which its log line
+/// prints after the phases.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_published_split_carries_its_phases_in_order() {
     let Cell { state, parent, .. } = cell().await;
@@ -154,7 +154,6 @@ async fn a_published_split_carries_its_phases_in_order() {
         "checkpoint",
         "snapshot",
         "sentinel",
-        "intervals",
         "plan",
         "lists",
         "clones",

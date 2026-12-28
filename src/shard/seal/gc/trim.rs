@@ -7,22 +7,25 @@
 //! long as the frontier it goes by is durable and every reference is read from
 //! one snapshot. This is the keystone of the design.
 //!
+//! **A queue is given back from its front.** A pass walks a queue's live chunks
+//! from what it released before (`reclaimed`) and stops at the first one still
+//! needed, so what a queue released is one prefix, kept in its purge head's
+//! Trimming state (`spill::gc::HeadState::Trimming`). A chunk past a held one
+//! waits for it, for as long as the held one's messages may live
+//! (`chunk_hold`).
+//!
 //! The pass (part 2 step 3) and the reads the cleaner makes through it
-//! (`intervals`, `queue_view`, `chunk_hold`) live here; the rows it keeps are the
-//! purge head's Trimming state (`spill::gc::HeadState::Trimming`) and the
-//! queue's released intervals (`native_queue::intervals`).
+//! (`queue_view`, `chunk_hold`) live here.
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use slatedb::WriteBatch;
 
 use super::GcError;
-use crate::native_queue::hints::{self, HintRanges};
-use crate::native_queue::intervals::{self, Interval, Released};
+use crate::native_queue::hints;
 use crate::native_queue::keys;
 use crate::native_queue::rows::StateRow;
 use crate::shard::ShardEngine;
-use crate::spill::directory::DirEntry;
 use crate::spill::gc::{self as sgc, Decrements, Head, HeadState};
 
 /// What one trim pass did.
@@ -41,14 +44,13 @@ struct Pass {
     batch: WriteBatch,
     decrements: Decrements,
     report: TrimReport,
-    /// A Trimming row was written: folds read heads from now on.
-    heads: bool,
     /// The chunks it may examine.
     chunks: u64,
 }
 
-/// The hints a pass consumes for one queue: their keys and their ranges.
-type QueueHints = BTreeMap<[u8; 16], (Vec<Vec<u8>>, Vec<(u64, u64)>)>;
+/// The keys of the hints a pass consumes, by the queue they name. Whatever
+/// offsets a hint names, the pass looks at its queue from the front.
+type QueueHints = BTreeMap<[u8; 16], Vec<Vec<u8>>>;
 
 fn remote_read() -> slatedb::config::ReadOptions {
     slatedb::config::ReadOptions {
@@ -144,14 +146,14 @@ impl ShardEngine {
 
     /// One trim pass (S3b-DESIGN §7.3), under `refs`: the hints after the
     /// cursor, at most `trim_hints`, grouped by queue; for each queue its
-    /// chunks the hints name (and the first one at its prefix), at most
-    /// `trim_chunks` in all (both 4,096 by default), each retired when it lies behind the frontier
-    /// and holds no reference; then one batch through `write_index_batch`
-    /// (the gate shared around it alone): the decrements, each queue's
-    /// Trimming row and interval changes, the consumed hints deleted, the
-    /// chunks left unexamined hinted again, and the cursor. Everything it
-    /// decides is read from durable rows, so a batch a split waited out and
-    /// lost is redone by the children from their own rows.
+    /// chunks from its prefix on, at most `trim_chunks` in all (both 4,096 by
+    /// default), each retired when it lies behind the frontier and holds no
+    /// reference, up to the first that does not; then one batch through
+    /// `write_index_batch` (the gate shared around it alone): the decrements,
+    /// each queue's Trimming row, the consumed hints deleted, a queue the
+    /// budget cut short hinted again, and the cursor. Everything it decides is
+    /// read from durable rows, so a batch a split waited out and lost is redone
+    /// by the children from their own rows.
     pub(crate) async fn trim_pass(&self) -> Result<TrimReport, GcError> {
         let gc = self.gc_state();
         let _refs = gc.refs.lock().await;
@@ -164,30 +166,26 @@ impl ShardEngine {
             batch: WriteBatch::new(),
             decrements: Decrements::new(),
             report: TrimReport::default(),
-            heads: false,
             chunks: gc.settings().trim_chunks.max(1) as u64,
         };
-        for (hash, (consumed, ranges)) in queues {
+        for (hash, consumed) in queues {
             pass.report.hints += consumed.len() as u64;
             for key in &consumed {
                 pass.batch.delete(key);
             }
-            self.trim_queue(hash, &ranges, &mut pass).await?;
+            self.trim_queue(hash, &mut pass).await?;
         }
         pass.batch.put(hints::cursor_key(), &last);
         let zeroed = self
             .stage_decrements(&mut pass.batch, &pass.decrements)
             .await?;
         self.write_decrements(pass.batch, &zeroed).await?;
-        if pass.heads {
-            gc.signal_heads();
-        }
         Ok(pass.report)
     }
 
     /// The hint rows after the cursor, at most `trim_hints`, by queue, and
     /// the last key read (`None`: no hint). A row that does not decode is
-    /// counted and consumed: losing a hint leaks chunks, never a body.
+    /// counted and consumed; its queue is looked at while its key names one.
     async fn trim_hints(&self) -> Result<(QueueHints, Option<Vec<u8>>), GcError> {
         let (mut from, to) = hints::key_range();
         if let Some(cursor) = self.db.get(hints::cursor_key()).await.map_err(store)? {
@@ -209,106 +207,80 @@ impl ShardEngine {
                 self.note_corrupt_index_row("trim hint", &kv.key);
                 continue;
             };
-            let slot = out.entry(hash).or_default();
-            slot.0.push(kv.key.to_vec());
-            match hints::decode(&kv.value) {
-                Ok(ranges) => slot.1.extend(ranges),
-                Err(_) => self.note_corrupt_index_row("trim hint", &kv.key),
+            out.entry(hash).or_default().push(kv.key.to_vec());
+            if hints::decode(&kv.value).is_err() {
+                self.note_corrupt_index_row("trim hint", &kv.key);
             }
         }
         Ok((out, last))
     }
 
-    /// One queue's part of a pass: its references once, then chunk by chunk
-    /// what they let go; its rows staged into the pass.
-    async fn trim_queue(
-        &self,
-        hash: [u8; 16],
-        ranges: &[(u64, u64)],
-        pass: &mut Pass,
-    ) -> Result<(), GcError> {
+    /// One queue's part of a pass: its references once, then its live chunks
+    /// from its prefix on, in offset order, each given back until one must
+    /// stay. That one ends the walk: a seal in flight (its object counts
+    /// nothing yet), at or past the frontier, or still referenced. Offsets the
+    /// seal skipped have no chunk, so the prefix passes them with the next one.
+    async fn trim_queue(&self, hash: [u8; 16], pass: &mut Pass) -> Result<(), GcError> {
         let Some(refs) = self.queue_refs(&hash).await? else {
             return Ok(());
         };
         let before = match self.head_row(&hash).await? {
-            None => Released::new(0, &[]),
-            Some(h) if h.state == HeadState::Trimming => {
-                Released::new(h.reclaimed, &self.intervals(&hash).await.map_err(store)?)
-            }
             // The purge owns a deleted queue's chunks.
-            Some(_) => return Ok(()),
+            Some(h) if h.state != HeadState::Trimming => return Ok(()),
+            Some(h) => h.reclaimed,
+            None => 0,
         };
-        let mut released = before.clone();
-        let mut again = HintRanges::default();
         let live = self.live_chunks(hash).await?;
-        for c in self.trim_candidates(&live, ranges, &before) {
+        // Read after the chunks: a seal claims its object before it publishes
+        // the entries.
+        let in_flight = self.gc_state().in_flight();
+        let mut after = before;
+        let mut again = None;
+        for c in live.into_iter().filter(|e| e.last >= before) {
+            if c.object.epoch == self.writer_epoch && in_flight.contains(&c.object.seq) {
+                break;
+            }
             if pass.report.examined >= pass.chunks {
-                again.add(c.first, c.last.saturating_add(1));
-                continue;
+                again = Some((c.first, c.last.saturating_add(1)));
+                break;
             }
             pass.report.examined += 1;
-            let end = c.last.saturating_add(1);
-            if c.last < refs.frontier && refs.first_in(c.first, end).await?.is_none() {
-                sgc::decrement(&mut pass.decrements, &c);
-                released.release(c.first, c.last);
-                pass.report.released += 1;
+            if c.last >= refs.frontier {
+                break;
             }
+            let end = c
+                .last
+                .checked_add(1)
+                .ok_or_else(|| store("a chunk ends at u64::MAX"))?;
+            if refs.first_in(c.first, end).await?.is_some() {
+                break;
+            }
+            sgc::decrement(&mut pass.decrements, &c);
+            pass.report.released += 1;
+            after = end;
         }
-        if released != before {
-            super::super::queue_skip::advance_reclaimed_over_skip_gaps(&live, &mut released);
-        }
-        self.stage_trim_rows(hash, (&before, &released, refs.frontier), &again, pass);
+        let moved = (after > before).then(|| Head::trimming(refs.frontier.max(after), after));
+        self.stage_trim_rows(&hash, moved, again, pass);
         Ok(())
     }
 
-    /// A queue's chunks a pass looks at: those its hints name and the first
-    /// one at its prefix, none released, none of a seal in flight (whose
-    /// object counts nothing yet), in offset order.
-    fn trim_candidates(
-        &self,
-        live: &[DirEntry],
-        ranges: &[(u64, u64)],
-        released: &Released,
-    ) -> Vec<DirEntry> {
-        let in_flight = self.gc_state().in_flight();
-        live.iter()
-            .filter(|e| e.object.epoch != self.writer_epoch || !in_flight.contains(&e.object.seq))
-            .filter(|e| !released.holds(e.first, e.last))
-            .filter(|e| {
-                e.first == released.reclaimed
-                    || ranges.iter().any(|&(a, b)| e.first < b && a <= e.last)
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// A queue's rows of the pass: its interval changes and Trimming row
-    /// when it released anything, and a hint for the chunks it left.
+    /// A queue's rows of the pass: its Trimming row when its prefix moved, and
+    /// a hint naming the chunk the budget stopped at.
     fn stage_trim_rows(
         &self,
-        hash: [u8; 16],
-        released: (&Released, &Released, u64),
-        again: &HintRanges,
+        hash: &[u8; 16],
+        moved: Option<Head>,
+        again: Option<(u64, u64)>,
         pass: &mut Pass,
     ) {
-        let (before, after, frontier) = released;
-        if after != before {
-            let (put, delete) = after.changes(before);
-            for iv in put {
-                pass.batch
-                    .put(intervals::key(&hash, iv.last), intervals::encode(&iv));
-            }
-            for last in delete {
-                pass.batch.delete(intervals::key(&hash, last));
-            }
-            let head = Head::trimming(frontier, after.reclaimed);
-            pass.batch
-                .put(sgc::head_key(&hash), sgc::encode_head(&head));
-            pass.heads = true;
+        if let Some(head) = moved {
+            pass.batch.put(sgc::head_key(hash), sgc::encode_head(&head));
+            // Before the row lands: a fold in between only reads no row yet.
+            self.gc_state().signal_heads();
         }
-        for row in again.below(u64::MAX).chunks(hints::MAX_RANGES) {
-            let key = hints::key(self.next_trim_seq(), &hash);
-            pass.batch.put(key, hints::encode(row));
+        if let Some(range) = again {
+            let key = hints::key(self.next_trim_seq(), hash);
+            pass.batch.put(key, hints::encode(&[range]));
         }
     }
 
@@ -376,40 +348,4 @@ impl ShardEngine {
         }
         Ok(until.map_or(Hold::Free, Hold::Until))
     }
-
-    /// A queue's released intervals as the shard log durably holds them
-    /// (S3b-DESIGN §7.4: the fold's, the cleaner's and the purge's read).
-    pub(crate) async fn intervals(&self, hash: &[u8; 16]) -> Result<Vec<Interval>, String> {
-        let (from, to) = intervals::key_range(hash);
-        let durable = slatedb::config::ScanOptions {
-            durability_filter: slatedb::config::DurabilityLevel::Remote,
-            ..crate::native_queue::scan_options()
-        };
-        let rows = self.db.scan_with_options(from..to, &durable).await;
-        decoded(rows.map_err(|e| e.to_string())?).await
-    }
-}
-
-/// A queue's released intervals as `snapshot` holds them, at its sequence and the default (Memory)
-/// durability: the split's plan, which reads them with the sentinel rows from one snapshot
-/// (GATE-DECISION-f1b-trim-race-2026-11-16). Never `Remote` here: its cap is recomputed per read.
-/// Read with the sentinel's scan options (`open_index::sentinel_scan_opts`, F5), so Preparing's read
-/// leaves the blocks cached for the pause's.
-pub(crate) async fn intervals_at(
-    snapshot: &slatedb::DbSnapshot,
-    hash: &[u8; 16],
-) -> Result<Vec<Interval>, String> {
-    let (from, to) = intervals::key_range(hash);
-    let options = crate::shard::open_index::sentinel_scan_opts();
-    let rows = snapshot.scan_with_options(from..to, &options).await;
-    decoded(rows.map_err(|e| e.to_string())?).await
-}
-
-/// The intervals `rows` hold, each decoded.
-async fn decoded(mut rows: slatedb::DbIterator) -> Result<Vec<Interval>, String> {
-    let mut out = Vec::new();
-    while let Some(kv) = rows.next().await.map_err(|e| e.to_string())? {
-        out.push(intervals::decode(&kv.key, &kv.value)?);
-    }
-    Ok(out)
 }

@@ -403,18 +403,17 @@ fn queue_scans_cache_their_blocks() {
         ),
         (16, 1)
     );
-    // The split's plan reads a queue's `'k'` rows with these options from the snapshot it read
-    // the sentinel rows from: Memory durability, or the two reads may see different batches
-    // (GATE-DECISION-f1b-trim-race-2026-11-16).
+    // What still needs a queue's sealed offsets is read with these options from one snapshot of
+    // the shard log (`seal::queue_refs`): Memory durability, or a reference that moved in a batch
+    // not yet durable would be in neither of its rows.
     assert_eq!(
         scan_options().durability_filter,
         slatedb::config::DurabilityLevel::Memory
     );
 }
 
-/// Every queue family's byte (S3a-DESIGN rev 3 §2.3), the reserved one included: `'k'` the
-/// released interval, whose writer is S3b's.
-const QUEUE_FAMILIES: [u8; 12] = [
+/// Every queue family's byte (S3a-DESIGN rev 3 §2.3; layout 12).
+const QUEUE_FAMILIES: [u8; 11] = [
     keys::STATE,
     keys::SCHEDULED_AT,
     keys::AVAIL,
@@ -426,15 +425,18 @@ const QUEUE_FAMILIES: [u8; 12] = [
     keys::DEDUP,
     keys::CANCELLED,
     keys::SKIP_SCHEDULED,
-    keys::RELEASED,
 ];
 
+/// Layout 12 has eleven families: what a queue's trim released is its `'H'` row's prefix alone, so
+/// no `'k'` row says more of it.
 #[test]
 fn the_queue_families_are_distinct() {
+    assert_eq!(crate::registry::LAYOUT_VERSION, 12);
     let mut families = QUEUE_FAMILIES.to_vec();
     families.sort_unstable();
     families.dedup();
-    assert_eq!(families.len(), QUEUE_FAMILIES.len());
+    assert_eq!(families.len(), 11);
+    assert!(!families.contains(&b'k'), "the released intervals' family");
 }
 
 /// Every queue row's key, byte for byte: `hash ‖ 'Q' ‖ family ‖ suffix`, and the roster row's,

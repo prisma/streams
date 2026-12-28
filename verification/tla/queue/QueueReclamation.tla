@@ -25,24 +25,24 @@
 (* PassHints) and reads the durable frontier (`TrimStart`), then reads     *)
 (* every reference from one snapshot of the log taken after it             *)
 (* (seal/queue_refs.rs; `TrimCheck`, at most PassChunks chunks examined),  *)
-(* and commits one batch:                                                  *)
-(* the decrements, the prefix `reclaimed` and released offsets `rel` (the  *)
-(* 'H' Trimming row and 'k'), the hints it read deleted, the unexamined     *)
-(* hinted again, the cursor at the last hint it read.  A crash loses a     *)
-(* pass in progress and nothing else.                                      *)
+(* and commits one batch: the queue's chunks given back from its prefix     *)
+(* up to the first that must stay (`Retired`), so what is released is one  *)
+(* prefix; the decrements, the prefix `reclaimed` (the 'H' Trimming row),   *)
+(* the hints it read deleted, the next chunk hinted again if the chunk     *)
+(* budget alone ended the walk, the cursor at the last hint it read.  A    *)
+(* crash loses a pass in progress and nothing else.                        *)
 (*                                                                         *)
 (* A delete fences the queue (nothing is needed any more); the purge then  *)
 (* asks (Trimming -> Requested, the prefix kept), purges (head = the       *)
-(* sealed end), and reclaims in F4's order: it reads the released offsets  *)
-(* before it deletes the queue's rows, decrements every unreleased chunk   *)
-(* in [reclaimed, head), and deletes 'k' with the last decrement.          *)
+(* sealed end), and reclaims: it deletes the queue's rows, then decrements *)
+(* every chunk in [reclaimed, head).                                       *)
 (*                                                                         *)
 (* Reads pin the object of a needed sealed chunk while they run; the       *)
 (* collector deletes an object at refcount zero that no read pins.         *)
 (*                                                                         *)
-(* The split's recount reads 'R', 'H', 'K', 'I' and 'k' at one sequence    *)
-(* (one snapshot of the log, GATE-DECISION-f1b-trim-race), in Preparing    *)
-(* and in the pause: the one read of the index's view it is here.          *)
+(* The split's recount reads 'R', 'H', 'K' and 'I' at one sequence (one    *)
+(* snapshot of the log, GATE-DECISION-f1b-trim-race), in Preparing and in  *)
+(* the pause: the one read of the index's view it is here.                 *)
 (*                                                                         *)
 (* The index (`idx`): a seal gives each chunk an entry; folds and merges    *)
 (* drop the released ones, and a split's seed recounts each object from    *)
@@ -53,9 +53,9 @@
 (*                                                                         *)
 (* Mutation points (MC_QueueReclamation.tla): Unreferenced (controls 1     *)
 (* and 2), PurgeActsOn (3), QueueChunksMove (4), FrontierAtCommit (5),     *)
-(* EntryDropped (6), LeasesReadFirst (7), KAtReclaim (8), StillLive (9,    *)
-(* and its prefix twin), CursorAfter (10), ReclaimLast (11: the purge's    *)
-(* last step never taken, a stuck state Terminated must not mask).        *)
+(* EntryDropped (6), LeasesReadFirst (7), RequestKeepsPrefix (8),          *)
+(* StillLive (9), CursorAfter (10), ReclaimLast (11: the purge's last      *)
+(* step never taken, a stuck state Terminated must not mask).              *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, TLC
 
@@ -86,10 +86,10 @@ VARIABLES
     next, frontier, refs, alive,   \* the committer's queue
     sealed, objOf, nobj,           \* seals: the boundary, each chunk's object
     R, deleted, pins, reads,       \* refcounts, deleted objects, read pins
-    hstate, reclaimed, rel,        \* 'H' (state, prefix) and 'k' (released above it)
+    hstate, reclaimed,             \* 'H': its state, and the prefix released
     hints, nextHint, cursor,       \* 'Z' and the trim's cursor
     tr,                            \* the trim pass in progress
-    ph, phead, krel,               \* the purge: phase, head, the 'k' it read
+    ph, phead,                     \* the purge: phase, head
     crashes,
     sched, unl,                    \* the references held by an 'm' row, and by a 'd'
                                    \* row (retrying or failed); a lease's holds the rest
@@ -97,12 +97,12 @@ VARIABLES
     cl, cleaned                    \* the cleaner's copy in progress; a ghost: one committed
 
 vars == <<next, frontier, refs, alive, sealed, objOf, nobj, R, deleted, pins,
-          reads, hstate, reclaimed, rel, hints, nextHint, cursor, tr, ph,
-          phead, krel, crashes, sched, unl, idx, cl, cleaned>>
+          reads, hstate, reclaimed, hints, nextHint, cursor, tr, ph,
+          phead, crashes, sched, unl, idx, cl, cleaned>>
 
 Leases == refs \ (sched \cup unl)
 Needed(o) == alive /\ o < next /\ (o >= frontier \/ o \in refs)
-Released(o) == o < reclaimed \/ o \in rel
+Released(o) == o < reclaimed
 Min(S) == CHOOSE x \in S : \A y \in S : x <= y
 Max(S) == CHOOSE x \in S : \A y \in S : x >= y
 Neighbour(b) == IF b \in Shared THEN 1 ELSE 0
@@ -119,8 +119,8 @@ LeasesReadFirst == FALSE
 PurgeActsOn(s) == s \in {"Requested", "Purged"}
 \* The frontier is read at the pass's start, before the references (§4.3).
 FrontierAtCommit == FALSE
-\* The purge reads 'k' before it deletes the queue's rows (F4).
-KAtReclaim == FALSE
+\* A purge request keeps the prefix the trim reached (§5.9).
+RequestKeepsPrefix == TRUE
 \* The cursor stands at the last hint the pass read.
 CursorAfter(taken) == Max({h[1] : h \in taken})
 \* No consolidation moves a queue chunk into another object (consolidate.rs
@@ -128,15 +128,14 @@ CursorAfter(taken) == Max({h[1] : h \in taken})
 QueueChunksMove == FALSE
 \* The cleaner's commit counts a chunk as still live in the view it reads
 \* now, under `refs`: a live queue (not deleting), no other 'H' state than
-\* Trimming, nothing released below the prefix or in 'k' (clean.rs
-\* still_live -> counted).
+\* Trimming, nothing released below the prefix (clean.rs still_live ->
+\* counted).
 StillLive(o) == alive /\ hstate \in {"none", "Trimming"} /\ ~Released(o)
 \* The purge's last step is taken (only the deadlock control removes it).
 ReclaimLast == TRUE
 \* The index's view of a queue's entries (fold.rs kept_entries, which the
-\* folds, the merges and the split's recount share): every released entry is
-\* dropped, below the prefix ('H') and inside the intervals ('k'), whatever
-\* the 'H' state ('k' outlives Trimming until the purge's last decrement).
+\* folds, the merges and the split's recount share): every entry below the
+\* prefix is dropped, whatever the 'H' state (a purge request keeps it).
 EntryDropped(o) == Released(o)
 
 TypeOK ==
@@ -144,7 +143,7 @@ TypeOK ==
     /\ sealed \in 0..next /\ objOf \in [Offs -> 0..MaxObjs] /\ nobj \in 0..MaxObjs
     /\ R \in [Objs -> Nat] /\ deleted \subseteq Objs /\ pins \in [Objs -> Nat]
     /\ hstate \in {"none", "Trimming", "Requested", "Purged"}
-    /\ reclaimed \in 0..N /\ rel \subseteq Offs
+    /\ reclaimed \in 0..N
     /\ sched \subseteq refs /\ unl \subseteq refs /\ sched \cap unl = {}
     /\ idx \subseteq Offs
     /\ cl.phase \in {"none", "copied"} /\ cleaned \in BOOLEAN
@@ -154,9 +153,9 @@ Init ==
     /\ sealed = 0 /\ objOf = [o \in Offs |-> 0] /\ nobj = 0
     /\ R = [b \in Objs |-> Neighbour(b)] /\ deleted = {}
     /\ pins = [b \in Objs |-> 0] /\ reads = {}
-    /\ hstate = "none" /\ reclaimed = 0 /\ rel = {}
+    /\ hstate = "none" /\ reclaimed = 0
     /\ hints = {} /\ nextHint = 1 /\ cursor = 0
-    /\ tr = NoPass /\ ph = "none" /\ phead = 0 /\ krel = {}
+    /\ tr = NoPass /\ ph = "none" /\ phead = 0
     /\ crashes = 0
     /\ sched = {} /\ unl = {} /\ idx = {}
     /\ cl = NoClean /\ cleaned = FALSE
@@ -168,8 +167,8 @@ Hint(lo, hi) ==
          /\ nextHint' = nextHint + 1
     ELSE UNCHANGED <<hints, nextHint>>
 
-Gc == <<R, deleted, pins, reads, hstate, reclaimed, rel, cursor, tr, ph, phead,
-        krel, crashes>>
+Gc == <<R, deleted, pins, reads, hstate, reclaimed, cursor, tr, ph, phead,
+        crashes>>
 Extra == <<sched, unl, idx>>
 
 \* ---------------------------------------------------------------------------
@@ -200,7 +199,7 @@ Seal ==
           /\ idx' = idx \cup {o \in Offs : sealed <= o /\ o < s}
           /\ Hint(sealed, s)
     /\ UNCHANGED <<next, frontier, refs, alive, deleted, pins, reads, hstate,
-                   reclaimed, rel, cursor, tr, ph, phead, krel, crashes, sched, unl>>
+                   reclaimed, cursor, tr, ph, phead, crashes, sched, unl>>
 
 \* Skip-sealing a permanently resolved prefix (edge change #288): advances
 \* `sealed` over offsets already behind `frontier` and unreferenced, creating
@@ -263,70 +262,61 @@ Lowest(ids, k) ==
     IF Cardinality(ids) <= k THEN ids
     ELSE CHOOSE c \in SUBSET ids : Cardinality(c) = k /\ \A x \in c, y \in ids \ c : x < y
 
+\* Whatever offsets its hints name, the pass walks the queue from its prefix
+\* (`todo`: every chunk not yet released).
 TrimStart ==
     /\ alive /\ tr = NoPass /\ ph = "none" /\ hstate \in {"none", "Trimming"}
     /\ LET after == {h \in hints : h[1] > cursor}
            cut == Lowest({h[1] : h \in after}, PassHints)
            taken == {h \in after : h[1] \in cut}
-           named == {o \in 0..(sealed-1) : objOf[o] # 0 /\ \E h \in taken : h[2] <= o /\ o < h[3]}
-           cands == {o \in named \cup ({reclaimed} \cap {x \in 0..(sealed-1) : objOf[x] # 0}) : ~Released(o)}
        IN /\ after # {}
           /\ tr' = [phase |-> "check", fs |-> frontier, taken |-> taken,
-                    todo |-> cands, unref |-> {}, again |-> {},
-                    early |-> IF LeasesReadFirst THEN Leases ELSE {}]
-    /\ UNCHANGED <<ph, phead, krel>>
+                    todo |-> {o \in 0..(sealed-1) : objOf[o] # 0 /\ ~Released(o)},
+                    unref |-> {}, early |-> IF LeasesReadFirst THEN Leases ELSE {}]
+    /\ UNCHANGED <<ph, phead>>
     /\ UNCHANGED Committer
-    /\ UNCHANGED <<R, deleted, pins, reads, hstate, reclaimed, rel, cursor, crashes>>
+    /\ UNCHANGED <<R, deleted, pins, reads, hstate, reclaimed, cursor, crashes>>
 
-\* The references, all read from one snapshot; the lowest PassChunks
-\* candidates are examined against it and the rest left for a new hint.
+\* The chunks the budget lets a pass examine: the lowest PassChunks.
+Examined == Lowest(tr.todo, PassChunks)
+
+\* The references, all read from one snapshot; the chunks examined against it.
 TrimCheck ==
     /\ tr.phase = "check"
-    /\ LET examined == Lowest(tr.todo, PassChunks)
-           rows == [leases |-> IF LeasesReadFirst THEN tr.early ELSE Leases,
+    /\ LET rows == [leases |-> IF LeasesReadFirst THEN tr.early ELSE Leases,
                     unl |-> unl, sched |-> sched]
-       IN tr' = [tr EXCEPT !.phase = "commit", !.todo = {}, !.early = {},
-                           !.unref = {o \in examined : Unreferenced(o, rows)},
-                           !.again = tr.todo \ examined]
+       IN tr' = [tr EXCEPT !.phase = "commit", !.early = {},
+                           !.unref = {o \in Examined : Unreferenced(o, rows)}]
     /\ UNCHANGED Committer
-    /\ UNCHANGED <<R, deleted, pins, reads, hstate, reclaimed, rel, cursor, ph,
-                   phead, krel, crashes>>
+    /\ UNCHANGED <<R, deleted, pins, reads, hstate, reclaimed, cursor, ph,
+                   phead, crashes>>
 
-\* The prefix from `r` once the released offsets `k` are absorbed.
-RECURSIVE Prefix(_, _)
-Prefix(r, k) == IF r \in k THEN Prefix(r + 1, k) ELSE r
+\* The retired: from the prefix up to the first chunk that must stay, those
+\* unreferenced when checked and behind the frontier the pass read first (a
+\* broken FrontierAtCommit reads it now, after the references).
+Retired ==
+    LET lim == IF FrontierAtCommit THEN frontier ELSE tr.fs
+        ok == {o \in tr.unref : o < lim}
+        blocked == tr.todo \ ok
+    IN IF blocked = {} THEN ok ELSE {o \in ok : o < Min(blocked)}
 
-\* The retired: unreferenced when checked and behind the frontier the pass
-\* read first (a broken FrontierAtCommit reads it now, after the
-\* references).
-Retired == {o \in tr.unref : o < IF FrontierAtCommit THEN frontier ELSE tr.fs}
-
+\* A walk only the budget ended leaves a hint naming the chunk it stopped at;
+\* one a held chunk ended leaves none, since what lets that chunk go hints it.
 TrimCommit ==
     /\ tr.phase = "commit"
-    /\ LET k == rel \cup Retired
-           r0 == Prefix(reclaimed, k)
-           r == IF Retired # {}
-                THEN LET unrel == {o \in 0..(sealed-1) : objOf[o] # 0 /\ o >= r0 /\ o \notin k}
-                         rem == {o \in k : o >= r0}
-                         target == IF unrel # {} THEN Min(unrel)
-                                   ELSE IF rem # {} THEN Max(rem) + 1
-                                   ELSE r0
-                     IN Max({r0, target})
-                ELSE r0
-           again == tr.again
+    /\ LET rest == tr.todo \ Examined
        IN /\ R' = [b \in Objs |-> R[b] - Cardinality({o \in Retired : objOf[o] = b})]
-          /\ reclaimed' = r
-          /\ rel' = {o \in k : o >= r}
+          /\ reclaimed' = IF Retired = {} THEN reclaimed ELSE Max(Retired) + 1
           /\ hstate' = IF Retired # {} THEN "Trimming" ELSE hstate
           /\ cursor' = CursorAfter(tr.taken)
-          /\ IF again # {}
-             THEN /\ hints' = (hints \ tr.taken) \cup {<<nextHint, Min(again), Max(again) + 1>>}
+          /\ IF Retired = Examined /\ rest # {}
+             THEN /\ hints' = (hints \ tr.taken) \cup {<<nextHint, Min(rest), Min(rest) + 1>>}
                   /\ nextHint' = nextHint + 1
              ELSE /\ hints' = hints \ tr.taken
                   /\ UNCHANGED nextHint
     /\ tr' = NoPass
     /\ UNCHANGED <<next, frontier, refs, alive, sealed, objOf, nobj, deleted, pins,
-                   reads, ph, phead, krel, crashes, sched, unl, idx>>
+                   reads, ph, phead, crashes, sched, unl, idx>>
 
 \* ---------------------------------------------------------------------------
 \* The purge (§5.9; purge.rs), under `refs`: never beside a pass.
@@ -335,48 +325,46 @@ PurgeRequest ==
     /\ ~alive /\ ph = "none" /\ tr = NoPass
     /\ ph' = "asked"
     /\ hstate' = "Requested"
-    /\ UNCHANGED <<phead, krel>>
+    /\ reclaimed' = IF RequestKeepsPrefix THEN reclaimed ELSE 0
+    /\ UNCHANGED phead
     /\ UNCHANGED Committer
-    /\ UNCHANGED <<R, deleted, pins, reads, reclaimed, rel, cursor, tr, crashes>>
+    /\ UNCHANGED <<R, deleted, pins, reads, cursor, tr, crashes>>
 
 \* Step 1 (the committer): the tail goes; `head` is the sealed end.
 PurgeStep ==
     /\ ph = "asked" /\ tr = NoPass /\ PurgeActsOn(hstate)
     /\ ph' = "purged" /\ phead' = sealed /\ hstate' = "Purged"
-    /\ UNCHANGED krel
     /\ UNCHANGED Committer
-    /\ UNCHANGED <<R, deleted, pins, reads, reclaimed, rel, cursor, tr, crashes>>
+    /\ UNCHANGED <<R, deleted, pins, reads, reclaimed, cursor, tr, crashes>>
 
 \* A purge pass acting on a live queue's Trimming row (only a broken
 \* PurgeActsOn allows it): it reclaims [reclaimed, frontier) as if dead.
 PurgeOnTrimming ==
     /\ alive /\ tr = NoPass /\ ph = "none" /\ hstate = "Trimming"
     /\ PurgeActsOn(hstate)
-    /\ LET due == {o \in reclaimed..(frontier-1) : o < sealed /\ o \notin rel}
+    /\ LET due == {o \in reclaimed..(frontier-1) : o < sealed}
        IN /\ R' = [b \in Objs |-> R[b] - Cardinality({o \in due : objOf[o] = b})]
-          /\ reclaimed' = Max({reclaimed, frontier}) /\ rel' = {o \in rel : o >= frontier}
-    /\ UNCHANGED <<hstate, cursor, tr, ph, phead, krel, deleted, pins, reads, crashes>>
+          /\ reclaimed' = Max({reclaimed, frontier})
+    /\ UNCHANGED <<hstate, cursor, tr, ph, phead, deleted, pins, reads, crashes>>
     /\ UNCHANGED Committer
 
-\* Reclaim, first batch: 'k' read (F4: before the row deletes), the queue's
-\* rows deleted.
+\* Reclaim, first batches: the queue's rows deleted.
 ReclaimRows ==
     /\ ph = "purged" /\ tr = NoPass
-    /\ krel' = IF KAtReclaim THEN {} ELSE rel
     /\ ph' = "rows"
-    /\ UNCHANGED <<phead>>
+    /\ UNCHANGED phead
     /\ UNCHANGED Committer
-    /\ UNCHANGED <<R, deleted, pins, reads, hstate, reclaimed, rel, cursor, tr, crashes>>
+    /\ UNCHANGED <<R, deleted, pins, reads, hstate, reclaimed, cursor, tr, crashes>>
 
-\* Reclaim, last batch: every chunk in [reclaimed, head) outside the 'k' it
-\* read decremented; 'k' deleted with it; the prefix at head.
+\* Reclaim, last batch: every chunk in [reclaimed, head) decremented; the
+\* prefix at head.
 ReclaimDecrement ==
     /\ ph = "rows" /\ tr = NoPass /\ ReclaimLast
-    /\ LET due == {o \in reclaimed..(phead-1) : objOf[o] # 0 /\ o \notin krel}
+    /\ LET due == {o \in reclaimed..(phead-1) : objOf[o] # 0}
        IN R' = [b \in Objs |-> R[b] - Cardinality({o \in due : objOf[o] = b})]
-    /\ reclaimed' = Max({reclaimed, phead}) /\ rel' = {}
+    /\ reclaimed' = Max({reclaimed, phead})
     /\ ph' = "done"
-    /\ UNCHANGED <<phead, krel, hstate, cursor, tr, deleted, pins, reads, crashes>>
+    /\ UNCHANGED <<phead, hstate, cursor, tr, deleted, pins, reads, crashes>>
     /\ UNCHANGED Committer
 
 \* ---------------------------------------------------------------------------
@@ -392,7 +380,7 @@ Fold ==
     /\ UNCHANGED Gc
 
 \* A consolidation or cleaner copy moves a chunk into a new object and
-\* counts the old one down, without reading 'k' (only a broken guard lets
+\* counts the old one down, without reading 'H' (only a broken guard lets
 \* it take a queue's chunk).
 Consolidate(o) ==
     /\ QueueChunksMove /\ tr = NoPass /\ ph = "none" /\ nobj < MaxObjs
@@ -402,8 +390,8 @@ Consolidate(o) ==
        /\ R' = [R EXCEPT ![b] = 1, ![objOf[o]] = @ - 1]
        /\ nobj' = b
     /\ UNCHANGED <<next, frontier, refs, alive, sealed, hints, nextHint, sched, unl, idx>>
-    /\ UNCHANGED <<deleted, pins, reads, hstate, reclaimed, rel, cursor, tr, ph,
-                   phead, krel, crashes>>
+    /\ UNCHANGED <<deleted, pins, reads, hstate, reclaimed, cursor, tr, ph,
+                   phead, crashes>>
 
 \* A split's seed recomputes each object's count from the index entries
 \* (topology/sentinel.rs child_counts) in the index's view, so skipping the
@@ -417,8 +405,8 @@ Recount ==
                 ELSE R[b]]
     /\ R' # R
     /\ UNCHANGED Committer
-    /\ UNCHANGED <<deleted, pins, reads, hstate, reclaimed, rel, cursor, tr, ph,
-                   phead, krel, crashes>>
+    /\ UNCHANGED <<deleted, pins, reads, hstate, reclaimed, cursor, tr, ph,
+                   phead, crashes>>
 
 \* ---------------------------------------------------------------------------
 \* Reads and the collector.
@@ -429,27 +417,27 @@ ReadStart(o) ==
     /\ reads' = reads \cup {<<o, objOf[o]>>}
     /\ pins' = [pins EXCEPT ![objOf[o]] = @ + 1]
     /\ UNCHANGED Committer
-    /\ UNCHANGED <<R, deleted, hstate, reclaimed, rel, cursor, tr, ph, phead, krel, crashes>>
+    /\ UNCHANGED <<R, deleted, hstate, reclaimed, cursor, tr, ph, phead, crashes>>
 
 ReadEnd(r) ==
     /\ r \in reads
     /\ reads' = reads \ {r}
     /\ pins' = [pins EXCEPT ![r[2]] = @ - 1]
     /\ UNCHANGED Committer
-    /\ UNCHANGED <<R, deleted, hstate, reclaimed, rel, cursor, tr, ph, phead, krel, crashes>>
+    /\ UNCHANGED <<R, deleted, hstate, reclaimed, cursor, tr, ph, phead, crashes>>
 
 Collect(b) ==
     /\ b \in 1..nobj /\ b \notin deleted /\ R[b] = 0 /\ pins[b] = 0
     /\ deleted' = deleted \cup {b}
     /\ UNCHANGED Committer
-    /\ UNCHANGED <<R, pins, reads, hstate, reclaimed, rel, cursor, tr, ph, phead, krel, crashes>>
+    /\ UNCHANGED <<R, pins, reads, hstate, reclaimed, cursor, tr, ph, phead, crashes>>
 
 \* A crash loses the pass in progress (its batch was never written).
 Crash ==
     /\ crashes < MaxCrashes /\ tr # NoPass
     /\ tr' = NoPass /\ crashes' = crashes + 1
     /\ UNCHANGED Committer
-    /\ UNCHANGED <<R, deleted, pins, reads, hstate, reclaimed, rel, cursor, ph, phead, krel>>
+    /\ UNCHANGED <<R, deleted, pins, reads, hstate, reclaimed, cursor, ph, phead>>
 
 \* ---------------------------------------------------------------------------
 \* The cleaner (gc/clean.rs; S3b part 2 step 4): it copies a live queue's
@@ -460,7 +448,7 @@ Crash ==
 \* changed abandons the copy.  Explored with Cleaner.
 
 Unmoved == <<next, frontier, refs, alive, sealed, hints, nextHint, deleted, pins,
-             reads, hstate, reclaimed, rel, cursor, tr, ph, phead, krel, crashes,
+             reads, hstate, reclaimed, cursor, tr, ph, phead, crashes,
              sched, unl, idx>>
 
 CleanGather(o) ==
@@ -551,30 +539,28 @@ ReadsServed == \A r \in reads : r[2] # 0 /\ r[2] \notin deleted
 \* The prefix stands at a chunk boundary within the sealed chunks.
 ReclaimedIsABoundary == reclaimed <= sealed
 
-\* The released offsets lie above the prefix, which has absorbed them.
-IntervalsDisjointAndAboveReclaimed ==
-    \A o \in rel : o > reclaimed
-
 \* No hint at or below the cursor waits (the cursor never passes one).
 CursorBehindEveryHint == \A h \in hints : h[1] > cursor
 
-\* EveryHintHandled, as a safety property: a live queue's sealed chunk no
-\* longer needed and not released is named by a hint after the cursor, or
-\* is in the pass in progress.
+\* EveryHintHandled, as a safety property: a live queue's first chunk not
+\* released, once nothing needs it, is named by a hint after the cursor, or by
+\* one the pass in progress took.  The chunks after it wait for it: its walk
+\* takes them.
 EveryHintHandled ==
-    \A o \in 0..(sealed-1) :
-       (alive /\ objOf[o] # 0 /\ ~Needed(o) /\ ~Released(o) /\ hstate \in {"none", "Trimming"}) =>
-          \/ \E h \in hints : h[1] > cursor /\ h[2] <= o /\ o < h[3]
-          \/ (tr # NoPass /\ \E h \in tr.taken : h[2] <= o /\ o < h[3])
+    LET unrel == {o \in 0..(sealed-1) : objOf[o] # 0 /\ ~Released(o)}
+        names(h) == h[2] <= Min(unrel) /\ Min(unrel) < h[3]
+    IN (/\ alive /\ hstate \in {"none", "Trimming"}
+        /\ unrel # {} /\ ~Needed(Min(unrel))) =>
+          \/ \E h \in hints : h[1] > cursor /\ names(h)
+          \/ (tr # NoPass /\ \E h \in tr.taken : names(h))
 
 \* ---------------------------------------------------------------------------
 \* Witnesses: each must be violated, showing the behaviour is reachable.
 
 Witness_ChunkRetired == ~(hstate = "Trimming" /\ reclaimed > 0)
-Witness_IntervalAboveHeld == ~(rel # {})
 Witness_SharedObjectKept == ~(\E b \in Shared : b <= nobj /\ R[b] = 1 /\ LiveOf(b) = {})
 Witness_ObjectCollected == ~(deleted # {})
-Witness_PurgeReclaimed == ~(ph = "done" /\ krel # {})
+Witness_PurgeReclaimed == ~(ph = "done" /\ phead > 0)
 Witness_ChunkCleaned == ~cleaned
 
 \* The deadlock check as an invariant, for its negative control: every

@@ -4,7 +4,6 @@
 use super::{PlanError, Released, Row, check_sums, child_counts, child_lists, route};
 use crate::keyspace::range::Range;
 use crate::keyspace::{SENTINEL, tag};
-use crate::native_queue::intervals::Interval;
 use crate::spill::directory::split::decode_row_in_range;
 use crate::spill::directory::{DirEntry, KeySummary, directory_key, encode_row};
 use crate::spill::gc::{self, ObjectKind, Refcount};
@@ -367,12 +366,12 @@ fn a_child_counts_no_entry_its_stream_already_released() {
     );
 }
 
-/// **A queue's trimmed intervals release the entries inside them** (S3b-DESIGN §7.4). A queue's
-/// `'H'` row in Trimming keeps `reclaimed` at 0 (its first chunk held) while its `'k'` rows release
-/// `[4, 9]`: the recount drops an entry inside the interval and keeps one below it, one straddling
-/// its end and one past it; no interval releases nothing, and another stream's entry is its own.
+/// **A queue's trimmed prefix releases the entries below it** (S3b-DESIGN §7.4). A queue's `'H'` row
+/// in Trimming at `reclaimed` 7 of a head of 12: the recount drops an entry ending below 7 and keeps
+/// one ending at it, one straddling it and one past it, and another stream's entry is its own. A
+/// purge request keeps the prefix, so the Requested row releases the same.
 #[test]
-fn a_queues_trimmed_intervals_release_the_entries_inside_them() {
+fn a_queues_trimmed_prefix_releases_the_entries_below_it() {
     let q = hash(false, 3);
     let input = chunk(q);
     let object = encode(std::slice::from_ref(&input)).unwrap();
@@ -386,25 +385,22 @@ fn a_queues_trimmed_intervals_release_the_entries_inside_them() {
         last,
         ..base.clone()
     };
-    let trimming = gc::Head {
-        state: gc::HeadState::Trimming,
-        not_before_ms: 0,
-        head: 12,
-        reclaimed: 0,
-    };
-    let rows = [(gc::head_key(&q), gc::encode_head(&trimming))];
-    let mut heads = Released::of(&rows).unwrap();
-    assert_eq!(heads.streams(), [q]);
-    heads.add_intervals(q, &[]);
-    assert!(!heads.holds(&q, &at(4, 9)), "no interval releases nothing");
-    heads.add_intervals(q, &[Interval { first: 4, last: 9 }]);
-    let entries = [at(0, 3), at(4, 6), at(7, 9), at(8, 10), at(10, 11)];
-    let held: Vec<bool> = entries.iter().map(|e| heads.holds(&q, e)).collect();
-    assert_eq!(held, [false, true, true, false, false]);
-    assert!(
-        !heads.holds(&hash(false, 4), &at(4, 9)),
-        "another stream's entry"
-    );
+    let entries = [at(0, 3), at(4, 6), at(7, 7), at(6, 8), at(8, 11)];
+    for state in [gc::HeadState::Trimming, gc::HeadState::Requested] {
+        let head = gc::Head {
+            state,
+            ..gc::Head::trimming(12, 7)
+        };
+        let heads = Released::of(&[(gc::head_key(&q), gc::encode_head(&head))]).unwrap();
+        assert_eq!(heads.heads(), 1, "{state:?}");
+        let held: Vec<bool> = entries.iter().map(|e| heads.holds(&q, e)).collect();
+        assert_eq!(held, [true, true, false, false, false], "{state:?}");
+        assert!(
+            !heads.holds(&hash(false, 4), &at(0, 3)),
+            "another stream's entry"
+        );
+    }
+    assert_eq!(Released::default().heads(), 0);
 }
 
 /// **A child counts no chunk a newer object superseded.** The two-stream object `OBJECT` was folded

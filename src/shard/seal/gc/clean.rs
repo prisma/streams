@@ -43,22 +43,23 @@
 //!   recount's interval);
 //! - a native queue (a stream with a queue state row; S3b-DESIGN §7.4, the
 //!   cleaner ruling of 2026-11-16): live (`'H'` absent or Trimming, not
-//!   deleting), its live set loses what its trim released, below `reclaimed`
-//!   or inside a `'k'` interval; Requested, Purged or deleting, it is the
-//!   purge's. An object holding a queue chunk nothing holds any more waits
-//!   for the trim (backs off). The saving counts a month when the copy holds
-//!   an ordinary chunk, else until its queue chunks' latest hold
-//!   (`clean_pays_over`); a queue's chunks are never joined in the copy;
+//!   deleting), its live set loses what its trim released, below
+//!   `reclaimed`; Requested, Purged or deleting, it is the purge's. An object
+//!   holding a queue chunk nothing holds any more waits for the trim (backs
+//!   off), which reaches it once nothing holds a chunk before it. The saving
+//!   counts a month when the copy holds an ordinary chunk, else until its
+//!   queue chunks' latest hold (`clean_pays_over`); a queue's chunks are never
+//!   joined in the copy;
 //! - the live chunks are fetched (ranged GETs, self-verifying) and the copy
 //!   object PUT before the refcount lock, within a pass budget of bytes and
 //!   GETs, under the process's one merge permit: what a pass holds is inside
 //!   the merge's budget line (`spill::budget::MERGE_BUFFER_BYTES`);
 //! - under the lock every copied chunk is checked again (still in its
-//!   stream's live set, a queue's `'H'` row and intervals read again, never
-//!   from the gather); any change abandons the copy object whole
-//!   (its claim drops, the sweep deletes it). Then one batch: the old
-//!   objects' decrements, the copy's `'K'`, `'R'` and `'O'` rows; the copy's
-//!   entries are published before it and withdrawn if it fails.
+//!   stream's live set, a queue's `'H'` row read again, never from the
+//!   gather); any change abandons the copy object whole (its claim drops, the
+//!   sweep deletes it). Then one batch: the old objects' decrements, the
+//!   copy's `'K'`, `'R'` and `'O'` rows; the copy's entries are published
+//!   before it and withdrawn if it fails.
 //!
 //! No pass while the shard log is at its L0 watermark's yield mark.
 
@@ -72,7 +73,6 @@ use slatedb::WriteBatch;
 
 use super::trim::{Hold, LiveQueue, QueueView};
 use super::{GcError, duration_ms, lock};
-use crate::native_queue::intervals::Released;
 use crate::shard::ShardEngine;
 use crate::spill::directory::{self, DirEntry};
 use crate::spill::gc::{self, Decrements, HeadState, Refcount};
@@ -472,9 +472,9 @@ impl ShardEngine {
     /// What of `hash` still counts, read now (S3b-DESIGN §7.4, the cleaner
     /// ruling of 2026-11-16, Q1 and Q4): an ordinary stream's live entries;
     /// a live queue's (a state row, not deleting; `'H'` absent or Trimming)
-    /// less what its trim released, below `reclaimed` or inside a `'k'`
-    /// interval. `None` when its chunks are the purge's: `'H'` Requested or
-    /// Purged, a deleting queue, or a Trimming row with no state row.
+    /// less what its trim released, below `reclaimed`. `None` when its chunks
+    /// are the purge's: `'H'` Requested or Purged, a deleting queue, or a
+    /// Trimming row with no state row.
     async fn counted(&self, hash: [u8; 16]) -> Result<Option<Counted>, GcError> {
         let head = self.head_row(&hash).await?;
         if head.is_some_and(|h| h.state != HeadState::Trimming) {
@@ -488,9 +488,7 @@ impl ShardEngine {
         let mut entries =
             gc::live_entries(self.index_entries(hash).await?).map_err(GcError::Index)?;
         if let Some(head) = head {
-            let trimmed = self.intervals(&hash).await.map_err(GcError::Store)?;
-            let released = Released::new(head.reclaimed, &trimmed);
-            entries.retain(|e| !released.holds(e.first, e.last));
+            entries.retain(|e| e.last >= head.reclaimed);
         }
         Ok(Some(Counted { entries, queue }))
     }
@@ -657,8 +655,8 @@ impl ShardEngine {
     }
 
     /// Under the refcount lock: every copied chunk's stream still counts
-    /// the chunk (`counted`, its `'H'` row and intervals read again now,
-    /// never the gather's).
+    /// the chunk (`counted`, its `'H'` row read again now, never the
+    /// gather's).
     async fn still_live(&self, by_stream: &ByStream<DirEntry>) -> Result<bool, GcError> {
         for (hash, chunks) in by_stream {
             let Some(live) = self.counted(*hash).await? else {

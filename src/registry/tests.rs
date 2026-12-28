@@ -244,13 +244,13 @@ async fn layout_gate_refuses_foreign_namespaces() {
         err.to_string().contains("unsupported_storage_layout"),
         "wrong refusal: {err}"
     );
-    // A complete descriptor of the layout before this one (a queue's tail
-    // among its own rows) is refused with the operator's diagnostic.
+    // A complete descriptor of the layout before this one (a queue's released
+    // intervals) is refused with the operator's diagnostic.
     let mut framed = desc("framed", "00000000000000000000000000000002", false);
-    framed.layout_version = 10;
+    framed.layout_version = 11;
     put_raw(&store, "framed", &serde_json::to_vec(&framed).unwrap()).await;
-    let err = reg.get(&ts("framed")).await.expect_err("layout 10 refused");
-    let refusal = "'framed' has layout 10 (this binary reads only 11)";
+    let err = reg.get(&ts("framed")).await.expect_err("layout 11 refused");
+    let refusal = "'framed' has layout 11 (this binary reads only 12)";
     assert!(err.to_string().contains(refusal), "wrong refusal: {err}");
     // A current-layout descriptor round-trips.
     let d = desc("fresh", "00000000000000000000000000000001", false);
