@@ -389,7 +389,7 @@ pub struct CliArgs {
     /// the compact descriptors and ETags hot slots leave behind, so a
     /// stream read past its TTL revalidates with an unbilled 304. Unset:
     /// an eighth of `ADMIT_RSS_SHED_MB` (62 at the 500 default), or 64
-    /// when the shed line is off. An ordinary entry is charged 249 bytes.
+    /// when the shed line is off. An ordinary entry is charged 86 bytes.
     #[arg(long, env = "REGISTRY_RETAIN_MB")]
     pub(crate) registry_retain_mb: Option<u64>,
 

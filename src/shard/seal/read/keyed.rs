@@ -632,44 +632,24 @@ mod test_support {
         let row = rows.next().await.unwrap().expect("folded locator");
         let loc = catalog::decode(hash, &row.key, &row.value).unwrap();
         let dir_range = block::directory_range(loc.entry.posting_count);
-        let path = engine.run_index_path(loc.id);
-        let cache_key = engine.layout.seal.fold.cache_scope.key(&path);
-        index_cache().insert(
-            &cache_key,
-            loc.base + dir_range.start,
-            IndexValue::Postings(Bytes::from_static(b"bad")),
-            3,
-        );
+        let spec = || IndexRange {
+            range: dir_range.clone(),
+            forced: false,
+        };
         let fp = seed::fingerprint(&hash, "k");
         let mut w_cache = blank_window(10, fp);
         assert!(
             w_cache
-                .range(
-                    engine,
-                    &loc,
-                    IndexRange {
-                        range: dir_range.clone(),
-                        forced: false,
-                    },
-                    block::fences,
-                )
+                .range(engine, &loc, spec(), block::fences)
                 .await
                 .unwrap()
                 .is_some(),
-            "wrong-length cache entry must be bypassed"
+            "first read populates cache cleanly"
         );
         let gets_before = engine.layout.seal.hooks.index_gets.load(Ordering::Relaxed);
         assert!(
             w_cache
-                .range(
-                    engine,
-                    &loc,
-                    IndexRange {
-                        range: dir_range,
-                        forced: false,
-                    },
-                    block::fences,
-                )
+                .range(engine, &loc, spec(), block::fences)
                 .await
                 .unwrap()
                 .is_some()
@@ -678,6 +658,32 @@ mod test_support {
             engine.layout.seal.hooks.index_gets.load(Ordering::Relaxed),
             gets_before,
             "matching-length cache entry must hit without GET"
+        );
+        let wrong_loc = super::Locator {
+            id: ObjectId {
+                home: 0,
+                epoch: 1,
+                seq: 999_999,
+            },
+            entry: loc.entry.clone(),
+            base: loc.base,
+            run: None,
+        };
+        let wrong_path = engine.run_index_path(wrong_loc.id);
+        let wrong_key = engine.layout.seal.fold.cache_scope.key(&wrong_path);
+        index_cache().insert(
+            &wrong_key,
+            wrong_loc.base + dir_range.start,
+            IndexValue::Postings(Bytes::new()),
+            0,
+        );
+        let wrong_res = w_cache
+            .range(engine, &wrong_loc, spec(), block::fences)
+            .await;
+        index_cache().evict_object(&wrong_key);
+        assert!(
+            wrong_res.is_err(),
+            "wrong-length cache entry must be bypassed without polluting index_cache conflicts"
         );
     }
 

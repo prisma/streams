@@ -324,7 +324,7 @@ impl AppState {
 
     fn next_etag(&self) -> String {
         format!(
-            "\"e{:016x}\"",
+            "\"e{:031x}\"",
             self.etag_counter.fetch_add(1, Ordering::Relaxed)
         )
     }

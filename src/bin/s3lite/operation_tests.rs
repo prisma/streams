@@ -51,6 +51,16 @@ async fn conditional_object_writes_keep_the_original_cas_result() {
     .await;
     assert_eq!(created.status(), StatusCode::OK);
     let first_etag = created.headers()["etag"].clone();
+    let hex = first_etag
+        .to_str()
+        .unwrap()
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .expect("s3lite etag must be quoted");
+    assert!(
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "s3lite etag must match S3/Tigris 32-char lowercase hex MD5 format, got {first_etag:?}"
+    );
     let rejected = send(&state, Method::PUT, "/b/key", headers, Body::from("wrong")).await;
     assert_eq!(rejected.status(), StatusCode::PRECONDITION_FAILED);
     let mut headers = HeaderMap::new();
