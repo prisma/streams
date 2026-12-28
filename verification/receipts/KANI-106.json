@@ -4,18 +4,18 @@
       "check": "KANI-106/entity-route",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "7796378e98d3e496454ca3f45848912cb9944562fce717e19cffa560b170465f",
+      "log_sha256": "90a52a4fe07adacb27ad0e7c767e7938b82e98f2cbc566b97abab624fe3a70ef",
       "role": "baseline",
-      "seconds": 39.5,
+      "seconds": 70.7,
       "verdict": "pass"
     },
     {
       "check": "KANI-106/entity-key",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "5107e32eda2809ba73e17b934de3818a56bacfffd7c629d03354725ac57be4e1",
+      "log_sha256": "4d11d2a7ef97625caa0b4c204b122fa509c6b1eeb3bd197a54bbabdb139b346d",
       "role": "baseline",
-      "seconds": 39.5,
+      "seconds": 78.5,
       "verdict": "pass"
     },
     {
@@ -24,15 +24,15 @@
       "failed_checks": [
         "\"a prefix holds an entity exactly when it holds its route\""
       ],
-      "log_sha256": "8a8b9f0d490e2c75b36d421ad4f86d88e7438be991be09ed1296d25ca5624250",
+      "log_sha256": "54e2fbbd10b0634a82785e75d504045af00e60b02edf29b7813c12901daae437",
       "mutated": {
         "src/keyspace.rs": {
-          "baseline": "cebd8ab13d2346eb347bfbda23c77aa05ca6236d9951e4419d37db7eef7c6cbf",
-          "control": "f6ea0584f526632ea9fe4b25451002090a9319bf33c0b565aa27e1abd8d3b40b"
+          "baseline": "630d58c38144022ea578429f9357931487937c9cc3f1c255b3e46666289374f5",
+          "control": "f99cbcc4143130a77b604ce5f5d2e0c791e366f83f7f487ddd753ab16588cc86"
         }
       },
       "role": "negative-control",
-      "seconds": 38.5,
+      "seconds": 93.8,
       "verdict": "fail"
     },
     {
@@ -41,15 +41,15 @@
       "failed_checks": [
         "\"a prefix holds an entity exactly when it holds its route\""
       ],
-      "log_sha256": "4e312dfb1625af51c0735171837b9139f7a38ec06bafbe207c8fb0db68e825cd",
+      "log_sha256": "7dcd9ae0b96d32575dfe8a6860ec20ba071df1c7a2764359acee0620b5dc24c0",
       "mutated": {
         "src/keyspace.rs": {
-          "baseline": "cebd8ab13d2346eb347bfbda23c77aa05ca6236d9951e4419d37db7eef7c6cbf",
-          "control": "cd6da30e148f83ebd89d0a603617808f1d89429eb62e242e1018fb9ffd24f4a9"
+          "baseline": "630d58c38144022ea578429f9357931487937c9cc3f1c255b3e46666289374f5",
+          "control": "38460397346dd754313a890b8ecd89c34243d82470dd5ec28c103cf62a9ce9cd"
         }
       },
       "role": "negative-control",
-      "seconds": 72.3,
+      "seconds": 90.3,
       "verdict": "fail"
     },
     {
@@ -58,15 +58,15 @@
       "failed_checks": [
         "\"an entity key lies in its hash's range\""
       ],
-      "log_sha256": "62804ebf937528b447a4b32e7dc2d261f561085d27f1c42493da2efbc142a259",
+      "log_sha256": "1d33b581941315a4b9f8828f27298fa12103a86762377749f51bc48efe960d9b",
       "mutated": {
         "src/keyspace.rs": {
-          "baseline": "cebd8ab13d2346eb347bfbda23c77aa05ca6236d9951e4419d37db7eef7c6cbf",
-          "control": "b3bfbd3c907630418e850650819ebc32b8398c8f18f214207a83ac7c817d5f7c"
+          "baseline": "630d58c38144022ea578429f9357931487937c9cc3f1c255b3e46666289374f5",
+          "control": "a375aef9fb36f62e21670d6bc15b4d0c7cf1c17690863388e7c038fc91e6661a"
         }
       },
       "role": "negative-control",
-      "seconds": 74.0,
+      "seconds": 251.8,
       "verdict": "fail"
     },
     {
@@ -75,7 +75,7 @@
       "failed_checks": [
         "\"an entity key never lies in the sentinel\""
       ],
-      "log_sha256": "3403c7b8b1b8f435a5f7ed511cc189c8cedbc70bf70dabc2079cbbd2ee798fb0",
+      "log_sha256": "60ca906b3157774d81545c41a48f78c40b0bc6e8314dcdba0334d6a15c4ce67d",
       "mutated": {
         "src/keyspace/proofs.rs": {
           "baseline": "ed89e7c097a5efdd13424edfc64ea6e1e488683c002fe3608ce544f599bfe894",
@@ -83,7 +83,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 39.8,
+      "seconds": 50.4,
       "verdict": "fail"
     }
   ],
@@ -100,7 +100,7 @@
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
-      "src/keyspace.rs": "cebd8ab13d2346eb347bfbda23c77aa05ca6236d9951e4419d37db7eef7c6cbf",
+      "src/keyspace.rs": "630d58c38144022ea578429f9357931487937c9cc3f1c255b3e46666289374f5",
       "src/keyspace/proofs.rs": "ed89e7c097a5efdd13424edfc64ea6e1e488683c002fe3608ce544f599bfe894",
       "src/keyspace/range.rs": "3f76210fbe57ae47081362c7f1007069b2212593f13242fa8040dc87a1f4c607",
       "verification/kani/controls/KANI-106-family-byte-first.patch": "6f55f945effde431e84bef801ebba0358fb4cc30dba95ff78e67213f3683d35b",
@@ -220,10 +220,10 @@
       }
     }
   },
-  "inputs_sha256": "fa68b16870eebe748d558679d521a28aeb66e30c88fb7b9b75e9401589a4a0d6",
+  "inputs_sha256": "ad2bbdda6be4ef21432b990d124cdf6201f8d7dde2cb2e395798fe9308b9c30d",
   "run_on": {
     "dirty_tree": false,
-    "revision": "c37107ac46bafd919bf2a99877e11ab1b6bbb4f6"
+    "revision": "40f5860c53c700e2cd8c1dc04da8cbbf66a184cd"
   },
   "schema": 2,
   "tools": {

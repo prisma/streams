@@ -2,71 +2,71 @@
   "checks": [
     {
       "check": "KANI-110/frontier",
-      "covers": 5,
-      "covers_satisfied": 5,
+      "covers": 4,
+      "covers_satisfied": 4,
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "f043f21f398bd25a122be262877be09df80ea7a6e068034993e950cf04220682",
+      "log_sha256": "e5917e886e4cc4e0090996ea742c49f11d8fa5a9a0e27d47f800536d13b72627",
       "role": "baseline",
-      "seconds": 52.8,
+      "seconds": 49.7,
       "verdict": "pass"
     },
     {
       "check": "KANI-110/nc-lease-past-retention",
-      "covers": 5,
-      "covers_satisfied": 4,
+      "covers": 4,
+      "covers_satisfied": 3,
       "expected": "fail:a message is leased only before its retention end",
       "failed_checks": [
         "\"a message is leased only before its retention end\""
       ],
-      "log_sha256": "fe0004a52b6ac98e21a6c98bc37a4ac05294c2f278c8382f938640bcfbecb423",
+      "log_sha256": "589706d4f40613f31906c93d74e0ac75bf86fd6178721a9b3760d157f07bb793",
       "mutated": {
         "src/native_queue/frontier.rs": {
-          "baseline": "81d640803db29dae08efbe1594f86c599d438e20a4cc62ff4fca857d0ea7abc9",
-          "control": "dace8eadf115f87001b614f4cf53bb107f2e24211a0781fbae1f9051b17748d8"
+          "baseline": "7f2e04a360801b57e00c9bf12cfb3df9b4c3e3f7c2bc3a97a2a3f5aab7c7945e",
+          "control": "da586029e9c90507ef5aaadf84b29a1ec7e78ecd6831db7aff526d315ff77dea"
         }
       },
       "role": "negative-control",
-      "seconds": 121.1,
+      "seconds": 50.6,
       "verdict": "fail"
     },
     {
       "check": "KANI-110/nc-cancel-before-skip",
-      "covers": 5,
-      "covers_satisfied": 5,
-      "expected": "fail:only a cancel bit, and no skip bit, passes it as cancelled",
+      "covers": 4,
+      "covers_satisfied": 4,
+      "expected": "fail:only a cancelled marker, and no scheduled one, passes it as cancelled",
       "failed_checks": [
-        "\"only a cancel bit, and no skip bit, passes it as cancelled\""
+        "\"only a cancelled marker, and no scheduled one, passes it as cancelled\""
       ],
-      "log_sha256": "444a516f9ed4026f18bffa5b1ab7f4304f08e4d36a237cf75b08eae372dd8dd5",
+      "log_sha256": "4e9751b9f3d1afc9c032e735c218f9c46513c3b1bc957d446ea4e252b3ab8604",
       "mutated": {
         "src/native_queue/frontier.rs": {
-          "baseline": "81d640803db29dae08efbe1594f86c599d438e20a4cc62ff4fca857d0ea7abc9",
-          "control": "3dcc22b7b3aafd6ec694bf9eb58ecbe25b6b87e46d2d0ea71db248430e13ac7b"
+          "baseline": "7f2e04a360801b57e00c9bf12cfb3df9b4c3e3f7c2bc3a97a2a3f5aab7c7945e",
+          "control": "26d307644e10b92a04ec6947d90725ad67de5983d373ef284b0ca3d639abd823"
         }
       },
       "role": "negative-control",
-      "seconds": 90.0,
+      "seconds": 67.1,
       "verdict": "fail"
     },
     {
       "check": "KANI-110/nc-wrapping-retention-end",
-      "covers": 5,
-      "covers_satisfied": 5,
+      "covers": 4,
+      "covers_satisfied": 4,
       "expected": "fail:a message enters the gap only from its retention end",
       "failed_checks": [
         "\"a message is leased only before its retention end\"",
         "\"a message enters the gap only from its retention end\""
       ],
-      "log_sha256": "61734d3656e89d81bddfa82e5199e8a62ce74fadbd782206c3862c510a21ec0c",
+      "log_sha256": "d0f4be978911b625f695793251679923e59fd46c7c7ecdbd91f767136c3304c8",
       "mutated": {
         "src/native_queue/frontier.rs": {
-          "baseline": "81d640803db29dae08efbe1594f86c599d438e20a4cc62ff4fca857d0ea7abc9",
-          "control": "1f22806946219f4dad4540c23090c545d6d9f0695594529b58d5291d72c2adcc"
+          "baseline": "7f2e04a360801b57e00c9bf12cfb3df9b4c3e3f7c2bc3a97a2a3f5aab7c7945e",
+          "control": "19a7dc06c2d9185d92d237bd3a2524bee439fe9a3ac6960730c71b9f11c0ebcf"
         }
       },
       "role": "negative-control",
-      "seconds": 89.3,
+      "seconds": 76.8,
       "verdict": "fail"
     }
   ],
@@ -83,14 +83,13 @@
       "build.rs": "80d031fd07ba3796cf6a5059c8af33424842f3dbf3810d54a746e69ac5d71f66",
       "rust-toolchain.toml": "85db324345b7937c49ea2ac8b962d741f710719f4f751cab809985cbe6afbe3c",
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
-      "src/native_queue/frontier.rs": "81d640803db29dae08efbe1594f86c599d438e20a4cc62ff4fca857d0ea7abc9",
-      "src/native_queue/frontier/proofs.rs": "37e802f29edcffa39e47c59b735e0a98499c0887a62fc46ebd0fdcf05fb36ad5",
-      "src/native_queue/range.rs": "303cbcb1fbe3fb03d48ebc74ebb88f64aba6503f2b0ae28f9ed43d0667775579",
-      "verification/kani/controls/KANI-110-cancel-before-skip.patch": "8515ade6c7ba8447d8a198eaa08767963e0213c073774dd192a3cafef315af89",
-      "verification/kani/controls/KANI-110-lease-past-retention.patch": "613eca16d755788b2018f6e73916dfae85e227d1a4101749d0447410d44b5229",
-      "verification/kani/controls/KANI-110-wrapping-retention-end.patch": "87664c88948d88bd6ac19431748352620826f1bfcf03f62acafc74a9bde07a27"
+      "src/native_queue/frontier.rs": "7f2e04a360801b57e00c9bf12cfb3df9b4c3e3f7c2bc3a97a2a3f5aab7c7945e",
+      "src/native_queue/frontier/proofs.rs": "35c27362fbcf23c79de120a4334a72c32d18a13ab948e5528f9613318950185e",
+      "verification/kani/controls/KANI-110-cancel-before-skip.patch": "9565f43839502290c60031f493486848fbc2ef2be4eff0a004250d465c73b757",
+      "verification/kani/controls/KANI-110-lease-past-retention.patch": "c68a80cc6ef9d8e2cb11816b67ec00a26f6b522efa1bf47aeb6661a116347791",
+      "verification/kani/controls/KANI-110-wrapping-retention-end.patch": "c022ba03b3a0def4b1fe53f1056d355784d99f0ba623ccea859c0e4217180a1f"
     },
-    "manifest_entry": "2cf794bf1d4cc8700c2ff117a472895a39c636303e0df7ff9253b6c9299d9a87",
+    "manifest_entry": "3c8bb68228cacf3b2e32ff8cfb45085addd94d77d9c431bc0c965e9115baea41",
     "pins": {
       "formal": {
         "cbmc": "6.11.0",
@@ -202,16 +201,16 @@
       }
     }
   },
-  "inputs_sha256": "5a61e38f0bfdb3de35dd6c7fd885e0b96b5e33760233cb4319847d7a7b0e8bde",
+  "inputs_sha256": "150f9c7ca84085302a4a0dc73889eec6e6b3076be369f9e2185c7bfcdf79aa82",
   "run_on": {
     "dirty_tree": false,
-    "revision": "c5bb168a6f0ed8dfc36c5ff73d0db5b1e13823f4"
+    "revision": "40f5860c53c700e2cd8c1dc04da8cbbf66a184cd"
   },
   "schema": 2,
   "tools": {
-    "java": "21.0.13.1",
+    "java": "17.0.1",
     "kani": "0.68.0",
-    "platform": "x86_64-unknown-linux-gnu",
+    "platform": "aarch64-apple-darwin",
     "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     "tlc": "2.19"
   }
