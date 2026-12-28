@@ -302,7 +302,7 @@ async fn a_sweep_asks_for_sealed_pages_only_once_the_lanes_expiry_is_due() {
     let (e, db, c) = clocked("nq-sealed-due", QueueConfig::default()).await;
     let later = SendMessage {
         deliver_at: Some(c + DAY_MS),
-        ..msg("later")
+        ..msg(&super::reads::noise(4_096, 1))
     };
     op(&e, send_op(vec![later])).await.unwrap();
     seal(&e).await;

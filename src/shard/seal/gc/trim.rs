@@ -1,15 +1,11 @@
 //! A live queue's trim (S3b-DESIGN §4.3, §7.3): the gc retires the sealed
 //! chunks of a queue that nothing references any more.
 //!
-//! **Why no read of queue state has to be fresh.** A queue's needed set
-//! `N = {o < frontier : o referenced} ∪ [frontier, ∞)` only shrinks: the
-//! frontier only moves on, a reference (an open delivery, an unresolved
-//! scheduled message) is only ever created at or past the frontier, and a
-//! resolved one never comes back. So any durable reading of `N` covers
-//! every later `N`, and the gc may retire anything outside a durable
-//! reading, with no lock against the committer, as long as it reads the
-//! frontier first and the references after. This is the keystone of the
-//! design.
+//! **Why no read of queue state has to be fresh.** A queue's needed set only
+//! shrinks (`queue_refs`), so any reading of it covers every later one, and the
+//! gc may retire anything outside one, with no lock against the committer, as
+//! long as the frontier it goes by is durable and every reference is read from
+//! one snapshot. This is the keystone of the design.
 //!
 //! The pass (part 2 step 3) and the reads the cleaner makes through it
 //! (`intervals`, `queue_view`, `chunk_hold`) live here; the rows it keeps are the
@@ -24,7 +20,6 @@ use super::GcError;
 use crate::native_queue::hints::{self, HintRanges};
 use crate::native_queue::intervals::{self, Interval, Released};
 use crate::native_queue::keys;
-use crate::native_queue::range::{RangeRow, index_of};
 use crate::native_queue::rows::StateRow;
 use crate::shard::ShardEngine;
 use crate::spill::directory::DirEntry;
@@ -224,31 +219,17 @@ impl ShardEngine {
         Ok((out, last))
     }
 
-    /// One queue's part of a pass: its frontier first, then its references
-    /// chunk by chunk (§4.3); its rows staged into the pass.
+    /// One queue's part of a pass: its references once, then chunk by chunk
+    /// what they let go; its rows staged into the pass.
     async fn trim_queue(
         &self,
         hash: [u8; 16],
         ranges: &[(u64, u64)],
         pass: &mut Pass,
     ) -> Result<(), GcError> {
-        let state = self
-            .db
-            .get_with_options(keys::state(&hash), &remote_read())
-            .await
-            .map_err(store)?;
-        let Some(state) = state
-            .as_deref()
-            .map(StateRow::decode)
-            .transpose()
-            .map_err(store)?
-        else {
+        let Some(refs) = self.queue_refs(&hash).await? else {
             return Ok(());
         };
-        if state.deleting {
-            return Ok(());
-        }
-        let frontier = state.frontier;
         let before = match self.head_row(&hash).await? {
             None => Released::new(0, &[]),
             Some(h) if h.state == HeadState::Trimming => {
@@ -266,7 +247,8 @@ impl ShardEngine {
                 continue;
             }
             pass.report.examined += 1;
-            if c.last < frontier && !self.queue_refs_in(&hash, c.first, c.last).await? {
+            let end = c.last.saturating_add(1);
+            if c.last < refs.frontier && refs.first_in(c.first, end).await?.is_none() {
                 sgc::decrement(&mut pass.decrements, &c);
                 released.release(c.first, c.last);
                 pass.report.released += 1;
@@ -275,7 +257,7 @@ impl ShardEngine {
         if released != before {
             super::super::queue_skip::advance_reclaimed_over_skip_gaps(&live, &mut released);
         }
-        self.stage_trim_rows(hash, (&before, &released, frontier), &again, pass);
+        self.stage_trim_rows(hash, (&before, &released, refs.frontier), &again, pass);
         Ok(())
     }
 
@@ -298,44 +280,6 @@ impl ShardEngine {
             })
             .cloned()
             .collect()
-    }
-
-    /// Whether anything still references an offset of `[first, last]`: an
-    /// open delivery, or an unresolved scheduled message's bit (§7.3).
-    async fn queue_refs_in(&self, hash: &[u8; 16], first: u64, last: u64) -> Result<bool, GcError> {
-        Ok(self.open_in(hash, first, last).await? || self.sbits_in(hash, first, last).await?)
-    }
-
-    /// Whether an open delivery lies in `[first, last]`.
-    async fn open_in(&self, hash: &[u8; 16], first: u64, last: u64) -> Result<bool, GcError> {
-        let from = keys::by_offset(hash, keys::DELIVERY, first);
-        let to = keys::by_offset(hash, keys::DELIVERY, last.saturating_add(1));
-        let mut open = self
-            .db
-            .scan_with_options(from..to, &remote_scan())
-            .await
-            .map_err(store)?;
-        Ok(open.next().await.map_err(store)?.is_some())
-    }
-
-    /// Whether an unresolved scheduled message's bit lies in `[first, last]`:
-    /// each range row is asked only for its own span's offsets.
-    async fn sbits_in(&self, hash: &[u8; 16], first: u64, last: u64) -> Result<bool, GcError> {
-        for index in index_of(first)..=index_of(last) {
-            let raw = self
-                .db
-                .get_with_options(keys::by_offset(hash, keys::RANGE, index), &remote_read())
-                .await
-                .map_err(store)?;
-            let Some(raw) = raw else {
-                continue;
-            };
-            let row = RangeRow::decode(&raw).map_err(store)?;
-            if (first..=last).any(|o| index_of(o) == index && row.sbits.contains(o)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// A queue's rows of the pass: its interval changes and Trimming row
@@ -397,11 +341,12 @@ impl ShardEngine {
 
     /// When nothing will hold the chunk `[first, last]` of the live queue
     /// `hash` (`q`, read before it) any more, at `now`: the latest of its
-    /// open deliveries' hard expiries (cycle deadline plus failure
-    /// retention), `now` plus twice the retention plus the failure retention
-    /// for a scheduled message's bit in it, and `now` plus the retention plus
-    /// the failure retention for a chunk at or past the frontier; free when
-    /// nothing holds it, so the trim will give it back.
+    /// deliveries' hard expiries (cycle deadline plus failure retention),
+    /// `now` plus twice the retention plus the failure retention for a
+    /// scheduled message in it, and `now` plus the retention plus the failure
+    /// retention for a chunk at or past the frontier; free when nothing holds
+    /// it, so the trim will give it back, and when the queue went meanwhile, so
+    /// its purge will.
     pub(crate) async fn chunk_hold(
         &self,
         hash: &[u8; 16],
@@ -410,19 +355,15 @@ impl ShardEngine {
         now: i64,
     ) -> Result<Hold, GcError> {
         let (first, last) = span;
+        let Some(refs) = self.queue_refs(hash).await? else {
+            return Ok(Hold::Free);
+        };
+        let end = last.saturating_add(1);
         let mut until = None;
-        let from = keys::by_offset(hash, keys::DELIVERY, first);
-        let to = keys::by_offset(hash, keys::DELIVERY, last.saturating_add(1));
-        let mut rows = self
-            .db
-            .scan_with_options(from..to, &remote_scan())
-            .await
-            .map_err(store)?;
-        while let Some(kv) = rows.next().await.map_err(store)? {
-            let row = crate::native_queue::rows::DeliveryRow::decode(&kv.value).map_err(store)?;
-            later(&mut until, row.cycle_deadline.saturating_add(q.failure_ms));
+        if let Some(cycle) = refs.last_cycle_in(first, end).await? {
+            later(&mut until, cycle.saturating_add(q.failure_ms));
         }
-        if self.sbits_in(hash, first, last).await? {
+        if refs.scheduled(first, end).await?.is_some() {
             let twice = q.retention_ms.saturating_mul(2);
             later(
                 &mut until,

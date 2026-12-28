@@ -35,6 +35,21 @@ async fn send(e: &ShardEngine, tags: &[u8]) -> Result<Vec<(u64, bool)>, NqRefusa
     }
 }
 
+/// A duplicate is answered with the first message's offset and takes no room; a
+/// message past the queue's own cap is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_duplicate_dedup_key_returns_the_original_and_the_budget_refuses_past_it() {
+    let cfg = QueueConfig {
+        max_queued_messages: Some(2),
+        ..QueueConfig::default()
+    };
+    let (e, _db, _c) = clocked("nq-dedup", cfg).await;
+    assert_eq!(send(&e, &[5]).await, Ok(vec![(0, false)]));
+    assert_eq!(send(&e, &[5]).await, Ok(vec![(0, true)]));
+    assert_eq!(send(&e, &[6]).await, Ok(vec![(1, false)]));
+    assert_eq!(send(&e, &[7]).await, Err(NqRefusal::QueueFull));
+}
+
 /// The families of the queue's rows, in key order.
 async fn families(db: &slatedb::Db) -> Vec<u8> {
     let prefix = crate::keyspace::queue_row(&HASH, 0);

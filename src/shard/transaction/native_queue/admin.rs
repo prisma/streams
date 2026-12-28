@@ -1,15 +1,18 @@
 //! Queue lifecycle and operator actions (docs/QUEUES-DESIGN.md §6.6-§6.7,
 //! §7.3, §8.2 "Queue delete"). What an operator only reads is not the
 //! committer's (`native_queue_submit::reads`).
+use std::collections::BTreeMap;
+
 use super::stage::{NativeStage, family_range};
 use super::*;
-use crate::native_queue::rows::{DState, StateRow};
+use crate::native_queue::delivery::{DState, Delivery, DeliveryRow};
+use crate::native_queue::rows::StateRow;
 use crate::native_queue::{GroupConfig, QueueConfig};
 use crate::tenant::ProjectId;
 
 /// Every row family a queue owns, deleted family by family (§8.2), its
 /// state row last. Its pages are its stream's, not rows of these families.
-const FAMILIES: [u8; 10] = [
+const FAMILIES: [u8; 11] = [
     keys::SCHEDULED_AT,
     keys::AVAIL,
     keys::DELIVERY,
@@ -17,7 +20,8 @@ const FAMILIES: [u8; 10] = [
     keys::RETRIES,
     keys::FAILED,
     keys::FAIL_EXPIRY,
-    keys::RANGE,
+    keys::CANCELLED,
+    keys::SKIP_SCHEDULED,
     keys::DEDUP,
     keys::STATE,
 ];
@@ -45,16 +49,18 @@ impl CommitTransaction<'_> {
                 Err(NqRefusal::ConfigConflict)
             };
         }
+        let now = now_ms();
         st.state = StateRow {
             cfg: cfg.clone(),
             jitter: keys::jitter_seed(&hash),
             frontier: local.fields.next,
+            next_inline_id: first_inline_id(now),
             project_id: Some(project),
             ..StateRow::default()
         };
         st.container = st.state.container();
         st.exists = true;
-        Self::nq_tick(st, now_ms());
+        Self::nq_tick(st, now);
         Ok(NqOut::Config { cfg, created: true })
     }
 
@@ -125,7 +131,7 @@ impl CommitTransaction<'_> {
     }
 
     /// Cancel queue-wide (§6.7; S3b-DESIGN §5.6): a held message ends, its
-    /// holder seeing `stale`; an unresolved scheduled one ends; an untaken
+    /// holder seeing `stale`; an untaken scheduled one ends; an untaken
     /// immediate one is marked for the frontier, which passes it and takes
     /// its bytes off the queued gauge then (a cancel reads no page).
     pub(super) async fn nq_cancel(
@@ -136,9 +142,10 @@ impl CommitTransaction<'_> {
         clock: (i64, u64),
     ) -> NqResult {
         let (t, next) = clock;
+        let leases = self.nq_lease_deadlines(&hash, st).await?;
         let mut n = 0u64;
-        for off in offsets {
-            if self.nq_cancel_one(&hash, st, off, next).await? {
+        for id in offsets {
+            if self.nq_cancel_one(&hash, st, id, (&leases, next)).await? {
                 st.state.counters.cancelled += 1;
                 n += 1;
             }
@@ -150,33 +157,55 @@ impl CommitTransaction<'_> {
         })
     }
 
+    /// Every open lease's deadline, by its message's id: a lease is found by
+    /// its deadline, which an id does not say. At most `maxInFlight` rows.
+    async fn nq_lease_deadlines(
+        &self,
+        hash: &[u8; 16],
+        st: &mut NativeStage,
+    ) -> Result<BTreeMap<u64, i64>, NqRefusal> {
+        let limit = usize::try_from(st.state.leased).unwrap_or(usize::MAX);
+        let rows = self.nq_index_scan(hash, st, keys::LEASES, limit).await;
+        let prefix = keys::family(hash, keys::LEASES).len();
+        let rows = rows.map_err(NqRefusal::Internal)?.into_iter();
+        Ok(rows
+            .filter_map(|(key, _)| keys::decode_time_key(prefix, &key))
+            .map(|(deadline, id)| (id, deadline))
+            .collect())
+    }
+
     async fn nq_cancel_one(
         &mut self,
         hash: &[u8; 16],
         st: &mut NativeStage,
-        off: u64,
-        next: u64,
+        id: u64,
+        queue: (&BTreeMap<u64, i64>, u64),
     ) -> Result<bool, NqRefusal> {
-        if let Some(row) = self.nq_delivery(hash, st, off).await? {
-            self.nq_unindex(hash, st, off, &row);
-            let undone = row.state != DState::Failed;
-            self.nq_end_message(hash, st, (off, &row), undone).await?;
+        let (leases, next) = queue;
+        let taken = match leases.get(&id) {
+            Some(deadline) => self.nq_leased(hash, st, (id, *deadline)).await?,
+            None => match self.nq_delivery(hash, st, id).await? {
+                Some(DeliveryRow::Unleased(d)) => Some(d),
+                _ => None,
+            },
+        };
+        if let Some(d) = taken {
+            self.nq_unindex(hash, st, id, &d);
+            let undone = !matches!(d.state, DState::Failed { .. });
+            Self::nq_end_message(st, id, &d, undone);
             return Ok(true);
         }
-        if let Some(sched) = self.nq_scheduled(hash, st, off).await? {
-            self.nq_end_scheduled(hash, st, (off, &sched.facts, sched.inline))
-                .await?;
+        if let Some((facts, page)) = self.nq_scheduled(hash, st, id).await? {
+            self.nq_end_scheduled(hash, st, (id, &facts, page.len()));
             return Ok(true);
         }
-        if off < st.state.frontier || off >= next {
+        if id < st.state.frontier || id >= next {
             return Ok(false);
         }
-        let mut range = self.nq_range(hash, st, off).await?;
-        if range.skip.contains(off) || range.cancel.contains(off) {
+        if self.nq_is_marked(hash, st, id).await? {
             return Ok(false);
         }
-        range.cancel.set(off);
-        Self::nq_set_range(st, off, range);
+        self.nq_mark(hash, st, keys::CANCELLED, id);
         st.state.queued_messages = st.state.queued_messages.saturating_sub(1);
         Ok(true)
     }
@@ -198,12 +227,9 @@ impl CommitTransaction<'_> {
         };
         let (mut redriven, mut capacity) = (0u64, false);
         for off in offsets {
-            let Some(mut row) = self.nq_delivery(&hash, st, off).await? else {
+            let Some(mut row) = self.nq_failed(&hash, st, off).await? else {
                 continue;
             };
-            if row.state != DState::Failed {
-                continue;
-            }
             let cfg = st.state.cfg.clone();
             if st.state.queued_messages + 1 > cfg.max_queued_messages.unwrap_or(u64::MAX)
                 || st.state.queued_bytes + u64::from(row.bytes)
@@ -217,9 +243,7 @@ impl CommitTransaction<'_> {
             row.cycle_deadline = row.facts().hard_expires_at(&cfg);
             row.attempts = 0;
             row.releases = 0;
-            row.cause = None;
             row.code = None;
-            row.failure_expires_at = 0;
             self.nq_retry_at(&hash, st, (off, &mut row), t);
             st.state.queued_messages += 1;
             st.state.queued_bytes += u64::from(row.bytes);
@@ -243,14 +267,11 @@ impl CommitTransaction<'_> {
     ) -> NqResult {
         let mut n = 0u64;
         for off in offsets {
-            let Some(row) = self.nq_delivery(&hash, st, off).await? else {
+            let Some(row) = self.nq_failed(&hash, st, off).await? else {
                 continue;
             };
-            if row.state != DState::Failed {
-                continue;
-            }
             self.nq_unindex(&hash, st, off, &row);
-            self.nq_end_message(&hash, st, (off, &row), false).await?;
+            Self::nq_end_message(st, off, &row, false);
             st.state.counters.discarded += 1;
             n += 1;
         }
@@ -258,6 +279,19 @@ impl CommitTransaction<'_> {
         Ok(NqOut::Ended {
             messages: n,
             ended_ops: st.ended_ops,
+        })
+    }
+
+    /// The failed delivery of the message `id`; `None` when it is not failed.
+    async fn nq_failed(
+        &self,
+        hash: &[u8; 16],
+        st: &NativeStage,
+        id: u64,
+    ) -> Result<Option<Delivery>, NqRefusal> {
+        Ok(match self.nq_delivery(hash, st, id).await? {
+            Some(DeliveryRow::Unleased(d)) if matches!(d.state, DState::Failed { .. }) => Some(d),
+            _ => None,
         })
     }
 
@@ -278,4 +312,12 @@ impl CommitTransaction<'_> {
             .filter_map(|(k, _)| keys::decode_time_key(prefix, k).map(|x| x.1))
             .collect())
     }
+}
+
+/// The first count under `keys::INLINE_BIT` a queue created at `now` gives out.
+/// A queue created again on the stream of a deleted one starts its frontier
+/// past that one's offsets; its inline ids start past that one's too, since no
+/// queue sends 65,536 such messages in every millisecond it exists.
+fn first_inline_id(now: i64) -> u64 {
+    u64::try_from(now).unwrap_or(0) << 16
 }

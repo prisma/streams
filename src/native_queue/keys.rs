@@ -9,18 +9,24 @@
 /// The queue's state row: configuration, clock, cursor, frontier,
 /// counters.
 pub(crate) const STATE: u8 = b's';
-/// A scheduled message's `availableAt`, by offset: how a cancel or a read
-/// by id finds its scheduled entry. Only scheduled messages have one.
+/// A scheduled message's `availableAt`, by id: how a cancel or a read by id
+/// finds its scheduled entry. Only scheduled messages have one, until they are
+/// taken.
 pub(crate) const SCHEDULED_AT: u8 = b'm';
-/// The scheduled index `A_s`: (availableAt, offset) of every unresolved
-/// message sent with a future `deliverAt`. Immediate messages have no
-/// entry: the lane's frontier walks their pages (S3b-DESIGN §4).
+/// The scheduled index `A_s`: (availableAt, id) of every untaken message sent
+/// with a future `deliverAt`. Immediate messages have no entry: the lane's
+/// frontier walks their pages (S3b-DESIGN §4).
 pub(crate) const AVAIL: u8 = b'a';
-/// A range row (`range::RangeRow`), by `offset >> range::SHIFT`.
-pub(crate) const RANGE: u8 = b'x';
-/// Per-message delivery row of the default group.
+/// An untaken immediate message that was cancelled, by offset, empty: the
+/// frontier passes it, and its bytes leave the queued gauge only then (a
+/// cancel reads no page).
+pub(crate) const CANCELLED: u8 = b'c';
+/// A scheduled message whose page the stream holds, by offset, empty, until
+/// the frontier passes it: it is taken from its scheduled entry.
+pub(crate) const SKIP_SCHEDULED: u8 = b'p';
+/// What a message's id finds of its delivery (`delivery::DeliveryRow`).
 pub(crate) const DELIVERY: u8 = b'd';
-/// Lease index `L`: (leaseDeadline, offset).
+/// The open leases: (leaseDeadline, id) → `delivery::Delivery`.
 pub(crate) const LEASES: u8 = b'l';
 /// Retry index `R`: (availableAt, offset).
 pub(crate) const RETRIES: u8 = b'r';
@@ -33,6 +39,12 @@ pub(crate) const DEDUP: u8 = b'u';
 /// A released interval, by its `last` offset (part 2, gc-owned;
 /// `native_queue::intervals`).
 pub(crate) const RELEASED: u8 = b'k';
+
+/// A scheduled message small enough to ride in its queue row has no page in
+/// the queue's stream (`INLINE_PAGE_MAX`): its id is this bit and a count of the
+/// queue's own (`StateRow::next_inline_id`), past every offset, so one `u64`
+/// names either kind and no offset order says anything of it.
+pub(crate) const INLINE_BIT: u64 = 1 << 63;
 
 /// Where a queue row's family byte sits: after the queue's hash and the
 /// `'Q'` family byte.
@@ -87,11 +99,6 @@ pub(crate) fn container_key(container_id: &str) -> [u8; 16] {
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
     out
-}
-
-/// The range row holding `offset`.
-pub(crate) fn range(hash: &[u8; 16], offset: u64) -> Vec<u8> {
-    by_offset(hash, RANGE, super::range::index_of(offset))
 }
 
 pub(crate) fn dedup(hash: &[u8; 16], tag: &[u8; 16]) -> Vec<u8> {
@@ -195,35 +202,41 @@ fn message_offset(hash: &[u8; 16], raw: &[u8; 13]) -> Option<u64> {
     Some(u64::from_be_bytes(raw[5..].try_into().ok()?))
 }
 
-/// Lease tokens: `lt_` + base32 of (incarnation tag, lane, offset, lease
-/// gen).
+/// Lease tokens: `lt_` + base32 of (incarnation tag, lane, id, lease gen,
+/// the lease's first deadline), whose 200 bits are 40 characters exactly. The
+/// deadline is where the lease's one row is, so a settle finds it by one read.
 pub(crate) fn lease_token(hash: &[u8; 16], token: super::Token) -> String {
-    id_string("lt_", &base32::<17, 28>(&lease_raw(hash, token)))
+    id_string("lt_", &base32::<25, 40>(&lease_raw(hash, token)))
 }
 
 pub(crate) fn parse_lease_token(hash: &[u8; 16], s: &str) -> Option<super::Token> {
-    lease_of(hash, &unbase32::<17>(s.strip_prefix("lt_")?.as_bytes())?)
+    lease_of(hash, &unbase32::<25>(s.strip_prefix("lt_")?.as_bytes())?)
 }
 
-/// A lease token's bytes: incarnation tag, lane, offset, lease gen.
-fn lease_raw(hash: &[u8; 16], token: super::Token) -> [u8; 17] {
-    let mut raw = [0u8; 17];
+/// A lease token's bytes: incarnation tag, lane, id, lease gen, first deadline
+/// (a negative time as zero, as `by_time` stores it).
+fn lease_raw(hash: &[u8; 16], token: super::Token) -> [u8; 25] {
+    let deadline = u64::try_from(token.initial_deadline).unwrap_or(0);
+    let mut raw = [0u8; 25];
     raw[..4].copy_from_slice(&hash[12..]);
     raw[4] = LANE;
     raw[5..13].copy_from_slice(&token.offset.to_be_bytes());
-    raw[13..].copy_from_slice(&token.lease_gen.to_be_bytes());
+    raw[13..17].copy_from_slice(&token.lease_gen.to_be_bytes());
+    raw[17..].copy_from_slice(&deadline.to_be_bytes());
     raw
 }
 
-/// The lease a token's bytes name under `hash`: none for another
-/// incarnation or another lane.
-fn lease_of(hash: &[u8; 16], raw: &[u8; 17]) -> Option<super::Token> {
+/// The lease a token's bytes name under `hash`: none for another incarnation,
+/// another lane, or a deadline no index entry can have.
+fn lease_of(hash: &[u8; 16], raw: &[u8; 25]) -> Option<super::Token> {
     if raw[..4] != hash[12..] || raw[4] != LANE {
         return None;
     }
+    let deadline = u64::from_be_bytes(raw[17..].try_into().ok()?);
     Some(super::Token {
         offset: u64::from_be_bytes(raw[5..13].try_into().ok()?),
-        lease_gen: u32::from_be_bytes(raw[13..].try_into().ok()?),
+        lease_gen: u32::from_be_bytes(raw[13..17].try_into().ok()?),
+        initial_deadline: i64::try_from(deadline).ok()?,
     })
 }
 

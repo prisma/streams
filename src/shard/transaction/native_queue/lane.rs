@@ -1,17 +1,16 @@
 //! The lane (S3b-DESIGN §4): an untaken immediate message has no row. The
 //! frontier stands at the lowest immediate offset not yet processed for its
-//! first delivery and walks the queue's pages from there; the range rows
-//! hold the sparse unresolved state: open and scheduled references, the
-//! scheduled and cancelled offsets the frontier passes. Every offset below
-//! the frontier is resolved (no row) or referenced (an open delivery, an
-//! unresolved scheduled message).
+//! first delivery and walks the queue's pages from there; a marker row names
+//! each offset at or past it that it passes without leasing, a scheduled
+//! message's or a cancelled one's. Every offset below the frontier is resolved
+//! (no row) or referenced (a lease, a delivery, a scheduled entry).
 //!
 //! The committer reads a page's clear header only: its offset, time and
 //! length. The envelope is sealed under a key that only requests carry.
 use super::super::CommitTransaction;
 use super::super::overlay::StreamOverlay;
 use super::stage::NativeStage;
-use crate::native_queue::range::{RangeRow, index_of};
+use crate::native_queue::frontier::Marks;
 use crate::native_queue::{NqRefusal, keys};
 
 /// A page at or past the frontier, as the committer reads it.
@@ -21,6 +20,7 @@ pub(super) struct LanePage {
     /// `availableAt`.
     pub ts: i64,
     pub raw: bytes::Bytes,
+    pub marks: Marks,
 }
 
 impl LanePage {
@@ -31,41 +31,93 @@ impl LanePage {
 }
 
 impl CommitTransaction<'_> {
-    /// The range row holding `offset` (empty when absent), through the
-    /// stage's cache so a group's operations see each other's changes.
-    pub(super) async fn nq_range(
-        &self,
-        hash: &[u8; 16],
-        st: &mut NativeStage,
-        offset: u64,
-    ) -> Result<RangeRow, NqRefusal> {
-        let index = index_of(offset);
-        if let Some(row) = st.ranges.get(&index) {
-            return Ok(row.clone());
-        }
-        let key = keys::range(hash, offset);
-        // A queue that stores no range row has none to read.
-        let raw = if st.state.range_bytes == 0 {
-            None
-        } else {
-            self.nq_get(st, &key).await.map_err(NqRefusal::Internal)?
-        };
-        let row = match &raw {
-            Some(raw) => RangeRow::decode(raw).map_err(NqRefusal::Internal)?,
-            None => RangeRow::default(),
-        };
-        let stored = raw.map_or(0, |raw| super::stage::stored_bytes(&key, &raw));
-        st.range_stored.insert(index, stored);
-        st.ranges.insert(index, row.clone());
-        Ok(row)
+    /// Mark the offset `offset` for the frontier with a row of `fam`
+    /// (`keys::CANCELLED`, `keys::SKIP_SCHEDULED`).
+    pub(super) fn nq_mark(&mut self, hash: &[u8; 16], st: &mut NativeStage, fam: u8, offset: u64) {
+        self.nq_put(st, keys::by_offset(hash, fam, offset), Vec::new());
+        st.state.cleanup_markers += 1;
     }
 
-    /// Stage the range row holding `offset`; written (or deleted, when it
-    /// holds nothing) with the state row at the operation's end.
-    pub(super) fn nq_set_range(st: &mut NativeStage, offset: u64, row: RangeRow) {
-        let index = index_of(offset);
-        st.ranges.insert(index, row);
-        st.ranges_dirty.insert(index);
+    /// The frontier passed a marked offset.
+    pub(super) fn nq_unmark(
+        &mut self,
+        hash: &[u8; 16],
+        st: &mut NativeStage,
+        fam: u8,
+        offset: u64,
+    ) {
+        self.nq_delete(st, keys::by_offset(hash, fam, offset));
+        st.state.cleanup_markers = st.state.cleanup_markers.saturating_sub(1);
+    }
+
+    /// Whether the frontier will pass `offset` without leasing it.
+    pub(super) async fn nq_is_marked(
+        &self,
+        hash: &[u8; 16],
+        st: &NativeStage,
+        offset: u64,
+    ) -> Result<bool, NqRefusal> {
+        if st.state.cleanup_markers == 0 {
+            return Ok(false);
+        }
+        for fam in [keys::SKIP_SCHEDULED, keys::CANCELLED] {
+            let row = self.nq_get(st, &keys::by_offset(hash, fam, offset)).await;
+            if row.map_err(NqRefusal::Internal)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The offsets of `fam`'s markers in `[from, to]`, ascending; nothing is
+    /// read of a queue that has no marker.
+    pub(super) async fn nq_marked(
+        &self,
+        hash: &[u8; 16],
+        st: &NativeStage,
+        fam: u8,
+        span: (u64, u64),
+    ) -> Result<Vec<u64>, NqRefusal> {
+        if st.state.cleanup_markers == 0 {
+            return Ok(Vec::new());
+        }
+        let (from, to) = span;
+        let range = (
+            keys::by_offset(hash, fam, from),
+            keys::by_offset(hash, fam, to.saturating_add(1)),
+        );
+        let rows = self.nq_scan(st, range, usize::MAX).await;
+        let prefix = keys::family(hash, fam).len();
+        let rows = rows.map_err(NqRefusal::Internal)?.into_iter();
+        Ok(rows
+            .filter_map(|(key, _)| keys::decode_offset_key(prefix, &key))
+            .collect())
+    }
+
+    /// The lane's run from the frontier (`nq_lane_run`), each page with its
+    /// markers.
+    pub(super) async fn nq_lane(
+        &self,
+        local: &StreamOverlay,
+        st: &NativeStage,
+        prepared: &[(u64, bytes::Bytes)],
+        limit: usize,
+    ) -> Result<Vec<LanePage>, NqRefusal> {
+        let (hash, from) = (&local.handle.hash, st.state.frontier);
+        let mut pages = Self::nq_lane_run(local, prepared, from, limit)?;
+        let Some(last) = pages.last().map(|page| page.offset) else {
+            return Ok(pages);
+        };
+        let span = (from, last);
+        let skipped = self.nq_marked(hash, st, keys::SKIP_SCHEDULED, span).await?;
+        let cancelled = self.nq_marked(hash, st, keys::CANCELLED, span).await?;
+        for page in &mut pages {
+            page.marks = Marks {
+                scheduled: skipped.binary_search(&page.offset).is_ok(),
+                cancelled: cancelled.binary_search(&page.offset).is_ok(),
+            };
+        }
+        Ok(pages)
     }
 
     /// Up to `limit` of the queue stream's unsealed pages from `from` on,
@@ -92,6 +144,7 @@ impl CommitTransaction<'_> {
                 offset: *first,
                 ts: checked.ts_ms(),
                 raw: raw.clone(),
+                marks: Marks::default(),
             });
         }
         Ok(out)
@@ -122,6 +175,7 @@ impl CommitTransaction<'_> {
                 offset: *offset,
                 ts: checked.ts_ms(),
                 raw: raw.clone(),
+                marks: Marks::default(),
             });
             expect += 1;
         }

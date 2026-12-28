@@ -1,15 +1,13 @@
 //! The frontier's step at one page (S3b-DESIGN §4.2, §5.3): what the
-//! frontier does at the page it stands at, from the range row holding the
-//! page and the clock. Pure, so that Kani checks it (KANI-110).
-use super::range::RangeRow;
+//! frontier does at the page it stands at, from the page's markers and the
+//! clock. Pure, so that Kani checks it (KANI-110).
 
 /// What the frontier does at a page it reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AtFrontier {
-    /// A scheduled offset: pass it; its page goes too when the scheduled
-    /// message is already resolved.
-    Scheduled { resolved: bool },
-    /// Cancelled untaken: pass it, its page and its bytes go.
+    /// A scheduled message's: pass it; its entry or its delivery has it.
+    Scheduled,
+    /// Cancelled untaken: pass it, its bytes go.
     Cancelled,
     /// Untaken past its retention end: into the gap.
     Expired,
@@ -17,21 +15,20 @@ pub(crate) enum AtFrontier {
     Live,
 }
 
-/// The frontier's step at the page of `offset` sent at `ts` (its header's
-/// time, an immediate message's `availableAt`), from its range row and the
-/// clock `t`.
-pub(crate) fn at_frontier(
-    range: &RangeRow,
-    page: (u64, i64),
-    retention_ms: i64,
-    t: i64,
-) -> AtFrontier {
-    let (offset, ts) = page;
-    if range.skip.contains(offset) {
-        AtFrontier::Scheduled {
-            resolved: !range.sbits.contains(offset),
-        }
-    } else if range.cancel.contains(offset) {
+/// The markers a page's offset may carry (`keys::SKIP_SCHEDULED`,
+/// `keys::CANCELLED`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Marks {
+    pub scheduled: bool,
+    pub cancelled: bool,
+}
+
+/// The frontier's step at a page sent at `ts` (its header's time, an immediate
+/// message's `availableAt`), from its markers and the clock `t`.
+pub(crate) fn at_frontier(marks: Marks, ts: i64, retention_ms: i64, t: i64) -> AtFrontier {
+    if marks.scheduled {
+        AtFrontier::Scheduled
+    } else if marks.cancelled {
         AtFrontier::Cancelled
     } else if ts.saturating_add(retention_ms) <= t {
         AtFrontier::Expired

@@ -1,6 +1,6 @@
 //! Codec and arithmetic tests for the native queue vocabulary.
 use super::keys::{jitter_seed, lease_token, message_id, parse_lease_token, parse_message_id};
-use super::rows::{Cause, DState, DeliveryRow, MessageFacts, StateRow};
+use super::rows::{MessageFacts, StateRow};
 use super::*;
 
 #[test]
@@ -14,6 +14,7 @@ fn message_ids_and_lease_tokens_round_trip_and_refuse_another_incarnation() {
         let tok = Token {
             offset: off,
             lease_gen: 9,
+            initial_deadline: 1_798_377_141_423,
         };
         let s = lease_token(&hash, tok);
         assert_eq!(parse_lease_token(&hash, &s), Some(tok));
@@ -91,8 +92,11 @@ fn ids_receipts_and_dedup_entries_carry_lane_zero() {
     let tok = Token {
         offset: 42,
         lease_gen: 9,
+        initial_deadline: 1_798_377_141_423,
     };
-    assert_eq!(lease_token(&hash, tok), "lt_0w3ge1r0000000000002m000004g");
+    let token = "lt_0w3ge1r0000000000002m000004g0001mavt2x5f";
+    assert_eq!(lease_token(&hash, tok), token);
+    assert_eq!(parse_lease_token(&hash, token), Some(tok));
     assert_eq!(
         parse_message_id(&hash, "msg_0w3ge1r0000000000002m"),
         Some(42)
@@ -113,9 +117,19 @@ fn ids_receipts_and_dedup_entries_carry_lane_zero() {
         "the laneless layout"
     );
     assert_eq!(
-        parse_lease_token(&hash, "lt_0w3ge1r1000000000002m000004g"),
+        parse_lease_token(&hash, "lt_0w3ge1r1000000000002m000004g0001mavt2x5f"),
         None,
         "lane 1"
+    );
+    assert_eq!(
+        parse_lease_token(&hash, "lt_0w3ge1r0000000000002m000004g"),
+        None,
+        "without the lease's deadline (layout 10)"
+    );
+    assert_eq!(
+        parse_lease_token(&hash, "lt_0w3ge1r0000000000002m000004r0001mavt2x5f"),
+        None,
+        "a deadline no lease has"
     );
     let entry = encode_dedup(5, 6);
     let mut want = 5u64.to_le_bytes().to_vec();
@@ -156,39 +170,6 @@ fn rows_round_trip_exactly() {
         )
     );
     assert!(rows::decode_scheduled(2, &raw[..11]).is_err());
-    let row = DeliveryRow {
-        state: DState::Failed,
-        enqueued_at: 16,
-        available_at: 17,
-        bytes: 18,
-        scheduled: true,
-        inline: true,
-        cycle: 2,
-        cycle_deadline: 10,
-        attempts: 3,
-        releases: 1,
-        internal_unleases: 2,
-        lease_gen: 4,
-        lease_deadline: 11,
-        due_at: 12,
-        first_delivered_at: 13,
-        failed_at: 14,
-        failure_expires_at: 15,
-        cause: Some(Cause::Exhausted),
-        code: Some("provider_down".into()),
-    };
-    assert_eq!(DeliveryRow::decode(&row.encode()).unwrap(), row);
-    assert_eq!(
-        row.encode().len(),
-        1 + 8 + 8 + 4 + 1 + 4 + 8 + 4 + 1 + 1 + 4 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 13,
-        "state, the facts, flags, cycle .. failure expiry, cause, code"
-    );
-    let mut truncated = row.encode();
-    truncated.pop();
-    assert!(DeliveryRow::decode(&truncated).is_err());
-    let mut unknown = row.encode();
-    unknown[21] |= 4;
-    assert!(DeliveryRow::decode(&unknown).is_err(), "an unknown flag");
     let st = StateRow {
         clock: 77,
         project_id: Some(crate::shard::project("p")),
@@ -236,7 +217,8 @@ fn populated_state() -> StateRow {
     s.gap_count = 1_000_011;
     s.scheduled = 1_000_013;
     s.inline_bytes = 1_000_017;
-    s.range_bytes = 1_000_018;
+    s.next_inline_id = 1_000_018;
+    s.cleanup_markers = 1_000_019;
     s.project_id = Some(crate::shard::project("project-sixteen-"));
     s.counters = rows::Counters {
         sent: 2_000_001,
@@ -279,14 +261,14 @@ fn the_state_row_is_a_fixed_binary_layout_that_round_trips_exactly() {
     let raw = row.encode();
     assert_eq!(
         raw.len(),
-        588,
-        "4 version + 112 cfg + 40 clock/cursor/frontier/lane expiry + 1 flags + 72 counts \
+        596,
+        "4 version + 112 cfg + 40 clock/cursor/frontier/lane expiry + 1 flags + 80 counts \
          + 72 dedup + 104 counters + (4 + 16) project + (4 + 40) url + (4 + 31) name \
-         + 4 wakeup version + 24 notify + 8 jitter + 40 floors + 8 roster = 588"
+         + 4 wakeup version + 24 notify + 8 jitter + 40 floors + 8 roster = 596"
     );
     assert_eq!(raw[..4], [5, 0, 0, 0], "the layout's version leads the row");
     assert_eq!(
-        raw[405..425],
+        raw[413..433],
         *b"\x10\0\0\0project-sixteen-",
         "the project after the flags, the counts and the counters"
     );
@@ -322,7 +304,7 @@ fn the_state_row_is_a_fixed_binary_layout_that_round_trips_exactly() {
         "a stored row names its project"
     );
     let mut not_utf8 = raw.clone();
-    not_utf8[425 + 4 + 40 + 4] = 0xFF;
+    not_utf8[433 + 4 + 40 + 4] = 0xFF;
     assert_eq!(
         StateRow::decode(&not_utf8),
         Err("queue row: not UTF-8".to_owned()),
@@ -356,7 +338,7 @@ fn state_row_flags_and_optional_fields_round_trip_distinctly() {
     let flags: Vec<u8> = encoded.iter().map(|raw| raw[156]).collect();
     assert_eq!(flags, [0, 0b1_1000, 0b10, 0b100]);
     let lens: Vec<usize> = encoded.iter().map(Vec::len).collect();
-    let base = 489 + 16 + 31;
+    let base = 497 + 16 + 31;
     assert_eq!(lens, [base, base + 4 + 8, base, base]);
     for (s, raw) in variants.iter().zip(&encoded) {
         assert_eq!(&StateRow::decode(raw).unwrap(), s);
@@ -432,7 +414,7 @@ fn queue_scans_cache_their_blocks() {
 
 /// Every queue family's byte (S3a-DESIGN rev 3 §2.3), the reserved one included: `'k'` the
 /// released interval, whose writer is S3b's.
-const QUEUE_FAMILIES: [u8; 11] = [
+const QUEUE_FAMILIES: [u8; 12] = [
     keys::STATE,
     keys::SCHEDULED_AT,
     keys::AVAIL,
@@ -442,7 +424,8 @@ const QUEUE_FAMILIES: [u8; 11] = [
     keys::FAILED,
     keys::FAIL_EXPIRY,
     keys::DEDUP,
-    keys::RANGE,
+    keys::CANCELLED,
+    keys::SKIP_SCHEDULED,
     keys::RELEASED,
 ];
 
@@ -472,8 +455,12 @@ fn every_queue_key_is_pinned() {
             format!("{h}516d{o}"),
         ),
         (
-            hex(keys::range(&hash, off)),
-            format!("{h}5178{}", "0000102030405060"),
+            hex(keys::by_offset(&hash, keys::CANCELLED, off)),
+            format!("{h}5163{o}"),
+        ),
+        (
+            hex(keys::by_offset(&hash, keys::SKIP_SCHEDULED, off)),
+            format!("{h}5170{o}"),
         ),
         (
             hex(keys::by_offset(&hash, keys::DELIVERY, off)),
@@ -537,6 +524,7 @@ fn an_id_minted_under_another_identity_with_the_same_route_does_not_resolve() {
     let token = Token {
         offset: 7,
         lease_gen: 3,
+        initial_deadline: 30,
     };
     let minted = lease_token(&first, token);
     assert_eq!(parse_lease_token(&first, &minted), Some(token));
@@ -552,76 +540,4 @@ fn a_queues_jitter_seed_is_drawn_from_its_identity_bits() {
     second[8..].copy_from_slice(&[0xa5; 8]);
     assert_eq!(jitter_seed(&first), u64::from_le_bytes([0x5a; 8]) | 1);
     assert_ne!(jitter_seed(&first), jitter_seed(&second));
-}
-
-/// A range row whose skip bitmap holds `offsets`, and its encoding.
-fn skip_row(offsets: impl IntoIterator<Item = u64>) -> (range::RangeRow, Vec<u8>) {
-    let mut skip = range::Bits::default();
-    for off in offsets {
-        skip.set(off);
-    }
-    let row = range::RangeRow {
-        skip,
-        ..range::RangeRow::default()
-    };
-    let raw = row.encode();
-    (row, raw)
-}
-
-/// A bitmap of 127 runs is listed (2 + 4 * 127 bytes) and one of 128 is raw (512 bytes), the
-/// shorter form each time: the row is 9 header bytes, the skip bitmap's form byte and body, and
-/// two empty lists of 3 bytes.
-#[test]
-fn a_bitmap_is_listed_up_to_127_runs_and_raw_from_128() {
-    for (runs, len) in [(127, 9 + 1 + 2 + 4 * 127 + 6), (128, 9 + 1 + 512 + 6)] {
-        let (row, raw) = skip_row((0..runs).map(|i| 2 * i));
-        assert_eq!(raw.len(), len, "{runs} runs");
-        assert_eq!(raw[9], u8::from(runs == 128), "{runs} runs: the form byte");
-        assert_eq!(
-            range::RangeRow::decode(&raw).unwrap(),
-            row,
-            "{runs} runs round trip"
-        );
-    }
-}
-
-/// Runs reaching the row's last bit, and a long run after short ones, round trip in 30 bytes.
-#[test]
-fn long_runs_and_a_run_to_the_rows_end_round_trip() {
-    let (row, raw) = skip_row([3, 4, 5, 7].into_iter().chain(2_048..4_096));
-    assert_eq!(raw.len(), 9 + 3 + 3 * 4 + 6);
-    assert_eq!(range::RangeRow::decode(&raw).unwrap(), row);
-}
-
-/// A run list that is not ascending with a gap bit between runs, holds an empty run or runs past
-/// the row is refused; a valid one with one gap bit decodes to its offsets.
-#[test]
-fn a_range_row_with_an_empty_overlapping_adjacent_or_overlong_run_is_refused() {
-    let listed = |runs: &[(u16, u16)]| {
-        let mut raw = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        raw.extend_from_slice(&u16::try_from(runs.len()).unwrap().to_le_bytes());
-        for (s, n) in runs {
-            raw.extend_from_slice(&s.to_le_bytes());
-            raw.extend_from_slice(&n.to_le_bytes());
-        }
-        raw.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-        range::RangeRow::decode(&raw)
-    };
-    let (want, _) = skip_row([1, 2, 3, 5]);
-    assert_eq!(listed(&[(1, 3), (5, 1)]).unwrap(), want);
-    for bad in [
-        &[(1, 3), (4, 1)][..],
-        &[(1, 3), (3, 1)][..],
-        &[(5, 0)][..],
-        &[(4_095, 2)][..],
-    ] {
-        assert!(listed(bad).is_err(), "{bad:?} is refused");
-    }
-}
-
-#[test]
-fn a_bitmap_debugs_as_its_runs() {
-    let (row, _) = skip_row([1, 2, 3, 4_095]);
-    assert_eq!(format!("{:?}", row.skip), "[(1, 3), (4095, 1)]");
-    assert_eq!(format!("{:?}", range::Bits::default()), "[]");
 }

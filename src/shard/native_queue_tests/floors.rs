@@ -6,7 +6,8 @@
 use tokio::sync::oneshot;
 
 use super::{
-    HASH, REPLY_WITHIN, claim, clocked, msg, op, roster, send_op, set_clock, settle, state, swept,
+    HASH, REPLY_WITHIN, claim, clocked, msg, next_inline, op, roster, send_op, set_clock, settle,
+    state, swept,
 };
 use crate::native_queue::rows::{Floors, encode_scheduled};
 use crate::native_queue::{
@@ -78,6 +79,7 @@ async fn claim_after(e: &ShardEngine, first: NqOp, max: usize) -> Vec<DeliveryVi
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_claim_that_takes_the_due_work_raises_the_floor_to_the_next_entry() {
     let (e, db, c) = clocked("nq-floor-next", QueueConfig::default()).await;
+    let b = next_inline(&db).await;
     op(&e, send_op(vec![msg("a"), due_at("b", c + 60_000)]))
         .await
         .unwrap();
@@ -97,14 +99,14 @@ async fn a_claim_that_takes_the_due_work_raises_the_floor_to_the_next_entry() {
     set_clock(&db, c + 60_000).await;
     assert_eq!(
         offsets(&claim(&e, 10).await),
-        vec![1],
+        vec![b],
         "due exactly at the floor"
     );
     assert_eq!(state(&db).await.floors.avail, i64::MAX, "nothing untaken");
     assert_eq!(
         swept(&e).await.0,
         Some(c + 60_000 + LEASE),
-        "the lease of offset 1 is the only deadline"
+        "the lease of b is the only deadline"
     );
 }
 
@@ -131,6 +133,7 @@ async fn a_claim_reads_no_availability_entry_below_a_future_floor() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_put_below_a_raised_floor_lowers_it_and_the_next_claim_takes_it() {
     let (e, db, c) = clocked("nq-floor-lowered", QueueConfig::default()).await;
+    let b = next_inline(&db).await;
     op(&e, send_op(vec![msg("a"), due_at("b", c + 60_000)]))
         .await
         .unwrap();
@@ -145,10 +148,10 @@ async fn a_put_below_a_raised_floor_lowers_it_and_the_next_claim_takes_it() {
     );
     set_clock(&db, c + 2_000).await;
     let d = claim(&e, 10).await;
-    assert_eq!(offsets(&d), vec![2]);
+    assert_eq!(offsets(&d), vec![b + 1]);
     assert_eq!(state(&db).await.floors.avail, c + 60_000);
     let now = SettleKind::Retry { delay_ms: Some(0) };
-    op(&e, settle(vec![(2, d[0].lease_gen, now)]))
+    op(&e, settle(vec![(b + 1, d[0].lease_gen, now)]))
         .await
         .unwrap();
     assert_eq!(
@@ -157,7 +160,7 @@ async fn a_put_below_a_raised_floor_lowers_it_and_the_next_claim_takes_it() {
         "the retry lowered it"
     );
     let d = claim(&e, 10).await;
-    assert_eq!((offsets(&d), d[0].attempt), (vec![2], 2));
+    assert_eq!((offsets(&d), d[0].attempt), (vec![b + 1], 2));
     let f = state(&db).await.floors;
     assert_eq!((f.avail, f.retries), (c + 60_000, i64::MAX));
 }
@@ -165,6 +168,7 @@ async fn a_put_below_a_raised_floor_lowers_it_and_the_next_claim_takes_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_claim_cut_short_leaves_the_floor_at_the_first_entry_it_did_not_take() {
     let (e, db, c) = clocked("nq-floor-cut", QueueConfig::default()).await;
+    let b = next_inline(&db).await;
     // Four scheduled messages, due one each millisecond from c + 1.
     for i in 0..4_i64 {
         op(&e, send_op(vec![due_at(&format!("{i:0>100}"), c + 1 + i)]))
@@ -173,10 +177,10 @@ async fn a_claim_cut_short_leaves_the_floor_at_the_first_entry_it_did_not_take()
     }
     set_clock(&db, c + 4).await;
     let mut held = claim(&e, 2).await;
-    assert_eq!(offsets(&held), vec![0, 1]);
+    assert_eq!(offsets(&held), vec![b, b + 1]);
     assert_eq!(state(&db).await.floors.avail, c + 3, "stopped by max");
     let d = deliveries(op(&e, claim_op(10, 150)).await);
-    assert_eq!(offsets(&d), vec![2]);
+    assert_eq!(offsets(&d), vec![b + 2]);
     assert_eq!(state(&db).await.floors.avail, c + 4, "stopped by bytes");
     held.extend(d);
     held.extend(claim(&e, 10).await);
@@ -189,21 +193,22 @@ async fn a_claim_cut_short_leaves_the_floor_at_the_first_entry_it_did_not_take()
             .await
             .unwrap();
     }
-    assert_eq!(offsets(&claim(&e, 1).await), vec![0]);
+    assert_eq!(offsets(&claim(&e, 1).await), vec![b]);
     assert_eq!(state(&db).await.floors.retries, c + 5, "stopped by max");
-    assert_eq!(offsets(&claim(&e, 10).await), vec![1, 2, 3]);
+    assert_eq!(offsets(&claim(&e, 10).await), vec![b + 1, b + 2, b + 3]);
     assert_eq!(state(&db).await.floors.retries, i64::MAX);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_claim_raises_the_floor_past_an_entry_its_group_cancelled() {
     let (e, db, c) = clocked("nq-floor-cancel", QueueConfig::default()).await;
+    let b = next_inline(&db).await;
     let later = vec![msg("a"), due_at("b", c + 60_000), due_at("c", c + 120_000)];
     op(&e, send_op(later)).await.unwrap();
-    // Offset 1 is due: the claim reads the scheduled index, and its group
+    // b is due: the claim reads the scheduled index, and its group
     // cancelled the entry first.
     set_clock(&db, c + 60_000).await;
-    let d = claim_after(&e, NqOp::Cancel { offsets: vec![1] }, 10).await;
+    let d = claim_after(&e, NqOp::Cancel { offsets: vec![b] }, 10).await;
     assert_eq!(offsets(&d), vec![0]);
     assert_eq!(
         state(&db).await.floors.avail,
@@ -216,23 +221,24 @@ async fn a_claim_raises_the_floor_past_an_entry_its_group_cancelled() {
     assert_eq!(
         swept(&e).await.0,
         Some(c + 120_000 + RETENTION),
-        "offset 2 keeps the queue parked at its retention end"
+        "c keeps the queue parked at its retention end"
     );
     set_clock(&db, c + 119_999).await;
     assert!(claim(&e, 10).await.is_empty());
     set_clock(&db, c + 120_000).await;
-    assert_eq!(offsets(&claim(&e, 10).await), vec![2]);
+    assert_eq!(offsets(&claim(&e, 10).await), vec![b + 1]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_claim_raises_the_floor_to_a_later_entry_its_group_sent() {
     let (e, db, c) = clocked("nq-floor-staged-send", QueueConfig::default()).await;
+    let b = next_inline(&db).await;
     op(&e, send_op(vec![msg("a")])).await.unwrap();
     let d = claim_after(&e, send_op(vec![due_at("b", c + 60_000)]), 10).await;
     assert_eq!(offsets(&d), vec![0]);
     assert_eq!(state(&db).await.floors.avail, c + 60_000);
     set_clock(&db, c + 60_000).await;
-    assert_eq!(offsets(&claim(&e, 10).await), vec![1]);
+    assert_eq!(offsets(&claim(&e, 10).await), vec![b]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]

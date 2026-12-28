@@ -11,6 +11,7 @@ use serde_json::Value;
 use super::fixture_http::{engine_shutdown, http_rig};
 use super::fixture_requests::{PRISMA_KEY, preq};
 use super::fixture_storage::mem;
+use crate::native_queue::delivery::{DState, DeliveryRow};
 use crate::native_queue::keys;
 
 type Addr = std::net::SocketAddr;
@@ -90,15 +91,18 @@ async fn the_stats_say_when_the_next_message_falls_due() {
     let (engine, hash) = queue_engine(&state, "due").await;
     let row = engine
         .db
-        .get(keys::by_offset(&hash, keys::DELIVERY, 1))
+        .get(keys::by_offset(&hash, keys::DELIVERY, 0))
         .await;
-    let row = crate::native_queue::rows::DeliveryRow::decode(&row.unwrap().unwrap()).unwrap();
+    let row = DeliveryRow::decode(&row.unwrap().unwrap()).unwrap();
+    let DeliveryRow::Unleased(row) = row else {
+        panic!("a retrying message is not leased");
+    };
+    let DState::Retrying { due_at } = row.state else {
+        panic!("{row:?}");
+    };
     let seen = stats(addr, "due").await;
-    assert_eq!(
-        seen["nextAvailableAt"], row.due_at,
-        "the retry is due first"
-    );
-    assert!(row.due_at < at);
+    assert_eq!(seen["nextAvailableAt"], due_at, "the retry is due first");
+    assert!(due_at < at);
     assert!(
         seen.as_object()
             .is_some_and(|s| !s.contains_key("oldestDueAgeMs")),
@@ -289,5 +293,56 @@ async fn an_operators_reads_do_not_wait_for_the_committer() {
         .collect();
     let want = ["1", "failed", "failed", "waiting"].map(|body| (200, body.to_owned()));
     assert_eq!(read, want);
+    engine_shutdown(&state).await;
+}
+
+/// A small scheduled message is read, retried and republished wherever its queue
+/// row is: its token settles it after an extend, a view and a republish find its
+/// body before anyone took it, while it is leased and once it failed, and a
+/// message that ended is left out as any reclaimed one is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_scheduled_message_is_shown_and_republished_from_its_queue_row() {
+    let (state, addr) = http_rig(mem()).await;
+    served(addr, 201, "PUT", "/v1/queues/later", "").await;
+    let send = "/v1/queues/later/messages";
+    let sent = served(addr, 201, "POST", send, r#"{"body":"s","delayMs":300}"#).await;
+    let id = sent["id"].as_str().unwrap().to_owned();
+    let (engine, hash) = queue_engine(&state, "later").await;
+    let named = keys::parse_message_id(&hash, &id).unwrap();
+    assert!(named >= keys::INLINE_BIT, "no offset of the stream");
+    let tail = engine.db.get(crate::shard::tail_key(&hash)).await.unwrap();
+    assert_eq!(tail, None, "the stream holds no page");
+    let one = format!("/v1/queues/later/messages/{id}");
+    let ids = format!(r#"{{"ids":["{id}"]}}"#);
+    let republish = async || {
+        let path = "/v1/queues/later:republish";
+        let answer = served(addr, 200, "POST", path, &ids).await;
+        answer["results"].as_array().unwrap().len()
+    };
+    let shown = async || served(addr, 200, "GET", &one, "").await;
+    let waiting = shown().await;
+    assert_eq!(waiting["message"]["body"], "s");
+    assert_eq!(waiting["delivery"]["state"], "pending");
+    let mut taken = Vec::new();
+    while taken.is_empty() {
+        taken = claimed(addr, "later", 1).await;
+    }
+    let (got, token) = taken.remove(0);
+    assert_eq!(got, id);
+    assert_eq!(shown().await["delivery"]["state"], "leased");
+    assert_eq!(republish().await, 1, "while it is leased");
+    settle(addr, "later", &token, r#""op":"extend","leaseMs":90000"#).await;
+    settle(addr, "later", &token, r#""op":"fail","code":"no""#).await;
+    let failed = shown().await;
+    assert_eq!(failed["message"]["body"], "s");
+    assert_eq!(failed["message"]["failure"]["code"], "no");
+    let last = failed["message"]["leaseDeadline"].as_i64().unwrap();
+    assert!(last > crate::shard::now_ms() + 60_000, "its last lease's");
+    assert_eq!(republish().await, 1, "failed");
+    let discard = "/v1/queues/later/groups/default:discard";
+    served(addr, 200, "POST", discard, &ids).await;
+    assert_eq!(republish().await, 0, "it has ended");
+    let again = claimed(addr, "later", 5).await;
+    assert_eq!(again.len(), 2, "the two republished");
     engine_shutdown(&state).await;
 }

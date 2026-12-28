@@ -271,7 +271,7 @@ async fn queue_claim_ack_one(
     hash: [u8; 16],
     prepared: Vec<crate::native_queue::PreparedPage>,
 ) -> u64 {
-    use crate::native_queue::{NqOp, NqOut, SettleItem, SettleKind, Token};
+    use crate::native_queue::{NqOp, NqOut, SettleItem, SettleKind};
     let NqOut::Claimed { deliveries, .. } = engine
         .submit_native_queue(
             hash,
@@ -295,10 +295,7 @@ async fn queue_claim_ack_one(
             hash,
             NqOp::Settle {
                 items: vec![SettleItem {
-                    token: Token {
-                        offset: d.offset,
-                        lease_gen: d.lease_gen,
-                    },
+                    token: d.token(),
                     kind: SettleKind::Ack,
                     code: None,
                 }],
@@ -480,8 +477,20 @@ async fn a_seal_skips_uploading_a_resolved_queue_prefix_to_object_storage() {
     rig.engine.begin_close();
 }
 
+/// `n` bytes no compression shortens.
+fn noise(n: usize) -> Vec<u8> {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let bytes = std::iter::repeat_with(|| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x.to_le_bytes()[3]
+    });
+    bytes.take(n).collect()
+}
+
 /// Partial resolved prefixes upload only `[sealed_from, upto)`: an open
-/// `DELIVERY` row, a scheduled `sbits` bit, or a deleting queue stops skip-seal
+/// lease, a scheduled message's row, or a deleting queue stops skip-seal
 /// from retiring referenced pages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_seal_skips_only_resolved_prefixes_and_protects_live_references() {
@@ -496,7 +505,7 @@ async fn a_seal_skips_only_resolved_prefixes_and_protects_live_references() {
             },
         )
     };
-    // Case 1: open DELIVERY at offset 2 stops skip-seal at 2; [0, 2) skipped, [2, 4) uploaded.
+    // Case 1: an open lease at offset 2 stops skip-seal at 2; [0, 2) skipped, [2, 4) uploaded.
     let h1 = [0x44u8; 16];
     create(h1).await.unwrap();
     queue_send_two(&rig.engine, h1).await;
@@ -544,13 +553,14 @@ async fn a_seal_skips_only_resolved_prefixes_and_protects_live_references() {
         vec![(1, h1, vec![(2, 4)])],
         "partial skip-seal hints only the uploaded [2, 4) range"
     );
-    // Case 2: scheduled sbits bit at offset 0 protects it even after frontier moves to 2.
+    // Case 2: a scheduled message at offset 0 (too large for its entry) protects its page even
+    // after the frontier moves to 2.
     let h2 = [0x45u8; 16];
     create(h2).await.unwrap();
     let send_sched = NqOp::Send {
         messages: vec![
             SendMessage {
-                envelope: bytes::Bytes::from_static(b"sched"),
+                envelope: noise(4_096).into(),
                 dedup_tag: None,
                 deliver_at: Some(crate::shard::now_ms() + 60_000),
             },

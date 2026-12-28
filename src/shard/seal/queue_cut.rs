@@ -1,16 +1,18 @@
 //! A native queue's seal (S3b-DESIGN §5.2). A queue stream seals as any
 //! stream, with two rules of its own:
 //! - its chunks hold at most [`QUEUE_CHUNK_BYTES`] of pages and never cross
-//!   a range row's span ([`crate::native_queue::range::SPAN`] offsets), so a
-//!   chunk's references are one range row's and a claim's handler reads one
-//!   ranged GET per chunk (§6.2);
+//!   a span of [`SPAN`] offsets, so one unresolved message keeps at most that
+//!   many offsets' pages and a claim's handler reads one ranged GET per chunk
+//!   (§6.2);
 //! - every page admits at its own offset, or the queue is not sealed: the
 //!   committer sealed each page itself, so one that does not admit is a
 //!   fault, and a chunk must never record a page time it could not read
 //!   (F5).
 use crate::crypto_page::CheckedPage;
-use crate::native_queue::range::index_of;
 use crate::spill::pending::PendingPage;
+
+/// The offsets no queue chunk crosses a multiple of.
+const SPAN: u64 = 4_096;
 
 /// The most page bytes a queue chunk holds (a page larger than it is a
 /// chunk alone).
@@ -18,7 +20,7 @@ pub(crate) const QUEUE_CHUNK_BYTES: u64 = 1 << 20;
 
 /// The runs a window's pages are cut into, one chunk each: at most
 /// `max_pages` pages; for a queue, also at most [`QUEUE_CHUNK_BYTES`] and
-/// inside one range row's span.
+/// inside one span of offsets.
 pub(super) fn runs(pages: &[PendingPage], queue: bool, max_pages: usize) -> Vec<&[PendingPage]> {
     if !queue {
         return pages.chunks(max_pages.max(1)).collect();
@@ -27,7 +29,7 @@ pub(super) fn runs(pages: &[PendingPage], queue: bool, max_pages: usize) -> Vec<
     let (mut start, mut bytes) = (0, 0u64);
     for (i, (first, _, raw)) in pages.iter().enumerate() {
         let len = raw.len() as u64;
-        let crosses = index_of(*first) != index_of(pages[start].0);
+        let crosses = *first / SPAN != pages[start].0 / SPAN;
         if i > start && (crosses || i - start >= max_pages || bytes + len > QUEUE_CHUNK_BYTES) {
             out.push(&pages[start..i]);
             (start, bytes) = (i, 0);
@@ -49,8 +51,7 @@ pub(super) fn admits(pages: &[PendingPage]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{QUEUE_CHUNK_BYTES, admits, runs};
-    use crate::native_queue::range::SPAN;
+    use super::{QUEUE_CHUNK_BYTES, SPAN, admits, runs};
 
     fn page(offset: u64, len: usize) -> crate::spill::pending::PendingPage {
         (offset, offset, bytes::Bytes::from(vec![0u8; len]))
@@ -61,7 +62,7 @@ mod tests {
     }
 
     #[test]
-    fn a_queue_window_is_cut_at_its_range_rows_span_and_at_one_mebibyte() {
+    fn a_queue_window_is_cut_at_a_span_and_at_one_mebibyte() {
         // Four pages across a span boundary: cut there.
         let pages: Vec<_> = (SPAN - 2..SPAN + 2).map(|o| page(o, 10)).collect();
         assert_eq!(lens(&runs(&pages, true, 100)), [(SPAN - 2, 2), (SPAN, 2)]);
@@ -84,7 +85,7 @@ mod tests {
     }
 
     /// The page cap counts from each run's own start: five small pages in
-    /// one range row, two a run, are cut `[0, 2)`, `[2, 4)` and `[4, 5)`.
+    /// one span, two a run, are cut `[0, 2)`, `[2, 4)` and `[4, 5)`.
     #[test]
     fn a_queue_windows_page_cap_counts_from_each_runs_start() {
         let pages: Vec<_> = (0..5).map(|o| page(o, 10)).collect();

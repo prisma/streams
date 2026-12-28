@@ -50,7 +50,7 @@ tails, routing-key reads) re-architected so that:
 | D2 | ACK point = object-store durability | product requirement; implemented via SlateDB's durable-seq watermark (writes applied with `await_durable=false`, acked when `DbStatus.durable_seq` passes their seqnum) |
 | D3 | **Dynamic shard topology** (extendible-hashing trie): shards are bit-prefixes of the stream hash; the service starts at **one shard** and splits a hot shard into its two children (doubling *that* shard) via SlateDB clone-with-projection; merges via manifest-union | separates the scaling unit from the isolation unit (stream); restores cross-stream WAL bundling; the PUT-cost floor and operational footprint scale *with actual usage* instead of a provisioned shard count; each split is one metadata-only operation on one shard, never a global resharding |
 | D4 | One **shard log** SlateDB per shard: ingest, durable+speculative tails, transient tail storage | group commit across all streams on the shard → PUT rate ∝ active shards (bounded), not active streams |
-| D5 | **Two-tier storage** (introduced in layout 6, now `LAYOUT_VERSION = 10` in `src/registry.rs` with entity-tagged keyspaces in `src/keyspace.rs` and shard identity in `src/shard/open_index.rs`): each shard's sealer moves its streams' unsealed pages out of the shard log into immutable **segment objects**, one per seal, located by the seal directory (§3.6) | the shard log's memtable never carries pages into an L0, sealed reads cost one ranged GET per chunk, and a stream's physical size is the length of its chunks plus its unsealed bytes (G10). It replaced the absorber and the per-shard history partitions (layout 6A decision D4) |
+| D5 | **Two-tier storage** (introduced in layout 6, now `LAYOUT_VERSION = 11` in `src/registry.rs` with entity-tagged keyspaces in `src/keyspace.rs` and shard identity in `src/shard/open_index.rs`): each shard's sealer moves its streams' unsealed pages out of the shard log into immutable **segment objects**, one per seal, located by the seal directory (§3.6) | the shard log's memtable never carries pages into an L0, sealed reads cost one ranged GET per chunk, and a stream's physical size is the length of its chunks plus its unsealed bytes (G10). It replaced the absorber and the per-shard history partitions (layout 6A decision D4) |
 | D6 | **One shared bucket** for the three roles (ops, shard logs, data; roles and streams are key prefixes), not per-stream buckets. The decision was three shared buckets, one per role. The binary takes one bucket name (`SLATE_S3_BUCKET`) and one credential pair, and since 2026-09-29 it accepts no per-role bucket argument (edge record #80, which awaits the owner's ratification): a split of the roles over buckets is a code change | avoids bucket-quota and provisioning friction at billions of streams; isolation moves into cryptography (D7); per-stream physical accounting comes from the per-stream DB manifest. Tigris has a global namespace with no per-prefix throughput limits, so bucket *pools* are unnecessary; splitting into pools remains a later option if provider limits ever appear |
 | D7 | Per-stream encryption keys attached to requests, never persisted; **payloads encrypted under per-routing-key subkeys**, since layout 5 as pages under page keys derived from them, with random nonces (see §3.7) | the shard log and the segment objects store the same pages: one append request's records of one routing key, compressed together when that pays, then encrypted once ([docs/crypto-page-v6.md](docs/crypto-page-v6.md)); history copies them without decrypting; tenant deletion = crypto-erasure + async prefix delete. (The original design, per-record ciphertext with deterministic nonces and a block-transformer-encrypted history tier, was replaced by random-nonce frames in R01 and by pages in layout 5.) |
 | D8 | No zstd dictionaries | complexity rejected; per-page zstd (layout 5) is enough |
@@ -125,7 +125,7 @@ contiguous key range — a split is a single `projection_range` per child.
 ### 3.3 Keyspaces
 
 Shard log (one SlateDB per shard; payload bytes are ciphertext). Under
-**`LAYOUT_VERSION = 10`** (`src/keyspace.rs`, `src/registry.rs`,
+**`LAYOUT_VERSION = 11`** (`src/keyspace.rs`, `src/registry.rs`,
 `src/shard/open_index.rs`), every per-entity key starts with the 16-byte
 entity hash (`RouteHash` leading 3 bytes + rest of `SegmentHash`) followed
 by a family byte, so a shard's rows (a bit prefix of the hash) are one
@@ -149,8 +149,9 @@ contiguous key range in a single compaction tree:
                                   (descriptors and tombstones live in the ops-bucket
                                   registry under `registry/v5/containers/...`, never
                                   in the shard log)
-<hash16> Q ...                    every native-queue row (state, indexes,
-                                  deliveries, dedup); a queue's tail and message
+<hash16> Q ...                    every native-queue row (state, indexes, leases
+                                  and deliveries, dedup, small scheduled messages
+                                  with their pages); a queue's tail and its other
                                   pages are its stream's (docs/QUEUES-DESIGN.md)
 FF×16 Y                           shard identity row (`LAYOUT_VERSION u32 BE ‖ home u32 BE`,
                                   written once at log creation; `src/shard/open_index.rs`)

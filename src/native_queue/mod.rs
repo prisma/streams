@@ -8,11 +8,11 @@
 //! the row codecs; `shard::transaction::native_queue` applies them.
 pub(crate) mod compaction_guard;
 pub(crate) mod dedup_ring;
+pub(crate) mod delivery;
 pub(crate) mod frontier;
 pub(crate) mod hints;
 pub(crate) mod intervals;
 pub(crate) mod keys;
-pub(crate) mod range;
 pub(crate) mod rows;
 #[cfg(test)]
 mod tests;
@@ -52,12 +52,13 @@ pub(crate) const FREE_RELEASES: u8 = 2;
 pub(crate) const INTERNAL_UNLEASES: u8 = 8;
 /// Entries the sweep moves in one step (§6.8).
 pub(crate) const SWEEP_STEP: usize = 256;
-/// A sealed page at most this long also rides in the message's
-/// availability entry, so a claim returns it without a page read (§6.1).
+/// A scheduled message whose sealed page is at most this long rides in its
+/// queue row alone, from its send to its end (`keys::INLINE_BIT`); a longer
+/// one's page is the queue stream's, as an immediate message's is (§5.2).
 pub(crate) const INLINE_PAGE_MAX: usize = 2_048;
-/// A queue's scheduled pages ride inline only while their bytes stay under
-/// this (16 MiB for 1-shard shared-cell compaction safety, edge change #283;
-/// lowered from 64 MiB); beyond it a scheduled page is read by its key.
+/// The page bytes a queue's rows carry at most, scheduled, leased, retrying
+/// and failed messages' together (16 MiB for 1-shard shared-cell compaction
+/// safety, edge change #283); past it a scheduled page goes to the stream.
 pub(crate) const SCHEDULED_INLINE_BUDGET_BYTES: u64 = 16 << 20;
 /// The three per-queue caps' default and clamp (S3b-DESIGN §8.1, Q12).
 pub(crate) const CAP_DEFAULT: u64 = 1_000_000;
@@ -229,11 +230,13 @@ pub(crate) struct SendMessage {
     pub dedup_tag: Option<[u8; 16]>,
 }
 
-/// Lease tokens name a delivery by offset and lease generation (§6.2).
+/// Lease tokens name a delivery by its message's id, its lease generation and
+/// the deadline the lease was given, which an extend does not change (§6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Token {
     pub offset: u64,
     pub lease_gen: u32,
+    pub initial_deadline: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,15 +366,10 @@ pub(crate) struct DeliveryView {
 }
 
 impl DeliveryView {
-    /// The message at `offset`, as its delivery `row` describes it, or as
-    /// pending when it has none.
-    pub(crate) fn of(
-        offset: u64,
-        facts: &rows::MessageFacts,
-        row: Option<&rows::DeliveryRow>,
-    ) -> Self {
-        let pending = Self {
-            offset,
+    /// The message `id` nobody took yet.
+    pub(crate) fn pending(id: u64, facts: &rows::MessageFacts, page: Option<bytes::Bytes>) -> Self {
+        Self {
+            offset: id,
             state: DeliveryState::Pending,
             lease_gen: 0,
             attempt: 0,
@@ -380,29 +378,50 @@ impl DeliveryView {
             available_at: facts.available_at,
             lease_deadline: 0,
             failure: None,
-            page: None,
+            page,
             bytes: facts.bytes,
-        };
-        let Some(row) = row else { return pending };
-        let state = match row.state {
-            rows::DState::Leased => DeliveryState::Leased,
-            rows::DState::Retrying => DeliveryState::Retrying,
-            rows::DState::Failed => DeliveryState::Failed,
+        }
+    }
+
+    /// The message `id` as its delivery has it, with its page when the
+    /// delivery carries it.
+    pub(crate) fn of(id: u64, d: &delivery::Delivery) -> Self {
+        let page = (!d.page.is_empty()).then(|| d.page.clone());
+        let (state, failure) = match d.state {
+            delivery::DState::Leased { .. } => (DeliveryState::Leased, None),
+            delivery::DState::Retrying { .. } => (DeliveryState::Retrying, None),
+            delivery::DState::Failed {
+                failed_at,
+                expires_at,
+                cause,
+            } => {
+                let failure = FailureView {
+                    cause: cause.name(),
+                    code: d.code.clone(),
+                    attempts: d.attempts,
+                    failed_at,
+                    failure_expires_at: expires_at,
+                };
+                (DeliveryState::Failed, Some(failure))
+            }
         };
         Self {
             state,
-            lease_gen: row.lease_gen,
-            attempt: row.attempts,
-            cycle: row.cycle,
-            lease_deadline: row.lease_deadline,
-            failure: (state == DeliveryState::Failed).then(|| FailureView {
-                cause: row.cause.map_or("explicit", rows::Cause::name),
-                code: row.code.clone(),
-                attempts: row.attempts,
-                failed_at: row.failed_at,
-                failure_expires_at: row.failure_expires_at,
-            }),
-            ..pending
+            lease_gen: d.lease_gen,
+            attempt: d.attempts,
+            cycle: d.cycle,
+            lease_deadline: d.lease_deadline,
+            failure,
+            ..Self::pending(id, &d.facts(), page)
+        }
+    }
+
+    /// The token of the lease a claim just took.
+    pub(crate) fn token(&self) -> Token {
+        Token {
+            offset: self.offset,
+            lease_gen: self.lease_gen,
+            initial_deadline: self.lease_deadline,
         }
     }
 }

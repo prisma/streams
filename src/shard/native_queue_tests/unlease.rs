@@ -6,17 +6,20 @@
 //! most eight times a delivery, so no page can hold a queue's claims
 //! forever.
 #![cfg(test)]
-use super::{HASH, claim, clocked, msg, op, send_op, settle, state};
-use crate::native_queue::rows::{Cause, DState, DeliveryRow};
-use crate::native_queue::{INTERNAL_UNLEASES, NqOut, QueueConfig, SettleKind, SettleOutcome, keys};
+use super::{claim, clocked, msg, op, send_op, settle, state};
+use crate::native_queue::delivery::{Cause, DState, Delivery};
+use crate::native_queue::{INTERNAL_UNLEASES, NqOut, QueueConfig, SettleKind, SettleOutcome};
 
-async fn delivery(db: &slatedb::Db, off: u64) -> DeliveryRow {
-    let raw = db
-        .get(keys::by_offset(&HASH, keys::DELIVERY, off))
-        .await
-        .unwrap()
-        .unwrap();
-    DeliveryRow::decode(&raw).unwrap()
+async fn delivery(db: &slatedb::Db, off: u64) -> Delivery {
+    super::delivery(db, off).await.expect("a delivery")
+}
+
+/// Why the delivery failed.
+fn cause(d: &Delivery) -> Option<Cause> {
+    match d.state {
+        DState::Failed { cause, .. } => Some(cause),
+        _ => None,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
@@ -34,14 +37,8 @@ async fn an_internal_unlease_gives_the_lease_back_and_spends_no_budget() {
     assert_eq!(r[0].outcome, SettleOutcome::Ok);
     let row = delivery(&db, 0).await;
     assert_eq!(
-        (
-            row.state,
-            row.attempts,
-            row.releases,
-            row.internal_unleases,
-            row.due_at
-        ),
-        (DState::Retrying, 0, 0, 1, c),
+        (row.state, row.attempts, row.releases, row.internal_unleases),
+        (DState::Retrying { due_at: c }, 0, 0, 1),
         "due again at once, its attempt given back, its releases untouched"
     );
     let again = claim(&e, 1).await;
@@ -80,13 +77,8 @@ async fn the_eighth_internal_unlease_fails_the_delivery_as_unreadable() {
         .unwrap();
     let row = delivery(&db, 0).await;
     assert_eq!(
-        (row.state, row.cause, row.code.as_deref(), row.attempts),
-        (
-            DState::Failed,
-            Some(Cause::Unreadable),
-            Some("internal_unlease_limit"),
-            1
-        )
+        (cause(&row), row.code.as_deref(), row.attempts),
+        (Some(Cause::Unreadable), Some("internal_unlease_limit"), 1)
     );
     assert!(claim(&e, 1).await.is_empty(), "the queue is not held by it");
     let s = state(&db).await;
@@ -109,24 +101,12 @@ async fn an_unreadable_settle_fails_the_delivery_alone_and_spends_no_budget() {
     .unwrap();
     let row = delivery(&db, 0).await;
     assert_eq!(
-        (
-            row.state,
-            row.cause,
-            row.code.as_deref(),
-            row.attempts,
-            row.releases
-        ),
-        (
-            DState::Failed,
-            Some(Cause::Unreadable),
-            Some("unreadable"),
-            1,
-            0
-        )
+        (cause(&row), row.code.as_deref(), row.attempts, row.releases),
+        (Some(Cause::Unreadable), Some("unreadable"), 1, 0)
     );
     assert_eq!(
         delivery(&db, 1).await.state,
-        DState::Leased,
+        DState::Leased { extended: false },
         "the other stays"
     );
     let s = state(&db).await;

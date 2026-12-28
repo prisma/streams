@@ -9,10 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::{HASH, clocked, msg, op, send_op, settle};
+use super::{HASH, clocked, msg, op, send_op, set_clock, settle};
 use crate::dst::{FaultStore, ObjClass, StoreOp};
 use crate::native_queue::intervals::{self, Interval, Released};
-use crate::native_queue::range::RangeRow;
 use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage, SettleKind, hints, keys};
 use crate::shard::ShardEngine;
 use crate::shard::seal::test_hooks::Hold;
@@ -23,6 +22,14 @@ async fn seal(e: &Arc<ShardEngine>) {
     e.seal_once(crate::shard::seal::Trigger::Requested)
         .await
         .unwrap();
+}
+
+/// A scheduled message too large for its entry: its page is the stream's.
+fn large(at: i64) -> SendMessage {
+    SendMessage {
+        deliver_at: Some(at),
+        ..msg(&super::reads::noise(4_096, 7))
+    }
 }
 
 /// Send `body` and seal it alone: each message its own chunk.
@@ -121,18 +128,14 @@ async fn a_pass_retires_exactly_the_unreferenced_chunks_behind_the_frontier() {
 /// A chunk above the prefix released while the one below it is held joins
 /// an interval (a `'k'` row); releasing the held one moves the prefix
 /// through the interval and deletes its row. A fold then keeps no entry of
-/// a released chunk. A scheduled message's bit holds its chunk.
+/// a released chunk. A scheduled message holds its chunk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn released_chunks_above_a_held_one_form_an_interval_the_prefix_absorbs() {
     let (e, _db, c) = clocked("nq-trim-intervals", QueueConfig::default()).await;
     for body in ["a", "b", "c"] {
         send_sealed(&e, msg(body)).await;
     }
-    let scheduled = SendMessage {
-        deliver_at: Some(c + 3_600_000),
-        ..msg("later")
-    };
-    send_sealed(&e, scheduled).await;
+    send_sealed(&e, large(c + 3_600_000)).await;
     let leased = claim(&e, 3).await;
     assert_eq!(leased.iter().map(|l| l.0).collect::<Vec<_>>(), [0, 1, 2]);
     assert_eq!(
@@ -292,7 +295,7 @@ async fn a_fold_keeps_the_held_chunk_below_a_released_interval_and_drops_the_int
 /// scheduled `s`; `d` with `e`; `g` alone. A claim of three leases `a`, `b`
 /// and `d` (the frontier passes `s`, stops inside `[3, 4]`), then `a` is
 /// acked. At the queue's clock `c`: `[0, 0]` is free; `[1, 2]` holds the
-/// larger of `b`'s delivery and `s`'s scheduled bit, `c + 2r + f`; `[3, 4]`,
+/// larger of `b`'s lease and the scheduled `s`, `c + 2r + f`; `[3, 4]`,
 /// which the frontier is inside, and the backlog `[5, 5]` hold `c + r + f`.
 /// A hash with no queue state row is an ordinary stream, and a deleting
 /// queue is the purge's.
@@ -304,11 +307,9 @@ async fn the_cleaners_read_gives_each_chunk_its_latest_hold() {
     let cfg = QueueConfig::default();
     let (r, f) = (cfg.retention_ms, cfg.failure_retention_ms);
     send_sealed(&e, msg("a")).await;
-    let scheduled = SendMessage {
-        deliver_at: Some(c + 3_600_000),
-        ..msg("s")
-    };
-    op(&e, send_op(vec![msg("b"), scheduled])).await.unwrap();
+    op(&e, send_op(vec![msg("b"), large(c + 3_600_000)]))
+        .await
+        .unwrap();
     seal(&e).await;
     op(&e, send_op(vec![msg("d"), msg("e")])).await.unwrap();
     seal(&e).await;
@@ -336,6 +337,34 @@ async fn the_cleaners_read_gives_each_chunk_its_latest_hold() {
         .await
         .unwrap();
     assert_eq!(e.queue_view(&NEIGHBOUR).await.unwrap(), QueueView::Deleting);
+}
+
+/// A chunk is held to the latest end of a cycle among its deliveries, whichever
+/// row each is in. Four messages sent ten milliseconds apart, all leased, then
+/// 1 failed and 3 due again: every further one of them holds the span longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_chunk_is_held_to_the_latest_cycle_of_its_leases_and_deliveries() {
+    let (e, db, c) = clocked("nq-trim-cycles", QueueConfig::default()).await;
+    let sent: Vec<i64> = (0..4).map(|n| c + 10 * n).collect();
+    for at in &sent {
+        set_clock(&db, *at).await;
+        op(&e, send_op(vec![msg("m")])).await.unwrap();
+    }
+    let leased = claim(&e, 4).await;
+    assert_eq!(leased.len(), 4);
+    let later = SettleKind::Retry {
+        delay_ms: Some(1_000),
+    };
+    let ends = vec![(1, leased[1].1, SettleKind::Fail), (3, leased[3].1, later)];
+    op(&e, settle(ends)).await.unwrap();
+    let refs = e.queue_refs(&HASH).await.unwrap().expect("a live queue");
+    let retention = QueueConfig::default().retention_ms;
+    for (n, at) in sent.iter().enumerate() {
+        let end = u64::try_from(n).unwrap() + 1;
+        let last = refs.last_cycle_in(0, end).await.unwrap();
+        assert_eq!(last, Some(at + retention), "[0, {end})");
+    }
+    assert_eq!(refs.last_cycle_in(4, 5).await.unwrap(), None);
 }
 
 /// Make every message of the queue sealed, leased and acked: `n` chunks,
@@ -734,14 +763,11 @@ async fn a_pass_reads_no_hint_whose_wal_write_has_not_landed() {
     assert_eq!(e.trim_pass().await.unwrap().released, 1, "the WAL landed");
 }
 
-/// Whether the queue's range row 0 as memory holds it has lost `offset`'s
-/// scheduled bit (a row with no bit left is deleted).
-async fn sbit_cleared(e: &ShardEngine, offset: u64) -> bool {
-    let raw =
-        e.db.get(keys::by_offset(&HASH, keys::RANGE, 0))
-            .await
-            .unwrap();
-    !raw.is_some_and(|raw| RangeRow::decode(&raw).unwrap().sbits.contains(offset))
+/// Whether the message at `offset` waits for its time no more, as memory holds
+/// the queue.
+async fn unscheduled(e: &ShardEngine, offset: u64) -> bool {
+    let key = keys::by_offset(&HASH, keys::SCHEDULED_AT, offset);
+    e.db.get(key).await.unwrap().is_none()
 }
 
 /// Park the next index batches (the gc's and the fold's) before they reach
@@ -752,23 +778,44 @@ fn hold_index_batches(e: &ShardEngine) -> Arc<Hold> {
     hold
 }
 
+async fn parked(held: &Hold, what: &str) {
+    until(what, || async { held.entered.load(Ordering::Acquire) > 0 }).await;
+}
+
 /// Once `held`'s batch parked, let the WAL land and the batch go on.
 async fn land(store: &FaultStore, held: &Hold, what: &str) {
-    until(what, || async { held.entered.load(Ordering::Acquire) > 0 }).await;
+    parked(held, what).await;
     store.release_hold();
     held.release();
 }
 
-/// **A pass reads a chunk's references as they are durable**: a cancel
-/// of the scheduled message that holds a chunk, whose WAL write has not
-/// landed, clears its bit only in memory, and the pass keeps the chunk.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_pass_keeps_a_chunk_whose_scheduled_bit_is_cleared_only_in_memory() {
-    let (e, db, c, store) = clocked_on_faults("nq-trim-durable-sbits").await;
-    let later = SendMessage {
-        deliver_at: Some(c + 3_600_000),
-        ..msg("later")
+/// Whether memory holds a Trimming row of the queue.
+async fn trimmed(e: &ShardEngine) -> bool {
+    head(e).await.is_some()
+}
+
+/// Whether the message at 1 is cancelled, and a chunk released, as the log
+/// durably holds the queue.
+async fn durable(e: &ShardEngine) -> (bool, bool) {
+    let remote = slatedb::config::ReadOptions {
+        durability_filter: slatedb::config::DurabilityLevel::Remote,
+        ..Default::default()
     };
+    let row = keys::by_offset(&HASH, keys::SCHEDULED_AT, 1);
+    let row = e.db.get_with_options(row, &remote).await.unwrap();
+    let head = e.db.get_with_options(gc::head_key(&HASH), &remote).await;
+    (row.is_none(), head.unwrap().is_some())
+}
+
+/// **What a pass lets go is durable no sooner than what let it go**: a cancel
+/// of the scheduled message that holds a chunk, whose WAL write has not
+/// landed, is in the snapshot the pass reads, so the pass releases the chunk;
+/// but its batch comes after the cancel in the log. While the WAL is held the
+/// log durably has neither; once it lands it has both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_pass_that_releases_a_chunk_on_an_undurable_cancel_lands_after_it() {
+    let (e, db, c, store) = clocked_on_faults("nq-trim-durable-cancel").await;
+    let later = large(c + 3_600_000);
     op(&e, send_op(vec![msg("a"), later])).await.unwrap();
     seal(&e).await;
     let leased = claim(&e, 2).await;
@@ -777,23 +824,25 @@ async fn a_pass_keeps_a_chunk_whose_scheduled_bit_is_cleared_only_in_memory() {
     assert_eq!(super::state(&db).await.frontier, 2);
     hold_the_wal(&store);
     let check = async {
-        until("the cancel cleared the bit in memory", || {
-            sbit_cleared(&e, 1)
-        })
-        .await;
+        until("the cancel is in memory", || unscheduled(&e, 1)).await;
         let held = hold_index_batches(&e);
-        let release = land(&store, &held, "the pass parked its batch");
-        let (report, ()) = futures_util::future::join(e.trim_pass(), release).await;
-        report.unwrap()
+        let release = async {
+            parked(&held, "the pass parked its batch").await;
+            held.release();
+            until("the pass's batch is in memory", || trimmed(&e)).await;
+            let before = durable(&e).await;
+            store.release_hold();
+            before
+        };
+        futures_util::future::join(e.trim_pass(), release).await
     };
-    let (cancelled, report) =
-        futures_util::future::join(op(&e, NqOp::Cancel { offsets: vec![1] }), check).await;
+    let cancel = op(&e, NqOp::Cancel { offsets: vec![1] });
+    let (cancelled, (report, before)) = futures_util::future::join(cancel, check).await;
     cancelled.unwrap();
-    assert_eq!(
-        (report.examined, report.released),
-        (1, 0),
-        "held by its bit"
-    );
+    let report = report.unwrap();
+    assert_eq!((report.examined, report.released), (1, 1));
+    assert_eq!(before, (false, false), "(cancelled, released), durably");
+    assert_eq!(durable(&e).await, (true, true));
 }
 
 /// Whether the queue's intervals as memory holds them are `want`.

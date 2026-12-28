@@ -174,12 +174,12 @@ mod tests {
         let (from, to) = key_range(&H);
         assert!(from <= k && k < to);
         assert_eq!(decode(&k, &encode(&iv(9, 0x0102))), Ok(iv(9, 0x0102)));
-        let range = crate::native_queue::keys::range(&H, 0);
+        let other = crate::native_queue::keys::by_offset(&H, b'd', 0);
         for (bad_key, bad_value) in [
             (k.clone(), 0x0103u64.to_be_bytes().to_vec()),
             (k.clone(), vec![0; 7]),
             (k[..k.len() - 1].to_vec(), 1u64.to_be_bytes().to_vec()),
-            (range, 0u64.to_be_bytes().to_vec()),
+            (other, 0u64.to_be_bytes().to_vec()),
         ] {
             assert!(decode(&bad_key, &bad_value).is_err(), "{bad_key:02x?}");
         }

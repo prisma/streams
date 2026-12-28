@@ -173,8 +173,8 @@ pub(super) fn counted_native_index_row(prefix: &str) {
     }
 }
 
-/// Hold `prefix`'s native-queue row reads (a settle's delivery row, a range
-/// row) from now on.
+/// Hold `prefix`'s native-queue row reads (a settle's lease, a cancel's
+/// delivery) from now on.
 pub(super) fn hold_native_row_reads(prefix: &str) -> Arc<HeldReads> {
     hold_reads(&format!("{prefix}#native-row"))
 }

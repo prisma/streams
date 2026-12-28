@@ -4868,6 +4868,38 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Status:** RATIFIED by the owner on 2026-12-27 (Queues 10x Wave Q1, Q6(a)).
 - **Check against commit:** written with the change.
 
+### #326 (`efbb600f2`, this record's commit) — A queue's dedup budget comes back by sixteenths of the window, not when a sweep deletes the keys
+
+- **Program item:** Queues 10x program, Wave Q2 (L11).
+- **Surface:** product: the queue routes (§2.23).
+- **Endpoint:** `POST /v1/queues/{name}/messages`, `messages:batch` (`native_queue::dedup_ring`, `shard::transaction::native_queue::send`).
+- **Condition:** a send with a new `dedupKey` on a queue at `maxDedupEntries`.
+- **Before:** the queue counted its stored keys. A key whose window had ended counted until a sweep deleted its two rows, so a full queue answered 429 `dedup_full` for as long as that sweep took after the window.
+- **After:** the queue counts the keys sent in each sixteenth of the window, and a sixteenth stops counting when the clock is a window past its start: a key's place comes back at the end of its window or up to a sixteenth of it before, with no sweep. What a key does is unchanged: it blocks its duplicates, which get the first message's id, for exactly the window. For that last sixteenth a queue can hold more entries than `maxDedupEntries`, by the keys of one sixteenth.
+- **Retry semantics:** unchanged. `dedup_full` is retryable; it clears sooner.
+- **Who is affected:** a queue that runs at its dedup cap: it is refused less.
+- **Pinning tests:** `shard::native_queue_tests::dedup::the_dedup_budget_comes_back_as_the_windows_sixteenths_pass` (red before: `left: Err(DedupFull)`, `right: Ok([(3, false), (4, false)])`), `shard::native_queue_tests::dedup::a_dedup_key_costs_one_row_and_blocks_duplicates_for_its_window_exactly`, `native_queue::dedup_ring::`.
+- **Risk grade and reason:** low: no duplicate is taken that was not before, and the cap gives way earlier, never later.
+- **Status:** to be ratified by the owner (Queues 10x Wave Q2).
+- **Check against commit:** written after the change, in the wave's layout commit.
+
+### #327 (this record's commit) — A lease token says where its lease is, and a small scheduled message lives in its queue's rows alone, in stored layout 11
+
+- **Program item:** Queues 10x program, Wave Q2 (L2, L3; question Q1).
+- **Surface:** product: the queue routes (§2.23). Process: a shard log's layout.
+- **Endpoint:** every route that gives or takes a lease token; `GET /v1/queues/{name}/groups/default/pending`; `POST /v1/queues/{name}:republish`; boot (`native_queue::keys::{lease_token, INLINE_BIT}`, `native_queue::delivery`, `shard::native_queue_submit::reads`).
+- **Condition:** (a) any claim; (b) a scheduled message whose stored page is at most 2,048 bytes, sent while its queue's rows hold under 16 MiB of such pages; (c) a store written by layout 10.
+- **Before:** (a) a token was `lt_` and 28 characters. (b) Such a message was written twice, into its queue's stream and into its scheduled entry. Its id came from the stream, so the pending view listed it by send order among the others, messages due in one millisecond were taken in send order, and one that had ended could be republished until its page's chunk was reclaimed. (c) The layout was 10.
+- **After:** (a) A token is `lt_` and 40 characters: the lease's first deadline is in it. It stays opaque, and one token settles its lease however often it is extended, as before. (b) The message is written once, in its queue's rows. Its id is as long as any other and means the same to every route. The pending view lists these messages after the stream's, in send order among themselves; of the messages due in one millisecond they are taken after the stream's; and once one has ended its body is gone, so a republish that names it leaves it out of `results`, as it does any reclaimed message. (c) Layout 11 replaces 10, and a server refuses to open a store of another layout, as at every bump.
+- **Retry semantics:** unchanged. A settle or an extend sent again answers `stale`, and one with a token from before the upgrade answers so too.
+- **Who is affected:** a client that parses a token or stores it in a field of under 43 characters; one that expects the pending view's order to be the send order across both kinds of message; one that republishes a small scheduled message after it acknowledged it.
+- **Pinning tests:**
+  - `native_queue::tests::` (ids and tokens character for character); `shard::native_queue_tests::inline::` (new), of which `a_small_scheduled_message_is_written_once_and_never_in_the_stream` (red before: `left: ['a', 'm', 's', 'x']`, `right: ['a', 'm', 's']`), `a_lease_is_one_row_and_its_ack_leaves_none` (red before: `left: ['d', 'l', 's', 'x']`, `right: ['l', 's']`), `a_token_settles_its_lease_wherever_extends_moved_it` and `the_pending_view_lists_both_kinds_of_message_once_across_its_pages`.
+  - `dst::dst_tests::queue_views::a_scheduled_message_is_shown_and_republished_from_its_queue_row` (new); KANI-111's lease-token harness; TLA-046.
+- **Risk grade and reason:** low: tokens and ids are documented as opaque, no order across the two kinds was promised, and there are no users on layout 10.
+- **Status:** to be ratified by the owner (Queues 10x Wave Q2).
+- **Check against commit:** written with the change.
+
 ### #45 07db91a7 — Scaler cooldown and merge patience saturate instead of wrapping
 
 > **Flagged:** the commit does not match the recorded text. See [Discrepancies](#discrepancies).

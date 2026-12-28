@@ -72,10 +72,7 @@ async fn claim_each(e: &ShardEngine) -> Vec<Token> {
             let NqOut::Claimed { deliveries, .. } = out else {
                 panic!("a claim answers deliveries");
             };
-            Token {
-                offset: deliveries[0].offset,
-                lease_gen: deliveries[0].lease_gen,
-            }
+            deliveries[0].token()
         })
         .collect()
 }
@@ -132,8 +129,7 @@ async fn held_group(
     (together, answers)
 }
 
-/// The one delivery each queue's claim leased: its first message, first
-/// attempt.
+/// The one delivery each queue's claim leased: its first attempt.
 fn leased(answers: Vec<NqResult>) -> Vec<DeliveryView> {
     answers
         .into_iter()
@@ -144,7 +140,7 @@ fn leased(answers: Vec<NqResult>) -> Vec<DeliveryView> {
             }
             other => panic!("claim answered {other:?}"),
         })
-        .inspect(|d| assert_eq!((d.offset, d.attempt, d.lease_gen), (0, 1, 1)))
+        .inspect(|d| assert_eq!((d.attempt, d.lease_gen), (1, 1)))
         .collect()
 }
 
@@ -241,37 +237,36 @@ async fn a_group_walks_its_cold_queues_indexes_together() {
     }
 }
 
-/// A group of claims of cold queues skips range-row DB reads when
-/// `range_bytes == 0` (no open/scheduled range row exists), and reads every
-/// non-empty lane's range row together when `range_bytes > 0`.
+/// Each queue sent a second message, whose cancel marks it for the frontier.
+async fn a_marked_message_each(e: &ShardEngine) {
+    on_each(e, |_| send_op(vec![msg("cancelled"), msg("m3")])).await;
+    on_each(e, |_| NqOp::Cancel { offsets: vec![1] }).await;
+}
+
+/// A group of claims of cold queues looks for no marker of a queue that has
+/// none, and walks every other queue's markers together: the claims pass the
+/// cancelled message and lease the ones around it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn a_group_reads_its_cold_claims_range_rows_together() {
-    let (e, _db) = engine("nq-cold-range").await;
+async fn a_group_walks_its_cold_claims_markers_together() {
+    let (e, _db) = engine("nq-cold-marks").await;
     queues_with_a_message(&e).await;
-    // With range_bytes == 0, claiming the first message skips futile range GETs.
-    let held = hold_native_row_reads("nq-cold-range");
+    let held = hold_native_index_reads("nq-cold-marks");
     let claims = (0..QUEUES).map(|_| claim_one()).collect();
     let (together, answers) = held_group(&e, &held, claims).await;
-    assert_eq!(
-        (together, held.total()),
-        (0, 0),
-        "empty range_bytes skips range row reads"
-    );
+    assert_eq!((together, held.total()), (0, 0), "no marker to look for");
     assert_eq!(leased(answers).len(), usize::from(QUEUES));
 
-    // With an open delivery on offset 0 (range_bytes > 0) and a second untaken
-    // message on offset 1, claiming loads every non-empty range row together.
-    on_each(&e, |_| send_op(vec![msg("m2")])).await;
-    let held = hold_native_row_reads("nq-cold-range");
+    a_marked_message_each(&e).await;
+    let held = hold_native_index_reads("nq-cold-marks");
     let claims = (0..QUEUES).map(|_| claim_one()).collect();
     let (together, answers) = held_group(&e, &held, claims).await;
-    assert_eq!(together, TOGETHER, "the claims' range rows load together");
-    assert_eq!(answers.len(), usize::from(QUEUES));
-    assert!(answers.iter().all(|a| matches!(
-        a,
-        Ok(NqOut::Claimed { deliveries, .. })
-            if deliveries.len() == 1 && deliveries[0].offset == 1
-    )));
+    assert_eq!(together, TOGETHER, "the claims' marker walks run together");
+    let offsets: Vec<u64> = leased(answers).iter().map(|d| d.offset).collect();
+    assert_eq!(
+        offsets,
+        vec![2; usize::from(QUEUES)],
+        "past the cancelled 1"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
@@ -291,11 +286,11 @@ async fn a_group_reads_its_cold_settles_rows_together() {
         })
         .collect();
     let (together, answers) = held_group(&e, &held, acks).await;
-    // Each queue's delivery and range rows, read ahead at once, and read
-    // again from the blocks that cached as each settle stages.
+    // Each queue's one lease row, read ahead together, and read again from the
+    // block that cached as each settle stages.
     assert_eq!(
         (together, held.total()),
-        (2 * TOGETHER, 4 * usize::from(QUEUES)),
+        (TOGETHER, 2 * usize::from(QUEUES)),
         "the settles' rows load together"
     );
     for answer in answers {
@@ -538,26 +533,24 @@ async fn a_claims_read_ahead_stops_at_the_first_entry_past_its_clock() {
     );
 }
 
-/// A sweep's read-ahead reads the lane's range row only once the lane's
-/// expiry is due, as the sweep does: a group of sweeps of queues holding
-/// one untaken message (expiring in a day) reads nothing, and reads every
-/// lane's range row together once its expiry is due (the pages themselves
-/// are in memory, S3b part 2).
+/// A sweep's read-ahead walks the lane's markers only once the lane's expiry
+/// is due, as the sweep does: a group of sweeps of queues with a cancelled and
+/// an untaken message (expiring in days) walks nothing, and walks every lane's
+/// markers together once its expiry is due (the pages themselves are in memory,
+/// S3b part 2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_sweep_reads_ahead_the_lane_only_once_its_expiry_is_due() {
     let (e, db) = engine("nq-cold-lane").await;
     queues_with_a_message(&e).await;
-    // Lease offset 0 so each queue holds a live range row (range_bytes > 0),
-    // then send offset 1 as the untaken lane message whose expiry is checked.
-    let _tokens = claim_each(&e).await;
-    on_each(&e, |_| send_op(vec![msg("m2")])).await;
-    let held = hold_native_row_reads("nq-cold-lane");
-    let sweeps = (0..QUEUES)
-        .map(|_| NqOp::Sweep {
+    a_marked_message_each(&e).await;
+    let sweeps = || {
+        let sweep = |_| NqOp::Sweep {
             prepared: Vec::new(),
-        })
-        .collect();
-    let (together, answers) = held_group(&e, &held, sweeps).await;
+        };
+        (0..QUEUES).map(sweep).collect()
+    };
+    let held = hold_native_index_reads("nq-cold-lane");
+    let (together, answers) = held_group(&e, &held, sweeps()).await;
     assert_eq!(
         (together, held.total()),
         (0, 0),
@@ -565,18 +558,57 @@ async fn a_sweep_reads_ahead_the_lane_only_once_its_expiry_is_due() {
     );
     assert!(answers.iter().all(|a| matches!(a, Ok(NqOut::Swept { .. }))));
     edit_states(&db, |s| s.lane_expire_at = 1).await;
-    let held = hold_native_row_reads("nq-cold-lane");
-    let sweeps = (0..QUEUES)
-        .map(|_| NqOp::Sweep {
-            prepared: Vec::new(),
-        })
-        .collect();
-    let (together, answers) = held_group(&e, &held, sweeps).await;
+    let held = hold_native_index_reads("nq-cold-lane");
+    let (together, answers) = held_group(&e, &held, sweeps()).await;
     assert_eq!(
         together, TOGETHER,
-        "the lane's expiry came: its range rows read ahead together"
+        "the lane's expiry came: its markers read ahead together"
     );
     assert!(answers.iter().all(|a| matches!(a, Ok(NqOut::Swept { .. }))));
+}
+
+/// What a group reads of the rows its operations name, once ahead of it and once
+/// more as it stages: a lease at its token's deadline, one row; a lease that was
+/// extended, three (its first place, the row that says where it went, and that
+/// place); and for a cancel the delivery and the scheduled entry's row, and the
+/// two markers only of a queue that has any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_group_reads_ahead_what_its_settles_and_cancels_find() {
+    const NAME: &str = "nq-cold-named";
+    let (e, db) = engine(NAME).await;
+    let h = hash(0);
+    let (cfg, project) = (QueueConfig::default(), super::owner());
+    on(&e, h, NqOp::Create { cfg, project }).await;
+    on(&e, h, send_op(vec![msg("a"), msg("b"), msg("c")])).await;
+    let NqOut::Claimed { deliveries, .. } = on(&e, h, claim_one()).await else {
+        panic!("a claim answers deliveries");
+    };
+    let settled = |kind| NqOp::Settle {
+        items: vec![SettleItem {
+            token: deliveries[0].token(),
+            kind,
+            code: None,
+        }],
+    };
+    let extend = SettleKind::Extend { lease_ms: 90_000 };
+    let cancel = |offset| NqOp::Cancel {
+        offsets: vec![offset],
+    };
+    let mut read = Vec::new();
+    for op in [
+        settled(extend),
+        settled(SettleKind::Ack),
+        cancel(1),
+        cancel(2),
+    ] {
+        let held = hold_native_row_reads(NAME);
+        held.release();
+        on(&e, h, op).await;
+        read.push(held.total());
+    }
+    assert_eq!(read, [2, 2 * 3, 2 * 2, 2 * 4]);
+    let state = db.get(keys::state(&h)).await.unwrap().unwrap();
+    assert_eq!(StateRow::decode(&state).unwrap().cleanup_markers, 2);
 }
 
 /// A queue's tail is its stream's, marked as a queue's (layout 11): a cold

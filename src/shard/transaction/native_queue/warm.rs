@@ -13,7 +13,8 @@ use std::collections::BTreeSet;
 use futures_util::StreamExt;
 
 use super::stage::{NativeStage, family_range, index_range, key_time};
-use crate::native_queue::{NqOp, keys};
+use crate::native_queue::delivery::DeliveryRow;
+use crate::native_queue::{NqOp, SettleItem, keys};
 use crate::shard::transaction::CommitTransaction;
 use crate::shard::{ShardEngine, now_ms};
 
@@ -23,13 +24,16 @@ const ROWS_AT_ONCE: usize = 16;
 /// A row a group's operations read by its key.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Row {
-    /// The delivery row of the message at an offset.
+    /// A message's delivery row, by its id, and the lease it names.
     Delivery(u64),
-    /// The range row of an index (`range::index_of`).
-    Range(u64),
-    /// What a scheduled message at an offset left: its by-offset row, then
-    /// the scheduled entry that row names.
+    /// The lease a token names: by its message's id and first deadline, else
+    /// where the message's delivery row says it moved.
+    Lease(u64, i64),
+    /// What a scheduled message left: the row under its id, then the
+    /// scheduled entry that row names.
     Scheduled(u64),
+    /// The markers an offset may carry for the frontier.
+    Marks(u64),
     /// The dedup entry of a tag.
     Dedup([u8; 16]),
 }
@@ -46,6 +50,8 @@ pub(in crate::shard::transaction) struct NativeReads {
     redrive: usize,
     /// Whether the group sweeps the queue.
     sweep: bool,
+    /// Whether the group cancels messages: any may be leased.
+    cancel: bool,
 }
 
 /// The families a sweep walks (`nq_sweep`), in its order.
@@ -57,24 +63,24 @@ impl NativeReads {
         match op {
             NqOp::Claim { settle, max, .. } => {
                 self.claim = self.claim.max(*max);
-                self.messages(settle.iter().map(|item| item.token.offset));
+                self.leases(settle);
             }
             NqOp::Send { messages, .. } => {
                 let tags = messages.iter().filter_map(|m| m.dedup_tag);
                 self.rows.extend(tags.map(Row::Dedup));
             }
-            NqOp::Settle { items } => self.messages(items.iter().map(|item| item.token.offset)),
-            NqOp::Discard { offsets } => self.messages(offsets.iter().copied()),
+            NqOp::Settle { items } => self.leases(items),
             NqOp::Cancel { offsets } => {
-                self.messages(offsets.iter().copied());
+                self.cancel = true;
+                self.rows.extend(offsets.iter().copied().map(Row::Delivery));
                 self.rows
                     .extend(offsets.iter().copied().map(Row::Scheduled));
+                self.rows.extend(offsets.iter().copied().map(Row::Marks));
             }
             NqOp::Redrive {
                 all: true, limit, ..
             } => self.redrive = self.redrive.max(*limit),
-            // A redriven message keeps its reference: no range row is read.
-            NqOp::Redrive { offsets, .. } => {
+            NqOp::Redrive { offsets, .. } | NqOp::Discard { offsets } => {
                 self.rows.extend(offsets.iter().copied().map(Row::Delivery));
             }
             NqOp::Sweep { .. } => self.sweep = true,
@@ -82,14 +88,11 @@ impl NativeReads {
         }
     }
 
-    /// The rows an operation that ends messages reads: each one's delivery
-    /// row, which carries its facts, and the range row holding it.
-    fn messages(&mut self, offsets: impl Iterator<Item = u64>) {
-        for offset in offsets {
-            self.rows.insert(Row::Delivery(offset));
-            let index = crate::native_queue::range::index_of(offset);
-            self.rows.insert(Row::Range(index));
-        }
+    /// The leases `settle` names.
+    fn leases(&mut self, settle: &[SettleItem]) {
+        let leases = settle.iter().map(|item| item.token);
+        self.rows
+            .extend(leases.map(|lease| Row::Lease(lease.offset, lease.initial_deadline)));
     }
 }
 
@@ -108,16 +111,33 @@ impl WarmTarget<'_> {
         self.engine.db.get(key).await.ok()?
     }
 
+    async fn lease(&self, id: u64, deadline: i64) -> Option<bytes::Bytes> {
+        self.get(keys::by_time(self.hash, keys::LEASES, deadline, id))
+            .await
+    }
+
+    /// The delivery row of the message `id`, and the lease it says was moved.
+    async fn delivery(&self, id: u64) {
+        let row = self.get(keys::by_offset(self.hash, keys::DELIVERY, id));
+        let row = row.await.map(|raw| DeliveryRow::decode(&raw));
+        if let Some(Ok(DeliveryRow::Extended { deadline, .. })) = row {
+            self.lease(id, deadline).await;
+        }
+    }
+
     /// Read `row`, leaving its block cached for the operation that stages.
     async fn read(&self, row: Row) {
         match row {
-            Row::Delivery(offset) => {
-                let key = keys::by_offset(self.hash, keys::DELIVERY, offset);
-                self.get(key).await;
+            Row::Delivery(id) => self.delivery(id).await,
+            Row::Lease(id, deadline) => {
+                if self.lease(id, deadline).await.is_none() {
+                    self.delivery(id).await;
+                }
             }
-            Row::Range(index) => {
-                let key = keys::by_offset(self.hash, keys::RANGE, index);
-                self.get(key).await;
+            Row::Marks(offset) => {
+                for fam in [keys::SKIP_SCHEDULED, keys::CANCELLED] {
+                    self.get(keys::by_offset(self.hash, fam, offset)).await;
+                }
             }
             Row::Dedup(tag) => {
                 self.get(keys::dedup(self.hash, &tag)).await;
@@ -152,15 +172,26 @@ impl CommitTransaction<'_> {
             return;
         }
         let target = WarmTarget { engine, hash };
-        if reads.claim > 0 {
+        if reads.claim != 0 {
             Self::warm_claim(&target, &mut st, reads.claim).await;
         }
         if reads.sweep {
             Self::warm_sweep(&target, &mut st).await;
         }
+        if reads.cancel {
+            let leased = usize::try_from(st.state.leased).unwrap_or(usize::MAX);
+            Self::warm_index(engine, hash, &mut st, keys::LEASES, (leased, None)).await;
+        }
         let failed = Self::warm_failed(&target, reads.redrive).await;
-        let rows = reads.rows.iter().copied().chain(failed);
-        Self::warm_rows(&target, &st, rows).await;
+        let marked = st.state.cleanup_markers != 0;
+        let named = reads.rows.iter().copied();
+        let rows = named.filter(|row| marked || !matches!(row, Row::Marks(_)));
+        let rows = rows.chain(failed);
+        futures_util::stream::iter(rows)
+            .map(|row| target.read(row))
+            .buffer_unordered(ROWS_AT_ONCE)
+            .collect::<()>()
+            .await;
     }
 
     /// The stored rows a claim of at most `max` messages walks, of each
@@ -173,7 +204,7 @@ impl CommitTransaction<'_> {
                 Self::warm_index(target.engine, target.hash, st, fam, (want, Some(t))).await;
             }
         }
-        Self::warm_lane(target, st).await;
+        Self::warm_lane(target, st, want).await;
     }
 
     /// The stored rows a sweep walks: every family it sweeps, the retry
@@ -188,20 +219,8 @@ impl CommitTransaction<'_> {
         }
         let lane_due = st.state.lane_expire_at;
         if lane_due != 0 && lane_due <= t {
-            Self::warm_lane(target, st).await;
+            Self::warm_lane(target, st, step).await;
         }
-    }
-
-    /// The rows the group's operations name, `ROWS_AT_ONCE` at a time; none
-    /// of the range rows of a queue that stores none.
-    async fn warm_rows(target: &WarmTarget<'_>, st: &NativeStage, rows: impl Iterator<Item = Row>) {
-        let ranges = st.state.range_bytes != 0;
-        let stored = rows.filter(|row| ranges || !matches!(row, Row::Range(_)));
-        futures_util::stream::iter(stored)
-            .map(|row| target.read(row))
-            .buffer_unordered(ROWS_AT_ONCE)
-            .collect::<()>()
-            .await;
     }
 
     /// The delivery rows a redrive of `limit` unnamed failed deliveries
@@ -229,12 +248,20 @@ impl CommitTransaction<'_> {
         out
     }
 
-    /// The range row at the lane's frontier, which a claim or a sweep of
-    /// the lane reads (`nq_range`). The lane's pages are unsealed in the
-    /// handle the group loads beside this (S3b-DESIGN §6.1).
-    async fn warm_lane(target: &WarmTarget<'_>, st: &NativeStage) {
-        let index = crate::native_queue::range::index_of(st.state.frontier);
-        Self::warm_rows(target, st, std::iter::once(Row::Range(index))).await;
+    /// The markers a walk of the lane from its frontier meets (`nq_lane`), at
+    /// most `limit` offsets on. The lane's pages are unsealed in the handle the
+    /// group loads beside this (S3b-DESIGN §6.1).
+    async fn warm_lane(target: &WarmTarget<'_>, st: &NativeStage, limit: usize) {
+        if st.state.cleanup_markers == 0 {
+            return;
+        }
+        let from = st.state.frontier;
+        let to = from.saturating_add(u64::try_from(limit).unwrap_or(u64::MAX));
+        for fam in [keys::SKIP_SCHEDULED, keys::CANCELLED] {
+            let span = [from, to].map(|offset| keys::by_offset(target.hash, fam, offset));
+            let [from, to] = span;
+            Self::warm_scan(target.engine, (from, to), (limit, None)).await;
+        }
     }
 
     /// The stored rows a walk of `fam` reads: from where it starts
@@ -248,10 +275,19 @@ impl CommitTransaction<'_> {
         fam: u8,
         read: (usize, Option<i64>),
     ) {
-        let (want, stop) = read;
-        let Some((from, to)) = index_range(hash, fam, st) else {
-            return;
-        };
+        if let Some(range) = index_range(hash, fam, st) {
+            Self::warm_scan(engine, range, read).await;
+        }
+    }
+
+    /// The rows in `range`, at most as many as `read` says, through the first
+    /// past its time when it gives one.
+    async fn warm_scan(
+        engine: &ShardEngine,
+        range: (Vec<u8>, Vec<u8>),
+        read: (usize, Option<i64>),
+    ) {
+        let ((from, to), (want, stop)) = (range, read);
         #[cfg(test)]
         crate::shard::test_support::held_native_index_read(&engine.prefix).await;
         let options = crate::native_queue::scan_options();

@@ -12,8 +12,8 @@
 //! lane_expire_at i64; a flags byte
 //! (bit 0 cursor_started, 1 paused, 2 deleting, 3 roster_at present,
 //! 4 wakeup_url present, others zero); queued_messages, queued_bytes,
-//! leased, retrying, failed, gap_count, scheduled, inline_bytes, range_bytes
-//! u64; dedup (`dedup_ring`); the counters (13) u64 in struct order; project_id (u32 length + UTF-8); wakeup_url
+//! leased, retrying, failed, gap_count, scheduled, inline_bytes,
+//! next_inline_id, cleanup_markers u64; dedup (`dedup_ring`); the counters (13) u64 in struct order; project_id (u32 length + UTF-8); wakeup_url
 //! (u32 length + UTF-8) when present;
 //! wakeup_name (u32 length + UTF-8); wakeup_version u32;
 //! last_useful_claim_at, last_notified_at, notify_backoff_ms i64; jitter
@@ -29,7 +29,7 @@ use crate::tenant::ProjectId;
 pub(crate) const STATE_ROW_VERSION: u32 = 5;
 /// The state row's length without its variable parts (the project id, the
 /// wake-up URL and name bytes, the URL's length, `roster_at`).
-const STATE_ROW_FIXED: usize = 489;
+const STATE_ROW_FIXED: usize = 497;
 const FLAG_CURSOR_STARTED: u8 = 1;
 const FLAG_PAUSED: u8 = 1 << 1;
 const FLAG_DELETING: u8 = 1 << 2;
@@ -132,13 +132,15 @@ pub(crate) struct StateRow {
     /// The dedup keys that still count against `max_dedup_entries`.
     pub dedup: DedupRing,
     pub gap_count: u64,
-    /// Unresolved scheduled messages (their `'a'` entries).
+    /// Messages sent with a future `deliverAt` and not yet ended.
     pub scheduled: u64,
-    /// Bytes of the scheduled pages riding inline in their entries.
+    /// The page bytes of the messages the stream does not hold: they ride in
+    /// one queue row after another until the message ends.
     pub inline_bytes: u64,
-    /// Stored bytes of the queue's range rows (keys, values, entry
-    /// overhead).
-    pub range_bytes: u64,
+    /// The count under `keys::INLINE_BIT` the next such message takes.
+    pub next_inline_id: u64,
+    /// The offsets marked for the frontier: `'c'` and `'p'` rows stored.
+    pub cleanup_markers: u64,
     /// The project the queue is billed to. `None` only in the row of a queue
     /// that does not exist, which is never stored.
     pub project_id: Option<ProjectId>,
@@ -265,7 +267,8 @@ impl StateRow {
                 self.gap_count,
                 self.scheduled,
                 self.inline_bytes,
-                self.range_bytes,
+                self.next_inline_id,
+                self.cleanup_markers,
             ]
             .map(u64::to_le_bytes)
             .as_flattened(),
@@ -355,7 +358,8 @@ impl StateRow {
         let gap_count = r.u64()?;
         let scheduled = r.u64()?;
         let inline_bytes = r.u64()?;
-        let range_bytes = r.u64()?;
+        let next_inline_id = r.u64()?;
+        let cleanup_markers = r.u64()?;
         let dedup =
             DedupRing::decode(r.bytes(DedupRing::STORED)?).ok_or("queue state row: dedup")?;
         let counters = Counters::read(&mut r)?;
@@ -398,7 +402,8 @@ impl StateRow {
             gap_count,
             scheduled,
             inline_bytes,
-            range_bytes,
+            next_inline_id,
+            cleanup_markers,
             project_id: Some(project_id),
             counters,
             wakeup_url,
@@ -535,9 +540,9 @@ fn put_str(v: &mut Vec<u8>, s: &str) {
     v.extend_from_slice(s.as_bytes());
 }
 
-/// What the committer knows of a message, wherever it finds it: its open
-/// delivery row, its scheduled entry, or its page header (an untaken
-/// immediate message has no row, S3b-DESIGN §4). Its deadlines follow from
+/// What the committer knows of a message, wherever it finds it: its
+/// delivery, its scheduled entry, or its page header (an untaken immediate
+/// message has no row, S3b-DESIGN §4). Its deadlines follow from
 /// the queue's fixed retention, exactly as a send computes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MessageFacts {
@@ -560,9 +565,8 @@ impl MessageFacts {
 }
 
 /// A scheduled message's entry in the scheduled index `'a'`, keyed by
-/// (availableAt, offset): its send time, its page's length and, when the
-/// page is at most `INLINE_PAGE_MAX` long and the queue's inline budget
-/// allows, the sealed page itself.
+/// (availableAt, id): its send time, its page's length and, for a message the
+/// stream does not hold (`keys::INLINE_BIT`), the sealed page itself.
 pub(crate) fn encode_scheduled(enqueued_at: i64, bytes: u32, page: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(12 + page.len());
     v.extend_from_slice(&enqueued_at.to_le_bytes());
@@ -589,170 +593,6 @@ pub(crate) fn decode_scheduled(
         },
         page,
     ))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DState {
-    Leased = 1,
-    Retrying = 2,
-    Failed = 3,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Cause {
-    Explicit = 1,
-    Exhausted = 2,
-    Retention = 3,
-    LeaseExpired = 4,
-    /// The envelope would not open, or the server gave the lease back
-    /// `INTERNAL_UNLEASES` times (S3b-DESIGN §6.5).
-    Unreadable = 5,
-}
-
-impl Cause {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Cause::Explicit => "explicit",
-            Cause::Exhausted => "exhausted",
-            Cause::Retention => "retention",
-            Cause::LeaseExpired => "lease_expired",
-            Cause::Unreadable => "unreadable",
-        }
-    }
-    fn from_u8(v: u8) -> Option<Self> {
-        Some(match v {
-            1 => Cause::Explicit,
-            2 => Cause::Exhausted,
-            3 => Cause::Retention,
-            4 => Cause::LeaseExpired,
-            5 => Cause::Unreadable,
-            _ => return None,
-        })
-    }
-}
-
-/// The default group's delivery row for one message (§5.3). It carries
-/// the message's facts (S3b-DESIGN §3.2): no metadata row exists.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DeliveryRow {
-    pub state: DState,
-    pub enqueued_at: i64,
-    pub available_at: i64,
-    /// The stored page's length.
-    pub bytes: u32,
-    /// Sent with a future `deliverAt`: its scheduled entry stays until the
-    /// message ends.
-    pub scheduled: bool,
-    /// Its page rides in its scheduled entry (else in its page row).
-    pub inline: bool,
-    pub cycle: u32,
-    pub cycle_deadline: i64,
-    pub attempts: u32,
-    pub releases: u8,
-    /// Leases the server gave back after a transient failure of its own.
-    pub internal_unleases: u8,
-    pub lease_gen: u32,
-    pub lease_deadline: i64,
-    /// When it is due again (retrying), or 0.
-    pub due_at: i64,
-    pub first_delivered_at: i64,
-    pub failed_at: i64,
-    pub failure_expires_at: i64,
-    pub cause: Option<Cause>,
-    pub code: Option<String>,
-}
-
-impl DeliveryRow {
-    /// The message's facts as its delivery row carries them.
-    pub(crate) fn facts(&self) -> MessageFacts {
-        MessageFacts {
-            enqueued_at: self.enqueued_at,
-            available_at: self.available_at,
-            bytes: self.bytes,
-        }
-    }
-
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(85);
-        v.push(self.state as u8);
-        v.extend_from_slice(&self.enqueued_at.to_le_bytes());
-        v.extend_from_slice(&self.available_at.to_le_bytes());
-        v.extend_from_slice(&self.bytes.to_le_bytes());
-        v.push(u8::from(self.scheduled) | (u8::from(self.inline) << 1));
-        v.extend_from_slice(&self.cycle.to_le_bytes());
-        v.extend_from_slice(&self.cycle_deadline.to_le_bytes());
-        v.extend_from_slice(&self.attempts.to_le_bytes());
-        v.push(self.releases);
-        v.push(self.internal_unleases);
-        v.extend_from_slice(&self.lease_gen.to_le_bytes());
-        v.extend_from_slice(&self.lease_deadline.to_le_bytes());
-        v.extend_from_slice(&self.due_at.to_le_bytes());
-        v.extend_from_slice(&self.first_delivered_at.to_le_bytes());
-        v.extend_from_slice(&self.failed_at.to_le_bytes());
-        v.extend_from_slice(&self.failure_expires_at.to_le_bytes());
-        v.push(self.cause.map_or(0, |c| c as u8));
-        let code = self.code.as_deref().unwrap_or("").as_bytes();
-        let code = code.get(..64).unwrap_or(code);
-        v.push(u8::try_from(code.len()).unwrap_or(64));
-        v.extend_from_slice(code);
-        v
-    }
-    pub(crate) fn decode(raw: &[u8]) -> Result<Self, String> {
-        let mut r = Reader::new(raw);
-        let state = match r.u8()? {
-            1 => DState::Leased,
-            2 => DState::Retrying,
-            3 => DState::Failed,
-            other => return Err(format!("queue delivery row: state {other}")),
-        };
-        let enqueued_at = r.i64()?;
-        let available_at = r.i64()?;
-        let bytes = r.u32()?;
-        let flags = r.u8()?;
-        if flags & !3 != 0 {
-            return Err(format!("queue delivery row: flags {flags:#04x}"));
-        }
-        let cycle = r.u32()?;
-        let cycle_deadline = r.i64()?;
-        let attempts = r.u32()?;
-        let releases = r.u8()?;
-        let internal_unleases = r.u8()?;
-        let lease_gen = r.u32()?;
-        let lease_deadline = r.i64()?;
-        let due_at = r.i64()?;
-        let first_delivered_at = r.i64()?;
-        let failed_at = r.i64()?;
-        let failure_expires_at = r.i64()?;
-        let cause = Cause::from_u8(r.u8()?);
-        let len = r.u8()? as usize;
-        let code = r.bytes(len)?;
-        r.end()?;
-        Ok(Self {
-            state,
-            enqueued_at,
-            available_at,
-            bytes,
-            scheduled: flags & 1 != 0,
-            inline: flags & 2 != 0,
-            cycle,
-            cycle_deadline,
-            attempts,
-            releases,
-            internal_unleases,
-            lease_gen,
-            lease_deadline,
-            due_at,
-            first_delivered_at,
-            failed_at,
-            failure_expires_at,
-            cause,
-            code: if code.is_empty() {
-                None
-            } else {
-                Some(String::from_utf8_lossy(code).into_owned())
-            },
-        })
-    }
 }
 
 /// A dedup entry: the original offset, when the entry expires (§8.4), and
@@ -807,25 +647,31 @@ fn dedup_fields(raw: &[u8]) -> Result<(u64, i64), DedupRefusal> {
     Ok((u64::from_le_bytes(*off), i64::from_le_bytes(*at)))
 }
 
-struct Reader<'a> {
+/// Reads a queue row's fields in order, refusing one cut short.
+pub(super) struct Reader<'a> {
     raw: &'a [u8],
     at: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(raw: &'a [u8]) -> Self {
+    pub(super) fn new(raw: &'a [u8]) -> Self {
         Self { raw, at: 0 }
     }
-    fn bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
+    pub(super) fn bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self.at.checked_add(n).ok_or("queue row: length overflow")?;
         let out = self.raw.get(self.at..end).ok_or("queue row: truncated")?;
         self.at = end;
         Ok(out)
     }
-    fn u8(&mut self) -> Result<u8, String> {
+    pub(super) fn u8(&mut self) -> Result<u8, String> {
         Ok(self.bytes(1)?[0])
     }
-    fn u32(&mut self) -> Result<u32, String> {
+    pub(super) fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(
+            self.bytes(2)?.try_into().map_err(|_| "queue row")?,
+        ))
+    }
+    pub(super) fn u32(&mut self) -> Result<u32, String> {
         Ok(u32::from_le_bytes(
             self.bytes(4)?.try_into().map_err(|_| "queue row")?,
         ))
@@ -835,7 +681,7 @@ impl<'a> Reader<'a> {
             self.bytes(8)?.try_into().map_err(|_| "queue row")?,
         ))
     }
-    fn i64(&mut self) -> Result<i64, String> {
+    pub(super) fn i64(&mut self) -> Result<i64, String> {
         Ok(i64::from_le_bytes(
             self.bytes(8)?.try_into().map_err(|_| "queue row")?,
         ))
@@ -845,7 +691,7 @@ impl<'a> Reader<'a> {
         let len = usize::try_from(self.u32()?).map_err(|_| "queue row: length")?;
         String::from_utf8(self.bytes(len)?.to_vec()).map_err(|_| "queue row: not UTF-8".to_owned())
     }
-    fn end(&self) -> Result<(), String> {
+    pub(super) fn end(&self) -> Result<(), String> {
         if self.at == self.raw.len() {
             Ok(())
         } else {

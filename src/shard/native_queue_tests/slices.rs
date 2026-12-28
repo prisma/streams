@@ -80,16 +80,16 @@ async fn persisted(db: &slatedb::Db) -> QueueGauges {
     g
 }
 
-/// The stored bytes of the queue's range rows, as the shard log holds
-/// them (key, value and the row overhead).
-async fn range_rows(db: &slatedb::Db) -> u64 {
-    let from = keys::family(&HASH, keys::RANGE);
-    let mut to = from.clone();
-    *to.last_mut().unwrap() += 1;
-    let mut it = db.scan(from..to).await.unwrap();
+/// The stored bytes of the queue's marker rows, as the shard log holds them
+/// (key, value and the 32 bytes of an entry).
+async fn marker_rows(db: &slatedb::Db) -> u64 {
     let mut bytes = 0;
-    while let Some(kv) = it.next().await.unwrap() {
-        bytes += (kv.key.len() + kv.value.len()) as u64 + queue_gauges::ROW_OVERHEAD;
+    for fam in [keys::CANCELLED, keys::SKIP_SCHEDULED] {
+        let prefix = keys::family(&HASH, fam);
+        let mut it = db.scan_prefix(&prefix[..], ..).await.unwrap();
+        while let Some(kv) = it.next().await.unwrap() {
+            bytes += (kv.key.len() + kv.value.len()) as u64 + 32;
+        }
     }
     bytes
 }
@@ -104,39 +104,40 @@ async fn the_gauges_count_every_category_exactly_and_ride_the_batch() {
         keyed("k0", 1),
         keyed("k1", 2),
         keyed("k2", 3),
+        scheduled(&super::reads::noise(4_096, 1), later),
         msg("m"),
     ];
     op(&e, send_op(batch)).await.unwrap();
     let d = claim(&e, 2).await;
-    assert_eq!((d[0].offset, d[1].offset), (2, 3), "the lane's first two");
-    op(&e, settle(vec![(2, d[0].lease_gen, SettleKind::Fail)]))
+    assert_eq!((d[0].offset, d[1].offset), (0, 1), "the lane's first two");
+    op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Fail)]))
         .await
         .unwrap();
+    op(&e, NqOp::Cancel { offsets: vec![4] }).await.unwrap();
     let s = state(&db).await;
     assert_eq!(
         (s.leased, s.failed, s.scheduled, s.dedup.live()),
-        (1, 1, 2, 3)
+        (1, 1, 3, 3)
     );
-    assert!(s.inline_bytes > 0, "both scheduled pages ride inline");
-    let ranges = range_rows(&db).await;
-    assert!(ranges > 0);
-    assert_eq!(s.range_bytes, ranges, "the range rows' stored bytes, exact");
+    assert!(s.inline_bytes > 0, "two scheduled pages ride inline");
+    let markers = marker_rows(&db).await;
+    assert_eq!(markers, 2 * 58, "3 is scheduled and 4 cancelled");
     let want = [
         queue_gauges::W_ACTIVE,
         queue_gauges::W_FAILED,
-        2 * queue_gauges::W_DELAYED + s.inline_bytes,
+        3 * queue_gauges::W_DELAYED + s.inline_bytes,
         3 * queue_gauges::W_DEDUP,
-        ranges,
+        markers,
     ];
     assert_eq!(queue_gauges::categories(&s), want);
     assert_eq!(e.layout.queue_gauges.shard(), want, "the shard's sums");
     let read = persisted(&db).await;
     assert_eq!(read.shard(), want, "the 'N' rows carry them");
     // The ack and the discard take the active and failed bytes out again.
-    op(&e, settle(vec![(3, d[1].lease_gen, SettleKind::Ack)]))
+    op(&e, settle(vec![(1, d[1].lease_gen, SettleKind::Ack)]))
         .await
         .unwrap();
-    op(&e, NqOp::Discard { offsets: vec![2] }).await.unwrap();
+    op(&e, NqOp::Discard { offsets: vec![0] }).await.unwrap();
     let s = state(&db).await;
     let after = e.layout.queue_gauges.shard();
     assert_eq!((after[0], after[1]), (0, 0));
@@ -243,7 +244,7 @@ async fn a_scheduled_send_over_its_share_at_the_delayed_line_is_refused_and_an_i
         panic!()
     };
     assert_eq!(
-        sent[0].offset, 2,
+        sent[0].offset, 0,
         "an immediate send is never refused by it"
     );
 }

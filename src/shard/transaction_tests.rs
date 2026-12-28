@@ -518,7 +518,7 @@ async fn paid_by(engine: &ShardEngine, ops: Vec<CommitOp>) -> (u32, u64) {
 /// close, a fence, a consumer's checkpoint, a settle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_group_counts_only_the_requests_that_staged_a_write() {
-    use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage, SettleItem, Token};
+    use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage, SettleItem};
     use crate::native_queue::{NqResult, SettleKind};
     const QUEUE: [u8; 16] = [105; 16];
     let fixture = Fixture::named("written-requests").await;
@@ -578,10 +578,7 @@ async fn a_group_counts_only_the_requests_that_staged_a_write() {
         panic!("a claim answers deliveries")
     };
     let lease = &deliveries[0];
-    let token = Token {
-        offset: lease.offset,
-        lease_gen: lease.lease_gen,
-    };
+    let token = lease.token();
     let item = |token| SettleItem {
         token,
         kind: SettleKind::Ack,

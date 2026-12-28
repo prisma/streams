@@ -109,15 +109,9 @@ pub(super) fn message(
     shown: Shown,
 ) -> Message {
     let id = t.id(view.offset);
-    let token = shown.token.then(|| {
-        crate::native_queue::keys::lease_token(
-            &t.hash,
-            crate::native_queue::Token {
-                offset: view.offset,
-                lease_gen: view.lease_gen,
-            },
-        )
-    });
+    let token = shown
+        .token
+        .then(|| crate::native_queue::keys::lease_token(&t.hash, view.token()));
     let failure = view
         .failure
         .as_ref()

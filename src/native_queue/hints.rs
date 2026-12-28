@@ -10,10 +10,10 @@
 //! - value `n u8 ‖ (a u64 BE, b u64 BE)×n`, `1 ≤ n ≤ 8`: half-open offset
 //!   ranges `[a, b)`, sorted, disjoint.
 //!
-//! Ranges are coalesced at range-row granularity ([`super::range::SHIFT`]):
-//! two that overlap, touch or lie in one range row's span become one, and
-//! none is ever widened beyond the spans its offsets lie in. More than
-//! eight write another row.
+//! Ranges are coalesced by spans of 4,096 offsets, the most a queue's chunk
+//! covers (`seal::queue_cut`): two that overlap, touch or lie in one span
+//! become one, and none is ever widened beyond the spans its offsets lie in.
+//! More than eight write another row.
 use crate::keyspace::SENTINEL;
 
 /// The sentinel tag of a trim hint (`keyspace::tag::TRIM_HINT`).
@@ -138,9 +138,12 @@ impl HintRanges {
     }
 }
 
-/// Whether `[x, y)` and `[a, b)` both lie within one range row's span.
+/// The offsets of a span, as a shift.
+const SPAN_SHIFT: u32 = 12;
+
+/// Whether `[x, y)` and `[a, b)` both lie within one span.
 fn same_span(x: u64, y: u64, a: u64, b: u64) -> bool {
-    let span = |o: u64| o >> super::range::SHIFT;
+    let span = |o: u64| o >> SPAN_SHIFT;
     let (s, t) = (span(x), span(y - 1));
     s == t && span(a) == s && span(b - 1) == s
 }
@@ -208,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn ranges_coalesce_within_a_range_row_and_when_they_touch_never_across_spans() {
+    fn ranges_coalesce_within_a_span_and_when_they_touch_never_across_spans() {
         let mut h = HintRanges::default();
         h.add(10, 12);
         h.add(20, 21);

@@ -1,20 +1,29 @@
-//! Send (docs/QUEUES-DESIGN.md §5.1-§5.2, §6.6, §8.4; S3b-DESIGN §5.1):
-//! each message becomes one sealed page in the group's batch, staged so the
-//! group's later claims read it. An immediate message writes nothing else:
-//! the lane's frontier finds it by its page. A scheduled one (a future
-//! `deliverAt`) also writes its scheduled entry (with its page inline when
-//! small and the queue's inline budget allows), its by-offset row and its
-//! range row's bits. The queue's tail stays "absorbed in place"
-//! (`absorbed = next`, §5.6), so no absorption consumer ever sees a queue.
-//! The queued gauges count each message's stored page.
+//! Send (docs/QUEUES-DESIGN.md §5.1-§5.2, §6.6, §8.4; S3b-DESIGN §5.1). An
+//! immediate message is one sealed page of the queue's stream, staged so the
+//! group's later claims read it, and nothing else: the lane's frontier finds
+//! it by its page. A scheduled one (a future `deliverAt`) is a scheduled entry
+//! and a row that finds the entry by the message's id. While its page is small
+//! and the queue's inline budget allows, the entry carries it and the stream
+//! never does (`keys::INLINE_BIT`); a larger one's is a page of the stream,
+//! which a marker tells the frontier to pass. The queued gauges count each
+//! message's stored page.
 use super::stage::NativeStage;
 use super::*;
-use crate::crypto_page::SealedPage;
 use crate::native_queue::rows::{decode_dedup, encode_dedup, encode_scheduled};
-use crate::native_queue::{SendMessage, SendResult, queue_ops_for_bytes};
+use crate::native_queue::{
+    INLINE_PAGE_MAX, SCHEDULED_INLINE_BUDGET_BYTES, SendMessage, SendResult, queue_ops_for_bytes,
+};
 use crate::shard::layout::queue_gauges;
 
 type SendArgs = (Vec<SendMessage>, [u8; 32], u32, i64);
+
+/// A new message's id, and its one page sealed at it.
+type Numbered = (u64, crate::crypto_page::SealedPage);
+
+/// Whether a message sent at `t` waits for its time.
+fn is_scheduled(m: &SendMessage, t: i64) -> bool {
+    m.deliver_at.is_some_and(|at| at > t)
+}
 
 impl CommitTransaction<'_> {
     pub(super) async fn nq_send(
@@ -51,10 +60,7 @@ impl CommitTransaction<'_> {
                 return Err(NqRefusal::DeliverAtBeyondRetention);
             }
         }
-        let scheduled = new
-            .iter()
-            .filter(|m| m.deliver_at.is_some_and(|at| at > t))
-            .count() as u64;
+        let scheduled = new.iter().filter(|m| is_scheduled(m, t)).count() as u64;
         // The stored count never passes the cap, fixed at creation: a
         // batch with nothing scheduled is never refused here.
         if st.state.scheduled + scheduled > cfg.max_scheduled_messages {
@@ -69,8 +75,8 @@ impl CommitTransaction<'_> {
             return Err(NqRefusal::ShardQueueStateFull);
         }
         // Seal before the budget checks: the gauges count stored pages.
-        let pages = self.nq_seal(local, hash, &new, (&subkey, key_version, t))?;
-        let bytes: u64 = pages.iter().map(|p| p.bytes.len() as u64).sum();
+        let pages = Self::nq_seal(local, (hash, st), &new, (&subkey, key_version, t))?;
+        let bytes: u64 = pages.iter().map(|(_, p)| p.bytes.len() as u64).sum();
         let s = &st.state;
         if s.queued_messages + new.len() as u64 > cfg.max_queued_messages.unwrap_or(u64::MAX)
             || s.queued_bytes + bytes > cfg.max_queued_bytes.unwrap_or(u64::MAX)
@@ -82,7 +88,7 @@ impl CommitTransaction<'_> {
         }
         let mut sent = Vec::with_capacity(new.len());
         for (m, page) in new.into_iter().zip(pages) {
-            sent.push(self.nq_send_one(local, hash, st, (m, page, t)).await?);
+            sent.push(self.nq_send_one(local, hash, st, (m, page, t)));
         }
         let mut sent = sent.into_iter();
         let out = results
@@ -130,103 +136,138 @@ impl CommitTransaction<'_> {
         }))
     }
 
-    /// One page per new message, at the offsets the batch will take.
+    /// The id each new message will take, and its page sealed at it: the
+    /// stream's next offsets, or, for a scheduled message whose page its entry
+    /// may carry, the queue's next inline ids.
     fn nq_seal(
-        &self,
         local: &mut StreamOverlay,
-        hash: [u8; 16],
+        queue: ([u8; 16], &NativeStage),
         new: &[&SendMessage],
         key: (&[u8; 32], u32, i64),
-    ) -> Result<Vec<SealedPage>, NqRefusal> {
-        let (subkey, key_version, t) = key;
-        let lane = crate::crypto_page::PageLane {
-            key_version,
-            routing_key: "",
-        };
+    ) -> Result<Vec<Numbered>, NqRefusal> {
+        let (hash, st) = queue;
+        let mut offset = local.fields.next;
+        let mut inline = keys::INLINE_BIT | st.state.next_inline_id;
+        let mut inline_bytes = st.state.inline_bytes;
         let mut out = Vec::with_capacity(new.len());
-        for (offset, m) in (local.fields.next..).zip(new) {
-            let record = [crate::crypto_page::SealRecord {
-                ts_ms: t,
-                payload: &m.envelope,
-            }];
-            let mut pages = local
-                .frames
-                .cipher(subkey, &hash)
-                .seal_request(&lane, offset, &record)
-                .map_err(|e| NqRefusal::Internal(format!("page seal refused: {e:?}")))?;
-            let (Some(page), true) = (pages.pop(), pages.is_empty()) else {
-                return Err(NqRefusal::Internal(
-                    "a message sealed to several pages".into(),
-                ));
-            };
-            out.push(page);
+        for m in new {
+            let left = SCHEDULED_INLINE_BUDGET_BYTES.saturating_sub(inline_bytes);
+            let room = usize::try_from(left).map_or(INLINE_PAGE_MAX, |n| n.min(INLINE_PAGE_MAX));
+            if let Some(page) = Self::nq_seal_carried(local, hash, (m, inline, room), key)? {
+                inline_bytes += page.bytes.len() as u64;
+                out.push((inline, page));
+                inline += 1;
+            } else {
+                out.push((offset, Self::nq_seal_at(local, hash, (m, offset), key)?));
+                offset += 1;
+            }
         }
         Ok(out)
     }
 
-    async fn nq_send_one(
+    /// A scheduled message's page sealed at the inline id `at`, when it fits
+    /// in `room` bytes; only the sealed page says how long it is.
+    fn nq_seal_carried(
+        local: &mut StreamOverlay,
+        hash: [u8; 16],
+        message: (&SendMessage, u64, usize),
+        key: (&[u8; 32], u32, i64),
+    ) -> Result<Option<crate::crypto_page::SealedPage>, NqRefusal> {
+        let (m, at, room) = message;
+        if room == 0 || !is_scheduled(m, key.2) {
+            return Ok(None);
+        }
+        let page = Self::nq_seal_at(local, hash, (m, at), key)?;
+        Ok(Some(page).filter(|page| page.bytes.len() <= room))
+    }
+
+    /// The message's one page, sealed at the id `at`.
+    fn nq_seal_at(
+        local: &mut StreamOverlay,
+        hash: [u8; 16],
+        message: (&SendMessage, u64),
+        key: (&[u8; 32], u32, i64),
+    ) -> Result<crate::crypto_page::SealedPage, NqRefusal> {
+        let ((m, at), (subkey, key_version, t)) = (message, key);
+        let lane = crate::crypto_page::PageLane {
+            key_version,
+            routing_key: "",
+        };
+        let record = [crate::crypto_page::SealRecord {
+            ts_ms: t,
+            payload: &m.envelope,
+        }];
+        let mut pages = local
+            .frames
+            .cipher(subkey, &hash)
+            .seal_request(&lane, at, &record)
+            .map_err(|e| NqRefusal::Internal(format!("page seal refused: {e:?}")))?;
+        match (pages.pop(), pages.is_empty()) {
+            (Some(page), true) => Ok(page),
+            _ => Err(NqRefusal::Internal(
+                "a message sealed to several pages".into(),
+            )),
+        }
+    }
+
+    fn nq_send_one(
         &mut self,
         local: &mut StreamOverlay,
         hash: [u8; 16],
         st: &mut NativeStage,
-        args: (&SendMessage, SealedPage, i64),
-    ) -> Result<SendResult, NqRefusal> {
-        let (m, page, t) = args;
-        let offset = local.fields.next;
-        let cfg = st.state.cfg.clone();
+        args: (&SendMessage, Numbered, i64),
+    ) -> SendResult {
+        let (m, (id, page), t) = args;
         let available_at = m.deliver_at.unwrap_or(t).max(t);
         let bytes = u32::try_from(page.bytes.len()).unwrap_or(u32::MAX);
-        if available_at > t {
-            // Inline while small and under the queue's inline budget.
-            let fits = page.bytes.len() <= crate::native_queue::INLINE_PAGE_MAX
-                && st.state.inline_bytes + u64::from(bytes)
-                    <= crate::native_queue::SCHEDULED_INLINE_BUDGET_BYTES;
-            let inline: &[u8] = if fits { &page.bytes } else { &[] };
-            if fits {
-                st.state.inline_bytes += u64::from(bytes);
-            }
+        let inline = id >= keys::INLINE_BIT;
+        if is_scheduled(m, t) {
+            let carried: &[u8] = if inline { &page.bytes } else { &[] };
             self.nq_put(
                 st,
-                keys::by_time(&hash, keys::AVAIL, available_at, offset),
-                encode_scheduled(t, bytes, inline),
+                keys::by_time(&hash, keys::AVAIL, available_at, id),
+                encode_scheduled(t, bytes, carried),
             );
             self.nq_put(
                 st,
-                keys::by_offset(&hash, keys::SCHEDULED_AT, offset),
+                keys::by_offset(&hash, keys::SCHEDULED_AT, id),
                 available_at.to_le_bytes().to_vec(),
             );
-            let mut range = self.nq_range(&hash, st, offset).await?;
-            range.skip.set(offset);
-            range.sbits.set(offset);
-            range.sched += 1;
-            Self::nq_set_range(st, offset, range);
             st.state.scheduled += 1;
         } else if st.state.lane_expire_at == 0 {
             // No untaken immediate message was due to expire: this one is
             // the lane's first, and expires here.
-            st.state.lane_expire_at = t + cfg.retention_ms;
+            st.state.lane_expire_at = t + st.state.cfg.retention_ms;
         }
-        self.stage_pages(local, hash, offset, vec![page]);
+        if inline {
+            st.state.next_inline_id += 1;
+            st.state.inline_bytes += u64::from(bytes);
+        } else {
+            if is_scheduled(m, t) {
+                self.nq_mark(&hash, st, keys::SKIP_SCHEDULED, id);
+            }
+            self.stage_pages(local, hash, id, vec![page]);
+            local.fields.next = id + 1;
+            local.fields.logical += m.envelope.len() as u64;
+            local.fields.ts = local.fields.ts.max(t);
+            self.stats.records += 1;
+        }
         if let Some(tag) = &m.dedup_tag {
-            let expires = t + cfg.dedup_window_ms;
-            let row = (keys::dedup(&hash, tag), encode_dedup(offset, expires));
+            let expires = t + st.state.cfg.dedup_window_ms;
+            let row = (keys::dedup(&hash, tag), encode_dedup(id, expires));
             self.nq_put_until(st, row, expires);
             st.state.dedup.add(1);
         }
-        local.fields.next = offset + 1;
-        local.fields.logical += m.envelope.len() as u64;
-        local.fields.ts = local.fields.ts.max(t);
         st.became_due = st.became_due.saturating_add(u32::from(available_at <= t));
         st.state.queued_messages += 1;
         st.state.queued_bytes += u64::from(bytes);
         st.state.counters.sent += 1;
-        self.stats.records += 1;
-        Ok(SendResult {
-            offset,
+        SendResult {
+            offset: id,
             enqueued_at: t,
             available_at,
             duplicate: false,
             ops: queue_ops_for_bytes(u64::from(bytes)),
-        })
+        }
     }
 }

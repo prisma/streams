@@ -8,8 +8,9 @@
 use super::stage::{NativeStage, key_time};
 use super::*;
 use crate::native_queue::SWEEP_STEP;
+use crate::native_queue::delivery::{Cause, Delivery, DeliveryRow};
 use crate::native_queue::frontier::{AtFrontier, at_frontier};
-use crate::native_queue::rows::{Cause, DState, decode_scheduled};
+use crate::native_queue::rows::decode_scheduled;
 
 impl CommitTransaction<'_> {
     pub(super) async fn nq_sweep(
@@ -47,27 +48,31 @@ impl CommitTransaction<'_> {
         })
     }
 
-    /// Heads of a time-ordered family due at `t`.
+    /// Heads of a time-ordered family due at `t`, with their values.
     async fn nq_due(
         &self,
         hash: &[u8; 16],
         st: &mut NativeStage,
         fam: u8,
         t: i64,
-    ) -> Result<Vec<(i64, u64)>, NqRefusal> {
+    ) -> Result<Vec<(i64, u64, Vec<u8>)>, NqRefusal> {
         let prefix = keys::family(hash, fam).len();
         let rows = self
             .nq_index_scan(hash, st, fam, SWEEP_STEP)
             .await
             .map_err(NqRefusal::Internal)?;
         Ok(rows
-            .iter()
-            .filter_map(|(k, _)| keys::decode_time_key(prefix, k))
-            .take_while(|(at, _)| *at <= t)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let (at, id) = keys::decode_time_key(prefix, &k)?;
+                Some((at, id, v))
+            })
+            .take_while(|(at, ..)| *at <= t)
             .collect())
     }
 
-    /// An expired lease is a failed attempt (`lease_expired`, §6.1).
+    /// An expired lease is a failed attempt (`lease_expired`, §6.1). Its row
+    /// holds the delivery whole: no other is read.
     async fn nq_sweep_leases(
         &mut self,
         hash: &[u8; 16],
@@ -75,23 +80,13 @@ impl CommitTransaction<'_> {
         t: i64,
     ) -> Result<usize, NqRefusal> {
         let due = self.nq_due(hash, st, keys::LEASES, t).await?;
-        for (at, off) in &due {
-            let Some(mut row) = self.nq_delivery(hash, st, *off).await? else {
-                self.nq_delete(st, keys::by_time(hash, keys::LEASES, *at, *off));
-                continue;
-            };
-            if row.state != DState::Leased {
-                continue;
-            }
-            self.nq_unindex(hash, st, *off, &row);
-            row.releases = 0;
-            row.code = Some("lease_expired".into());
-            self.nq_retry_or_fail(
-                hash,
-                st,
-                (*off, &mut row),
-                (Some("lease_expired".into()), t),
-            );
+        for (at, id, raw) in &due {
+            let mut lease = Delivery::decode_lease(*at, raw).map_err(NqRefusal::Internal)?;
+            self.nq_unindex(hash, st, *id, &lease);
+            let expired = Some("lease_expired".to_owned());
+            lease.releases = 0;
+            lease.code.clone_from(&expired);
+            self.nq_retry_or_fail(hash, st, (*id, &mut lease), (expired, t));
         }
         Ok(due.len())
     }
@@ -126,12 +121,10 @@ impl CommitTransaction<'_> {
                 floor = floor.min(at);
                 break;
             }
-            let Some(mut row) = self.nq_delivery(hash, st, off).await? else {
+            let Some(DeliveryRow::Unleased(mut row)) = self.nq_delivery(hash, st, off).await?
+            else {
                 continue;
             };
-            if row.state != DState::Retrying {
-                continue;
-            }
             if t >= row.cycle_deadline {
                 self.nq_unindex(hash, st, off, &row);
                 self.nq_fail(hash, st, (off, &mut row), (Cause::Retention, None, t));
@@ -177,8 +170,7 @@ impl CommitTransaction<'_> {
             let (facts, page) = decode_scheduled(at, &v).map_err(NqRefusal::Internal)?;
             st.state.gap_count += 1;
             st.state.counters.expired += 1;
-            self.nq_end_scheduled(hash, st, (off, &facts, !page.is_empty()))
-                .await?;
+            self.nq_end_scheduled(hash, st, (off, &facts, page.len()));
             moved += 1;
         }
         Ok(moved)
@@ -201,7 +193,7 @@ impl CommitTransaction<'_> {
         if due == 0 || due > t {
             return Ok(0);
         }
-        let pages = Self::nq_lane_run(local, prepared, st.state.frontier, SWEEP_STEP)?;
+        let pages = self.nq_lane(local, st, prepared, SWEEP_STEP).await?;
         if pages.is_empty() {
             // Empty only when the frontier reached the end: below the sealed
             // boundary the pages are elsewhere, and the expiry stays due.
@@ -219,15 +211,13 @@ impl CommitTransaction<'_> {
                 // carry the lane past them (S3b-DESIGN §6.2).
                 return Ok(moved);
             }
-            let mut range = self.nq_range(hash, st, page.offset).await?;
-            let step = at_frontier(&range, (page.offset, page.ts), st.state.cfg.retention_ms, t);
+            let step = at_frontier(page.marks, page.ts, st.state.cfg.retention_ms, t);
             if step == AtFrontier::Live {
                 st.state.lane_expire_at = page.ts.saturating_add(st.state.cfg.retention_ms);
                 st.state_dirty = true;
                 return Ok(moved);
             }
-            Self::nq_frontier_step(st, page, (step, &mut range));
-            Self::nq_set_range(st, page.offset, range);
+            self.nq_frontier_step(hash, st, page, step);
             // The next page's time is this walk's next step to set, or
             // this page's (a lower bound) at the walk's end.
             Self::nq_advance(st, page, None, next);
@@ -244,10 +234,10 @@ impl CommitTransaction<'_> {
         t: i64,
     ) -> Result<usize, NqRefusal> {
         let due = self.nq_due(hash, st, keys::FAIL_EXPIRY, t).await?;
-        for (_, off) in &due {
-            if let Some(row) = self.nq_delivery(hash, st, *off).await? {
+        for (_, off, _) in &due {
+            if let Some(DeliveryRow::Unleased(row)) = self.nq_delivery(hash, st, *off).await? {
                 self.nq_unindex(hash, st, *off, &row);
-                self.nq_end_message(hash, st, (*off, &row), false).await?;
+                Self::nq_end_message(st, *off, &row, false);
                 st.state.counters.discarded += 1;
             }
         }

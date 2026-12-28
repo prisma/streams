@@ -13,12 +13,12 @@
 //! (invariant F) and is not read. A read stops at the first entry past the
 //! clock, and the claim then raises each index's floor to the first entry
 //! it left: the first due one it did not consume, else that later entry.
-use super::deliveries::first_delivery;
 use super::lane::LanePage;
 use super::stage::NativeStage;
 use super::*;
+use crate::native_queue::delivery::{Cause, DState, Delivery, DeliveryRow};
 use crate::native_queue::frontier::{AtFrontier, at_frontier};
-use crate::native_queue::rows::{Cause, DState, decode_scheduled};
+use crate::native_queue::rows::{MessageFacts, decode_scheduled};
 use crate::native_queue::{DeliveryView, queue_ops_for_bytes};
 use crate::shard::layout::queue_gauges;
 
@@ -248,8 +248,7 @@ impl CommitTransaction<'_> {
                     self.nq_claim_retry(hash, st, *offset, budget).await?
                 }
                 Candidate::Scheduled(at, offset, entry) => {
-                    self.nq_claim_scheduled(hash, st, (*at, *offset, entry), budget)
-                        .await?
+                    self.nq_claim_scheduled(hash, st, (*at, *offset, entry), budget)?
                 }
                 Candidate::Lane(page) => {
                     let following = candidates[i + 1..].iter().find_map(|c| match c {
@@ -257,7 +256,6 @@ impl CommitTransaction<'_> {
                         _ => None,
                     });
                     self.nq_claim_lane(hash, st, page, (budget, following, next))
-                        .await?
                 }
             };
             if let Some(v) = leased {
@@ -302,7 +300,7 @@ impl CommitTransaction<'_> {
             });
             out.extend(due);
         }
-        let lane = Self::nq_lane_run(local, prepared, st.state.frontier, want)?;
+        let lane = self.nq_lane(local, st, prepared, want).await?;
         out.extend(lane.into_iter().map(Candidate::Lane));
         out.sort_unstable_by_key(Candidate::key);
         Ok((out, next))
@@ -312,141 +310,134 @@ impl CommitTransaction<'_> {
     /// cancelled offset, expire a dead one, lease a live one (or stop when
     /// it does not fit). A page an earlier claim of the group already
     /// passed is left alone.
-    async fn nq_claim_lane(
+    fn nq_claim_lane(
         &mut self,
         hash: &[u8; 16],
         st: &mut NativeStage,
         page: &LanePage,
         claim: (&mut ClaimBudget, Option<i64>, u64),
-    ) -> Result<Option<DeliveryView>, NqRefusal> {
+    ) -> Option<DeliveryView> {
         let (budget, following, next) = claim;
         if page.offset != st.state.frontier {
-            return Ok(None);
+            return None;
         }
-        let t = budget.t;
-        let mut range = self.nq_range(hash, st, page.offset).await?;
-        let step = at_frontier(&range, (page.offset, page.ts), st.state.cfg.retention_ms, t);
+        let step = at_frontier(page.marks, page.ts, st.state.cfg.retention_ms, budget.t);
         if step == AtFrontier::Live && !budget.fits(page.bytes()) {
-            return Ok(None);
+            return None;
         }
-        Self::nq_frontier_step(st, page, (step, &mut range));
+        self.nq_frontier_step(hash, st, page, step);
         Self::nq_advance(st, page, following, next);
         if step != AtFrontier::Live {
-            Self::nq_set_range(st, page.offset, range);
-            return Ok(None);
+            return None;
         }
         budget.bytes += u64::from(page.bytes());
-        let facts = crate::native_queue::rows::MessageFacts {
+        let facts = MessageFacts {
             enqueued_at: page.ts,
             available_at: page.ts,
             bytes: page.bytes(),
         };
-        let mut row = first_delivery(&facts, (false, false), t, &st.state.cfg);
+        let mut lease = Delivery::first(&facts, &st.state.cfg);
         let until = budget.lease_until.min(facts.hard_expires_at(&st.state.cfg));
-        self.nq_lease(hash, st, (page.offset, &mut row), until);
-        range.open += 1;
-        Self::nq_set_range(st, page.offset, range);
-        let mut leased = DeliveryView::of(page.offset, &facts, Some(&row));
-        leased.page = Some(page.raw.clone());
-        Ok(Some(leased))
+        self.nq_lease(hash, st, (page.offset, &mut lease), until);
+        Some(DeliveryView {
+            page: Some(page.raw.clone()),
+            ..DeliveryView::of(page.offset, &lease)
+        })
     }
 
-    /// What passing a page that is not leased does: a scheduled offset's
-    /// bit goes; a cancelled one ends and its bytes leave the queued gauge; an
-    /// expired one ends in the gap. The page itself stays in the queue's stream: its
+    /// What passing a page that is not leased does: its marker goes; a
+    /// cancelled message ends and its bytes leave the queued gauge; an expired
+    /// one ends in the gap. The page itself stays in the queue's stream: its
     /// chunk is retired once nothing in it is referenced (S3b-DESIGN §7.3).
     pub(super) fn nq_frontier_step(
+        &mut self,
+        hash: &[u8; 16],
         st: &mut NativeStage,
         page: &LanePage,
-        at: (AtFrontier, &mut crate::native_queue::range::RangeRow),
+        step: AtFrontier,
     ) {
-        let (step, range) = at;
+        let bytes = u64::from(page.bytes());
         match step {
-            AtFrontier::Scheduled { .. } => range.skip.clear(page.offset),
+            AtFrontier::Scheduled => {
+                self.nq_unmark(hash, st, keys::SKIP_SCHEDULED, page.offset);
+            }
             AtFrontier::Cancelled => {
-                range.cancel.clear(page.offset);
-                st.state.queued_bytes = st
-                    .state
-                    .queued_bytes
-                    .saturating_sub(u64::from(page.bytes()));
-                st.ended_ops += queue_ops_for_bytes(u64::from(page.bytes()));
+                self.nq_unmark(hash, st, keys::CANCELLED, page.offset);
+                st.state.queued_bytes = st.state.queued_bytes.saturating_sub(bytes);
+                st.ended_ops += queue_ops_for_bytes(bytes);
             }
             AtFrontier::Expired => {
                 st.state.gap_count += 1;
                 st.state.counters.expired += 1;
                 st.state.queued_messages = st.state.queued_messages.saturating_sub(1);
-                st.state.queued_bytes = st
-                    .state
-                    .queued_bytes
-                    .saturating_sub(u64::from(page.bytes()));
-                st.ended_ops += queue_ops_for_bytes(u64::from(page.bytes()));
+                st.state.queued_bytes = st.state.queued_bytes.saturating_sub(bytes);
+                st.ended_ops += queue_ops_for_bytes(bytes);
             }
             AtFrontier::Live => {}
         }
     }
 
     /// Lease a scheduled message from its entry, which holds its facts as
-    /// sent and maybe its page; the entry and its bits stay until the
-    /// message ends. One past its retention end is resolved into the gap.
-    async fn nq_claim_scheduled(
+    /// sent and maybe its page: the entry goes, and the lease carries them. One
+    /// past its retention end is resolved into the gap.
+    fn nq_claim_scheduled(
         &mut self,
         hash: &[u8; 16],
         st: &mut NativeStage,
         at: (i64, u64, &[u8]),
         budget: &mut ClaimBudget,
     ) -> Result<Option<DeliveryView>, NqRefusal> {
-        let (due, offset, entry) = at;
-        let t = budget.t;
+        let (due, id, entry) = at;
         let (facts, page) = decode_scheduled(due, entry).map_err(NqRefusal::Internal)?;
         if !budget.fits(facts.bytes) {
             // Not taken: the cursor stays before it.
             return Ok(None);
         }
         st.state.cursor_at = due;
-        st.state.cursor_off = offset;
+        st.state.cursor_off = id;
         st.state.cursor_started = true;
         st.state_dirty = true;
-        if facts.retention_end(&st.state.cfg) <= t {
+        if facts.retention_end(&st.state.cfg) <= budget.t {
             st.state.gap_count += 1;
             st.state.counters.expired += 1;
-            self.nq_end_scheduled(hash, st, (offset, &facts, !page.is_empty()))
-                .await?;
+            self.nq_end_scheduled(hash, st, (id, &facts, page.len()));
             return Ok(None);
         }
         budget.bytes += u64::from(facts.bytes);
-        let mut row = first_delivery(&facts, (true, !page.is_empty()), t, &st.state.cfg);
+        self.nq_unschedule(hash, st, (due, id));
+        let mut lease = Delivery {
+            scheduled: true,
+            page: bytes::Bytes::copy_from_slice(page),
+            ..Delivery::first(&facts, &st.state.cfg)
+        };
         let until = budget.lease_until.min(facts.hard_expires_at(&st.state.cfg));
-        self.nq_lease(hash, st, (offset, &mut row), until);
-        self.nq_open(hash, st, offset).await?;
-        let mut leased = DeliveryView::of(offset, &facts, Some(&row));
-        leased.page = (!page.is_empty()).then(|| bytes::Bytes::copy_from_slice(page));
-        Ok(Some(leased))
+        self.nq_lease(hash, st, (id, &mut lease), until);
+        Ok(Some(DeliveryView::of(id, &lease)))
     }
 
     async fn nq_claim_retry(
         &mut self,
         hash: &[u8; 16],
         st: &mut NativeStage,
-        offset: u64,
+        id: u64,
         budget: &mut ClaimBudget,
     ) -> Result<Option<DeliveryView>, NqRefusal> {
         let t = budget.t;
-        let Some(mut row) = self.nq_delivery(hash, st, offset).await? else {
+        let Some(DeliveryRow::Unleased(mut d)) = self.nq_delivery(hash, st, id).await? else {
             return Ok(None);
         };
-        if row.state != DState::Retrying || !budget.fits(row.bytes) {
+        if !matches!(d.state, DState::Retrying { .. }) || !budget.fits(d.bytes) {
             return Ok(None);
         }
-        self.nq_unindex(hash, st, offset, &row);
-        if t >= row.cycle_deadline {
-            self.nq_fail(hash, st, (offset, &mut row), (Cause::Retention, None, t));
+        self.nq_unindex(hash, st, id, &d);
+        if t >= d.cycle_deadline {
+            self.nq_fail(hash, st, (id, &mut d), (Cause::Retention, None, t));
             Self::nq_tick(st, t);
             return Ok(None);
         }
-        budget.bytes += u64::from(row.bytes);
-        let facts = row.facts();
-        let until = budget.lease_until.min(facts.hard_expires_at(&st.state.cfg));
-        self.nq_lease(hash, st, (offset, &mut row), until);
-        Ok(Some(DeliveryView::of(offset, &facts, Some(&row))))
+        budget.bytes += u64::from(d.bytes);
+        let hard = d.facts().hard_expires_at(&st.state.cfg);
+        self.nq_lease(hash, st, (id, &mut d), budget.lease_until.min(hard));
+        Ok(Some(DeliveryView::of(id, &d)))
     }
 }

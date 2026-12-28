@@ -18,7 +18,9 @@ use super::super::super::test_hooks::Hold as HoldPoint;
 use super::super::super::tests::{Oracle, append_recorded};
 use super::super::CleanHook;
 use super::CleanReport;
-use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage, SettleItem, SettleKind, Token};
+use crate::native_queue::{
+    DeliveryView, NqOp, NqOut, QueueConfig, SendMessage, SettleItem, SettleKind, Token,
+};
 use crate::shard::ShardEngine;
 use crate::spill::gc;
 use crate::spill::object::ObjectId;
@@ -70,8 +72,8 @@ async fn seal(e: &Arc<ShardEngine>) {
 }
 
 /// A claim of up to `max` of `QUEUE`, its sealed pages prepared: each
-/// lease's offset and generation.
-async fn claim(e: &ShardEngine, max: usize) -> Vec<(u64, u32)> {
+/// lease's token.
+async fn claim(e: &ShardEngine, max: usize) -> Vec<Token> {
     let (prepared, _) = e.prepare_queue_pages(QUEUE, usize::MAX).await.unwrap();
     let claim = NqOp::Claim {
         settle: Vec::new(),
@@ -83,14 +85,14 @@ async fn claim(e: &ShardEngine, max: usize) -> Vec<(u64, u32)> {
     let NqOut::Claimed { deliveries, .. } = op(e, QUEUE, claim).await else {
         panic!("a claim answers deliveries");
     };
-    deliveries.iter().map(|d| (d.offset, d.lease_gen)).collect()
+    deliveries.iter().map(DeliveryView::token).collect()
 }
 
-async fn ack(e: &ShardEngine, leases: &[(u64, u32)]) {
+async fn ack(e: &ShardEngine, leases: &[Token]) {
     let items = leases
         .iter()
-        .map(|&(offset, lease_gen)| SettleItem {
-            token: Token { offset, lease_gen },
+        .map(|&token| SettleItem {
+            token,
             kind: SettleKind::Ack,
             code: None,
         })
@@ -224,7 +226,7 @@ async fn a_trimmed_queues_copy_holds_only_its_kept_chunk() {
 
 /// Two shared objects, `[0, 3]` and `[4, 7]`, all leased, the neighbour
 /// purged: each a candidate kept by one held queue chunk. The objects.
-async fn two_held(e: &Arc<ShardEngine>) -> (Vec<ObjectId>, Vec<(u64, u32)>) {
+async fn two_held(e: &Arc<ShardEngine>) -> (Vec<ObjectId>, Vec<Token>) {
     shared_seal(e, 4).await;
     shared_seal(e, 4).await;
     let old: Vec<ObjectId> = queue_chunks(e).await.iter().map(|c| c.0).collect();
@@ -235,7 +237,7 @@ async fn two_held(e: &Arc<ShardEngine>) -> (Vec<ObjectId>, Vec<(u64, u32)>) {
 
 /// Run a pass that parks after its copy's PUT, ack `release` and run a trim
 /// while it is parked, and return the pass's report.
-async fn race_a_trim(e: &Arc<ShardEngine>, release: &[(u64, u32)]) -> CleanReport {
+async fn race_a_trim(e: &Arc<ShardEngine>, release: &[Token]) -> CleanReport {
     let hold = HoldPoint::new();
     *e.gc_state().clean_hook.lock().unwrap() = Some(CleanHook::Hold(hold.clone()));
     let race = async {

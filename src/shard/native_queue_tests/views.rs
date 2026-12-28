@@ -41,7 +41,8 @@ async fn seal(e: &Arc<ShardEngine>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_view_shows_one_moment_whatever_the_queue_does_after_it() {
     let (e, _db, c) = clocked("nq-view-moment", QueueConfig::default()).await;
-    let sent = vec![msg("0"), msg("1"), msg("2"), later("3", c + 60_000)];
+    let three = later(&super::reads::noise(4_096, 3), c + 60_000);
+    let sent = vec![msg("0"), msg("1"), msg("2"), three];
     op(&e, send_op(sent)).await.unwrap();
     let d = claim(&e, 3).await;
     let retry = SettleKind::Retry {
@@ -139,10 +140,10 @@ async fn a_pending_page_ends_where_its_sealed_read_reached() {
     assert_eq!(pages.len(), 2, "one budget is not enough: {pages:?}");
 }
 
-/// Walking untaken messages across a 4,096-offset range-row boundary loads the
-/// next range row so a cancellation in the second span is still skipped.
+/// Walking untaken messages thousands of offsets on still skips the one
+/// cancelled among them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_pending_page_reads_each_range_row_across_a_span_boundary() {
+async fn a_pending_page_skips_a_message_cancelled_far_into_the_lane() {
     let (e, _db, _c) = clocked("nq-view-span", QueueConfig::default()).await;
     for _ in 0..5 {
         let batch = (0..1_000).map(|_| msg("x")).collect();

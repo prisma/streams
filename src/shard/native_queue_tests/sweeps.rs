@@ -342,7 +342,7 @@ async fn a_sweep_walks_the_lane_only_once_its_expiry_is_due() {
     let (e, db, c) = clocked("nq-sweep-lane-due", QueueConfig::default()).await;
     let later = SendMessage {
         deliver_at: Some(c + 60_000),
-        ..msg("later")
+        ..msg(&super::reads::noise(4_096, 1))
     };
     op(&e, send_op(vec![later, msg("now")])).await.unwrap();
     swept(&e).await;

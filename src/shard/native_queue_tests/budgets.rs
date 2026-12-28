@@ -5,16 +5,15 @@
 use super::{
     HASH, claim, clocked, create, engine, msg, op, send_op, set_clock, settle, state, stored,
 };
-use crate::native_queue::rows::{DState, DeliveryRow};
+use crate::native_queue::delivery::{Cause, DState, Delivery};
 use crate::native_queue::{
-    DAY_MS, HOUR_MS, NqOp, NqOut, NqRefusal, QueueConfig, SendMessage, SettleKind, keys,
+    DAY_MS, HOUR_MS, NqOp, NqOut, NqRefusal, QueueConfig, SendMessage, SettleKind,
 };
 
 const RETENTION: i64 = 4 * DAY_MS;
 
-async fn delivery(db: &slatedb::Db, offset: u64) -> DeliveryRow {
-    let raw = db.get(keys::by_offset(&HASH, keys::DELIVERY, offset)).await;
-    DeliveryRow::decode(&raw.unwrap().expect("a delivery row")).unwrap()
+async fn delivery(db: &slatedb::Db, offset: u64) -> Delivery {
+    super::delivery(db, offset).await.expect("a delivery")
 }
 
 /// Claim `n` messages and fail each explicitly, in one settle.
@@ -312,7 +311,8 @@ async fn a_claim_takes_the_message_at_the_frontier_and_skips_one_past_its_retent
     let (e, db, c) = clocked("nq-claim-meta", QueueConfig::default()).await;
     op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
     assert_eq!(claim(&e, 1).await.len(), 1);
-    assert_eq!(delivery(&db, 0).await.state, DState::Leased);
+    let leased = DState::Leased { extended: false };
+    assert_eq!(delivery(&db, 0).await.state, leased);
     assert_eq!(state(&db).await.frontier, 1);
     // The second message's retention ends: a claim skips it into the gap.
     set_clock(&db, c + RETENTION).await;
@@ -361,8 +361,8 @@ async fn settles_discard_and_retry_up_to_the_cycle_deadline_exactly() {
         (1, 1, 1, 0),
         "a retry due at the cycle deadline is still a retry"
     );
-    let row = delivery(&db, 1).await;
-    assert_eq!((row.state, row.due_at), (DState::Retrying, c + RETENTION));
+    let due_at = c + RETENTION;
+    assert_eq!(delivery(&db, 1).await.state, DState::Retrying { due_at });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
@@ -380,16 +380,20 @@ async fn a_policy_retry_waits_its_jittered_backoff_and_fails_once_attempts_are_s
     op(&e, settle(vec![(0, d[0].lease_gen, policy)]))
         .await
         .unwrap();
-    assert_eq!(delivery(&db, 0).await.due_at, c + delay);
+    let due_at = c + delay;
+    assert_eq!(delivery(&db, 0).await.state, DState::Retrying { due_at });
     set_clock(&db, c + delay).await;
     let d = claim(&e, 1).await;
     assert_eq!(d[0].attempt, 2);
     op(&e, settle(vec![(0, d[0].lease_gen, policy)]))
         .await
         .unwrap();
-    let row = delivery(&db, 0).await;
-    assert_eq!(row.state, DState::Failed);
-    assert_eq!(row.cause.map(|c| c.name()), Some("exhausted"));
+    let failed = DState::Failed {
+        failed_at: c + delay,
+        expires_at: c + delay + cfg.failure_retention_ms,
+        cause: Cause::Exhausted,
+    };
+    assert_eq!(delivery(&db, 0).await.state, failed);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
@@ -456,28 +460,4 @@ async fn a_send_landing_exactly_on_the_byte_budget_is_taken() {
     assert_eq!(state(&db).await.queued_bytes, budget, "the budget itself");
     let over = op(&e, send_op(vec![msg("x")])).await;
     assert_eq!(over.unwrap_err(), NqRefusal::QueueFull);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn an_extend_moves_the_lease_deadline_to_the_settle_time_plus_its_lease() {
-    let (e, db, c) = clocked("nq-extend-deadline", QueueConfig::default()).await;
-    op(&e, send_op(vec![msg("a")])).await.unwrap();
-    let d = claim(&e, 1).await;
-    assert_eq!(delivery(&db, 0).await.lease_deadline, c + 30_000);
-    let extend = SettleKind::Extend { lease_ms: 60_000 };
-    op(&e, settle(vec![(0, d[0].lease_gen, extend)]))
-        .await
-        .unwrap();
-    let row = delivery(&db, 0).await;
-    let held = (row.state, row.lease_gen, row.lease_deadline);
-    assert_eq!(held, (DState::Leased, d[0].lease_gen, c + 60_000));
-    let index = |at| db.get(keys::by_time(&HASH, keys::LEASES, at, 0));
-    assert!(
-        index(c + 60_000).await.unwrap().is_some(),
-        "indexed at the new deadline"
-    );
-    assert!(
-        index(c + 30_000).await.unwrap().is_none(),
-        "and no longer at the old one"
-    );
 }

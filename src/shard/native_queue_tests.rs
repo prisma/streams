@@ -3,6 +3,7 @@
 //! the stored rows the operations left.
 #![cfg(test)]
 use super::*;
+use crate::native_queue::delivery::{Delivery, DeliveryRow};
 use crate::native_queue::rows::StateRow;
 use crate::native_queue::{
     NqOp, NqOut, NqRefusal, QueueConfig, SendMessage, SettleItem, SettleKind, SettleOutcome, Token,
@@ -19,6 +20,7 @@ mod dedup;
 mod ended_ops;
 mod floors;
 mod hints;
+mod inline;
 mod interleave;
 mod reads;
 mod roster;
@@ -62,7 +64,51 @@ async fn engine(name: &str) -> (Arc<ShardEngine>, Arc<Db>) {
     (engine, db)
 }
 
-async fn op(e: &ShardEngine, op: NqOp) -> Result<NqOut, NqRefusal> {
+/// Every open lease, by its message's id: its delivery as its row has it.
+async fn leases(db: &Db) -> std::collections::BTreeMap<u64, Delivery> {
+    let prefix = keys::family(&HASH, keys::LEASES);
+    let mut rows = db.scan_prefix(&prefix[..], ..).await.unwrap();
+    let mut out = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        let (deadline, id) = keys::decode_time_key(prefix.len(), &row.key).unwrap();
+        out.insert(id, Delivery::decode_lease(deadline, &row.value).unwrap());
+    }
+    out
+}
+
+/// The message's delivery as its row has it: a lease's, or the one nobody
+/// holds.
+async fn delivery(db: &Db, id: u64) -> Option<Delivery> {
+    let lease = leases(db).await.remove(&id);
+    let raw = db.get(keys::by_offset(&HASH, keys::DELIVERY, id)).await;
+    match raw.unwrap().map(|raw| DeliveryRow::decode(&raw).unwrap()) {
+        Some(DeliveryRow::Unleased(d)) => {
+            assert_eq!(lease, None, "a delivery is leased or it is not");
+            Some(d)
+        }
+        _ => lease,
+    }
+}
+
+/// A client's token carries the deadline its lease was given. The tests name a
+/// lease by its message and generation alone (`settle`); this finds the rest
+/// where a lease that was never extended has it.
+async fn tokens(e: &ShardEngine, items: &mut [SettleItem]) {
+    let open = leases(&e.db).await;
+    for token in items.iter_mut().map(|item| &mut item.token) {
+        let lease = open
+            .get(&token.offset)
+            .filter(|_| token.initial_deadline == 0);
+        if let Some(lease) = lease.filter(|lease| lease.lease_gen == token.lease_gen) {
+            token.initial_deadline = lease.lease_deadline;
+        }
+    }
+}
+
+async fn op(e: &ShardEngine, mut op: NqOp) -> Result<NqOut, NqRefusal> {
+    if let NqOp::Settle { items } | NqOp::Claim { settle: items, .. } = &mut op {
+        tokens(e, items).await;
+    }
     tokio::time::timeout(REPLY_WITHIN, e.submit_native_queue(HASH, op))
         .await
         .expect("the committer never answered")
@@ -152,6 +198,12 @@ async fn create(e: &ShardEngine, cfg: QueueConfig) {
     assert!(matches!(out, NqOut::Config { created: true, .. }));
 }
 
+/// The id the queue's next small scheduled message takes; each after it takes
+/// the next one.
+async fn next_inline(db: &Db) -> u64 {
+    keys::INLINE_BIT + state(db).await.next_inline_id
+}
+
 /// The stored length of the page at `offset` in the queue's stream: what
 /// the queued gauges and a claim's byte limit count (S3b-DESIGN §14.3).
 fn stored(e: &ShardEngine, offset: u64) -> u64 {
@@ -192,7 +244,11 @@ fn settle(items: Vec<(u64, u32, SettleKind)>) -> NqOp {
         items: items
             .into_iter()
             .map(|(offset, lease_gen, kind)| SettleItem {
-                token: Token { offset, lease_gen },
+                token: Token {
+                    offset,
+                    lease_gen,
+                    initial_deadline: 0,
+                },
                 kind,
                 code: None,
             })
@@ -236,12 +292,7 @@ async fn a_sent_message_is_claimed_acked_and_its_rows_and_page_are_deleted() {
     // The acked message's rows are gone; every page stays in the queue's
     // stream until its chunk is retired (S3b-DESIGN §7.3).
     assert!(e.unsealed_page_for_tests(&HASH, 0).is_some());
-    assert!(
-        db.get(keys::by_offset(&HASH, keys::DELIVERY, 0))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(delivery(&db, 0).await, None);
     assert!(e.unsealed_page_for_tests(&HASH, 2).is_some());
     // The retried message comes back with its second attempt, beside the third.
     let again = claim(&e, 10).await;
@@ -344,32 +395,6 @@ async fn an_empty_claim_writes_nothing() {
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     assert!(claim(&e, 10).await.is_empty());
     assert_eq!(db.get(keys::state(&HASH)).await.unwrap(), before);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_duplicate_dedup_key_returns_the_original_and_the_budget_refuses_past_it() {
-    let (e, _db) = engine("nq-dedup").await;
-    let cfg = QueueConfig {
-        max_queued_messages: Some(2),
-        ..QueueConfig::default()
-    };
-    create(&e, cfg).await;
-    let tagged = |b: &str| SendMessage {
-        dedup_tag: Some([5; 16]),
-        ..msg(b)
-    };
-    let NqOut::Sent(first) = op(&e, send_op(vec![tagged("x")])).await.unwrap() else {
-        panic!()
-    };
-    let NqOut::Sent(dup) = op(&e, send_op(vec![tagged("y")])).await.unwrap() else {
-        panic!()
-    };
-    assert_eq!((dup[0].offset, dup[0].duplicate), (first[0].offset, true));
-    op(&e, send_op(vec![msg("b")])).await.unwrap();
-    assert_eq!(
-        op(&e, send_op(vec![msg("c")])).await.unwrap_err(),
-        NqRefusal::QueueFull
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
@@ -726,12 +751,7 @@ async fn cancel_deletes_untaken_and_held_messages_and_discard_deletes_only_faile
         (0, 0, 0, 2, 1)
     );
     for off in 0..3u64 {
-        assert!(
-            db.get(keys::by_offset(&HASH, keys::DELIVERY, off))
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert_eq!(delivery(&db, off).await, None, "{off}");
     }
 }
 
@@ -809,6 +829,7 @@ async fn an_explicit_retry_past_retention_fails_and_a_scheduled_message_waits_fo
         deliver_at: Some(later),
         ..msg("later")
     };
+    let later_id = next_inline(&db).await;
     op(&e, send_op(vec![msg("now"), scheduled])).await.unwrap();
     let d = claim(&e, 10).await;
     assert_eq!(
@@ -837,7 +858,10 @@ async fn an_explicit_retry_past_retention_fails_and_a_scheduled_message_waits_fo
     );
     tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
     let d = claim(&e, 10).await;
-    assert_eq!(d.iter().map(|v| v.offset).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(
+        d.iter().map(|v| v.offset).collect::<Vec<_>>(),
+        vec![later_id]
+    );
     assert_eq!(state(&db).await.failed, 1);
     let far = SendMessage {
         deliver_at: Some(now_ms() + two_hours),

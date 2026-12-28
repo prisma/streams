@@ -25,9 +25,7 @@ use crate::shard::transaction::CommitTransaction;
 use crate::shard::{CommitOp, ShardConfig, ShardEngine, now_ms};
 
 const HASH: [u8; 16] = [0x5a; 16];
-/// Messages a case names: more than a handle keeps resident
-/// (`resident::MAX_HOT_DELIVERIES`), so the rest must come from the blocks
-/// the read-ahead cached.
+/// Messages a case names: many times what a read-ahead keeps in flight.
 const MESSAGES: usize = 300;
 /// Row reads of one queue a read-ahead keeps in flight.
 const AT_ONCE: usize = 16;
@@ -116,9 +114,17 @@ enum Left {
     Mixed,
 }
 
+/// Message `n`; a scheduled one is too large for its entry, so the stream holds
+/// its page as it does every other's.
 fn message(n: usize, tagged: bool, deliver_at: Option<i64>) -> SendMessage {
+    use rand::{RngCore, SeedableRng};
+    let mut envelope = format!("message {n}").into_bytes();
+    if deliver_at.is_some() {
+        envelope.resize(4_096, 0);
+        rand::rngs::StdRng::seed_from_u64(n as u64).fill_bytes(&mut envelope);
+    }
     SendMessage {
-        envelope: bytes::Bytes::from(format!("message {n}")),
+        envelope: envelope.into(),
         deliver_at,
         dedup_tag: tagged.then(|| u128::try_from(n).unwrap_or(0).to_be_bytes()),
     }
@@ -148,10 +154,7 @@ async fn lease(e: &ShardEngine, max: usize) -> Vec<DeliveryView> {
 
 fn settled(leases: &[DeliveryView], kind: SettleKind) -> NqOp {
     let item = |d: &DeliveryView| SettleItem {
-        token: Token {
-            offset: d.offset,
-            lease_gen: d.lease_gen,
-        },
+        token: d.token(),
         kind,
         code: None,
     };
@@ -350,6 +353,7 @@ fn a_claims_settles_are_read_ahead_with_it() {
         token: Token {
             offset,
             lease_gen: 1,
+            initial_deadline: 30,
         },
         kind: SettleKind::Ack,
         code: None,
@@ -362,6 +366,6 @@ fn a_claims_settles_are_read_ahead_with_it() {
         prepared: Vec::new(),
     });
     assert_eq!((reads.claim, reads.sweep), (5, false));
-    let rows = [Row::Delivery(7), Row::Delivery(12), Row::Range(0)];
-    assert!(reads.rows.iter().eq(&rows), "both share a range row");
+    let rows = [Row::Lease(7, 30), Row::Lease(12, 30)];
+    assert!(reads.rows.iter().eq(&rows));
 }

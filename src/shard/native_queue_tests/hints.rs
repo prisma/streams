@@ -108,7 +108,7 @@ async fn a_group_names_exactly_the_sealed_offsets_it_touched_in_one_hint_row() {
     assert_eq!(new_rows(&db, 4).await, [], "an unsealed offset: none");
 }
 
-/// A scheduled message that ends unresolved names its own offset: a
+/// A scheduled message of the stream that ends untaken names its offset: a
 /// cancel of a sealed scheduled message behind an untaken one puts one
 /// hint of exactly `[1, 2)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
@@ -116,7 +116,7 @@ async fn a_cancelled_sealed_scheduled_message_names_its_offset() {
     let (e, db, c) = clocked("nq-hints-scheduled", QueueConfig::default()).await;
     let later = SendMessage {
         deliver_at: Some(c + 60_000),
-        ..msg("later")
+        ..msg(&super::reads::noise(4_096, 1))
     };
     op(&e, send_op(vec![msg("a"), later])).await.unwrap();
     seal(&e).await;

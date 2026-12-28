@@ -1,13 +1,13 @@
 //! The lane and the scheduled index (S3b-DESIGN §4-§5): an untaken
 //! immediate message has no row but its page, and a claim leases it from
 //! the page at the frontier; a scheduled message (a future `deliverAt`)
-//! has a scheduled entry carrying its facts and, when small, its page, so
-//! the claim that takes it when due reads neither a row nor the page.
+//! has a scheduled entry carrying its facts and, when small, its page, which
+//! the stream then never holds.
 #![cfg(test)]
-use super::{HASH, claim, clocked, msg, op, send_op, set_clock, state};
-use crate::native_queue::range::RangeRow;
-use crate::native_queue::rows::{DState, DeliveryRow, MessageFacts, decode_scheduled};
-use crate::native_queue::{INLINE_PAGE_MAX, QueueConfig, SendMessage, keys};
+use super::{HASH, claim, clocked, delivery, msg, op, send_op, set_clock, state};
+use crate::native_queue::delivery::DState;
+use crate::native_queue::rows::{MessageFacts, decode_scheduled};
+use crate::native_queue::{INLINE_PAGE_MAX, NqOp, NqOut, QueueConfig, SendMessage, keys};
 
 /// The family byte of every row under the queue's prefix, in key order.
 async fn families(db: &slatedb::Db) -> Vec<u8> {
@@ -22,20 +22,12 @@ async fn families(db: &slatedb::Db) -> Vec<u8> {
     out
 }
 
-async fn delivery(db: &slatedb::Db, off: u64) -> DeliveryRow {
-    let raw = db
-        .get(keys::by_offset(&HASH, keys::DELIVERY, off))
-        .await
-        .unwrap()
-        .unwrap();
-    DeliveryRow::decode(&raw).unwrap()
-}
-
-async fn range(db: &slatedb::Db, off: u64) -> Option<RangeRow> {
-    db.get(keys::range(&HASH, off))
-        .await
-        .unwrap()
-        .map(|raw| RangeRow::decode(&raw).unwrap())
+/// The ids a send gave its messages.
+async fn send(e: &crate::shard::ShardEngine, messages: Vec<SendMessage>) -> Vec<u64> {
+    match op(e, send_op(messages)).await.unwrap() {
+        NqOut::Sent(sent) => sent.iter().map(|s| s.offset).collect(),
+        other => panic!("a send answered {other:?}"),
+    }
 }
 
 fn scheduled(body: &str, at: i64) -> SendMessage {
@@ -54,7 +46,7 @@ async fn an_untaken_immediate_message_has_no_row_but_its_page() {
     assert_eq!(
         families(&db).await,
         [keys::STATE],
-        "the state row: no page, metadata, availability or range row"
+        "the state row: no page, metadata, availability or marker"
     );
     let s = state(&db).await;
     assert_eq!((s.frontier, s.queued_messages), (0, 3));
@@ -95,78 +87,59 @@ async fn a_claim_leases_the_lane_from_its_page_and_moves_the_frontier() {
         Some(&page[..]),
         "the claim returns it"
     );
-    let row = delivery(&db, 0).await;
+    let lease = delivery(&db, 0).await.expect("its lease");
+    let facts = MessageFacts {
+        enqueued_at: c,
+        available_at: c,
+        bytes: u32::try_from(page.len()).unwrap(),
+    };
     assert_eq!(
-        (
-            row.state,
-            row.facts(),
-            row.scheduled,
-            row.inline,
-            row.attempts
-        ),
-        (
-            DState::Leased,
-            MessageFacts {
-                enqueued_at: c,
-                available_at: c,
-                bytes: u32::try_from(page.len()).unwrap(),
-            },
-            false,
-            false,
-            1
-        )
+        (lease.state, lease.facts(), lease.scheduled, lease.attempts),
+        (DState::Leased { extended: false }, facts, false, 1)
     );
-    let r = range(&db, 0)
-        .await
-        .expect("the range row counts the delivery");
-    assert_eq!((r.open, r.sched), (1, 0));
+    assert!(lease.page.is_empty(), "the stream holds its page");
     let s = state(&db).await;
     assert_eq!(s.frontier, 1, "past the leased message only");
     assert_eq!(s.lane_expire_at, c + s.cfg.retention_ms);
 }
 
+/// A small scheduled message's entry holds its page, sealed at the message's id
+/// as every page is at its offset, and the lease that takes it carries on with
+/// it. No offset of the stream is taken: the id is none, and the immediate
+/// message sent after it takes the first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_small_scheduled_message_rides_in_its_scheduled_entry() {
     let (e, db, c) = clocked("nq-sched-inline", QueueConfig::default()).await;
     let at = c + 60_000;
-    op(&e, send_op(vec![scheduled("hello", at)])).await.unwrap();
-    let page = e.unsealed_page_for_tests(&HASH, 0).unwrap();
-    let entry = db
-        .get(keys::by_time(&HASH, keys::AVAIL, at, 0))
-        .await
-        .unwrap()
-        .unwrap();
-    let (facts, inline) = decode_scheduled(at, &entry).unwrap();
+    let first = state(&db).await.next_inline_id;
+    let ids = send(
+        &e,
+        vec![scheduled("hello", at), msg("now"), scheduled("b", at)],
+    )
+    .await;
+    let id = keys::INLINE_BIT + first;
+    assert_eq!(ids, [id, 0, id + 1]);
+    let entry = db.get(keys::by_time(&HASH, keys::AVAIL, at, id)).await;
+    let entry = entry.unwrap().expect("its entry");
+    let (facts, page) = decode_scheduled(at, &entry).unwrap();
+    let raw = bytes::Bytes::copy_from_slice(page);
+    let sealed = crate::crypto_page::CheckedPage::admit(raw.clone(), id).unwrap();
     assert_eq!(
-        (facts.enqueued_at, facts.bytes, inline),
-        (c, u32::try_from(page.len()).unwrap(), &page[..])
+        (facts.enqueued_at, facts.bytes, sealed.ts_ms()),
+        (c, u32::try_from(page.len()).unwrap(), c)
     );
-    let by_offset = db
-        .get(keys::by_offset(&HASH, keys::SCHEDULED_AT, 0))
-        .await
-        .unwrap();
-    assert_eq!(by_offset.as_deref(), Some(&at.to_le_bytes()[..]));
-    let r = range(&db, 0).await.unwrap();
-    assert!(r.skip.contains(0) && r.sbits.contains(0) && r.sched == 1);
-    assert!(claim(&e, 1).await.is_empty(), "not due yet");
+    let by_id = db.get(keys::by_offset(&HASH, keys::SCHEDULED_AT, id)).await;
+    assert_eq!(by_id.unwrap().as_deref(), Some(&at.to_le_bytes()[..]));
+    let d = claim(&e, 5).await;
+    assert_eq!(d.iter().map(|d| d.offset).collect::<Vec<_>>(), [0]);
     let s = state(&db).await;
-    assert_eq!((s.frontier, s.scheduled), (1, 1), "the frontier passed it");
-    let r = range(&db, 0).await.unwrap();
-    assert!(
-        !r.skip.contains(0) && r.sbits.contains(0),
-        "unresolved still"
-    );
+    assert_eq!((s.frontier, s.scheduled, s.cleanup_markers), (1, 2, 0));
     set_clock(&db, at).await;
     let d = claim(&e, 1).await;
-    assert_eq!(d.len(), 1, "taken from the scheduled entry when due");
-    assert_eq!(
-        d[0].page.as_deref(),
-        Some(&page[..]),
-        "with its inline page"
-    );
-    let row = delivery(&db, 0).await;
-    assert!(row.scheduled && row.inline);
-    assert_eq!(row.available_at, at);
+    assert_eq!((d[0].offset, &d[0].page), (id, &Some(raw.clone())));
+    let lease = delivery(&db, id).await.unwrap();
+    assert!(lease.scheduled);
+    assert_eq!((lease.available_at, lease.page), (at, raw));
 }
 
 /// Incompressible text (pages are compressed before sealing).
@@ -182,6 +155,11 @@ fn noise(n: usize) -> String {
         .collect()
 }
 
+/// A scheduled message whose page the stream holds.
+fn large(at: i64) -> SendMessage {
+    scheduled(&noise(2 * INLINE_PAGE_MAX), at)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_page_rides_inline_up_to_the_limit_exactly_and_not_a_byte_past_it() {
     let (e, db, c) = clocked("nq-avail-limit", QueueConfig::default()).await;
@@ -189,48 +167,59 @@ async fn a_page_rides_inline_up_to_the_limit_exactly_and_not_a_byte_past_it() {
     // One send of every body size around the limit; each is its own page.
     let text = noise(2 * INLINE_PAGE_MAX);
     let sizes = INLINE_PAGE_MAX * 3 / 4..INLINE_PAGE_MAX * 5 / 4;
-    op(
-        &e,
-        send_op(sizes.map(|n| scheduled(&text[..n], at)).collect()),
-    )
-    .await
-    .unwrap();
-    let (mut at_limit, mut past) = (false, false);
-    for off in 0..u64::try_from(INLINE_PAGE_MAX / 2).unwrap() {
-        let page = e.unsealed_page_for_tests(&HASH, off).unwrap();
-        let entry = db
-            .get(keys::by_time(&HASH, keys::AVAIL, at, off))
-            .await
-            .unwrap()
-            .unwrap();
-        let inline = decode_scheduled(at, &entry).unwrap().1.to_vec();
-        if page.len() <= INLINE_PAGE_MAX {
-            assert_eq!(inline, page.to_vec(), "{} bytes ride inline", page.len());
-            at_limit |= page.len() == INLINE_PAGE_MAX;
+    let ids = send(&e, sizes.map(|n| scheduled(&text[..n], at)).collect()).await;
+    let (mut at_limit, mut past) = (false, 0);
+    for id in ids {
+        let entry = db.get(keys::by_time(&HASH, keys::AVAIL, at, id)).await;
+        let entry = entry.unwrap().unwrap();
+        let (facts, carried) = decode_scheduled(at, &entry).unwrap();
+        let bytes = usize::try_from(facts.bytes).unwrap();
+        if id >= keys::INLINE_BIT {
+            assert_eq!(carried.len(), bytes);
+            assert!(bytes <= INLINE_PAGE_MAX, "{bytes} bytes ride inline");
+            at_limit |= bytes == INLINE_PAGE_MAX;
         } else {
-            assert!(inline.is_empty(), "{} bytes are read by key", page.len());
-            past = true;
+            assert_eq!((carried.len(), id), (0, past), "the stream's next offset");
+            let page = e.unsealed_page_for_tests(&HASH, id).unwrap();
+            assert_eq!(page.len(), bytes);
+            assert!(bytes > INLINE_PAGE_MAX, "{bytes} bytes are the stream's");
+            past += 1;
         }
     }
-    assert!(at_limit && past, "both sides of the limit were sent");
+    assert!(at_limit && past != 0, "both sides of the limit were sent");
+    assert_eq!(state(&db).await.cleanup_markers, past, "one marker each");
 }
 
+/// A scheduled message too large for its entry is the stream's: a marker holds
+/// its offset for the frontier, which passes it without leasing, and the claim
+/// that takes it when due leaves the page to be read by its offset.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_claim_of_a_large_scheduled_message_leaves_its_page_to_the_page_key() {
+async fn a_large_scheduled_message_is_a_marked_page_of_the_stream() {
     let (e, db, c) = clocked("nq-avail-large", QueueConfig::default()).await;
     let at = c + 60_000;
-    op(
-        &e,
-        send_op(vec![scheduled(&noise(2 * INLINE_PAGE_MAX), at)]),
-    )
-    .await
-    .unwrap();
+    let ids = send(&e, vec![large(at), msg("now")]).await;
+    assert_eq!(ids, [0, 1]);
+    assert_eq!(
+        families(&db).await,
+        [
+            keys::AVAIL,
+            keys::SCHEDULED_AT,
+            keys::SKIP_SCHEDULED,
+            keys::STATE
+        ]
+    );
     let page = e.unsealed_page_for_tests(&HASH, 0).unwrap();
     assert!(page.len() > INLINE_PAGE_MAX);
+    let d = claim(&e, 5).await;
+    assert_eq!(d.iter().map(|d| d.offset).collect::<Vec<_>>(), [1]);
+    let s = state(&db).await;
+    assert_eq!((s.frontier, s.cleanup_markers), (2, 0), "passed, unmarked");
     set_clock(&db, at).await;
     let d = claim(&e, 1).await;
-    assert!(d[0].page.is_none());
-    assert!(!delivery(&db, 0).await.inline);
+    assert_eq!((d[0].offset, d[0].page.is_none()), (0, true));
+    let lease = delivery(&db, 0).await.unwrap();
+    assert!(lease.scheduled && lease.page.is_empty());
+    assert_eq!(state(&db).await.inline_bytes, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
@@ -256,9 +245,9 @@ async fn a_claim_at_a_due_scheduled_messages_retention_end_takes_it_into_the_gap
     let (e, db, c) = clocked("nq-avail-claim-expired", QueueConfig::default()).await;
     let retention = QueueConfig::default().retention_ms;
     let at = c + 60_000;
-    op(&e, send_op(vec![scheduled("late", at)])).await.unwrap();
-    let page = super::stored(&e, 0);
-    assert_eq!(state(&db).await.inline_bytes, page, "the page rides inline");
+    let id = send(&e, vec![scheduled("late", at)]).await[0];
+    let s = state(&db).await;
+    assert_eq!(s.inline_bytes, s.queued_bytes, "the page rides inline");
     set_clock(&db, at + retention).await;
     assert!(
         claim(&e, 1).await.is_empty(),
@@ -268,9 +257,9 @@ async fn a_claim_at_a_due_scheduled_messages_retention_end_takes_it_into_the_gap
     let counts = (s.gap_count, s.counters.expired, s.scheduled, s.inline_bytes);
     assert_eq!(counts, (1, 1, 0, 0));
     assert_eq!((s.queued_messages, s.queued_bytes), (0, 0));
-    let entry = db.get(keys::by_time(&HASH, keys::AVAIL, at, 0)).await;
+    let entry = db.get(keys::by_time(&HASH, keys::AVAIL, at, id)).await;
     assert!(entry.unwrap().is_none(), "its scheduled entry is gone");
-    let by_offset = db.get(keys::by_offset(&HASH, keys::SCHEDULED_AT, 0)).await;
+    let by_offset = db.get(keys::by_offset(&HASH, keys::SCHEDULED_AT, id)).await;
     assert!(by_offset.unwrap().is_none(), "its by-offset row is gone");
 }
 
@@ -279,9 +268,9 @@ async fn a_claim_at_a_due_scheduled_messages_retention_end_takes_it_into_the_gap
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_cancelled_scheduled_message_at_the_frontier_is_passed_by_the_next_claim() {
     let (e, db, c) = clocked("nq-avail-cancel-at-frontier", QueueConfig::default()).await;
-    let sent = vec![scheduled("s", c + 60_000), msg("m")];
+    let sent = vec![large(c + 60_000), msg("m")];
     op(&e, send_op(sent)).await.unwrap();
-    let cancel = op(&e, crate::native_queue::NqOp::Cancel { offsets: vec![0] }).await;
+    let cancel = op(&e, NqOp::Cancel { offsets: vec![0] }).await;
     assert_eq!(cancel.unwrap().count(), 1);
     assert!(
         e.unsealed_page_for_tests(&HASH, 0).is_some(),
@@ -304,9 +293,9 @@ async fn a_cancelled_scheduled_message_at_the_frontier_is_passed_by_the_next_cla
 async fn a_delivery_ending_at_the_frontier_is_passed_by_the_next_claim() {
     let (e, db, c) = clocked("nq-avail-end-at-frontier", QueueConfig::default()).await;
     let mut sent: Vec<SendMessage> = (0..18).map(|i| msg(&format!("m{i}"))).collect();
-    sent.push(scheduled("s", c + 1));
+    sent.push(large(c + 1));
     op(&e, send_op(sent)).await.unwrap();
-    let cancel = crate::native_queue::NqOp::Cancel {
+    let cancel = NqOp::Cancel {
         offsets: (0..18).collect(),
     };
     assert_eq!(op(&e, cancel).await.unwrap().count(), 18);
@@ -334,8 +323,8 @@ async fn a_delivery_ending_at_the_frontier_is_passed_by_the_next_claim() {
 }
 
 /// A claim of `max` carrying `prepared` pages, as a handler submits it.
-fn claim_prepared(max: usize, prepared: Vec<(u64, bytes::Bytes)>) -> crate::native_queue::NqOp {
-    crate::native_queue::NqOp::Claim {
+fn claim_prepared(max: usize, prepared: Vec<(u64, bytes::Bytes)>) -> NqOp {
+    NqOp::Claim {
         settle: Vec::new(),
         max,
         max_bytes: 1 << 20,
@@ -384,13 +373,13 @@ async fn a_sealed_lane_is_leased_from_the_pages_its_handler_prepared() {
     assert!(e.unsealed_page_for_tests(&HASH, 0).is_none(), "sealed");
     let none = op(&e, claim_prepared(1, Vec::new())).await.unwrap();
     assert!(
-        matches!(&none, crate::native_queue::NqOut::Claimed { deliveries, .. } if deliveries.is_empty()),
+        matches!(&none, NqOut::Claimed { deliveries, .. } if deliveries.is_empty()),
         "{none:?}"
     );
     assert_eq!(state(&db).await.frontier, 0, "nothing passed unread");
     let prepared = sealed_pages(&e, 0, 3).await;
     assert_eq!(prepared.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 1, 2]);
-    let crate::native_queue::NqOut::Claimed { deliveries, .. } =
+    let NqOut::Claimed { deliveries, .. } =
         op(&e, claim_prepared(2, prepared.clone())).await.unwrap()
     else {
         panic!("a claim answers deliveries");
@@ -402,8 +391,7 @@ async fn a_sealed_lane_is_leased_from_the_pages_its_handler_prepared() {
     assert_eq!(deliveries[0].page.as_deref(), Some(&prepared[0].1[..]));
     // The same prepared window again: 0 and 1 are behind the frontier and
     // dropped; 2 is served.
-    let crate::native_queue::NqOut::Claimed { deliveries, .. } =
-        op(&e, claim_prepared(2, prepared)).await.unwrap()
+    let NqOut::Claimed { deliveries, .. } = op(&e, claim_prepared(2, prepared)).await.unwrap()
     else {
         panic!("a claim answers deliveries");
     };

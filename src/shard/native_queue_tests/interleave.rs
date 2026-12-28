@@ -1,20 +1,20 @@
 //! S3b-DESIGN §12's DST 3 on page rows (part 1): delayed, immediate,
 //! cancelled and retried messages interleaved across two restarts and an
 //! expiry, every step's rows exact. A restart is a fresh engine on the
-//! same shard log: the queue's state, range and delivery rows load from
-//! the store, nothing from memory.
+//! same shard log: the queue's rows load from the store, nothing from memory.
+//! The scheduled messages are too large for their entries, so every message
+//! has an offset of the stream.
 #![cfg(test)]
 use std::sync::Arc;
 
 use super::{HASH, claim, clocked, msg, op, send_op, set_clock, settle, state, stored};
-use crate::native_queue::range::RangeRow;
 use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage, SettleKind, keys};
 use crate::shard::{ShardConfig, ShardEngine};
 
-fn scheduled(body: &str, at: i64) -> SendMessage {
+fn scheduled(seed: u32, at: i64) -> SendMessage {
     SendMessage {
         deliver_at: Some(at),
-        ..msg(body)
+        ..msg(&super::reads::noise(4_096, seed))
     }
 }
 
@@ -31,8 +31,7 @@ fn restart(name: &str, db: &Arc<slatedb::Db>, old: Arc<ShardEngine>) -> Arc<Shar
     )
 }
 
-/// Every row under the queue's prefix, as (family, offset or time) pairs:
-/// the pages, scheduled index, scheduled-time, delivery and range rows by
+/// Every row under the queue's prefix, as (family, offset or time) pairs, by
 /// their first suffix field; the state row by family alone.
 async fn rows(db: &slatedb::Db) -> Vec<(u8, u64)> {
     let from = crate::keyspace::queue_row(&HASH, 17);
@@ -49,18 +48,6 @@ async fn rows(db: &slatedb::Db) -> Vec<(u8, u64)> {
         out.push((fam, first));
     }
     out
-}
-
-async fn range(db: &slatedb::Db) -> Option<RangeRow> {
-    db.get(keys::range(&HASH, 0))
-        .await
-        .unwrap()
-        .map(|raw| RangeRow::decode(&raw).unwrap())
-}
-
-/// The offsets a range row's bitmap holds, among the six sent.
-fn held(bits: &crate::native_queue::range::Bits) -> Vec<u64> {
-    (0..6).filter(|o| bits.contains(*o)).collect()
 }
 
 const NAME: &str = "nq-interleave";
@@ -80,10 +67,10 @@ async fn send_and_cancel(e: &ShardEngine, run: &mut Run) {
     let c = run.c;
     let sent = vec![
         msg("a"),
-        scheduled("b", c + 10_000),
+        scheduled(1, c + 10_000),
         msg("c"),
         msg("d"),
-        scheduled("e", c + 5_000),
+        scheduled(4, c + 5_000),
         msg("f"),
     ];
     op(e, send_op(sent)).await.unwrap();
@@ -116,16 +103,23 @@ async fn first_claim(e: &ShardEngine, run: &Run) -> u32 {
     op(e, settle(vec![(0, leased[0].lease_gen, retry)]))
         .await
         .unwrap();
-    let r = range(&run.db).await.unwrap();
+    let c = run.c;
+    let at = |ms: i64| u64::try_from(ms).unwrap();
     assert_eq!(
-        (
-            r.open,
-            r.sched,
-            held(&r.skip),
-            held(&r.cancel),
-            held(&r.sbits)
-        ),
-        (2, 2, vec![4], vec![3], vec![1, 4])
+        rows(&run.db).await,
+        [
+            (keys::AVAIL, at(c + 5_000)),
+            (keys::AVAIL, at(c + 10_000)),
+            (keys::CANCELLED, 3),
+            (keys::DELIVERY, 0),
+            (keys::LEASES, at(c + 30_000)),
+            (keys::SCHEDULED_AT, 1),
+            (keys::SCHEDULED_AT, 4),
+            (keys::SKIP_SCHEDULED, 4),
+            (keys::RETRIES, at(c + 1_000)),
+            (keys::STATE, 0),
+        ],
+        "2 leased, 0 retrying; 3 and 4 still ahead of the frontier"
     );
     assert_eq!(state(&run.db).await.frontier, 3);
     leased[1].lease_gen
@@ -157,44 +151,20 @@ async fn second_claim(e: &ShardEngine, run: &Run) -> Vec<(u64, u32)> {
         (6, 0, 5, run.bytes.0 - run.bytes.1),
         "every immediate offset is behind the frontier; the cancelled bytes left at its pass"
     );
-    let r = range(&run.db).await.unwrap();
-    assert_eq!(
-        (
-            r.open,
-            r.sched,
-            held(&r.skip),
-            held(&r.cancel),
-            held(&r.sbits)
-        ),
-        (4, 2, vec![], vec![], vec![1, 4]),
-        "four open deliveries; the scheduled bits stay until their messages end"
-    );
     let at = |ms: i64| u64::try_from(ms).unwrap();
-    let (a, d, l, m) = (
-        keys::AVAIL,
-        keys::DELIVERY,
-        keys::LEASES,
-        keys::SCHEDULED_AT,
-    );
+    let (a, l, m) = (keys::AVAIL, keys::LEASES, keys::SCHEDULED_AT);
     assert_eq!(
         rows(&run.db).await,
         [
-            (a, at(c + 5_000)),
             (a, at(c + 10_000)),
-            (d, 0),
-            (d, 2),
-            (d, 4),
-            (d, 5),
             (l, at(c + 30_000)),
             (l, at(c + 36_000)),
             (l, at(c + 36_000)),
             (l, at(c + 36_000)),
             (m, 1),
-            (m, 4),
             (keys::STATE, 0),
-            (keys::RANGE, 0),
         ],
-        "exact rows after the second claim: no row for 3, no retry for 0, no page row"
+        "exact rows after the second claim: a lease each, 1's entry, no marker"
     );
     assert!(
         (0..6).all(|o| e.unsealed_page_for_tests(&HASH, o).is_some()),
@@ -230,7 +200,6 @@ async fn expiry(e: &ShardEngine, run: &Run) {
         ),
         (0, 0, 0, 1, 1, 4, 1)
     );
-    assert_eq!(range(&run.db).await, None, "the empty range row is deleted");
     assert_eq!(rows(&run.db).await, [(keys::STATE, 0)]);
 }
 

@@ -8,6 +8,8 @@ use tokio::sync::{mpsc, oneshot};
 
 mod prepare;
 mod reads;
+#[cfg(test)]
+pub(crate) use reads::QueueSnapshot;
 
 use super::{CommitOp, ShardEngine};
 use crate::native_queue::{NqOp, NqRefusal, NqResult};

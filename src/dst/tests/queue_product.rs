@@ -193,7 +193,7 @@ async fn a_sent_message_is_claimed_decrypted_and_acked() {
     let row = crate::native_queue::keys::by_offset(&hash, crate::native_queue::keys::DELIVERY, 0);
     assert!(
         engine.db.get(row).await.unwrap().is_none(),
-        "and its delivery row"
+        "and no row says anything of it"
     );
     engine_shutdown(&state).await;
 }

@@ -6,9 +6,9 @@
 //! here too, before it leases.
 use super::stage::NativeStage;
 use super::*;
-use crate::native_queue::rows::{Cause, DState, DeliveryRow};
+use crate::native_queue::delivery::{Cause, Delivery, DeliveryRow};
 use crate::native_queue::{
-    FREE_RELEASES, INTERNAL_UNLEASES, SettleItem, SettleKind, SettleOutcome, SettleResult,
+    FREE_RELEASES, INTERNAL_UNLEASES, SettleItem, SettleKind, SettleOutcome, SettleResult, Token,
 };
 
 impl CommitTransaction<'_> {
@@ -29,6 +29,29 @@ impl CommitTransaction<'_> {
         Ok(out)
     }
 
+    /// The open lease `token` names. Its row is at the deadline the token
+    /// carries, one read; only an extended lease's is elsewhere, where the row
+    /// under the message's id says.
+    async fn nq_lease_of(
+        &self,
+        hash: &[u8; 16],
+        st: &NativeStage,
+        token: Token,
+    ) -> Result<Option<Delivery>, NqRefusal> {
+        let ours = |lease: &Delivery| lease.lease_gen == token.lease_gen;
+        let first = (token.offset, token.initial_deadline);
+        if let Some(lease) = self.nq_leased(hash, st, first).await?.filter(ours) {
+            return Ok(Some(lease));
+        }
+        let Some(DeliveryRow::Extended { deadline, .. }) =
+            self.nq_delivery(hash, st, token.offset).await?
+        else {
+            return Ok(None);
+        };
+        let moved = self.nq_leased(hash, st, (token.offset, deadline)).await?;
+        Ok(moved.filter(ours))
+    }
+
     async fn nq_settle_one(
         &mut self,
         hash: &[u8; 16],
@@ -36,60 +59,39 @@ impl CommitTransaction<'_> {
         item: SettleItem,
         t: i64,
     ) -> Result<SettleResult, NqRefusal> {
-        let offset = item.token.offset;
-        let stale = SettleResult {
-            outcome: SettleOutcome::Stale,
-            accepted_late: false,
+        let answer = |outcome, accepted_late| {
+            Ok(SettleResult {
+                outcome,
+                accepted_late,
+            })
         };
-        let Some(mut row) = self.nq_delivery(hash, st, offset).await? else {
+        let id = item.token.offset;
+        let Some(mut lease) = self.nq_lease_of(hash, st, item.token).await? else {
             st.state.counters.stale += 1;
-            return Ok(stale);
+            return answer(SettleOutcome::Stale, false);
         };
-        if row.state != DState::Leased || row.lease_gen != item.token.lease_gen {
-            st.state.counters.stale += 1;
-            return Ok(stale);
-        }
-        let late = t > row.lease_deadline;
+        let late = t > lease.lease_deadline;
         if let SettleKind::Extend { lease_ms } = item.kind {
             if late {
-                return Ok(SettleResult {
-                    outcome: SettleOutcome::Expired,
-                    accepted_late: false,
-                });
+                return answer(SettleOutcome::Expired, false);
             }
-            self.nq_delete(
-                st,
-                keys::by_time(hash, keys::LEASES, row.lease_deadline, offset),
-            );
-            row.lease_deadline = (t + lease_ms).min(row.facts().hard_expires_at(&st.state.cfg));
-            self.nq_put(
-                st,
-                keys::by_time(hash, keys::LEASES, row.lease_deadline, offset),
-                Vec::new(),
-            );
-            self.nq_put_delivery(hash, st, offset, &row);
-            return Ok(SettleResult {
-                outcome: SettleOutcome::Ok,
-                accepted_late: false,
-            });
+            let hard = lease.facts().hard_expires_at(&st.state.cfg);
+            self.nq_extend(hash, st, (id, &mut lease), (t + lease_ms).min(hard));
+            return answer(SettleOutcome::Ok, false);
         }
-        self.nq_unindex(hash, st, offset, &row);
-        self.nq_end_lease(hash, st, (offset, &mut row), (item, t))
-            .await?;
-        Ok(SettleResult {
-            outcome: SettleOutcome::Ok,
-            accepted_late: late,
-        })
+        self.nq_unindex(hash, st, id, &lease);
+        self.nq_end_lease(hash, st, (id, &mut lease), (item, t));
+        answer(SettleOutcome::Ok, late)
     }
 
     /// Apply a lease-ending settle to a delivery already out of `L`.
-    async fn nq_end_lease(
+    fn nq_end_lease(
         &mut self,
         hash: &[u8; 16],
         st: &mut NativeStage,
-        target: (u64, &mut DeliveryRow),
+        target: (u64, &mut Delivery),
         settle: (SettleItem, i64),
-    ) -> Result<(), NqRefusal> {
+    ) {
         let (offset, row) = target;
         let (item, t) = settle;
         match item.kind {
@@ -99,7 +101,7 @@ impl CommitTransaction<'_> {
                 } else {
                     st.state.counters.discarded += 1;
                 }
-                self.nq_end_message(hash, st, (offset, row), true).await?;
+                Self::nq_end_message(st, offset, row, true);
             }
             SettleKind::Fail => {
                 self.nq_fail(hash, st, (offset, row), (Cause::Explicit, item.code, t));
@@ -136,7 +138,6 @@ impl CommitTransaction<'_> {
             }
             SettleKind::Extend { .. } => unreachable!("extend keeps the lease"),
         }
-        Ok(())
     }
 
     /// The server gives a lease back after a transient failure of its own
@@ -147,7 +148,7 @@ impl CommitTransaction<'_> {
         &mut self,
         hash: &[u8; 16],
         st: &mut NativeStage,
-        target: (u64, &mut DeliveryRow),
+        target: (u64, &mut Delivery),
         t: i64,
     ) {
         let (offset, row) = target;
@@ -168,7 +169,7 @@ impl CommitTransaction<'_> {
         &mut self,
         hash: &[u8; 16],
         st: &mut NativeStage,
-        target: (u64, &mut DeliveryRow),
+        target: (u64, &mut Delivery),
         failure: (Option<String>, i64),
     ) {
         let (offset, row) = target;

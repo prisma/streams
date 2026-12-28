@@ -11,8 +11,7 @@
 //! of one view could see different batches. A view reads one snapshot of the
 //! shard log instead, from the moment every batch the snapshot holds is
 //! durable: neither torn nor early.
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,8 +23,8 @@ use tokio::sync::OnceCell;
 
 use super::moved;
 use crate::crypto_page::CheckedPage;
-use crate::native_queue::range::{RangeRow, index_of};
-use crate::native_queue::rows::{DeliveryRow, MessageFacts, StateRow, decode_scheduled};
+use crate::native_queue::delivery::{Delivery, DeliveryRow};
+use crate::native_queue::rows::{MessageFacts, StateRow, decode_scheduled};
 use crate::native_queue::{DeliveryView, NqRefusal, keys};
 use crate::shard::record::RangeReadError;
 use crate::shard::{Deliver, RingScan, ShardEngine, stored_tail, tail_key};
@@ -55,6 +54,9 @@ pub(crate) struct QueueSnapshot<'a> {
     log: Arc<DbSnapshot>,
     state: StateRow,
     stream: OnceCell<Stream>,
+    /// Every open lease's deadline, by its message's id: read by the first
+    /// message that may be leased and that no other row names.
+    leases: OnceCell<BTreeMap<u64, i64>>,
 }
 
 /// The queue's stream as the snapshot holds it: its sealed boundary, its next
@@ -99,6 +101,7 @@ impl ShardEngine {
             log,
             state,
             stream: OnceCell::new(),
+            leases: OnceCell::new(),
         })
     }
 
@@ -164,10 +167,11 @@ impl QueueSnapshot<'_> {
         Ok((items.into_iter().flatten().collect(), next))
     }
 
-    /// Pending deliveries (§6.7) after the offset `after`: open deliveries,
-    /// unresolved scheduled messages and the lane's untaken messages, by
-    /// offset, at most `limit`. The page may end before that, where its read
-    /// of the lane's sealed pages reached, and continues from there.
+    /// Pending deliveries (§6.7) after the id `after`: open deliveries,
+    /// scheduled messages and the lane's untaken messages, by id, at most
+    /// `limit`: the stream's messages by offset, then those that ride in their
+    /// queue rows. The page may end before that, where its read of the lane's
+    /// sealed pages reached, and continues from there.
     pub(crate) async fn pending(
         &self,
         after: Option<u64>,
@@ -175,16 +179,14 @@ impl QueueSnapshot<'_> {
     ) -> Result<PendingPage, NqRefusal> {
         let from = after.map_or(0, |a| a.saturating_add(1));
         let want = limit.saturating_add(1);
-        let mut items = BTreeMap::new();
-        for (offset, raw) in self.rows_from(keys::DELIVERY, from, want).await? {
-            items.insert(offset, delivery_view(offset, &raw)?);
-        }
-        for (offset, _) in self.rows_from(keys::SCHEDULED_AT, from, want).await? {
-            if let (Entry::Vacant(slot), Some(view)) =
-                (items.entry(offset), self.scheduled(offset).await?)
-            {
-                slot.insert(view);
+        let mut items = self.leased(from, want).await?;
+        for (id, raw) in self.rows_from(keys::DELIVERY, from, want).await? {
+            if let DeliveryRow::Unleased(d) = DeliveryRow::decode(&raw).map_err(internal)? {
+                items.insert(id, DeliveryView::of(id, &d));
             }
+        }
+        for (id, at) in self.rows_from(keys::SCHEDULED_AT, from, want).await? {
+            items.insert(id, self.entry(id, &at).await?);
         }
         let reached = self.untaken(from, want, &mut items).await?;
         let mut items: Vec<DeliveryView> = items
@@ -199,22 +201,44 @@ impl QueueSnapshot<'_> {
         Ok((items, reached.map(|end| end.saturating_sub(1))))
     }
 
-    /// One message by its offset: its open delivery, its scheduled entry or
-    /// its untaken page; `Reclaimed` when it is resolved, or was never sent.
-    pub(crate) async fn message(&self, offset: u64) -> Result<DeliveryView, NqRefusal> {
-        if let Some(view) = self.delivery(offset).await? {
+    /// One message by its id: its delivery, its scheduled entry or its
+    /// untaken page; `Reclaimed` when it is resolved, or was never sent.
+    pub(crate) async fn message(&self, id: u64) -> Result<DeliveryView, NqRefusal> {
+        if let Some(view) = self.delivery(id).await? {
             return Ok(view);
         }
-        if let Some(view) = self.scheduled(offset).await? {
-            return Ok(view);
+        let at = self.row(keys::by_offset(&self.hash, keys::SCHEDULED_AT, id));
+        if let Some(at) = at.await? {
+            return self.entry(id, &at).await;
         }
-        if offset >= self.state.frontier && !passed(&self.range(offset).await?, offset) {
-            let page = self.page(offset).await.map_err(unread)?;
+        if let Some(deadline) = self.leases().await?.get(&id) {
+            return self.lease(id, *deadline).await;
+        }
+        if id >= self.state.frontier && self.marked(id, id).await?.is_empty() {
+            let page = self.page(id).await.map_err(unread)?;
             if let Some(raw) = page {
-                return untaken_view(offset, raw);
+                return untaken_view(id, raw);
             }
         }
         Err(NqRefusal::Reclaimed)
+    }
+
+    /// The pages of the messages among `ids` that ride in their queue rows; a
+    /// message that is gone has none.
+    pub(crate) async fn carried_pages(
+        &self,
+        ids: &[u64],
+    ) -> Result<BTreeMap<u64, Bytes>, NqRefusal> {
+        let mut pages = BTreeMap::new();
+        for id in ids {
+            let page = match self.message(*id).await {
+                Ok(view) => view.page,
+                Err(NqRefusal::Reclaimed) => None,
+                Err(refusal) => return Err(refusal),
+            };
+            pages.extend(page.map(|page| (*id, page)));
+        }
+        Ok(pages)
     }
 
     /// The page of a message this snapshot showed: the one its view holds,
@@ -265,18 +289,17 @@ impl QueueSnapshot<'_> {
         }
         let unsealed = stream.unsealed.from(from);
         let unsealed = unsealed.map(|(offset, _, raw)| (*offset, raw.clone()));
+        let pages: Vec<(u64, Bytes)> = sealed.into_iter().chain(unsealed).collect();
+        let last = pages.last().map_or(from, |page| page.0);
+        let passed = self.marked(from, last).await?;
         let (mut due, mut taken) = (from, 0);
-        let mut range = (index_of(from), self.range(from).await?);
-        for (offset, raw) in sealed.into_iter().chain(unsealed) {
+        for (offset, raw) in pages {
             // The sealed read ended at its budget, or the page is full.
             if offset != due || taken == limit {
                 return Ok(Some(due));
             }
             due = due.saturating_add(1);
-            if range.0 != index_of(offset) {
-                range = (index_of(offset), self.range(offset).await?);
-            }
-            if !passed(&range.1, offset) {
+            if !passed.contains(&offset) {
                 items.insert(offset, untaken_view(offset, raw)?);
                 taken += 1;
             }
@@ -327,40 +350,87 @@ impl QueueSnapshot<'_> {
         self.stream.get_or_try_init(read).await
     }
 
-    async fn delivery(&self, offset: u64) -> Result<Option<DeliveryView>, NqRefusal> {
-        let raw = self
-            .row(keys::by_offset(&self.hash, keys::DELIVERY, offset))
-            .await?;
-        raw.map(|raw| delivery_view(offset, &raw)).transpose()
-    }
-
-    /// An unresolved scheduled message, with its page when its entry
-    /// carries it.
-    async fn scheduled(&self, offset: u64) -> Result<Option<DeliveryView>, NqRefusal> {
-        let key = keys::by_offset(&self.hash, keys::SCHEDULED_AT, offset);
-        let Some(at) = self.row(key).await? else {
+    /// The delivery the message `id`'s own row names: a retrying or failed
+    /// one, or a lease that was extended.
+    async fn delivery(&self, id: u64) -> Result<Option<DeliveryView>, NqRefusal> {
+        let key = keys::by_offset(&self.hash, keys::DELIVERY, id);
+        let Some(raw) = self.row(key).await? else {
             return Ok(None);
         };
-        let at =
-            <[u8; 8]>::try_from(&at[..]).map_err(|_| internal("queue scheduled offset row"))?;
-        let at = i64::from_le_bytes(at);
-        let entry = self
-            .row(keys::by_time(&self.hash, keys::AVAIL, at, offset))
-            .await?
-            .ok_or_else(|| internal(format!("scheduled entry {offset} missing")))?;
-        let (facts, page) = decode_scheduled(at, &entry).map_err(internal)?;
-        let page = (!page.is_empty()).then(|| Bytes::copy_from_slice(page));
-        Ok(Some(DeliveryView {
-            page,
-            ..DeliveryView::of(offset, &facts, None)
-        }))
+        match DeliveryRow::decode(&raw).map_err(internal)? {
+            DeliveryRow::Unleased(d) => Ok(Some(DeliveryView::of(id, &d))),
+            DeliveryRow::Extended { deadline, .. } => self.lease(id, deadline).await.map(Some),
+        }
     }
 
-    async fn range(&self, offset: u64) -> Result<RangeRow, NqRefusal> {
-        match self.row(keys::range(&self.hash, offset)).await? {
-            Some(raw) => RangeRow::decode(&raw).map_err(internal),
-            None => Ok(RangeRow::default()),
+    /// The open lease of the message `id`, which ends at `deadline`.
+    async fn lease(&self, id: u64, deadline: i64) -> Result<DeliveryView, NqRefusal> {
+        let key = keys::by_time(&self.hash, keys::LEASES, deadline, id);
+        let raw = self.row(key).await?;
+        let raw = raw.ok_or_else(|| internal(format!("queue lease {id} missing")))?;
+        let lease = Delivery::decode_lease(deadline, &raw).map_err(internal)?;
+        Ok(DeliveryView::of(id, &lease))
+    }
+
+    /// The open leases of messages from the id `from` on, the `limit` lowest.
+    async fn leased(
+        &self,
+        from: u64,
+        limit: usize,
+    ) -> Result<BTreeMap<u64, DeliveryView>, NqRefusal> {
+        let mut out = BTreeMap::new();
+        for (id, deadline) in self.leases().await?.range(from..).take(limit) {
+            out.insert(*id, self.lease(*id, *deadline).await?);
         }
+        Ok(out)
+    }
+
+    /// Every open lease's deadline, by its message's id: at most `maxInFlight`.
+    async fn leases(&self) -> Result<&BTreeMap<u64, i64>, NqRefusal> {
+        let read = || async {
+            let open = usize::try_from(self.state.leased).unwrap_or(usize::MAX);
+            let mut from = keys::family(&self.hash, keys::LEASES);
+            let prefix = from.len();
+            let floor = u64::try_from(self.state.floors.leases).unwrap_or(0);
+            from.extend_from_slice(&floor.to_be_bytes());
+            let rows = self.rows(keys::LEASES, from, open).await?.into_iter();
+            Ok(rows
+                .filter_map(|(key, _)| keys::decode_time_key(prefix, &key))
+                .map(|(deadline, id)| (id, deadline))
+                .collect())
+        };
+        self.leases.get_or_try_init(read).await
+    }
+
+    /// The untaken scheduled message `id`, whose row says it is due at `at`,
+    /// with its page when its entry carries it.
+    async fn entry(&self, id: u64, at: &[u8]) -> Result<DeliveryView, NqRefusal> {
+        let at = <[u8; 8]>::try_from(at).map_err(|_| internal("queue scheduled offset row"))?;
+        let at = i64::from_le_bytes(at);
+        let entry = self
+            .row(keys::by_time(&self.hash, keys::AVAIL, at, id))
+            .await?
+            .ok_or_else(|| internal(format!("scheduled entry {id} missing")))?;
+        let (facts, page) = decode_scheduled(at, &entry).map_err(internal)?;
+        let page = (!page.is_empty()).then(|| Bytes::copy_from_slice(page));
+        Ok(DeliveryView::pending(id, &facts, page))
+    }
+
+    /// The offsets of `[from, to]` the lane's frontier passes without taking:
+    /// scheduled messages' and cancelled ones'.
+    async fn marked(&self, from: u64, to: u64) -> Result<BTreeSet<u64>, NqRefusal> {
+        let mut out = BTreeSet::new();
+        if self.state.cleanup_markers == 0 {
+            return Ok(out);
+        }
+        for family in [keys::SKIP_SCHEDULED, keys::CANCELLED] {
+            let start = keys::by_offset(&self.hash, family, from);
+            let prefix = keys::family(&self.hash, family).len();
+            let end = past(keys::by_offset(&self.hash, family, to));
+            let rows = self.rows_to(start, end, usize::MAX).await?.into_iter();
+            out.extend(rows.filter_map(|(key, _)| keys::decode_offset_key(prefix, &key)));
+        }
+        Ok(out)
     }
 
     async fn row(&self, key: Vec<u8>) -> Result<Option<Bytes>, NqRefusal> {
@@ -389,7 +459,17 @@ impl QueueSnapshot<'_> {
         from: Vec<u8>,
         limit: usize,
     ) -> Result<Vec<(Bytes, Bytes)>, NqRefusal> {
-        let to = keys::family_end(&self.hash, family);
+        self.rows_to(from, keys::family_end(&self.hash, family), limit)
+            .await
+    }
+
+    /// Up to `limit` rows with keys in `[from, to)`.
+    async fn rows_to(
+        &self,
+        from: Vec<u8>,
+        to: Vec<u8>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>, NqRefusal> {
         let options = crate::native_queue::scan_options();
         let scan = self.log.scan_with_options(from..to, &options).await;
         let mut scan = scan.map_err(internal)?;
@@ -409,17 +489,6 @@ fn past(mut key: Vec<u8>) -> Vec<u8> {
     key
 }
 
-/// Whether the lane's frontier passes `offset` without taking it: a
-/// scheduled message's, or a cancelled one's.
-fn passed(range: &RangeRow, offset: u64) -> bool {
-    range.skip.contains(offset) || range.cancel.contains(offset)
-}
-
-fn delivery_view(offset: u64, raw: &[u8]) -> Result<DeliveryView, NqRefusal> {
-    let row = DeliveryRow::decode(raw).map_err(internal)?;
-    Ok(DeliveryView::of(offset, &row.facts(), Some(&row)))
-}
-
 /// An untaken lane message as a pending view: its facts are its page's.
 fn untaken_view(offset: u64, raw: Bytes) -> Result<DeliveryView, NqRefusal> {
     let page = CheckedPage::admit(raw.clone(), offset)
@@ -429,10 +498,7 @@ fn untaken_view(offset: u64, raw: Bytes) -> Result<DeliveryView, NqRefusal> {
         available_at: page.ts_ms(),
         bytes: u32::try_from(raw.len()).unwrap_or(u32::MAX),
     };
-    Ok(DeliveryView {
-        page: Some(raw),
-        ..DeliveryView::of(offset, &facts, None)
-    })
+    Ok(DeliveryView::pending(offset, &facts, Some(raw)))
 }
 
 fn unread(error: RangeReadError) -> NqRefusal {

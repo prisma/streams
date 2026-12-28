@@ -3,10 +3,12 @@
 //! listed nor read nor cancelled a second time, and a queue created again starts its frontier
 //! past the earlier incarnation's offsets.
 #![cfg(test)]
-use super::{HASH, claim, clocked, create, engine, msg, op, send_op, settle, state, stored};
+use super::{
+    HASH, claim, clocked, create, engine, msg, next_inline, op, send_op, settle, state, stored,
+};
 use crate::native_queue::{
     DeliveryState, DeliveryView, NqOp, NqOut, NqRefusal, QueueConfig, SettleItem, SettleKind,
-    SettleOutcome, Token, keys,
+    SettleOutcome, keys,
 };
 
 /// Four messages sent at the queue's clock: 0 is leased, so the frontier is at 1; 2 is cancelled
@@ -49,14 +51,16 @@ async fn the_lanes_untaken_messages_are_peeked_and_read_and_a_cancelled_one_is_c
 
 /// A queue created again on the stream an earlier incarnation used starts its frontier at the
 /// stream's next offset: the earlier incarnation's offsets are behind it, so a cancel naming one
-/// cancels nothing and the new queue's one message stays queued and is the one claimed.
+/// cancels nothing and the new queue's one message stays queued and is the one claimed. An id the
+/// earlier one gave a small scheduled message is not given again either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_queue_created_again_starts_its_frontier_past_the_earlier_incarnations_offsets() {
     let (e, db) = engine("nq-recreate").await;
     create(&e, QueueConfig::default()).await;
-    op(&e, send_op(vec![msg("a"), msg("b"), msg("c")]))
-        .await
-        .unwrap();
+    let mut sent = vec![msg("a"), msg("b"), msg("c"), msg("later")];
+    sent[3].deliver_at = Some(state(&db).await.clock + 60_000);
+    op(&e, send_op(sent)).await.unwrap();
+    let earlier = next_inline(&db).await;
     op(&e, NqOp::BeginDelete).await.unwrap();
     let mut done = false;
     for _ in 0..100 {
@@ -74,6 +78,8 @@ async fn a_queue_created_again_starts_its_frontier_past_the_earlier_incarnations
         3,
         "the frontier starts at the stream's next offset"
     );
+    let again = next_inline(&db).await;
+    assert!(again >= earlier, "{again} follows {earlier}");
     op(&e, send_op(vec![msg("d")])).await.unwrap();
     let cancelled = op(&e, NqOp::Cancel { offsets: vec![1] }).await.unwrap();
     assert_eq!(
@@ -130,10 +136,7 @@ async fn a_claim_settles_and_leases_in_one_commit_group() {
     op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
     let groups = || e.timings.lock().unwrap().len();
     let ack = |lease: &DeliveryView| SettleItem {
-        token: Token {
-            offset: lease.offset,
-            lease_gen: lease.lease_gen,
-        },
+        token: lease.token(),
         kind: SettleKind::Ack,
         code: None,
     };

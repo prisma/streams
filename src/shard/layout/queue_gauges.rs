@@ -10,7 +10,7 @@
 //! | failed | failed deliveries and their failure entries | 20% |
 //! | delayed | scheduled entries, their by-offset rows and inline pages | 20% |
 //! | dedup | the dedup keys that count against their queue's budget | 20% |
-//! | cleanup | range rows | 10% |
+//! | cleanup | the offsets marked for a queue's frontier to pass | 10% |
 //!
 //! At a category's line the refusal is per container first, then per queue:
 //! a container at or over its share of the slice (the slice ÷ the containers
@@ -20,8 +20,8 @@
 //! refused. Cleanup refuses nothing: what creates it is never refused.
 //!
 //! A queue's bytes per category follow from its state row's exact gauges
-//! with one fixed weight per message (each row's key, value and a 32-byte
-//! entry overhead, rounded up), and its range rows' stored bytes. The
+//! with one fixed weight per message or marker (each row's key, value and a
+//! 32-byte entry overhead, rounded up). The
 //! committer, the only writer, keeps the shard's and every container's sums
 //! and puts them as `'N'` rows in the batch that changes them: `'N' ‖
 //! 16+category` holds the shard's bytes, `'N' ‖ 21` the rows' generation,
@@ -49,8 +49,9 @@ pub(crate) const DELAYED: usize = 2;
 pub(crate) const DEDUP: usize = 3;
 pub(crate) const CLEANUP: usize = 4;
 
-/// Bytes one message holds per category: an open delivery's row (30-byte
-/// key, 87-byte value) and its lease or retry entry (38-byte key); a
+/// Bytes one message holds per category, at least what its rows are: an open
+/// delivery's (until layout 11 a row and a lease entry; now a lease's one row,
+/// or a retry's row and entry); a
 /// failed one's row and its two failure entries; a scheduled entry (38-byte
 /// key, 12-byte value) and its by-offset row (30 + 8); a dedup entry (38 +
 /// 17) and the expiry entry (46) each had until layout 11, whose bytes stay in
@@ -60,8 +61,8 @@ pub(crate) const W_ACTIVE: u64 = 224;
 pub(crate) const W_FAILED: u64 = 296;
 pub(crate) const W_DELAYED: u64 = 160;
 pub(crate) const W_DEDUP: u64 = 168;
-/// A range row's stored bytes beyond its key and value.
-pub(crate) const ROW_OVERHEAD: u64 = 32;
+/// A marker's stored bytes: its 26-byte key, no value, the entry's 32.
+pub(crate) const W_MARKER: u64 = 58;
 
 const TAG: u8 = crate::keyspace::tag::QUEUE_GAUGE;
 const SHARD_ID: u8 = 16;
@@ -82,7 +83,7 @@ pub(crate) fn categories(s: &crate::native_queue::rows::StateRow) -> [u64; CATEG
             .saturating_mul(W_DELAYED)
             .saturating_add(s.inline_bytes),
         s.dedup.live().saturating_mul(W_DEDUP),
-        s.range_bytes,
+        s.cleanup_markers.saturating_mul(W_MARKER),
     ]
 }
 

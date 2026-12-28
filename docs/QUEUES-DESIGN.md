@@ -3,7 +3,9 @@
 Status: **revision 9, 2026-11-16. S3b (parts 1 and 2) replaced the storage
 model and reclamation: §5.1-§5.3, §5.5-§5.7, §6.1, §6.8, §7.1 and §8.2-§8.3
 now describe the code as built (edges #246, #247, #262); the rest stands as
-revision 8 approved it.** Revision 8 (2026-10-23) approved the architecture
+revision 8 approved it.** Storage layout 11 (Queues 10x Wave Q2, 2026-12)
+changed the rows again: §5.1-§5.3, §5.6-§5.7, §6.1-§6.2, §6.7, §8.2 and §8.4
+describe it. Revision 8 (2026-10-23) approved the architecture
 and the Q0-first sequence (Q0, [QUEUES-PLAN.md](QUEUES-PLAN.md) §2, the first
 implementation package) and folds in Fable 5.1's review of revision 7
 (the SlateDB primitives of a collection pass, a quiet-shard GC completion rule,
@@ -164,18 +166,20 @@ page and its offset: `availableAt = max(enqueuedAt, deliverAt)` is its page
 header's time, `retentionEnd = availableAt + maxAge` and `hardExpiresAt =
 retentionEnd + failureRetention` are derived as the send computes them, and
 its bytes are the stored page's length. What changes per message lives in
-three places:
+rows of its own, each present only while it says something (layout 11; until
+then a range row `'x'` per 4,096 offsets held bitmaps and counts of them):
 
-- a **range row** `'x'` per 4,096 offsets, present only while it holds
-  something: the count of its open deliveries and of its unresolved scheduled
-  messages, and three bitmaps: `skip` (scheduled offsets at or past the
-  frontier, which the frontier passes without leasing), `cancel` (immediate
-  offsets at or past the frontier cancelled untaken) and `sbits` (the
-  unresolved scheduled offsets, wherever they are), each stored as runs or
-  raw (512 B), whichever is shorter;
-- a scheduled message's `availableAt` by offset (`'m'`);
-- the delivery row of an open delivery (§5.3), which carries the message's
-  facts.
+- a **marker**, an empty row by offset, for each offset at or past the
+  frontier that the frontier passes without leasing: `'c'` for an immediate
+  message cancelled untaken, `'p'` for a scheduled message whose page the
+  stream holds. The state row counts them, and a queue with none reads none;
+- a scheduled message's `availableAt` by id (`'m'`), until it is taken;
+- its delivery, once someone took it (§5.3), which carries the message's facts.
+
+**Ids.** A message whose page the stream holds is named by its offset. A
+scheduled message small enough to ride in its queue row (§5.2) has no page in
+the stream: its id is `2^63` and a count of the queue's own, so one `u64` names
+either kind, in message ids, tokens, cursors and dedup entries alike.
 
 The dedup tag rides in the dedup entry (§8.4), keyed by its HMAC.
 
@@ -185,16 +189,20 @@ The dedup tag rides in the dedup entry (§8.4), keyed by its HMAC.
 all there is. The queue's **frontier** is the lowest offset not yet
 processed for its first delivery; one frontier serves the default group
 (F9). A claim walks the lane from the frontier over the stream's pages:
-each page is leased, or passed when the range row marks it `skip` or
-`cancel`, or expired into the retention gap when its `retentionEnd` passed.
+each page is leased, or passed when its offset is marked `'c'` or `'p'`,
+or expired into the retention gap when its `retentionEnd` passed.
 No page lies at or past the stream's next offset.
 
 A **scheduled** message (a future `deliverAt`) is the exception: its send
-writes an entry in the scheduled index `'a'`, keyed `(availableAt, offset)`,
-and sets its `sbits` and `skip` bits, so the frontier passes it and a claim
-takes it from `'a'` once due. An entry carries the page itself when the
-sealed page is at most 2 KiB (`INLINE_PAGE_MAX`) and the queue's inline bytes
-stay under its 16 MiB budget (`SCHEDULED_INLINE_BUDGET_BYTES`; lowered from 64 MiB for 1-shard shared cells, edge change #283), so a claim of a due scheduled message reads no page. A cancel deletes the entry.
+writes an entry in the scheduled index `'a'`, keyed `(availableAt, id)`, and
+its `'m'` row, and a claim takes it from `'a'` once due, deleting both. When
+the sealed page is at most 2 KiB (`INLINE_PAGE_MAX`) and the page bytes the
+queue's rows carry stay under 16 MiB (`SCHEDULED_INLINE_BUDGET_BYTES`; lowered
+from 64 MiB for 1-shard shared cells, edge change #283), the entry carries the
+page and the stream never does: the send is those rows alone, and the page
+moves with the message, from its entry to its lease to its retry or failure,
+until it ends and gives its bytes back. A larger page is the stream's, and the
+send marks its offset `'p'`. A cancel deletes the entry.
 
 **One scheduling owner per queue.** A queue writes one physical lane, so one
 shard owns it. The scaler cannot split a single-key workload
@@ -210,15 +218,17 @@ whole send → claim → ack → reclaim cycle in Q0 and published (first target
 | group row | `{generation, config, paused, lastUsefulClaimAt, lastNotifiedAt, notifyBackoffMs}` |
 | frontier | every offset below it has been taken, passed or expired (§5.2) |
 | scheduled cursor `(cursor_at, cursor_off)` | the scheduled index's entries below it have been taken |
-| delivery row per **open** delivery | `{state: leased \| retrying \| failed, enqueuedAt, availableAt, bytes, scheduled, inline, cycle, cycleDeadline, attempts, releases, internalUnleases, leaseGen, leaseDeadline, dueAt, firstDeliveredAt, failedAt, failureExpiresAt, cause?, code?}`: the message's facts ride in it |
-| lease index `L` `(leaseDeadline, msgId)` | leased deliveries |
-| retry index `R` `(availableAt, msgId)` | retrying deliveries |
+| lease index `L` `(leaseDeadline, id)` → delivery | an open lease, whole: `{enqueuedAt, availableAt, bytes, flags (scheduled, inline, extended), cycle, cycleDeadline, attempts, releases, internalUnleases, leaseGen, page?}` |
+| delivery row `'d'` by id | what an id alone must find: a retrying or failed delivery, whole (the same fields, its last lease's deadline, `dueAt` or `failedAt, failureExpiresAt, cause`, `code?`), or, for an extended lease, `{leaseGen, deadline}`: where its row is |
+| retry index `R` `(availableAt, id)` | retrying deliveries |
 | failure index `F` `(failedAt, msgId)` | failed deliveries, for listing |
 | failure-expiry index `E` `(failureExpiresAt, msgId)` | failed deliveries (§7.1) |
 | failure detail (encrypted) | the worker's error text, ≤ 1 KiB, when a settle carried text and the key |
 | counters | delivered, acked, retried, failed, expired, hard-expired, cancelled, discarded, redriven, stale settles |
 
-A message with no delivery row is at or past the frontier, scheduled, or done. Group state is proportional
+A lease is one row, from its claim to its settle: a claim and an ack write and
+delete that row and the state row, nothing else (layout 11). A message with no
+such row is at or past the frontier, scheduled, or done. Group state is proportional
 to work in flight, in retry and in failure, not to the backlog. There is no
 `maxPending`.
 
@@ -260,8 +270,8 @@ the stream's pending row, as an append does; the stream's tail keeps
 `absorbed` (a queue that never held a page has none), and the unsealed index names the queue
 while it holds unsealed pages. The sealer takes a queue stream like any
 other, with two rules of its own (`shard/seal/queue_cut.rs`): a queue chunk
-holds at most 1 MiB of pages and never crosses a range row's 4,096-offset
-span, so a chunk's references are one range row's and a claim's handler
+holds at most 1 MiB of pages and never crosses a multiple of 4,096 offsets, so
+one unresolved message keeps no more than that and a claim's handler
 reads one ranged GET per chunk; and every page must admit at its own offset,
 or the queue is not sealed (F5). A queue has no billing row and no usage
 final (F12).
@@ -293,11 +303,11 @@ five slices, one per category, so no category takes another's room (edge
 
 | Category | Rows | Slice |
 |---|---|---|
-| active | open deliveries (leased, retrying) and their lease or retry entries | 30% |
+| active | open deliveries: leases, and retrying ones with their entries | 30% |
 | failed | failed deliveries and their failure entries | 20% |
 | delayed | scheduled entries, their by-offset rows and inline pages | 20% |
-| dedup | dedup entries and their expiry entries | 20% |
-| cleanup | range rows | 10% |
+| dedup | the dedup keys that count against their queue's budget | 20% |
+| cleanup | the frontier's markers | 10% |
 
 At a category's line the refusal is per container first, then per queue: a
 container at or over its share of the slice, and within it a queue at or
@@ -307,7 +317,7 @@ scheduled sends (delayed) or sends with fresh dedup keys (dedup) refused
 with `429 shard_queue_state_full`, `Retry-After: 5`. Cleanup refuses nothing
 (what creates it is never refused); it alarms at 80% of its slice. A queue's
 bytes per category follow from its state row's exact counts at one fixed
-weight per message, and its range rows' stored bytes; the committer keeps
+weight per message or marker; the committer keeps
 the shard's and every container's sums as `'N'` rows in the batch that
 changes them. Message pages are not queue state: they are the stream's,
 sealed and collected like any stream's (§8.2).
@@ -349,8 +359,8 @@ each due at its send. The frontier passes the scheduled and cancelled
 offsets it meets, expires an untaken message past its retention end into the
 retention gap (§8.1), and never passes a live untaken message without
 leasing it; an entry past its **cycle deadline** (§6.3) is not leased. A
-lease writes the delivery row (`leased`, `attempts += 1`, `leaseGen += 1`,
-its deadline), its `L` entry and the range row's open count;
+lease is one row of `L` (`attempts += 1`, `leaseGen += 1`), which replaces the
+message's scheduled entry or retry rows if it had them;
 `lastUsefulClaimAt = t` when at least one message was leased. An index
 whose floor is past the claim's clock is not read (§6.8), and an empty claim
 writes nothing. The committer runs a shard's operations one at a time, so a
@@ -396,13 +406,18 @@ settle is `stale` and changes nothing.**
 
 | Operation | Effect |
 |---|---|
-| `ack` | done: row and any `E` entry deleted, `open -= 1` |
+| `ack` | done: the lease's row deleted |
 | `retry {delayMs?, code?, error?}` | to `retrying` in `R` (§6.3) |
-| `extend {leaseMs}` | deadline to `t + leaseMs`; refused `expired` after the deadline; never past `hardExpiresAt`; allowed while paused |
+| `extend {leaseMs}` | the lease's row to `t + leaseMs`, and a `'d'` row that says so; refused `expired` after the deadline; never past `hardExpiresAt`; allowed while paused |
 | `fail {code?, error?}` | to `failed` (§7.1) |
-| `discard {code?}` | done without success: row and `E` entry deleted, `open -= 1`, counted, audited |
+| `discard {code?}` | done without success: the lease's row deleted, counted, audited |
 | `release {notStarted: true}` | to `R` due at `t + 1 s`, the attempt given back, `releases += 1`; only for never-started work |
 
+- **A lease token** is opaque: `lt_` and 40 base32 characters of the queue's
+  incarnation, the message's id, the lease generation and the deadline the lease
+  was given (layout 11; 28 without the deadline before). The deadline is where
+  the lease's row is, so a settle finds it by one read; only an extended lease's
+  is elsewhere, where the row under the id says.
 - **Late settles**: `ack`, `retry`, `fail` and `discard` after the deadline
   are accepted until the sweep moves the lease (about a second), marked
   `acceptedLate`; afterwards stale.
@@ -499,12 +514,13 @@ returns `{redriven, remaining, stoppedAt: "capacity"}`.
   sends continue; leases may still be extended. The SDK backs off while
   paused (1 s doubling to 30 s).
 - **Cancel** `(msgIds)`: a held message ends (its holder sees `stale`); an
-  unresolved scheduled one ends; an untaken immediate one is marked in its
-  range row's `cancel` bitmap, and the frontier passes it and takes its bytes
+  untaken scheduled one ends; an untaken immediate one is marked `'c'`, and
+  the frontier passes it and takes its bytes
   off the queued gauge then (a cancel reads no page). A message is cancelled
   once; counted, audited.
-- **Peek**: open deliveries, unresolved scheduled messages and the lane's
-  untaken messages from the frontier, by offset, paginated, without leasing;
+- **Peek**: open deliveries, untaken scheduled messages and the lane's
+  untaken messages from the frontier, by id (the stream's by offset, then the
+  ones their queue rows carry), paginated, without leasing;
   needs the key; `queues.inspect`. On a sealed queue a page ends where its
   handler's read of sealed pages reached, with a cursor (edge #262).
 
@@ -646,8 +662,8 @@ log's own compactor; its pages are freed chunk by chunk (S3b; TLA-047).
 **1. Resolution (logical, exactly once).** A message is resolved when it is
 acked, discarded, failure-expired, cancelled, hard-expired, or expired
 untaken (passed by the frontier into the retention gap, or its scheduled
-entry ending); then nothing refers to it: no delivery row, no scheduled
-entry, no `sbits` bit, and it is behind the frontier. Each path resolves it
+entry ending); then nothing refers to it: no lease, no delivery row, no
+scheduled entry, and it is behind the frontier. Each path resolves it
 in its own committer batch, which moves the gauges by the message's exact
 stored size (I7) and deletes its rows, so no message resolves twice,
 including across a restart or move. `GET …/messages/{id}` answers `404
@@ -667,13 +683,14 @@ to the L0 watermark are gone; a shard that takes no writes keeps the
 tombstones of its last ones, bounded by its L0s (§5.7).
 
 **Pages: the trim, the cleaner and the purge.** A sealed queue chunk
-`[f, l]` is retired when `l` lies behind the frontier, no delivery row lies
-in it and no `sbits` bit: one unresolved message retains exactly its own
-chunk. Retirement is permanent. The queue's needed set only shrinks (the
-frontier only moves on, a reference is only created at or past it, and a
-resolved one never comes back), so the gc may retire anything outside any
-durable reading of it, reading the frontier first and the references after,
-with no lock against the committer.
+`[f, l]` is retired when `l` lies behind the frontier and no message in it is
+leased, retrying, failed or scheduled: one unresolved message retains exactly
+its own chunk. Retirement is permanent. The queue's needed set only shrinks
+(the frontier only moves on, a reference is only created at or past it, and an
+ended message never comes back), so the gc may retire anything outside one
+reading of it, with no lock against the committer. A reference moves from row to
+row while it lives, so a reading is one snapshot of the shard log, taken after
+the durable state row whose frontier bounds it (`shard/seal/queue_refs.rs`).
 
 - **Hints.** A committer batch that moves the frontier over sealed offsets,
   resolves a reference at a sealed offset, or seals a queue's pages puts a
@@ -682,8 +699,7 @@ with no lock against the committer.
   every hint and the trim's cursor.
 - **The trim pass** (`shard/seal/gc/trim.rs`, a step of every gc pass) takes
   `refs`, scans the hints after its cursor `FF×16 ‖ 'L' ‖ 'Z'` (at most
-  4,096), reads each named queue's frontier, then its candidate chunks'
-  references, and writes one batch through `write_index_batch` under the
+  4,096), reads each named queue's references, and writes one batch through `write_index_batch` under the
   maintenance gate: the retired chunks' decrements; the queue's `'H'` row in
   state **Trimming** with its prefix `reclaimed`; its released intervals above
   the prefix (`'k'`, `h16 ‖ 'Q' ‖ 'k' ‖ last → first`); the hints it consumed
@@ -702,7 +718,7 @@ with no lock against the committer.
   copy; Requested, Purged or deleting, it is the purge's. An object with a
   free queue chunk waits for the trim. The saving counts a month when the
   copy holds an ordinary chunk, else until its queue chunks' latest hold
-  (an open delivery's hard expiry, a scheduled bit's `now + 2 × retention +
+  (an open delivery's hard expiry, a scheduled message's `now + 2 × retention +
   failure retention`, a chunk at or past the frontier's `now + retention +
   failure retention`), at most a month.
 - **A deleted queue's purge** puts its head at the stream's next offset and
@@ -754,10 +770,10 @@ retirement:
 | State | Accounting and cleanup |
 |---|---|
 | message pages (the queue stream's) | counted in the queued gauge at stored size from the send, taken off at resolution; physically collected by the trim and the purge (§8.2) |
-| message-owned rows (delivery rows and their indexes, scheduled entries and their by-offset rows, failure detail) | counted from write in their category (§5.7); deleted at resolution |
+| message-owned rows (leases, delivery rows and their indexes, scheduled entries and their by-id rows, failure detail) | counted from write in their category (§5.7); deleted at resolution |
 | dedup entries | counted from write against the queue's dedup budget (§8.4) and the stored-bytes cap until their own deletion at the window's end, whether or not the message is done |
 | queue-wide rows (state, roster) | a fixed charge per queue for the queue's life |
-| range rows, hints, released intervals, the Trimming row | platform overhead, bounded by the trim, not billed |
+| markers, hints, released intervals, the Trimming row | platform overhead, bounded by the trim, not billed |
 
 Billing for a completed message stops at its retirement; independently
 retained dedup state is still accounted while it exists (whether its price is

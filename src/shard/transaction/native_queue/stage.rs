@@ -2,10 +2,9 @@
 //! group staged, readable by the group's later operations before the batch
 //! is written (read-your-writes inside the group). Rows not staged are read
 //! from the shard log, which already holds every earlier group's write.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use crate::native_queue::range::RangeRow;
 use crate::native_queue::rows::StateRow;
 use crate::native_queue::{NqRefusal, keys};
 use crate::shard::layout::queue_gauges;
@@ -19,14 +18,6 @@ pub(in crate::shard::transaction) struct NativeStage {
     pub state_dirty: bool,
     /// Staged rows: `Some` put, `None` delete.
     pub rows: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    /// Range rows read or changed this group, by index (S3b-DESIGN §3.3);
-    /// the dirty ones are written with the state row.
-    pub ranges: BTreeMap<u64, RangeRow>,
-    pub ranges_dirty: BTreeSet<u64>,
-    /// Each range row's stored bytes (key, value and the row overhead; 0
-    /// when absent) as the shard log holds it after this group's writes so
-    /// far: what the state row's `range_bytes` counts.
-    pub range_stored: BTreeMap<u64, u64>,
     /// The queue's bytes per category the shard's gauges hold for it.
     pub gauged: [u64; queue_gauges::CATEGORIES],
     /// Whether this queue's operations staged gauge moves in this group.
@@ -106,9 +97,6 @@ impl NativeStage {
             container: [0; 16],
             state_dirty: false,
             rows: BTreeMap::new(),
-            ranges: BTreeMap::new(),
-            ranges_dirty: BTreeSet::new(),
-            range_stored: BTreeMap::new(),
             gauged: [0; queue_gauges::CATEGORIES],
             gauges_staged: false,
             loaded_frontier: 0,
@@ -331,32 +319,9 @@ impl super::super::CommitTransaction<'_> {
         Ok((rows, next.or(ended.then_some(i64::MAX))))
     }
 
-    /// Writes the changed range rows (deleted when empty), counting their
-    /// stored bytes, then the shard's queue gauges this operation moved,
-    /// then the state row if anything changed it.
+    /// Writes the shard's queue gauges this operation moved, then the state
+    /// row if anything changed it.
     pub(super) fn nq_flush_state(&mut self, hash: &[u8; 16], st: &mut NativeStage) {
-        for index in std::mem::take(&mut st.ranges_dirty) {
-            let key = keys::by_offset(hash, keys::RANGE, index);
-            let value = st
-                .ranges
-                .get(&index)
-                .filter(|r| !r.is_empty())
-                .map(RangeRow::encode);
-            let stored = value.as_ref().map_or(0, |v| stored_bytes(&key, v));
-            let before = st.range_stored.insert(index, stored).unwrap_or(0);
-            if before != stored {
-                st.state.range_bytes = st
-                    .state
-                    .range_bytes
-                    .saturating_sub(before)
-                    .saturating_add(stored);
-                st.state_dirty = true;
-            }
-            match value {
-                Some(value) => self.nq_put(st, key, value),
-                None => self.nq_delete(st, key),
-            }
-        }
         self.nq_flush_gauges(st);
         if st.state_dirty {
             st.reset_empty_floors();
@@ -379,11 +344,6 @@ fn family_empty(state: &StateRow, fam: u8) -> bool {
         keys::FAIL_EXPIRY => state.failed == 0,
         _ => false,
     }
-}
-
-/// A row's stored bytes as the queue gauges count them.
-pub(super) fn stored_bytes(key: &[u8], value: &[u8]) -> u64 {
-    u64::try_from(key.len() + value.len()).unwrap_or(u64::MAX) + queue_gauges::ROW_OVERHEAD
 }
 
 /// The time of a time-ordered index key (the eight bytes after

@@ -1,4 +1,5 @@
 //! Send, claim and settle (docs/QUEUES-DESIGN.md §5.1, §6.1-§6.2, §7.3).
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -8,6 +9,7 @@ use super::wire::{ClaimInput, SendInput, SettleOp, SettleVerb};
 use super::{
     FailureClass, Message, QueueFailure, QueueKey, QueueService, QueueTarget, fail, unexpected,
 };
+use crate::native_queue::keys::INLINE_BIT;
 use crate::native_queue::{
     DeliveryView, MAX_BATCH, MAX_LEASE_MS, MIN_LEASE_MS, NqOp, NqOut, SendResult, SettleItem,
     SettleKind, SettleOutcome, SettleResult, Token, queue_ops_for_bytes,
@@ -338,6 +340,25 @@ impl QueueService {
         }
     }
 
+    /// The pages of the messages among `ids` that no stream holds: their queue
+    /// rows carry them, until the message ends. One snapshot answers them all.
+    async fn carried_pages(
+        &self,
+        t: &QueueTarget,
+        ids: &[u64],
+    ) -> Result<BTreeMap<u64, bytes::Bytes>, QueueFailure> {
+        let carried = ids.iter().copied().filter(|id| *id >= INLINE_BIT);
+        let carried: Vec<u64> = carried.collect();
+        if carried.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let read = async {
+            let snapshot = t.engine.queue_snapshot(t.hash).await?;
+            snapshot.carried_pages(&carried).await
+        };
+        self.read(read).await
+    }
+
     /// Republish (§7.3): each named message's envelope, read with the
     /// key, sent again as a new message with its lineage; the dedup index
     /// is neither checked nor written, and the new message is due now.
@@ -350,10 +371,21 @@ impl QueueService {
         super::admin::check_ids(ids)?;
         let mut from = Vec::new();
         let (mut ops, mut messages) = (0, Vec::new());
-        for offset in t.offsets(ids) {
+        let offsets = t.offsets(ids);
+        let carried = self.carried_pages(t, &offsets).await?;
+        for offset in offsets {
+            let read = match carried.get(&offset) {
+                Some(raw) => {
+                    let read_ops = queue_ops_for_bytes(raw.len() as u64);
+                    envelope::open(t, key, offset, raw.clone())
+                        .map(|env| Some((env, read_ops)))
+                        .map_err(envelope::ReadFailure::Unreadable)
+                }
+                None => envelope::read(t, key, offset).await,
+            };
             // A message whose envelope will not open cannot be republished:
             // it is left out of the answer, as a reclaimed one is.
-            let env = match envelope::read(t, key, offset).await {
+            let env = match read {
                 Ok(env) => env,
                 Err(envelope::ReadFailure::Unreadable(_)) => None,
                 Err(e @ envelope::ReadFailure::Store(_)) => {
@@ -604,10 +636,7 @@ fn unserved(deliveries: &[DeliveryView], unreadable: &[u64]) -> Vec<SettleItem> 
 /// will not open. Neither spends the customer's attempts or releases.
 fn internal(view: &DeliveryView, kind: SettleKind) -> SettleItem {
     SettleItem {
-        token: Token {
-            offset: view.offset,
-            lease_gen: view.lease_gen,
-        },
+        token: view.token(),
         kind,
         code: None,
     }

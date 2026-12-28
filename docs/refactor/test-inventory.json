@@ -4987,6 +4987,17 @@
     "scenarios": []
   },
   {
+    "name": "a_scheduled_message_is_shown_and_republished_from_its_queue_row",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "196e34d7986154352a821a20f23d2ee3038cad78167f347ff4ed894e0e2e8e13",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_views.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_seal_and_a_fold_in_the_window_only_add_holdings",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -5104,7 +5115,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "e2d6ec9a92cd30b0b506887213335a16300e9a347475e95ea66a1450beb6caac",
+    "function_sha256": "8187a2d882fc7f9e50310bc0cc0ab60129f65102ac0bbf61e4f3afc956697042",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/queue_product.rs",
@@ -14005,7 +14016,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "ef8efc60de7fe4c977db883f453fb94f1bc3c0937e7a7323db96df1d5ddf12f8",
+    "function_sha256": "5e75586e2b3fe7b513617a5325251b0ae8839fe9cac843f0b13a19f98bf3290f",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/queue_views.rs",

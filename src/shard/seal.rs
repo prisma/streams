@@ -77,6 +77,7 @@ mod memory_tests;
 mod minted;
 mod open;
 mod queue_cut;
+pub(crate) mod queue_refs;
 mod queue_skip;
 #[cfg(test)]
 mod range_tests;
