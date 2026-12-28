@@ -4,72 +4,72 @@
       "check": "KANI-111/message-id",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "64a365e983686d7e6014fdc1f2ce2106d3a1b41fa29ec22a6a8ef74e3c94fe9e",
+      "log_sha256": "0a30c84470c920de53e46914070dbb5e5c209c7f32c0c3dc5715ee82f6381210",
       "role": "baseline",
-      "seconds": 110.4,
+      "seconds": 104.9,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/lease-token",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "8a637f6144b271ff9664a0301e9b865a47cec7174ef67393f9fcfb551b60006d",
+      "log_sha256": "9940eb4c05c563a3774e812d6327c269877939b192709be9e1ea349f88bcfbd6",
       "role": "baseline",
-      "seconds": 53.9,
+      "seconds": 49.1,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/lane",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "de9de7ce8d8ae98f208ea4530844dc0af6f85dff91f86c25cfa47095f3166e24",
+      "log_sha256": "ba8d41e33325aaca94ea6ce8d6a041e22223f011d4a5166cffe0def2beae38e5",
       "role": "baseline",
-      "seconds": 48.4,
+      "seconds": 38.9,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/dedup",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "73ef53af6e10a660a6e2124550996a8e41884b38ded59f00b3b61a1681b4110e",
+      "log_sha256": "ca77612144ed3a43cccc7d372902411ee95425fcc41ca457e96d0208d4336e43",
       "role": "baseline",
-      "seconds": 47.3,
+      "seconds": 43.6,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/scheduled-0",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "eac97b5bc2fa3322a4db95f302b0bfa344298504ba18ccfd88c3c0066e543188",
+      "log_sha256": "90d125b4d576e2869fdcd33768cda5b795ca7729f2d0f57c9886a219b588f9b1",
       "role": "baseline",
-      "seconds": 54.5,
+      "seconds": 49.9,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/scheduled-4",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "295911b81ad7d47bc638a0e39d456a9c60f4ebaaa6277c2a05fefb7e784530dd",
+      "log_sha256": "7bdae6298c4f1735975edd121b92a0b10443b93703318fc07039f1d876d58508",
       "role": "baseline",
-      "seconds": 48.4,
+      "seconds": 43.7,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/hint-key",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "1a445a2e252dbc74c51d4ac3944876fe7124590d8062f9a0061f69c84282c47f",
+      "log_sha256": "270d688242677e91c7bd280f1676c7f61f524f393d0cb0abcd29a0c1410bb882",
       "role": "baseline",
-      "seconds": 46.7,
+      "seconds": 40.6,
       "verdict": "pass"
     },
     {
       "check": "KANI-111/hint-ranges",
       "expected": "pass",
       "failed_checks": [],
-      "log_sha256": "2396d0d86cecf269bb01618109ecae85e951f0ec00d02fb5ae779784ba4f7dbd",
+      "log_sha256": "50ed0e26fd4a4541e4986e91d43da0bce5af3d52fe63ddeb495887daa85b04a5",
       "role": "baseline",
-      "seconds": 123.8,
+      "seconds": 114.0,
       "verdict": "pass"
     },
     {
@@ -78,15 +78,15 @@
       "failed_checks": [
         "\"an id names nothing under another incarnation\""
       ],
-      "log_sha256": "b1099e60276e8bd36078db02a8e0f339925107833d3a8237bdc0dccff8b92aae",
+      "log_sha256": "ae2d442bd8f3decc119f5127e3625213a183c1e6e2662af26ef0ab988a684920",
       "mutated": {
         "src/native_queue/keys.rs": {
-          "baseline": "8b3aff7dda72711c3544a078897f9ab66dbeb5fc87b2762cc86ffe6ab52b7014",
-          "control": "493b816bde1d5968874869217270e25249b57cfe78fc7035542818d184bb232a"
+          "baseline": "1caa03fda73440e89d6fa74dd5a665f5624c07832a3dac07cbed4a5ef9a308dd",
+          "control": "f4bdc2ab10cfa6b5bbcb9a84a0962d1451af5d217a54100c479d91613a5506c7"
         }
       },
       "role": "negative-control",
-      "seconds": 102.6,
+      "seconds": 88.2,
       "verdict": "fail"
     },
     {
@@ -95,15 +95,15 @@
       "failed_checks": [
         "\"an id of another lane names nothing\""
       ],
-      "log_sha256": "ee62ef44d5281800ad3b7c035aa0bcaa0ea84527a445933d8e06aa299da8fc8b",
+      "log_sha256": "a7451b4a148dafd2d588f572f1a9909ec9ee7aa7d47f5a1a7e14b4015d8fbcda",
       "mutated": {
         "src/native_queue/keys.rs": {
-          "baseline": "8b3aff7dda72711c3544a078897f9ab66dbeb5fc87b2762cc86ffe6ab52b7014",
-          "control": "55bf3c951dd4705e0fc060b453d9122ae0c3c6e061116f0b0c769d19743cc18f"
+          "baseline": "1caa03fda73440e89d6fa74dd5a665f5624c07832a3dac07cbed4a5ef9a308dd",
+          "control": "dca28dbc5f4a781e7c5e154ebd65e75b8f52c301ee2c059e81634899abb4ce9c"
         }
       },
       "role": "negative-control",
-      "seconds": 45.5,
+      "seconds": 39.6,
       "verdict": "fail"
     },
     {
@@ -112,15 +112,15 @@
       "failed_checks": [
         "\"a lease token parses back to its lease\""
       ],
-      "log_sha256": "cf3561965dd86ae115e579958b9c9821f1346d21d751400df3bea797377ef5b8",
+      "log_sha256": "b60843d025c0e7d87598ea0fe51aec388e016462a425ec5b1fad20d6bf8c03bc",
       "mutated": {
         "src/native_queue/keys.rs": {
-          "baseline": "8b3aff7dda72711c3544a078897f9ab66dbeb5fc87b2762cc86ffe6ab52b7014",
-          "control": "6659b203961bb5c6a5195aa26bac802c865a673f992951a182776019b940080b"
+          "baseline": "1caa03fda73440e89d6fa74dd5a665f5624c07832a3dac07cbed4a5ef9a308dd",
+          "control": "259cce3c599b6e149d83ce6d0f0162c007496aca72fcab7c52d56c6a4e1c49f2"
         }
       },
       "role": "negative-control",
-      "seconds": 51.7,
+      "seconds": 48.2,
       "verdict": "fail"
     },
     {
@@ -129,7 +129,7 @@
       "failed_checks": [
         "\"a long dedup entry is refused\""
       ],
-      "log_sha256": "4742427220aa5738403a7821d21165c28bf2573464d22862b23f9b831b53b3f6",
+      "log_sha256": "bf2ce041cde7e1e50408e558a5a54bb484ba006a73e1d30680bb4c5ccc3f58ff",
       "mutated": {
         "src/native_queue/rows.rs": {
           "baseline": "8e35c0e935066c75f79c2f67326220b137220d6193de26e82d1918d7e1e7da91",
@@ -137,7 +137,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 48.2,
+      "seconds": 42.4,
       "verdict": "fail"
     },
     {
@@ -146,7 +146,7 @@
       "failed_checks": [
         "\"another tag names nothing\""
       ],
-      "log_sha256": "0bbdba13357213b885824deca657f98b2995858e5c7c3c7a1753efe30a390723",
+      "log_sha256": "a80058e031f5c5badb9db0010ddd9f773eb3e9af667554ca4a1b152a4bc94e75",
       "mutated": {
         "src/native_queue/hints.rs": {
           "baseline": "b40f1c716a08612d18385d18d82e94dd55ebbbfd0d73737d5ee2cf15545c3b38",
@@ -154,7 +154,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 49.1,
+      "seconds": 41.5,
       "verdict": "fail"
     },
     {
@@ -165,7 +165,7 @@
         "\"sorted and apart\"",
         "\"sorted and apart\""
       ],
-      "log_sha256": "9a179a22bd7e14a1901760023b6fbe9436a500b3491bb86d57a0d98a7f4855cb",
+      "log_sha256": "f6582669dd85165bd006e1417e9b314e48047e51bdaedc1c434f8e0d69c634b3",
       "mutated": {
         "src/native_queue/hints.rs": {
           "baseline": "b40f1c716a08612d18385d18d82e94dd55ebbbfd0d73737d5ee2cf15545c3b38",
@@ -173,7 +173,7 @@
         }
       },
       "role": "negative-control",
-      "seconds": 114.8,
+      "seconds": 105.1,
       "verdict": "fail"
     }
   ],
@@ -192,7 +192,7 @@
       "scripts/quality/formal.py": "959c0a5d8ac9dcea4bdc41f82d1eafeeb7581e8fd7bd0c8e6fe9f21637157786",
       "src/native_queue/hints.rs": "b40f1c716a08612d18385d18d82e94dd55ebbbfd0d73737d5ee2cf15545c3b38",
       "src/native_queue/hints/proofs.rs": "bd9c9c617021e4243a2cc7929da136679ce601979469e6add108920be7302ac1",
-      "src/native_queue/keys.rs": "8b3aff7dda72711c3544a078897f9ab66dbeb5fc87b2762cc86ffe6ab52b7014",
+      "src/native_queue/keys.rs": "1caa03fda73440e89d6fa74dd5a665f5624c07832a3dac07cbed4a5ef9a308dd",
       "src/native_queue/keys/proofs.rs": "1e4a64482743876ea125d86d78cbadc7eb0ff79448d5cb5e6d295fac36f0a592",
       "src/native_queue/rows.rs": "8e35c0e935066c75f79c2f67326220b137220d6193de26e82d1918d7e1e7da91",
       "src/native_queue/rows/proofs.rs": "452d2df96a0f2ddaeb74a9f39eb61c3716b83391b3eea6bb31de9438363c6caa",
@@ -315,10 +315,10 @@
       }
     }
   },
-  "inputs_sha256": "6b4cfa34c807912ddd48246f98f2219d1732c82cefc22f3924885e6e4a14c805",
+  "inputs_sha256": "fb2462f878c67c5b9ce5a6201d775c21f1597d8a7b132835b118b2e160aecec6",
   "run_on": {
     "dirty_tree": false,
-    "revision": "40f5860c53c700e2cd8c1dc04da8cbbf66a184cd"
+    "revision": "bb5649e9466e684368af2351a75f16ed88474d80"
   },
   "schema": 2,
   "tools": {
