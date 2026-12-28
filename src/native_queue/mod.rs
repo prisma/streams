@@ -473,8 +473,8 @@ pub(crate) enum NqRefusal {
     DedupFull,
     /// The queue holds `maxScheduledMessages` scheduled messages.
     ScheduledFull,
-    /// The shard's delayed or dedup slice is at its line and the queue's
-    /// container over its share (edge change #246).
+    /// The shard's queue state is at its bound and the queue's container over
+    /// its share (edge change #246).
     ShardQueueStateFull,
     DeliverAtBeyondRetention,
     Reclaimed,
@@ -503,8 +503,8 @@ pub(crate) enum NqOut {
     Claimed {
         deliveries: Vec<DeliveryView>,
         paused: bool,
-        /// The queue's container is over its share at the shard's active or
-        /// failed line (edge change #246): nothing new is leased.
+        /// The queue's container is over its share at the shard's queue-state
+        /// bound (edge change #246): nothing new is leased.
         limited: bool,
         /// For a claim that leased nothing: when one may find something
         /// without being woken, by the queue's clock (a time already passed:

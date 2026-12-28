@@ -1,9 +1,9 @@
-//! The committer's side of the shard's queue gauges (edge change #246,
+//! The committer's side of the shard's queue gauge (edge change #246,
 //! `shard::layout::queue_gauges`): read once, at the engine's first queue
 //! operation; moved and put in the batch by every operation that changes a
-//! queue's bytes in a category; asked whether a queue is over its share at
-//! a category's line. A group's first queue operation settles an earlier
-//! group's staged moves by the generation the shard log holds.
+//! queue's bytes; asked whether a queue is over its share at the bound. A
+//! group's first queue operation settles an earlier group's staged moves by
+//! the generation the shard log holds.
 use super::super::CommitTransaction;
 use super::super::overlay::StreamOverlay;
 use super::stage::NativeStage;
@@ -52,24 +52,17 @@ impl CommitTransaction<'_> {
         Ok(())
     }
 
-    /// Move the gauges by what this operation changed in the queue's
-    /// bytes per category (none for a queue that no longer exists); final
-    /// dirty rows are emitted once per commit group in `keep_hot_rows`.
+    /// Move the gauge by what this operation changed in the queue's bytes
+    /// (none for a queue that no longer exists); the commit group's rows are
+    /// emitted once, in `keep_hot_rows`.
     pub(super) fn nq_flush_gauges(&mut self, st: &mut NativeStage) {
         let after = if st.exists {
-            queue_gauges::categories(&st.state)
+            queue_gauges::queue_bytes(&st.state)
         } else {
-            [0; queue_gauges::CATEGORIES]
+            0
         };
-        if after == st.gauged {
-            return;
-        }
-        let changed = self.engine.layout.queue_gauges.stage(
-            &self.engine.prefix,
-            st.container,
-            (st.gauged, after),
-        );
-        if !changed {
+        let gauges = &self.engine.layout.queue_gauges;
+        if !gauges.stage(st.container, (st.gauged, after)) {
             return;
         }
         self.extra_writes = true;
@@ -84,12 +77,10 @@ impl CommitTransaction<'_> {
         staged(local) || self.streams.values().any(staged)
     }
 
-    /// Whether the queue is over its share at the line of `cat`.
-    pub(super) fn nq_limited(&self, st: &NativeStage, cat: usize) -> bool {
-        let bytes = queue_gauges::categories(&st.state)[cat];
-        self.engine
-            .layout
-            .queue_gauges
-            .limited(st.container, cat, bytes)
+    /// Whether the queue is over its share at the shard's bound.
+    pub(super) fn nq_limited(&self, st: &NativeStage) -> bool {
+        let bytes = queue_gauges::queue_bytes(&st.state);
+        let gauges = &self.engine.layout.queue_gauges;
+        gauges.limited(st.container, bytes)
     }
 }

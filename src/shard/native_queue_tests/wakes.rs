@@ -11,8 +11,9 @@ use super::{HASH, claim, clocked, edit_state, msg, op, send_op, settle};
 use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage, SettleKind};
 use crate::shard::ShardEngine;
 
-/// A bound whose active slice is 300 bytes and failed slice is 200 bytes.
-const SMALL_BOUND: u64 = 1_000;
+/// A shard's queue-state bound that one lease (224 bytes) is under, and one
+/// failed message (296) or two leases are over.
+const SMALL_BOUND: u64 = 250;
 
 fn scheduled(body: &str, at: i64) -> SendMessage {
     SendMessage {
@@ -140,7 +141,7 @@ async fn a_send_and_a_retry_wake_by_due_time() {
 
 /// Every cap checked by `CommitTransaction::nq_claimable` suppresses wakes on
 /// its own: `max_open_deliveries` (`leased + retrying`), `max_failed_messages`,
-/// `queue_gauges::ACTIVE`, and `queue_gauges::FAILED`.
+/// and the shard's queue-state bound, whether leases or failures reach it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_capped_queue_wakes_no_claim_for_every_cap() {
     let mut cfg = QueueConfig {
@@ -172,7 +173,7 @@ async fn a_capped_queue_wakes_no_claim_for_every_cap() {
     .await;
     assert_eq!(n, 0, "max_failed_messages suppresses wakes");
 
-    // 3. `queue_gauges::ACTIVE` alone.
+    // 3. The shard's bound alone, by two leases.
     let (e, _db, _c) = clocked("nq-wakes-cap-active", QueueConfig::default()).await;
     e.layout.queue_gauges.set_bound_for_tests(SMALL_BOUND);
     op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
@@ -181,9 +182,9 @@ async fn a_capped_queue_wakes_no_claim_for_every_cap() {
         op(&e, send_op(vec![msg("c")])).await.unwrap();
     })
     .await;
-    assert_eq!(n, 0, "ACTIVE gauge cap suppresses wakes");
+    assert_eq!(n, 0, "leases at the bound suppress wakes");
 
-    // 4. `queue_gauges::FAILED` alone (active gauge back to 0).
+    // 4. The shard's bound alone, by one failed message.
     let (e, _db, _c) = clocked("nq-wakes-cap-failed-gauge", QueueConfig::default()).await;
     e.layout.queue_gauges.set_bound_for_tests(SMALL_BOUND);
     op(&e, send_op(vec![msg("a")])).await.unwrap();
@@ -194,10 +195,10 @@ async fn a_capped_queue_wakes_no_claim_for_every_cap() {
     )
     .await
     .unwrap();
-    assert_eq!(e.layout.queue_gauges.shard()[0], 0, "active gauge clear");
+    assert_eq!(e.layout.queue_gauges.shard(), 296, "no lease left");
     let n = woken(&e, 1, async {
         op(&e, send_op(vec![msg("b")])).await.unwrap();
     })
     .await;
-    assert_eq!(n, 0, "FAILED gauge cap suppresses wakes");
+    assert_eq!(n, 0, "a failure at the bound suppresses wakes");
 }

@@ -19,7 +19,7 @@ pub(in crate::shard::transaction) struct NativeStage {
     /// Staged rows: `Some` put, `None` delete.
     pub rows: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     /// The queue's bytes per category the shard's gauges hold for it.
-    pub gauged: [u64; queue_gauges::CATEGORIES],
+    pub gauged: u64,
     /// Whether this queue's operations staged gauge moves in this group.
     pub gauges_staged: bool,
     /// The frontier as the shard log held it when the group loaded the
@@ -97,7 +97,7 @@ impl NativeStage {
             container: [0; 16],
             state_dirty: false,
             rows: BTreeMap::new(),
-            gauged: [0; queue_gauges::CATEGORIES],
+            gauged: 0,
             gauges_staged: false,
             loaded_frontier: 0,
             hints: crate::native_queue::hints::HintRanges::default(),
@@ -127,7 +127,7 @@ impl NativeStage {
         let state = StateRow::stored(hash, &raw)?;
         Ok(Self {
             container: state.container(),
-            gauged: queue_gauges::categories(&state),
+            gauged: queue_gauges::queue_bytes(&state),
             loaded_frontier: state.frontier,
             state,
             exists: true,

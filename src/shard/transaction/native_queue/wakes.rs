@@ -7,7 +7,6 @@
 use super::super::CommitTransaction;
 use super::super::overlay::StreamOverlay;
 use super::stage::NativeStage;
-use crate::shard::layout::queue_gauges;
 use crate::shard::waiters::QueueWake;
 
 /// What a claim of a queue could find, as the queue's state tells it.
@@ -65,8 +64,7 @@ impl CommitTransaction<'_> {
         let group = u64::from(s.cfg.group.max_in_flight);
         let capped = s.leased + s.retrying >= s.cfg.max_open_deliveries
             || s.failed >= s.cfg.max_failed_messages
-            || self.nq_limited(st, queue_gauges::ACTIVE)
-            || self.nq_limited(st, queue_gauges::FAILED);
+            || self.nq_limited(st);
         let (due, next) = match s.next_available_at() {
             Some(at) if at <= st.now => (true, None),
             next => (s.frontier < local.fields.next, next),

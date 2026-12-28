@@ -43,9 +43,9 @@ with every answer and its retry rule is
   (`queued_append_bytes`, `append_bytes_per_sec`, `read_bytes_per_sec`,
   `max_stored_bytes`, memory line, and shard maintenance/L0/wedge
   backpressure; edge changes #281–#282). On a 1-shard shared cell, per-shard
-  queue state is bounded at **512 MiB** across its five slices (active 30%,
-  failed/delayed/dedup 20% each, cleanup 10%) and per-queue scheduled inline
-  pages at **16 MiB** (edge change #283);
+  queue state (open and failed deliveries, scheduled messages, dedup keys) is
+  bounded at **512 MiB** as a whole (edge change #246, amendment A1) and
+  per-queue scheduled inline pages at **16 MiB** (edge change #283);
   `GET /failed` and `GET /pending` cap materialized payloads at **1 MiB** per
   page with `next` cursor pagination.
 - A cell made from the profiles before 2026-11-03 keeps its recorded

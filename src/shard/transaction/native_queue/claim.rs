@@ -20,7 +20,6 @@ use crate::native_queue::delivery::{Cause, DState, Delivery, DeliveryRow};
 use crate::native_queue::frontier::{AtFrontier, at_frontier};
 use crate::native_queue::rows::{MessageFacts, decode_scheduled};
 use crate::native_queue::{DeliveryView, queue_ops_for_bytes};
-use crate::shard::layout::queue_gauges;
 
 /// A due candidate.
 enum Candidate {
@@ -189,9 +188,9 @@ impl CommitTransaction<'_> {
         if max == 0 || capped {
             return Ok(Kept::Full.answer());
         }
-        // Over its container's share at the shard's active or failed line
-        // (S3b-DESIGN §8.2-§8.3): nothing new, and the reply says why.
-        if self.nq_limited(st, queue_gauges::ACTIVE) || self.nq_limited(st, queue_gauges::FAILED) {
+        // Over its container's share at the shard's bound (S3b-DESIGN
+        // §8.2-§8.3): nothing new, and the reply says why.
+        if self.nq_limited(st) {
             return Ok(Kept::Limited.answer());
         }
         let (candidates, after) = self.nq_candidates(local, st, (max, &prepared), t).await?;

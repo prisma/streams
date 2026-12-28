@@ -6,7 +6,7 @@
 use super::{HASH, claim, clocked, msg, op, roster, send_op, set_clock, settle, state, swept};
 use crate::native_queue::{DAY_MS, NqOut, NqRefusal, QueueConfig, SendMessage, SettleKind, keys};
 use crate::shard::ShardEngine;
-use crate::shard::layout::queue_gauges;
+use crate::shard::layout::queue_gauges::W_DEDUP;
 
 /// A sixteenth of the default window, a day.
 const SIXTEENTH: i64 = DAY_MS / 16;
@@ -103,11 +103,11 @@ async fn the_dedup_budget_comes_back_as_the_windows_sixteenths_pass() {
     send(&e, &[7, 8, 9]).await.unwrap();
 }
 
-/// An idle queue's keys leave the shard's dedup slice with one sweep, when the
+/// An idle queue's keys leave the shard's gauge with one sweep, when the
 /// last of them has stopped counting; until then they keep the queue on the
 /// roster, and a queue without keys is not on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn an_idle_queues_keys_leave_the_shards_slice_in_one_sweep_at_their_windows_end() {
+async fn an_idle_queues_keys_leave_the_shards_gauge_in_one_sweep_at_their_windows_end() {
     let (e, db, c) = clocked("nq-dedup-idle", QueueConfig::default()).await;
     let c = (c / SIXTEENTH + 1) * SIXTEENTH;
     set_clock(&db, c + 5).await;
@@ -117,14 +117,14 @@ async fn an_idle_queues_keys_leave_the_shards_slice_in_one_sweep_at_their_window
     op(&e, settle(acks.collect())).await.unwrap();
     assert_eq!(swept(&e).await.0, Some(c + DAY_MS));
     assert_eq!(roster(&db).await, Some(c + DAY_MS));
-    let slice = |e: &ShardEngine| e.layout.queue_gauges.shard()[queue_gauges::DEDUP];
+    let gauge = |e: &ShardEngine| e.layout.queue_gauges.shard();
     set_clock(&db, c + DAY_MS - 1).await;
     assert_eq!(swept(&e).await.0, Some(c + DAY_MS), "a millisecond early");
-    assert_eq!(slice(&e), 2 * queue_gauges::W_DEDUP);
+    assert_eq!(gauge(&e), 2 * W_DEDUP);
     set_clock(&db, c + DAY_MS).await;
     assert_eq!(swept(&e).await.0, None, "nothing pending");
     let s = state(&db).await;
-    assert_eq!((s.dedup.live(), slice(&e), s.clock), (0, 0, c + DAY_MS));
+    assert_eq!((s.dedup.live(), gauge(&e), s.clock), (0, 0, c + DAY_MS));
     assert_eq!(roster(&db).await, None);
 }
 
@@ -139,6 +139,6 @@ async fn a_refused_send_that_forgets_keys_writes_the_count_its_gauges_follow() {
     set_clock(&db, c + DAY_MS).await;
     assert_eq!(send(&e, &[2, 3]).await, Err(NqRefusal::DedupFull));
     let s = state(&db).await;
-    let slice = e.layout.queue_gauges.shard()[queue_gauges::DEDUP];
-    assert_eq!((s.dedup.live(), slice), (0, 0));
+    let gauge = e.layout.queue_gauges.shard();
+    assert_eq!((s.dedup.live(), gauge), (0, 0));
 }

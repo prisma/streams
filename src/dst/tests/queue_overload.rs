@@ -777,15 +777,14 @@ async fn keyed_send(cell: &Cell, key: usize) -> Answer {
     ask(cell, 0, "POST", "/v1/queues/jobs/messages", &body).await
 }
 
-/// E4 (edge change #246; S3b-DESIGN §4.4 DST 4): on a shard whose queue
-/// state bound is 10,000 bytes (failed and dedup slices of 2,000), project
-/// 0 fills its queue's dedup slice (twelve keys of 168 bytes) and failed
-/// slice (seven failures of 296) while project 1's queue drains a message
-/// a round: every drain claim leases its message and none says `limited`;
-/// project 0's thirteenth fresh key is `429 shard_queue_state_full`,
-/// Retry-After 5, while its duplicates and plain sends are served; its
-/// claim past the failed line leases nothing and says
-/// `limited: "shard_queue_state"`; and the shard's sums are exact.
+/// E4 (edge change #246 as amended; S3b-DESIGN §4.4 DST 4): on a shard whose
+/// queue state bound is 4,000 bytes, project 0 fills it with twelve dedup keys
+/// of 168 bytes and seven failures of 296, neither alone at the bound, while
+/// project 1's queue drains a message a round: every drain claim leases its
+/// message and none says `limited`; project 0's thirteenth fresh key is then
+/// `429 shard_queue_state_full`, Retry-After 5, while its duplicates and plain
+/// sends are served; its claim leases nothing and says
+/// `limited: "shard_queue_state"`; and the shard's sum is exact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn one_project_filling_its_dedup_and_failed_slices_leaves_another_projects_drain_unaffected()
 {
@@ -799,31 +798,32 @@ async fn one_project_filling_its_dedup_and_failed_slices_leaves_another_projects
         "one shard"
     );
     let gauges = engine.queue_gauges_for_tests();
-    gauges.set_bound_for_tests(10_000);
+    gauges.set_bound_for_tests(4_000);
     let mut round = 0..;
     for key in 0..12 {
         assert_eq!(keyed_send(&cell, key).await, SENT, "key {key}");
         drain_round(&cell, round.next().unwrap()).await;
     }
-    let full = refused("shard_queue_state_full", "5");
-    assert_eq!(keyed_send(&cell, 12).await, full, "2,016 of a 2,000 slice");
-    let dup = keyed_send(&cell, 0).await;
-    assert_eq!(dup, (200, None, None), "a duplicate is served");
-    assert_eq!(send(&cell, 0, 99).await, SENT, "a plain send is served");
     for n in 0..7 {
         let token = lease_one(&cell).await;
         let ((status, ..), outcome) = settle_one(&cell, &token, "fail").await;
         assert_eq!((status, outcome.as_deref()), (200, Some("ok")), "fail {n}");
         drain_round(&cell, round.next().unwrap()).await;
     }
+    assert_eq!(gauges.shard(), 12 * 168 + 7 * 296, "4,088 of 4,000, exact");
+    let full = refused("shard_queue_state_full", "5");
+    assert_eq!(keyed_send(&cell, 12).await, full, "a fresh key");
+    let dup = keyed_send(&cell, 0).await;
+    assert_eq!(dup, (200, None, None), "a duplicate is served");
+    assert_eq!(send(&cell, 0, 99).await, SENT, "a plain send is served");
     let limited = claim_reply(&cell, 0, 1).await;
     assert_eq!(
         limited,
         serde_json::json!({ "messages": [], "paused": false, "limited": "shard_queue_state" }),
-        "2,072 of a 2,000 slice: nothing leased"
+        "at the bound: nothing leased"
     );
     drain_round(&cell, round.next().unwrap()).await;
-    assert_eq!(gauges.shard()[..4], [0, 7 * 296, 0, 12 * 168], "exact");
+    assert_eq!(gauges.shard(), 4_088, "the drain left nothing");
     let filler = cell.json(0, "GET", "/v1/queues/jobs").await;
     let drained = cell.json(1, "GET", "/v1/queues/jobs").await;
     assert_eq!(

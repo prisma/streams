@@ -6,7 +6,7 @@ now describe the code as built (edges #246, #247, #262); the rest stands as
 revision 8 approved it.** Storage layout 11 (Queues 10x Wave Q2, 2026-12)
 changed the rows again: §5.1-§5.3, §5.6-§5.7, §6.1-§6.2, §6.7, §8.2 and §8.4
 describe it. Layout 12 (Wave Q3, 2026-12) gives a queue's chunks back from its
-front only (§8.2). Revision 8 (2026-10-23) approved the architecture
+front only (§8.2) and bounds a shard's queue state as a whole (§5.7). Revision 8 (2026-10-23) approved the architecture
 and the Q0-first sequence (Q0, [QUEUES-PLAN.md](QUEUES-PLAN.md) §2, the first
 implementation package) and folds in Fable 5.1's review of revision 7
 (the SlateDB primitives of a collection pass, a quiet-shard GC completion rule,
@@ -298,28 +298,25 @@ a message. A sweep whose lane is due below the sealed boundary answers
 
 ### 5.7 Per-shard queue state
 
-A shard's queue state is bounded by `BOUND_BYTES` (512 MiB for 1-shard shared cells, lowered from provisional 2 GiB, edge change #283) in
-five slices, one per category, so no category takes another's room (edge
-#246; `shard/layout/queue_gauges.rs`):
+A shard's queue state is bounded by `BOUND_BYTES` (512 MiB for 1-shard shared
+cells, lowered from provisional 2 GiB, edge change #283), all of it together
+(edge #246, amendment A1; `shard/layout/queue_gauges.rs`): open deliveries (leases, and
+retrying ones with their entries), failed deliveries and their failure entries,
+scheduled entries with their by-offset rows and inline pages, the dedup keys
+that count against their queue's budget, and the frontier's markers. Until
+layout 12 each of the five had a slice of the bound of its own, so a shard
+refused one kind of state with most of its room free.
 
-| Category | Rows | Slice |
-|---|---|---|
-| active | open deliveries: leases, and retrying ones with their entries | 30% |
-| failed | failed deliveries and their failure entries | 20% |
-| delayed | scheduled entries, their by-offset rows and inline pages | 20% |
-| dedup | the dedup keys that count against their queue's budget | 20% |
-| cleanup | the frontier's markers | 10% |
-
-At a category's line the refusal is per container first, then per queue: a
-container at or over its share of the slice, and within it a queue at or
-over its share of the container's bytes, has its claims lease nothing new
-(active, failed: the claim answers `limited: "shard_queue_state"`) or its
-scheduled sends (delayed) or sends with fresh dedup keys (dedup) refused
-with `429 shard_queue_state_full`, `Retry-After: 5`. Cleanup refuses nothing
-(what creates it is never refused); it alarms at 80% of its slice. A queue's
-bytes per category follow from its state row's exact counts at one fixed
-weight per message or marker; the committer keeps
-the shard's and every container's sums as `'N'` rows in the batch that
+At the bound the refusal is per container first, then per queue: a container
+at or over its share (the bound ÷ the containers with state), and within it a
+queue at or over its share of the container's bytes, has its claims lease
+nothing new (the claim answers `limited: "shard_queue_state"`) and its
+scheduled sends and sends with fresh dedup keys refused with
+`429 shard_queue_state_full`, `Retry-After: 5`. Nothing else is refused. A
+queue's bytes follow from its state row's exact counts at one fixed weight per
+message, key or marker; the committer keeps the shard's and every container's
+sum as `'N'` rows (`'N' ‖ 16` the shard's bytes, `'N' ‖ 21` their generation,
+`'N' ‖ 32 ‖ container` a container's bytes and queues) in the batch that
 changes them. Message pages are not queue state: they are the stream's,
 sealed and collected like any stream's (§8.2).
 
@@ -495,8 +492,8 @@ groups stay untouched until then (D2).
 
 A queue may cap its live, undone messages with `maxQueuedBytes` and
 `maxQueuedMessages`, set at creation with no default (edge #247); messages
-held only by failed deliveries do not count. The shard's queue state is
-bounded by category slices instead (§5.7). A send beyond the cap is refused
+held only by failed deliveries do not count. The shard's queue state has a
+bound of its own (§5.7). A send beyond the cap is refused
 `429 queue_full`,
 retryable, with the budget and its use. A queue nobody consumes is freed by
 the sweep as messages pass `retentionEnd`. Sends are also admitted against the
@@ -776,7 +773,7 @@ retirement:
 | State | Accounting and cleanup |
 |---|---|
 | message pages (the queue stream's) | counted in the queued gauge at stored size from the send, taken off at resolution; physically collected by the trim and the purge (§8.2) |
-| message-owned rows (leases, delivery rows and their indexes, scheduled entries and their by-id rows, failure detail) | counted from write in their category (§5.7); deleted at resolution |
+| message-owned rows (leases, delivery rows and their indexes, scheduled entries and their by-id rows, failure detail) | counted from write (§5.7); deleted at resolution |
 | dedup entries | counted from write against the queue's dedup budget (§8.4) and the stored-bytes cap until their own deletion at the window's end, whether or not the message is done |
 | queue-wide rows (state, roster) | a fixed charge per queue for the queue's life |
 | markers, hints, the Trimming row | platform overhead, bounded by the trim, not billed |
@@ -805,7 +802,7 @@ Republish bypasses dedup.
 
 Dedup entries outlive their messages, so they have their own budget:
 `maxDedupEntries` per queue (default 1 million, about 100 MiB), counted in
-the shard's dedup slice (§5.7). The state row counts the keys sent in each
+the shard's queue state (§5.7). The state row counts the keys sent in each
 sixteenth of the window (`native_queue::dedup_ring`), and a key's place comes
 back when the sixteenth it was sent in is sixteen behind: at its window's end,
 at most a sixteenth of the window early. A queue that sends no more gives its
@@ -1033,7 +1030,7 @@ The verification plan (TLA+, Kani, DSTs, SDK, Layer B, pilot) is in
 | D18 | Groups | Only `default` first; named groups under §8.5 |
 | D19 | Tail format | Superseded twice: layout 8 kept a queue's tail in the queue segment (`h16 ‖ 'Q' ‖ 't'`); layout 11 keeps it with its stream's rows, marked by a flag bit |
 | D20 | Collection | The compaction trigger in the shared shard database for queue rows; queue pages are sealed into segments and trimmed (revision 9); a separate queue database only if shared compaction proves too costly |
-| D21 | Shard capacity | Superseded (revision 9, edge #246): five category slices of the shard's queue-state bound, fair per container then per queue; no reservations at creation (SCALING-DECISIONS Q11) |
+| D21 | Shard capacity | Superseded (revision 9, edge #246 and its amendment A1): one bound of the shard's queue state, fair per container then per queue; no reservations at creation (SCALING-DECISIONS Q11) |
 | D22 | Quiet-shard GC completion | Accept one residual L0 file per shard; a SlateDB patch only if Q0 shows it matters |
 
 ## 15. Review responses
