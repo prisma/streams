@@ -1,0 +1,129 @@
+//! Dedup (docs/QUEUES-DESIGN.md §8.4) on a queue whose clock the test sets:
+//! a key blocks its duplicates for exactly the queue's window, costs one row
+//! that no sweep deletes, and gives its place in the queue's budget back as
+//! the window's sixteenths pass.
+#![cfg(test)]
+use super::{HASH, claim, clocked, msg, op, roster, send_op, set_clock, settle, state, swept};
+use crate::native_queue::{DAY_MS, NqOut, NqRefusal, QueueConfig, SendMessage, SettleKind, keys};
+use crate::shard::ShardEngine;
+use crate::shard::layout::queue_gauges;
+
+/// A sixteenth of the default window, a day.
+const SIXTEENTH: i64 = DAY_MS / 16;
+
+fn keyed(tag: u8) -> SendMessage {
+    SendMessage {
+        dedup_tag: Some([tag; 16]),
+        ..msg("m")
+    }
+}
+
+/// A budget of `max` keys.
+fn budget(max: u64) -> QueueConfig {
+    QueueConfig {
+        max_dedup_entries: max,
+        ..QueueConfig::default()
+    }
+}
+
+/// Sends one message a tag: each offset, and whether it is a duplicate's.
+async fn send(e: &ShardEngine, tags: &[u8]) -> Result<Vec<(u64, bool)>, NqRefusal> {
+    let messages = tags.iter().map(|tag| keyed(*tag)).collect();
+    match op(e, send_op(messages)).await? {
+        NqOut::Sent(sent) => Ok(sent.iter().map(|s| (s.offset, s.duplicate)).collect()),
+        other => panic!("a send answered {other:?}"),
+    }
+}
+
+/// The families of the queue's rows, in key order.
+async fn families(db: &slatedb::Db) -> Vec<u8> {
+    let prefix = crate::keyspace::queue_row(&HASH, 0);
+    let mut rows = db.scan_prefix(&prefix[..], ..).await.unwrap();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        out.push(row.key[keys::FAMILY_AT]);
+    }
+    out
+}
+
+/// A key's one row says until when it blocks, and the store drops it then: no
+/// second row indexes it, and the clock alone lets the key be sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_dedup_key_costs_one_row_and_blocks_duplicates_for_its_window_exactly() {
+    let (e, db, c) = clocked("nq-dedup-row", QueueConfig::default()).await;
+    assert_eq!(send(&e, &[1]).await, Ok(vec![(0, false)]));
+    assert_eq!(families(&db).await, [keys::STATE, keys::DEDUP]);
+    let row = db.get_key_value(keys::dedup(&HASH, &[1; 16])).await;
+    let row = row.unwrap().expect("the key's row");
+    assert_eq!(row.expire_ts, Some(c + DAY_MS), "the store's own deadline");
+    set_clock(&e, &db, c + DAY_MS - 1).await;
+    assert_eq!(send(&e, &[1]).await, Ok(vec![(0, true)]));
+    set_clock(&e, &db, c + DAY_MS).await;
+    assert_eq!(send(&e, &[1]).await, Ok(vec![(1, false)]));
+}
+
+/// A queue at its budget takes a fresh key again once a counted sixteenth has
+/// left the window, with no sweep between: each key counts from its send until
+/// the window's sixteenth it was sent in is sixteen behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn the_dedup_budget_comes_back_as_the_windows_sixteenths_pass() {
+    let (e, db, c) = clocked("nq-dedup-ring", budget(3)).await;
+    // The queue's clock at the start of a sixteenth.
+    let c = (c / SIXTEENTH + 1) * SIXTEENTH;
+    set_clock(&e, &db, c).await;
+    send(&e, &[1, 2]).await.unwrap();
+    set_clock(&e, &db, c + 15 * SIXTEENTH).await;
+    send(&e, &[3]).await.unwrap();
+    set_clock(&e, &db, c + 16 * SIXTEENTH - 1).await;
+    assert_eq!(send(&e, &[4]).await, Err(NqRefusal::DedupFull));
+    assert_eq!(send(&e, &[1]).await, Ok(vec![(0, true)]), "a duplicate");
+    set_clock(&e, &db, c + 16 * SIXTEENTH).await;
+    assert_eq!(send(&e, &[4, 5]).await, Ok(vec![(3, false), (4, false)]));
+    assert_eq!(
+        send(&e, &[6]).await,
+        Err(NqRefusal::DedupFull),
+        "three again"
+    );
+    set_clock(&e, &db, c + 200 * SIXTEENTH).await;
+    send(&e, &[7, 8, 9]).await.unwrap();
+}
+
+/// An idle queue's keys leave the shard's dedup slice with one sweep, when the
+/// last of them has stopped counting; until then they keep the queue on the
+/// roster, and a queue without keys is not on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn an_idle_queues_keys_leave_the_shards_slice_in_one_sweep_at_their_windows_end() {
+    let (e, db, c) = clocked("nq-dedup-idle", QueueConfig::default()).await;
+    let c = (c / SIXTEENTH + 1) * SIXTEENTH;
+    set_clock(&e, &db, c + 5).await;
+    send(&e, &[1, 2]).await.unwrap();
+    let d = claim(&e, 2).await;
+    let acks = d.iter().map(|d| (d.offset, d.lease_gen, SettleKind::Ack));
+    op(&e, settle(acks.collect())).await.unwrap();
+    assert_eq!(swept(&e).await.0, Some(c + DAY_MS));
+    assert_eq!(roster(&db).await, Some(c + DAY_MS));
+    let slice = |e: &ShardEngine| e.layout.queue_gauges.shard()[queue_gauges::DEDUP];
+    set_clock(&e, &db, c + DAY_MS - 1).await;
+    assert_eq!(swept(&e).await.0, Some(c + DAY_MS), "a millisecond early");
+    assert_eq!(slice(&e), 2 * queue_gauges::W_DEDUP);
+    set_clock(&e, &db, c + DAY_MS).await;
+    assert_eq!(swept(&e).await.0, None, "nothing pending");
+    let s = state(&db).await;
+    assert_eq!((s.dedup.live(), slice(&e), s.clock), (0, 0, c + DAY_MS));
+    assert_eq!(roster(&db).await, None);
+}
+
+/// A send that is refused still forgets the keys that are over, and the state
+/// row says so with the gauges it moved: what the two hold never parts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_refused_send_that_forgets_keys_writes_the_count_its_gauges_follow() {
+    let (e, db, c) = clocked("nq-dedup-refused", budget(1)).await;
+    let c = (c / SIXTEENTH + 1) * SIXTEENTH;
+    set_clock(&e, &db, c).await;
+    send(&e, &[1]).await.unwrap();
+    set_clock(&e, &db, c + DAY_MS).await;
+    assert_eq!(send(&e, &[2, 3]).await, Err(NqRefusal::DedupFull));
+    let s = state(&db).await;
+    let slice = e.layout.queue_gauges.shard()[queue_gauges::DEDUP];
+    assert_eq!((s.dedup.live(), slice), (0, 0));
+}

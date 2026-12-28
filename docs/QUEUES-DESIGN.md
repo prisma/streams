@@ -529,7 +529,7 @@ tasks, each in bounded batches (at most 256 entries a step):
    sweep answers `lane_sealed` and the sweeper passes the prepared pages
    (§5.6).
 4. **Failure expiry**: heads of `E` with `failureExpiresAt ≤ t` are discarded.
-5. **Dedup expiry**: dedup entries past their window are deleted.
+5. **Dedup count**: dedup keys past their window stop counting (§8.4).
 6. **Wake-up notification** (§9.2).
 
 Each step writes only when something moved; resolved messages' rows go in
@@ -775,13 +775,20 @@ until Q0 measures them.
 
 A `dedupKey` seen within the dedup window (default 24 h, maximum 7 days,
 never above retention) returns the original id with `duplicate: true`, even
-when that message is already done and reclaimed. Entries are swept at the end
-of their window (§6.8) and deleted with the queue. Republish bypasses dedup.
+when that message is already done and reclaimed. An entry is one row whose
+value says when its window ends, which decides; the store drops the row some
+time after it (SlateDB's per-row TTL, layout 11), so no index lists the
+entries by time and no sweep deletes them. They are deleted with the queue.
+Republish bypasses dedup.
 
 Dedup entries outlive their messages, so they have their own budget:
 `maxDedupEntries` per queue (default 1 million, about 100 MiB), counted in
-the shard's dedup slice (§5.7). A send with a new
-`dedupKey` beyond it is refused `429 dedup_full`, retryable; entries are
+the shard's dedup slice (§5.7). The state row counts the keys sent in each
+sixteenth of the window (`native_queue::dedup_ring`), and a key's place comes
+back when the sixteenth it was sent in is sixteen behind: at its window's end,
+at most a sixteenth of the window early. A queue that sends no more gives its
+places back with one sweep then. A send with a new
+`dedupKey` beyond the budget is refused `429 dedup_full`, retryable; entries are
 never evicted early, which would silently weaken dedup. The window and the
 send rate set the need: 1,000 unique keys a second with a 24-hour window is
 86.4 million entries, so such a queue needs a shorter window or a larger

@@ -211,7 +211,8 @@ impl CommitTransaction<'_> {
 
     /// When the sweep should look next, from the state row alone (no
     /// scans): the earliest of the deadline floors (lease expiry, a retry's
-    /// cycle deadline, failure expiry, dedup expiry), the first untaken
+    /// cycle deadline, failure expiry), when the queue's dedup keys stop
+    /// counting, the first untaken
     /// message's retention end and the next wake-up, or an hour out when
     /// none applies (counts no floor accounts for); `None` when the queue
     /// has nothing pending. `sweep` is set when a sweep computes it: `Some(true)` when a
@@ -224,7 +225,7 @@ impl CommitTransaction<'_> {
             || s.leased > 0
             || s.retrying > 0
             || s.failed > 0
-            || s.dedup_entries > 0
+            || s.dedup.live() != 0
             || s.deleting;
         if !pending {
             return None;
@@ -253,7 +254,7 @@ impl CommitTransaction<'_> {
             Some(f.leases),
             Some(parked(f.retry_cycle)),
             Some(f.fail_expiry),
-            Some(f.dedup_expiry),
+            s.dedup.clears_at(s.cfg.dedup_window_ms),
             untaken,
             lane,
             Self::nq_next_notify(st).map(parked),

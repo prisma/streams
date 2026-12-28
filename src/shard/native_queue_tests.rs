@@ -15,6 +15,7 @@ mod budgets;
 mod caps;
 mod cold;
 mod compaction;
+mod dedup;
 mod ended_ops;
 mod floors;
 mod hints;

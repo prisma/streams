@@ -3,13 +3,13 @@
 //! retry, retries past their cycle into failure, untaken scheduled messages
 //! past retention into the gap, the lane's untaken messages past retention
 //! into the gap (the frontier passing them, S3b-DESIGN §5.5), failed
-//! messages past their failure expiry deleted, and dedup entries past their
-//! window deleted. It writes only when something moved.
+//! messages past their failure expiry deleted, and dedup keys past their
+//! window counted no more. It writes only when something moved.
 use super::stage::{NativeStage, key_time};
 use super::*;
 use crate::native_queue::SWEEP_STEP;
 use crate::native_queue::frontier::{AtFrontier, at_frontier};
-use crate::native_queue::rows::{Cause, DState, decode_dedup, decode_scheduled};
+use crate::native_queue::rows::{Cause, DState, decode_scheduled};
 
 impl CommitTransaction<'_> {
     pub(super) async fn nq_sweep(
@@ -26,9 +26,9 @@ impl CommitTransaction<'_> {
             self.nq_sweep_untaken(&hash, st, t).await?,
             self.nq_sweep_lane(local, st, (prepared, t)).await?,
             self.nq_sweep_failures(&hash, st, t).await?,
-            self.nq_sweep_dedup(&hash, st, t).await?,
         ];
         let moved: usize = steps.iter().sum();
+        Self::nq_forget_dedup(st, t);
         // A step that filled its budget has more due now: look again in a
         // second rather than at the next deadline.
         let more_due = steps.iter().any(|n| *n >= SWEEP_STEP);
@@ -254,50 +254,6 @@ impl CommitTransaction<'_> {
         Ok(due.len())
     }
 
-    /// Dedup entries past their window are deleted (§8.4).
-    async fn nq_sweep_dedup(
-        &mut self,
-        hash: &[u8; 16],
-        st: &mut NativeStage,
-        t: i64,
-    ) -> Result<usize, NqRefusal> {
-        let prefix = keys::family(hash, keys::DEDUP_EXPIRY).len();
-        let rows = self
-            .nq_index_scan(hash, st, keys::DEDUP_EXPIRY, SWEEP_STEP)
-            .await
-            .map_err(NqRefusal::Internal)?;
-        let mut moved = 0;
-        for (k, _) in rows {
-            let Some(rest) = k.get(prefix..) else { break };
-            let (Ok(at_raw), Ok(tag)) = (
-                <[u8; 8]>::try_from(&rest[..8.min(rest.len())]),
-                <[u8; 16]>::try_from(rest.get(8..).unwrap_or(&[])),
-            ) else {
-                break;
-            };
-            let at = i64::try_from(u64::from_be_bytes(at_raw)).unwrap_or(i64::MAX);
-            if at > t {
-                break;
-            }
-            let entry = self
-                .nq_get(st, &keys::dedup(hash, &tag))
-                .await
-                .map_err(NqRefusal::Internal)?;
-            if entry
-                .as_deref()
-                .map(decode_dedup)
-                .and_then(Result::ok)
-                .is_some_and(|(_, exp)| exp <= t)
-            {
-                self.nq_delete(st, keys::dedup(hash, &tag));
-            }
-            self.nq_delete(st, k);
-            st.state.dedup_entries = st.state.dedup_entries.saturating_sub(1);
-            moved += 1;
-        }
-        Ok(moved)
-    }
-
     /// The wake-up predicate (§9.2): claimable work remains and nobody
     /// claimed usefully for a backoff interval since the later of the last
     /// useful claim and the last notification. A notification followed by
@@ -381,12 +337,7 @@ impl CommitTransaction<'_> {
         hash: &[u8; 16],
         st: &mut NativeStage,
     ) -> Result<(), NqRefusal> {
-        for fam in [
-            keys::LEASES,
-            keys::FAIL_EXPIRY,
-            keys::DEDUP_EXPIRY,
-            keys::AVAIL,
-        ] {
+        for fam in [keys::LEASES, keys::FAIL_EXPIRY, keys::AVAIL] {
             self.nq_index_scan(hash, st, fam, 1)
                 .await
                 .map_err(NqRefusal::Internal)?;

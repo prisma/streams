@@ -51,13 +51,7 @@ pub(in crate::shard::transaction) struct NativeReads {
 }
 
 /// The families a sweep walks (`nq_sweep`), in its order.
-const SWEPT: [u8; 5] = [
-    keys::LEASES,
-    keys::RETRIES,
-    keys::AVAIL,
-    keys::FAIL_EXPIRY,
-    keys::DEDUP_EXPIRY,
-];
+const SWEPT: [u8; 4] = [keys::LEASES, keys::RETRIES, keys::AVAIL, keys::FAIL_EXPIRY];
 
 impl NativeReads {
     /// Add what `op` will read.

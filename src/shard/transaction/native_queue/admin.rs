@@ -9,7 +9,7 @@ use crate::tenant::ProjectId;
 
 /// Every row family a queue owns, deleted family by family (§8.2), its
 /// state row last. Its pages are its stream's, not rows of these families.
-const FAMILIES: [u8; 11] = [
+const FAMILIES: [u8; 10] = [
     keys::SCHEDULED_AT,
     keys::AVAIL,
     keys::DELIVERY,
@@ -19,7 +19,6 @@ const FAMILIES: [u8; 11] = [
     keys::FAIL_EXPIRY,
     keys::RANGE,
     keys::DEDUP,
-    keys::DEDUP_EXPIRY,
     keys::STATE,
 ];
 

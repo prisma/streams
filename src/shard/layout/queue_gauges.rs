@@ -9,7 +9,7 @@
 //! | active | open deliveries (leased, retrying) and their lease or retry entries | 30% |
 //! | failed | failed deliveries and their failure entries | 20% |
 //! | delayed | scheduled entries, their by-offset rows and inline pages | 20% |
-//! | dedup | dedup entries and their expiry entries | 20% |
+//! | dedup | the dedup keys that count against their queue's budget | 20% |
 //! | cleanup | range rows | 10% |
 //!
 //! At a category's line the refusal is per container first, then per queue:
@@ -53,7 +53,9 @@ pub(crate) const CLEANUP: usize = 4;
 /// key, 87-byte value) and its lease or retry entry (38-byte key); a
 /// failed one's row and its two failure entries; a scheduled entry (38-byte
 /// key, 12-byte value) and its by-offset row (30 + 8); a dedup entry (38 +
-/// 17) and its expiry entry (46). Each row adds 32 bytes; rounded up to 8.
+/// 17) and the expiry entry (46) each had until layout 11, whose bytes stay in
+/// the weight so that a slice refuses where it did. Each row adds 32 bytes;
+/// rounded up to 8.
 pub(crate) const W_ACTIVE: u64 = 224;
 pub(crate) const W_FAILED: u64 = 296;
 pub(crate) const W_DELAYED: u64 = 160;
@@ -79,7 +81,7 @@ pub(crate) fn categories(s: &crate::native_queue::rows::StateRow) -> [u64; CATEG
         s.scheduled
             .saturating_mul(W_DELAYED)
             .saturating_add(s.inline_bytes),
-        s.dedup_entries.saturating_mul(W_DEDUP),
+        s.dedup.live().saturating_mul(W_DEDUP),
         s.range_bytes,
     ]
 }

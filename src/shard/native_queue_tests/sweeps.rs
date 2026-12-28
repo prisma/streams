@@ -19,7 +19,7 @@ fn clear_counts(s: &mut StateRow) {
     s.leased = 0;
     s.retrying = 0;
     s.failed = 0;
-    s.dedup_entries = 0;
+    s.dedup = Default::default();
     s.deleting = false;
 }
 
@@ -31,12 +31,11 @@ async fn the_roster_holds_a_queue_while_any_one_count_is_pending() {
         None,
         "a new empty queue is off the roster"
     );
-    let cases: [Pending; 6] = [
+    let cases: [Pending; 5] = [
         ("queued", |s| s.queued_messages = 1),
         ("leased", |s| s.leased = 1),
         ("retrying", |s| s.retrying = 1),
         ("failed", |s| s.failed = 1),
-        ("dedup", |s| s.dedup_entries = 1),
         ("deleting", |s| s.deleting = true),
     ];
     for (what, set) in cases {
@@ -229,29 +228,6 @@ async fn a_failed_message_is_discarded_at_its_failure_expiry_exactly() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn a_dedup_entry_is_deleted_at_its_window_end_exactly_and_a_younger_one_stays() {
-    let (e, db, c) = clocked("nq-dedup-expiry", QueueConfig::default()).await;
-    let tagged = |tag: u8| SendMessage {
-        dedup_tag: Some([tag; 16]),
-        ..msg("m")
-    };
-    op(&e, send_op(vec![tagged(1)])).await.unwrap();
-    set_clock(&e, &db, c + 1_000).await;
-    op(&e, send_op(vec![tagged(2)])).await.unwrap();
-    set_clock(&e, &db, c + DAY_MS).await;
-    assert_eq!(
-        swept(&e).await.0,
-        Some(c + DAY_MS + 1_000),
-        "the younger entry's window end is next"
-    );
-    assert_eq!(state(&db).await.dedup_entries, 1);
-    assert!(!has(&db, keys::dedup(&HASH, &[1; 16])).await);
-    assert!(!has(&db, keys::dedup_expiry(&HASH, c + DAY_MS, &[1; 16])).await);
-    assert!(has(&db, keys::dedup(&HASH, &[2; 16])).await);
-    assert!(has(&db, keys::dedup_expiry(&HASH, c + DAY_MS + 1_000, &[2; 16])).await);
-}
-
 async fn has(db: &slatedb::Db, key: Vec<u8>) -> bool {
     db.get(key).await.unwrap().is_some()
 }
@@ -347,20 +323,11 @@ async fn a_sweep_that_fills_its_step_looks_again_in_a_second() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn dedup_and_retention_sweeps_that_fill_their_step_look_again_in_a_second() {
+async fn a_retention_sweep_that_fills_its_step_looks_again_in_a_second() {
     let (e, db, c) = clocked("nq-sweep-steps", QueueConfig::default()).await;
     let n = crate::native_queue::SWEEP_STEP;
-    let tagged = (0..n).map(|i| SendMessage {
-        dedup_tag: Some(u128::try_from(i).unwrap().to_be_bytes()),
-        ..msg("m")
-    });
-    op(&e, send_op(tagged.collect())).await.unwrap();
-    op(&e, send_op(vec![msg("one past the step")]))
-        .await
-        .unwrap();
-    set_clock(&e, &db, c + DAY_MS).await;
-    assert_eq!(swept(&e).await.0, Some(c + DAY_MS + 1_000), "dedup step");
-    assert_eq!(state(&db).await.dedup_entries, 0);
+    let one_past_the_step = (0..=n).map(|_| msg("m"));
+    op(&e, send_op(one_past_the_step.collect())).await.unwrap();
     set_clock(&e, &db, c + RETENTION).await;
     let untaken = swept(&e).await.0;
     assert_eq!(untaken, Some(c + RETENTION + 1_000), "untaken step");

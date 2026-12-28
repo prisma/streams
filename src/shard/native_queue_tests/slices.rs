@@ -114,7 +114,7 @@ async fn the_gauges_count_every_category_exactly_and_ride_the_batch() {
         .unwrap();
     let s = state(&db).await;
     assert_eq!(
-        (s.leased, s.failed, s.scheduled, s.dedup_entries),
+        (s.leased, s.failed, s.scheduled, s.dedup.live()),
         (1, 1, 2, 3)
     );
     assert!(s.inline_bytes > 0, "both scheduled pages ride inline");
@@ -262,7 +262,7 @@ async fn a_fresh_keyed_send_over_its_share_at_the_dedup_line_is_refused_and_a_du
         op(&e, send_op(vec![keyed("c", 3)])).await.unwrap_err(),
         NqRefusal::ShardQueueStateFull
     );
-    assert_eq!(state(&db).await.dedup_entries, before.dedup_entries);
+    assert_eq!(state(&db).await.dedup, before.dedup);
     let NqOut::Sent(dup) = op(&e, send_op(vec![keyed("a", 1), msg("plain")]))
         .await
         .unwrap()
@@ -289,7 +289,7 @@ async fn a_fresh_keyed_send_over_its_share_at_the_dedup_line_is_refused_and_a_du
         NqRefusal::ShardQueueStateFull
     );
     let s = state(&db).await;
-    assert_eq!((s.project_id, s.dedup_entries), (Some(owner()), 2));
+    assert_eq!((s.project_id, s.dedup.live()), (Some(owner()), 2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]

@@ -97,9 +97,6 @@ impl NativeStage {
         if s.failed == 0 {
             s.floors.fail_expiry = i64::MAX;
         }
-        if s.dedup_entries == 0 {
-            s.floors.dedup_expiry = i64::MAX;
-        }
     }
 
     pub(in crate::shard::transaction) fn from_cached(state: StateRow) -> Self {
@@ -179,6 +176,21 @@ impl super::super::CommitTransaction<'_> {
     pub(super) fn nq_put(&mut self, st: &mut NativeStage, key: Vec<u8>, value: Vec<u8>) {
         st.lower_floor(&key);
         self.batch.put(&key, &value);
+        st.rows.insert(key, Some(value));
+        self.extra_writes = true;
+    }
+
+    /// [`Self::nq_put`] of a row the store drops by itself from `expires_at` on.
+    pub(super) fn nq_put_until(
+        &mut self,
+        st: &mut NativeStage,
+        row: (Vec<u8>, Vec<u8>),
+        expires_at: i64,
+    ) {
+        let (key, value) = row;
+        let ttl = slatedb::config::Ttl::ExpireAtMillis(expires_at);
+        let options = slatedb::config::PutOptions { ttl };
+        self.batch.put_with_options(&key, &value, &options);
         st.rows.insert(key, Some(value));
         self.extra_writes = true;
     }
@@ -388,7 +400,6 @@ fn family_empty(state: &StateRow, fam: u8) -> bool {
         keys::RETRIES => state.retrying == 0,
         keys::AVAIL => state.scheduled == 0,
         keys::FAIL_EXPIRY => state.failed == 0,
-        keys::DEDUP_EXPIRY => state.dedup_entries == 0,
         _ => false,
     }
 }
@@ -451,7 +462,7 @@ mod floor_reset_tests {
     use crate::native_queue::keys;
 
     #[test]
-    fn empty_family_resets_floors_and_skips_floor_range_for_all_five_families() {
+    fn empty_family_resets_floors_and_skips_floor_range_for_all_four_families() {
         let hash = [7u8; 16];
         let mut st = NativeStage::absent();
         st.state.floors.leases = 10;
@@ -459,15 +470,8 @@ mod floor_reset_tests {
         st.state.floors.retry_cycle = 25;
         st.state.floors.avail = 30;
         st.state.floors.fail_expiry = 40;
-        st.state.floors.dedup_expiry = 50;
 
-        for fam in [
-            keys::LEASES,
-            keys::RETRIES,
-            keys::AVAIL,
-            keys::FAIL_EXPIRY,
-            keys::DEDUP_EXPIRY,
-        ] {
+        for fam in [keys::LEASES, keys::RETRIES, keys::AVAIL, keys::FAIL_EXPIRY] {
             assert!(family_empty(&st.state, fam));
             assert!(floor_range(&hash, fam, &mut st).is_none());
         }
@@ -479,34 +483,24 @@ mod floor_reset_tests {
         assert_eq!(st.state.floors.retry_cycle, i64::MAX);
         assert_eq!(st.state.floors.avail, i64::MAX);
         assert_eq!(st.state.floors.fail_expiry, i64::MAX);
-        assert_eq!(st.state.floors.dedup_expiry, i64::MAX);
 
         // Non-zero counts keep their floors and produce ranges.
         st.state.leased = 1;
         st.state.retrying = 1;
         st.state.scheduled = 1;
         st.state.failed = 1;
-        st.state.dedup_entries = 1;
         st.state.floors.leases = 10;
         st.state.floors.retries = 20;
         st.state.floors.retry_cycle = 25;
         st.state.floors.avail = 30;
         st.state.floors.fail_expiry = 40;
-        st.state.floors.dedup_expiry = 50;
         st.reset_empty_floors();
         assert_eq!(st.state.floors.leases, 10);
         assert_eq!(st.state.floors.retries, 20);
         assert_eq!(st.state.floors.retry_cycle, 25);
         assert_eq!(st.state.floors.avail, 30);
         assert_eq!(st.state.floors.fail_expiry, 40);
-        assert_eq!(st.state.floors.dedup_expiry, 50);
-        for fam in [
-            keys::LEASES,
-            keys::RETRIES,
-            keys::AVAIL,
-            keys::FAIL_EXPIRY,
-            keys::DEDUP_EXPIRY,
-        ] {
+        for fam in [keys::LEASES, keys::RETRIES, keys::AVAIL, keys::FAIL_EXPIRY] {
             assert!(!family_empty(&st.state, fam));
             assert!(floor_range(&hash, fam, &mut st).is_some());
         }

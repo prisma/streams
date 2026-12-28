@@ -26,6 +26,7 @@ impl CommitTransaction<'_> {
     ) -> NqResult {
         let (messages, subkey, key_version, t) = args;
         let cfg = st.state.cfg.clone();
+        Self::nq_forget_dedup(st, t);
         // Duplicates first: they write nothing and take no budget.
         let mut results: Vec<Option<SendResult>> = Vec::with_capacity(messages.len());
         let mut fresh_tags = 0u64;
@@ -76,7 +77,7 @@ impl CommitTransaction<'_> {
         {
             return Err(NqRefusal::QueueFull);
         }
-        if s.dedup_entries + fresh_tags > cfg.max_dedup_entries {
+        if s.dedup.live() + fresh_tags > cfg.max_dedup_entries {
             return Err(NqRefusal::DedupFull);
         }
         let mut sent = Vec::with_capacity(new.len());
@@ -92,7 +93,16 @@ impl CommitTransaction<'_> {
         Ok(NqOut::Sent(out))
     }
 
-    /// The original offset when `tag` was sent within its window.
+    /// The dedup keys whose window is over at `t` count no more (§8.4). The
+    /// shard's gauges follow the count, so the state row is written with them.
+    pub(super) fn nq_forget_dedup(st: &mut NativeStage, t: i64) {
+        if st.state.dedup.advance(t, st.state.cfg.dedup_window_ms) {
+            Self::nq_tick(st, t);
+        }
+    }
+
+    /// The original offset when `tag` was sent within its window: the store
+    /// drops an entry some time after its window, so its own expiry decides.
     async fn nq_dedup_hit(
         &self,
         hash: [u8; 16],
@@ -199,9 +209,9 @@ impl CommitTransaction<'_> {
         self.stage_pages(local, hash, offset, vec![page]);
         if let Some(tag) = &m.dedup_tag {
             let expires = t + cfg.dedup_window_ms;
-            self.nq_put(st, keys::dedup(&hash, tag), encode_dedup(offset, expires));
-            self.nq_put(st, keys::dedup_expiry(&hash, expires, tag), Vec::new());
-            st.state.dedup_entries += 1;
+            let row = (keys::dedup(&hash, tag), encode_dedup(offset, expires));
+            self.nq_put_until(st, row, expires);
+            st.state.dedup.add(1);
         }
         local.fields.next = offset + 1;
         local.fields.logical += m.envelope.len() as u64;

@@ -489,6 +489,7 @@ OWNERS = (
     owner('nq_hints', 'src/shard/transaction/native_queue/hints.rs', 'native_queue_tests::hints:: native_queue_tests::sealed::'),
     owner('nq_lane', 'src/shard/transaction/native_queue/lane.rs', 'native_queue'),
     owner('nq_range', 'src/native_queue/range.rs', 'native_queue'),
+    owner('nq_dedup_ring', 'src/native_queue/dedup_ring.rs', 'native_queue::dedup_ring:: native_queue_tests::dedup::'),
     owner('nq_hint_codec', 'src/native_queue/hints.rs', 'native_queue::hints:: native_queue_tests::hints::'),
     owner('nq_intervals', 'src/native_queue/intervals.rs', 'native_queue::intervals:: native_queue_tests::trim::'),
     owner('shard_seal_gc_trim', 'src/shard/seal/gc/trim.rs', 'native_queue_tests::trim:: native_queue_tests::hints::'),

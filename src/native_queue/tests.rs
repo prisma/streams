@@ -229,7 +229,10 @@ fn populated_state() -> StateRow {
     s.leased = 1_000_007;
     s.retrying = 1_000_008;
     s.failed = 1_000_009;
-    s.dedup_entries = 1_000_010;
+    for part in 0..16i64 {
+        s.dedup.advance(1_760_000_000_009 * 16 + part, 16);
+        s.dedup.add(6_000_001 + u32::try_from(part).unwrap());
+    }
     s.gap_count = 1_000_011;
     s.scheduled = 1_000_013;
     s.inline_bytes = 1_000_017;
@@ -262,7 +265,6 @@ fn populated_state() -> StateRow {
         leases: 1_760_000_000_013,
         retries: i64::MAX,
         fail_expiry: 1_760_000_000_014,
-        dedup_expiry: 1_760_000_000_015,
         retry_cycle: 1_760_000_000_016,
     };
     s.roster_at = Some(1_760_000_000_017);
@@ -277,14 +279,14 @@ fn the_state_row_is_a_fixed_binary_layout_that_round_trips_exactly() {
     let raw = row.encode();
     assert_eq!(
         raw.len(),
-        532,
-        "4 version + 112 cfg + 40 clock/cursor/frontier/lane expiry + 1 flags + 80 counts \
-         + 104 counters + (4 + 16) project + (4 + 40) url + (4 + 31) name \
-         + 4 wakeup version + 24 notify + 8 jitter + 48 floors + 8 roster = 532"
+        588,
+        "4 version + 112 cfg + 40 clock/cursor/frontier/lane expiry + 1 flags + 72 counts \
+         + 72 dedup + 104 counters + (4 + 16) project + (4 + 40) url + (4 + 31) name \
+         + 4 wakeup version + 24 notify + 8 jitter + 40 floors + 8 roster = 588"
     );
     assert_eq!(raw[..4], [5, 0, 0, 0], "the layout's version leads the row");
     assert_eq!(
-        raw[341..361],
+        raw[405..425],
         *b"\x10\0\0\0project-sixteen-",
         "the project after the flags, the counts and the counters"
     );
@@ -320,7 +322,7 @@ fn the_state_row_is_a_fixed_binary_layout_that_round_trips_exactly() {
         "a stored row names its project"
     );
     let mut not_utf8 = raw.clone();
-    not_utf8[361 + 4 + 40 + 4] = 0xFF;
+    not_utf8[425 + 4 + 40 + 4] = 0xFF;
     assert_eq!(
         StateRow::decode(&not_utf8),
         Err("queue row: not UTF-8".to_owned()),
@@ -354,7 +356,7 @@ fn state_row_flags_and_optional_fields_round_trip_distinctly() {
     let flags: Vec<u8> = encoded.iter().map(|raw| raw[156]).collect();
     assert_eq!(flags, [0, 0b1_1000, 0b10, 0b100]);
     let lens: Vec<usize> = encoded.iter().map(Vec::len).collect();
-    let base = 433 + 16 + 31;
+    let base = 489 + 16 + 31;
     assert_eq!(lens, [base, base + 4 + 8, base, base]);
     for (s, raw) in variants.iter().zip(&encoded) {
         assert_eq!(&StateRow::decode(raw).unwrap(), s);
@@ -430,7 +432,7 @@ fn queue_scans_cache_their_blocks() {
 
 /// Every queue family's byte (S3a-DESIGN rev 3 §2.3), the reserved one included: `'k'` the
 /// released interval, whose writer is S3b's.
-const QUEUE_FAMILIES: [u8; 12] = [
+const QUEUE_FAMILIES: [u8; 11] = [
     keys::STATE,
     keys::SCHEDULED_AT,
     keys::AVAIL,
@@ -440,7 +442,6 @@ const QUEUE_FAMILIES: [u8; 12] = [
     keys::FAILED,
     keys::FAIL_EXPIRY,
     keys::DEDUP,
-    keys::DEDUP_EXPIRY,
     keys::RANGE,
     keys::RELEASED,
 ];
@@ -501,10 +502,6 @@ fn every_queue_key_is_pinned() {
         (
             hex(keys::dedup(&hash, &tag)),
             format!("{h}5175{}", "22".repeat(16)),
-        ),
-        (
-            hex(keys::dedup_expiry(&hash, at, &tag)),
-            format!("{h}5176{t}{}", "22".repeat(16)),
         ),
         (
             hex(keys::roster(at, &hash)),

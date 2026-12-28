@@ -28,10 +28,8 @@ pub(crate) const RETRIES: u8 = b'r';
 pub(crate) const FAILED: u8 = b'f';
 /// Failure-expiry index `E`: (failureExpiresAt, offset).
 pub(crate) const FAIL_EXPIRY: u8 = b'e';
-/// Dedup entry: tag → offset and expiry.
+/// Dedup entry: tag → offset and expiry, which the store drops at the expiry.
 pub(crate) const DEDUP: u8 = b'u';
-/// Dedup expiry index: (expiresAt, tag).
-pub(crate) const DEDUP_EXPIRY: u8 = b'v';
 /// A released interval, by its `last` offset (part 2, gc-owned;
 /// `native_queue::intervals`).
 pub(crate) const RELEASED: u8 = b'k';
@@ -98,13 +96,6 @@ pub(crate) fn range(hash: &[u8; 16], offset: u64) -> Vec<u8> {
 
 pub(crate) fn dedup(hash: &[u8; 16], tag: &[u8; 16]) -> Vec<u8> {
     let mut k = family(hash, DEDUP);
-    k.extend_from_slice(tag);
-    k
-}
-
-pub(crate) fn dedup_expiry(hash: &[u8; 16], at: i64, tag: &[u8; 16]) -> Vec<u8> {
-    let mut k = family(hash, DEDUP_EXPIRY);
-    k.extend_from_slice(&u64::try_from(at).unwrap_or(0).to_be_bytes());
     k.extend_from_slice(tag);
     k
 }

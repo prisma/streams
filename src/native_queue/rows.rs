@@ -12,16 +12,15 @@
 //! lane_expire_at i64; a flags byte
 //! (bit 0 cursor_started, 1 paused, 2 deleting, 3 roster_at present,
 //! 4 wakeup_url present, others zero); queued_messages, queued_bytes,
-//! leased, retrying, failed, dedup_entries, gap_count, scheduled u64; the 11
-//! counters
-//! (13) u64 in struct order; project_id (u32 length + UTF-8); wakeup_url
+//! leased, retrying, failed, gap_count, scheduled, inline_bytes, range_bytes
+//! u64; dedup (`dedup_ring`); the counters (13) u64 in struct order; project_id (u32 length + UTF-8); wakeup_url
 //! (u32 length + UTF-8) when present;
 //! wakeup_name (u32 length + UTF-8); wakeup_version u32;
 //! last_useful_claim_at, last_notified_at, notify_backoff_ms i64; jitter
-//! u64; floors avail, leases, retries, fail_expiry, dedup_expiry,
-//! retry_cycle i64; roster_at i64 when present.
+//! u64; floors avail, leases, retries, fail_expiry, retry_cycle i64; roster_at i64 when present.
 use serde::{Deserialize, Serialize};
 
+use super::dedup_ring::DedupRing;
 use super::{Backoff, GroupConfig, NqRefusal, QueueConfig};
 use crate::tenant::ProjectId;
 
@@ -30,7 +29,7 @@ use crate::tenant::ProjectId;
 pub(crate) const STATE_ROW_VERSION: u32 = 5;
 /// The state row's length without its variable parts (the project id, the
 /// wake-up URL and name bytes, the URL's length, `roster_at`).
-const STATE_ROW_FIXED: usize = 433;
+const STATE_ROW_FIXED: usize = 489;
 const FLAG_CURSOR_STARTED: u8 = 1;
 const FLAG_PAUSED: u8 = 1 << 1;
 const FLAG_DELETING: u8 = 1 << 2;
@@ -130,7 +129,8 @@ pub(crate) struct StateRow {
     pub leased: u64,
     pub retrying: u64,
     pub failed: u64,
-    pub dedup_entries: u64,
+    /// The dedup keys that still count against `max_dedup_entries`.
+    pub dedup: DedupRing,
     pub gap_count: u64,
     /// Unresolved scheduled messages (their `'a'` entries).
     pub scheduled: u64,
@@ -173,7 +173,6 @@ pub(crate) struct Floors {
     pub leases: i64,
     pub retries: i64,
     pub fail_expiry: i64,
-    pub dedup_expiry: i64,
     /// The earliest cycle deadline among retry entries: the retry step of
     /// the sweep has work only there (§6.3).
     pub retry_cycle: i64,
@@ -192,7 +191,6 @@ impl Floors {
         leases: i64::MAX,
         retries: i64::MAX,
         fail_expiry: i64::MAX,
-        dedup_expiry: i64::MAX,
         retry_cycle: i64::MAX,
     };
 
@@ -204,7 +202,6 @@ impl Floors {
             keys::LEASES => Some(&mut self.leases),
             keys::RETRIES => Some(&mut self.retries),
             keys::FAIL_EXPIRY => Some(&mut self.fail_expiry),
-            keys::DEDUP_EXPIRY => Some(&mut self.dedup_expiry),
             _ => None,
         }
     }
@@ -216,7 +213,6 @@ impl Floors {
                 self.leases,
                 self.retries,
                 self.fail_expiry,
-                self.dedup_expiry,
                 self.retry_cycle,
             ]
             .map(i64::to_le_bytes)
@@ -229,7 +225,6 @@ impl Floors {
             leases: r.i64()?,
             retries: r.i64()?,
             fail_expiry: r.i64()?,
-            dedup_expiry: r.i64()?,
             retry_cycle: r.i64()?,
         })
     }
@@ -267,7 +262,6 @@ impl StateRow {
                 self.leased,
                 self.retrying,
                 self.failed,
-                self.dedup_entries,
                 self.gap_count,
                 self.scheduled,
                 self.inline_bytes,
@@ -276,6 +270,7 @@ impl StateRow {
             .map(u64::to_le_bytes)
             .as_flattened(),
         );
+        v.extend_from_slice(&self.dedup.encode());
         self.counters.put(&mut v);
         put_str(&mut v, project);
         if let Some(url) = url {
@@ -357,11 +352,12 @@ impl StateRow {
         let leased = r.u64()?;
         let retrying = r.u64()?;
         let failed = r.u64()?;
-        let dedup_entries = r.u64()?;
         let gap_count = r.u64()?;
         let scheduled = r.u64()?;
         let inline_bytes = r.u64()?;
         let range_bytes = r.u64()?;
+        let dedup =
+            DedupRing::decode(r.bytes(DedupRing::STORED)?).ok_or("queue state row: dedup")?;
         let counters = Counters::read(&mut r)?;
         let project_id = ProjectId::new(&r.string()?);
         let project_id = project_id.map_err(|_| "queue state row: project")?;
@@ -398,7 +394,7 @@ impl StateRow {
             leased,
             retrying,
             failed,
-            dedup_entries,
+            dedup,
             gap_count,
             scheduled,
             inline_bytes,
