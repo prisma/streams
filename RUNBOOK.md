@@ -1237,6 +1237,12 @@ STREAMS_RELEASE_POSTURE=1
 FLEET_INTERNAL_TOKEN absent
 ```
 
+The token in `WORKLOAD_TOKEN_FILE` must expire within 24 hours (and 30 s of
+clock skew) of the clock of the instance that checks it, or that instance
+refuses it `401` (`LifetimeTooLong`, `MAX_TOKEN_LIFETIME_SECS` in
+`src/auth.rs`): a token minted for longer fails every peer call until its
+last day.
+
 `FLEET_AUTH_MODE=static` is a NAMED migration/test posture only; the
 binary refuses it under `STREAMS_RELEASE_POSTURE=1` in fleet mode or
 beside a `FLEET_INTERNAL_TOKEN`, and in workload mode the static token
