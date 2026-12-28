@@ -70,8 +70,8 @@ pub(super) async fn wal_mark(
     (path, objects)
 }
 
-/// A row the test owns in the sentinel's space. Tag `'D'` is reserved for #150's queue debt index
-/// (`keyspace::tests::SENTINEL_TAGS`): nothing in the product writes or reads it yet.
+/// A row the test owns in the sentinel's space. `'D'` is no sentinel tag
+/// (`keyspace::tests::the_retired_debt_tag_has_no_rule`): nothing in the product writes or reads it.
 pub(super) fn probe_row() -> Vec<u8> {
     let mut key = crate::keyspace::SENTINEL.to_vec();
     key.push(b'D');

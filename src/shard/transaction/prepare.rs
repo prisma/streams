@@ -98,7 +98,7 @@ impl CommitTransaction<'_> {
         let load = async {
             match &resident {
                 Some(handle) => Ok(handle.clone()),
-                None => load_handle(engine, hash, cold.native.is_some()).await,
+                None => engine.stream_handle(hash).await,
             }
         };
         let (handle, seeded) = futures_util::future::join(load, native).await;
@@ -116,17 +116,5 @@ fn changes_usage(op: &CommitOp) -> bool {
         CommitOp::Append(r) => r.billing.is_some(),
         CommitOp::Seal(seal) => matches!(**seal, SealCommit::Purge(_) | SealCommit::Count(_)),
         _ => false,
-    }
-}
-
-async fn load_handle(
-    engine: &ShardEngine,
-    hash: [u8; 16],
-    prefer_queue: bool,
-) -> Result<Arc<StreamHandle>, slatedb::Error> {
-    if prefer_queue {
-        engine.queue_stream_handle(hash).await
-    } else {
-        engine.stream_handle(hash).await
     }
 }

@@ -271,8 +271,9 @@ async fn a_sent_message_is_claimed_acked_and_its_rows_and_page_are_deleted() {
 
 /// The queue's stored tail and whether the unsealed index names it.
 async fn tail_and_index(db: &Db) -> (crate::shard::TailFields, bool) {
-    let raw = db.get(crate::shard::queue_tail_key(&HASH)).await.unwrap();
-    let tail = decode_tail_for_tests(&raw.expect("the tail is in the queue segment")).unwrap();
+    let raw = db.get(tail_key(&HASH)).await.unwrap();
+    let tail = decode_tail_for_tests(&raw.expect("a queue's tail is its stream's")).unwrap();
+    assert!(tail.is_queue, "marked as a queue's");
     let indexed = db
         .get(crate::shard::open_index::unsealed_key(&HASH))
         .await
@@ -299,10 +300,6 @@ async fn a_queue_tail_holds_its_unsealed_pages_and_the_index_names_it_until_its_
         "after the create"
     );
     op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
-    assert!(
-        db.get(tail_key(&HASH)).await.unwrap().is_none(),
-        "no stream-segment tail"
-    );
     let bytes = stored(&e, 0) + stored(&e, 1);
     let (tail, indexed) = tail_and_index(&db).await;
     assert_eq!(
@@ -522,10 +519,8 @@ async fn a_deleted_queue_leaves_no_row_and_no_page() {
     assert!(done, "the delete never finished");
     let prefix = crate::keyspace::queue_row(&HASH, 0);
     let mut rows = db.scan_prefix(&prefix[..], ..).await.unwrap();
-    while let Some(row) = rows.next().await.unwrap() {
-        let family = row.key.get(keys::FAMILY_AT).copied();
-        assert_eq!(family, Some(b't'), "no queue row but the tail remains");
-    }
+    let left = rows.next().await.unwrap();
+    assert!(left.is_none(), "a queue row remains: {left:?}");
     for off in 0..20u64 {
         assert!(
             e.unsealed_page_for_tests(&HASH, off).is_none(),

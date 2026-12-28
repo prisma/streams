@@ -15,7 +15,7 @@ pub(crate) enum SplitRule {
     CopyToBoth,
     /// Neither child takes it (`'G'`, `'L'`, `'X'`, `'E'`, `'C'`).
     Drop,
-    /// The child whose range holds the hash right after the tag takes it (`'H'`, `'W'`, `'D'`).
+    /// The child whose range holds the hash right after the tag takes it (`'H'`, `'W'`).
     ByHash,
     /// The child whose range holds the key's last sixteen bytes takes it (`'Z'`, `'Q'`).
     ByTrailingHash,
@@ -39,7 +39,7 @@ pub(crate) fn split_rule(t: u8) -> Option<SplitRule> {
         tag::DIRECTORY | tag::POINTER => CopyToBoth,
         tag::REFCOUNT | tag::ORPHAN => Recompute,
         tag::GARBAGE | tag::CURSOR | tag::REPAIR | b'E' | b'C' => Drop,
-        tag::HEAD | tag::UNSEALED | b'D' => ByHash,
+        tag::HEAD | tag::UNSEALED => ByHash,
         tag::ROSTER | tag::TRIM_HINT => ByTrailingHash,
         tag::IDENTITY | tag::USAGE => WrittenFresh,
         b'N' => RecomputedInPreparation,

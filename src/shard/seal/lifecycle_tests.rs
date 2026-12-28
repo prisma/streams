@@ -391,7 +391,7 @@ async fn a_handle_load_racing_a_seal_reads_one_state() {
         assert_eq!(report.pages, 1, "the seal took the page");
         hold.release();
     };
-    let (loaded, ()) = futures_util::future::join(rig.engine.load_tail(&hash, false), drive).await;
+    let (loaded, ()) = futures_util::future::join(rig.engine.load_tail(&hash), drive).await;
     loaded.expect("the load reads one state");
     rig.engine.begin_close();
 }

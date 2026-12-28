@@ -38,8 +38,6 @@ impl CommitTransaction<'_> {
         op: NqOp,
         resp: NativeReply,
     ) {
-        // A queue's tail row lives in the queue segment (layout 6): its
-        // first operation names it a queue before any row is staged.
         local.handle.native_queue.store(true, Ordering::Relaxed);
         if let Err(refusal) = self.nq_load_gauges(local).await {
             self.effects.native_acks.push((resp, Err(refusal)));
@@ -66,6 +64,9 @@ impl CommitTransaction<'_> {
             st.found = Some(self.nq_claimable(local, &st));
         }
         let out = self.nq_dispatch(local, hash, &mut st, op).await;
+        // The stream's tail says it is a queue's from its first page on; a
+        // queue that never held one has no tail row (layout 11).
+        local.fields.is_queue = local.fields.next != 0;
         if st.exists {
             let by = match &out {
                 Ok(NqOut::Swept { next_deadline, .. }) => RosterBy::Sweep(*next_deadline),

@@ -39,7 +39,6 @@ pub(crate) fn merge_rule(t: u8) -> Option<MergeRule> {
         | tag::HEAD
         | tag::UNSEALED
         | tag::ROSTER
-        | b'D'
         | b'Z'
         // A source that owes an index repair passes it on: M's 'W' rows are that source's
         // unioned, so M's open recomputes them from every tail.

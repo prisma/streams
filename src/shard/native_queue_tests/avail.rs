@@ -53,9 +53,8 @@ async fn an_untaken_immediate_message_has_no_row_but_its_page() {
         .unwrap();
     assert_eq!(
         families(&db).await,
-        [keys::STATE, b't'],
-        "the state row and the queue stream's tail: no page, metadata, \
-         availability or range row"
+        [keys::STATE],
+        "the state row: no page, metadata, availability or range row"
     );
     let s = state(&db).await;
     assert_eq!((s.frontier, s.queued_messages), (0, 3));

@@ -74,7 +74,7 @@ async fn a_send_fills_the_byte_budget_exactly_and_no_further() {
     let s = state(&db).await;
     assert_eq!((s.queued_bytes, s.counters.sent), (full, 2));
     let tail = db
-        .get(crate::shard::queue_tail_key(&HASH))
+        .get(crate::shard::tail_key(&HASH))
         .await
         .unwrap()
         .unwrap();

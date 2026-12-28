@@ -1,6 +1,7 @@
 //! Shard-log row keys and the tail row's codec: every stream-state key
-//! starts with the `'S'` segment tag, a native queue's tail with the queue
-//! segment's prefix (`crate::keyspace`, layout 6).
+//! carries the `'S'` family byte after its stream's hash
+//! (`crate::keyspace`). A native queue is a stream, and its tail is its
+//! stream's, marked as a queue's (layout 11).
 
 use crate::billing::tail_usage::TailUsage;
 
@@ -10,21 +11,12 @@ pub(crate) fn tail_key(hash: &[u8; 16]) -> Vec<u8> {
     k
 }
 
-/// A native queue's tail row: the stream tail's layout under the queue
-/// segment (layout 6A), so a queue-only shard's appends touch no stream
-/// row but the billing ones.
-pub(crate) fn queue_tail_key(hash: &[u8; 16]) -> Vec<u8> {
-    let mut k = crate::keyspace::queue_row(hash, 1);
-    k.push(b't');
-    k
-}
-
 /// Tail value v4 (layout 6):
 /// `[ver u8=4][next u64][last_ts i64][logical u64][absorbed u64][flags u8][seq_len u16][seq][route16][unabsorbed_bytes u64][usage?]`
 ///
-/// `flags` bit 0 is closed; no other bit is defined. `absorbed` is the
-/// sealed boundary: every page below it is in a segment object, every page
-/// at or above it in the stream's pending row. `route` is the
+/// `flags` bit 0 is closed and bit 1 a native queue's; no other bit is
+/// defined. `absorbed` is the sealed boundary: every page below it is in a
+/// segment object, every page at or above it in the stream's pending row. `route` is the
 /// shard-routing hash; `unabsorbed_bytes` the exact stored page bytes in
 /// `[absorbed, next)` (the pending row's size). A billed stream's usage
 /// (`TailUsage`) may follow, whole; nothing else may.
@@ -39,7 +31,7 @@ pub(super) fn encode_tail(t: &TailFields) -> Vec<u8> {
     v.extend_from_slice(&t.ts.to_le_bytes());
     v.extend_from_slice(&t.logical.to_le_bytes());
     v.extend_from_slice(&t.absorbed.to_le_bytes());
-    v.push(u8::from(t.closed));
+    v.push(u8::from(t.closed) + FLAG_QUEUE * u8::from(t.is_queue));
     v.extend_from_slice(&seq_len.to_le_bytes());
     v.extend_from_slice(seq);
     v.extend_from_slice(&t.route);
@@ -51,6 +43,8 @@ pub(super) fn encode_tail(t: &TailFields) -> Vec<u8> {
 }
 
 const TAIL_VERSION: u8 = 4;
+const FLAG_CLOSED: u8 = 1;
+const FLAG_QUEUE: u8 = 1 << 1;
 /// A tail with an empty seq and no usage.
 const TAIL_MIN_LEN: usize = 60;
 
@@ -64,7 +58,7 @@ pub(super) fn decode_tail(v: &[u8]) -> Option<TailFields> {
     let logical = u64::from_le_bytes(le8(17)?);
     let absorbed = u64::from_le_bytes(le8(25)?);
     let flags = *v.get(33)?;
-    if flags & !1 != 0 {
+    if flags & !(FLAG_CLOSED + FLAG_QUEUE) != 0 {
         return None;
     }
     let seq_len = usize::from(u16::from_le_bytes(v.get(34..36)?.try_into().ok()?));
@@ -86,10 +80,11 @@ pub(super) fn decode_tail(v: &[u8]) -> Option<TailFields> {
         logical,
         absorbed,
         seq,
-        closed: flags & 1 != 0,
+        closed: flags & FLAG_CLOSED != 0,
         route,
         unabsorbed_bytes,
         usage,
+        is_queue: flags & FLAG_QUEUE != 0,
     })
 }
 
@@ -163,6 +158,8 @@ pub(crate) struct TailFields {
     /// A billed stream's project and the stored bytes it owns; `None` for
     /// an unbilled stream.
     pub usage: Option<TailUsage>,
+    /// Whether the stream is a native queue, whose handle loads as one.
+    pub is_queue: bool,
 }
 
 impl TailFields {
@@ -175,5 +172,6 @@ impl TailFields {
             || self.seq != base.seq
             || self.closed != base.closed
             || self.usage != base.usage
+            || self.is_queue != base.is_queue
     }
 }

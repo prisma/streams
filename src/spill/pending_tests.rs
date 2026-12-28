@@ -30,7 +30,7 @@ fn a_merge_on_any_other_key_is_refused() {
     for other in [
         crate::shard::tail_key(&[9u8; 16]),
         crate::shard::seal_fence_key(&[9u8; 16]),
-        crate::shard::queue_tail_key(&[9u8; 16]),
+        crate::native_queue::keys::state(&[9u8; 16]),
         pending_key(&[9u8; 16])[1..].to_vec(),
     ] {
         assert!(op.merge_batch(&Bytes::from(other), None, &x).is_err());

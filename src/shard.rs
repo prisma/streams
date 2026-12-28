@@ -45,9 +45,7 @@ mod rows;
 pub(crate) mod seal;
 #[cfg(test)]
 use rows::decode_tail;
-pub(crate) use rows::{
-    TailFields, decode_cursor, producer_key, queue_tail_key, seal_fence_key, seq_key, tail_key,
-};
+pub(crate) use rows::{TailFields, decode_cursor, producer_key, seal_fence_key, seq_key, tail_key};
 use rows::{encode_tail, stored_tail};
 
 /// Exact frame-byte flow, in the maintenance unit (R25-B). These are
@@ -150,20 +148,15 @@ pub(crate) struct StreamHandle {
     /// (idle eviction, shard close, owner movement) releases this
     /// instance's attribution exactly.
     pub pressure: std::sync::OnceLock<std::sync::Arc<crate::quota::StreamPressureBinding>>,
-    /// Whether this stream is a native queue, whose tail row lives in the
-    /// queue segment (layout 6): found there at load, or set by the first
-    /// native-queue operation staged on it.
+    /// Whether this stream is a native queue: its tail said so at load
+    /// (`TailFields::is_queue`), or its first native-queue operation did.
     pub native_queue: std::sync::atomic::AtomicBool,
 }
 
 impl StreamHandle {
     /// The key of this stream's tail row.
     pub(crate) fn tail_row_key(&self) -> Vec<u8> {
-        if self.native_queue.load(std::sync::atomic::Ordering::Relaxed) {
-            queue_tail_key(&self.hash)
-        } else {
-            tail_key(&self.hash)
-        }
+        tail_key(&self.hash)
     }
 }
 
@@ -1130,7 +1123,7 @@ impl ShardEngine {
                 .store(now_ms() as u64, std::sync::atomic::Ordering::Relaxed);
             return Ok(h.clone());
         }
-        self.load_resident(hash, false).await
+        self.load_resident(hash).await
     }
 
     #[expect(

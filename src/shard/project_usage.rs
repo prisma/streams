@@ -277,11 +277,10 @@ impl ShardEngine {
     }
 }
 
-/// The project a billed stream's or queue's tail row names, and the stored
-/// bytes it owns. A tail that does not decode fails its own stream's loads.
+/// The project a billed stream's tail row names, and the stored bytes it
+/// owns. A tail that does not decode fails its own stream's loads.
 fn tail_owns(kv: &slatedb::KeyValue) -> Option<(ProjectId, i64)> {
-    let stream = crate::keyspace::tail_hash(&kv.key);
-    stream.or_else(|| crate::keyspace::queue_tail_hash(&kv.key))?;
+    crate::keyspace::tail_hash(&kv.key)?;
     let usage = super::stored_tail(&kv.value).ok()?.usage?;
     let bytes = i64::try_from(usage.owned_bytes).unwrap_or(i64::MAX);
     Some((usage.project, bytes))

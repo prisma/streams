@@ -64,17 +64,6 @@ async fn a_burst_of_cold_loads_holds_no_more_handles_than_the_cap() {
     engine.begin_close();
 }
 
-/// The same for native queues, whose handles load through their own path.
-#[tokio::test(crate = "crate::test_rt")]
-async fn a_burst_of_cold_queue_loads_holds_no_more_handles_than_the_cap() {
-    let engine = engine(16, 0).await;
-    for n in 0..64 {
-        drop(engine.queue_stream_handle(stream(n)).await.unwrap());
-        assert!(engine.resident_streams() <= 16, "after queue {n}");
-    }
-    engine.begin_close();
-}
-
 /// A load evicts the stream longest untouched, not the one loaded first: of
 /// four, the first is read again, so the fifth takes the second's place.
 #[tokio::test(crate = "crate::test_rt")]

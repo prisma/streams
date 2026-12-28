@@ -1,85 +1,51 @@
-//! Loading a stream's handle: its durable tail, from whichever segment
-//! holds it (layout 6), and the handle built around it.
+//! Loading a stream's handle: its durable tail and unsealed pages, and the
+//! handle built around them.
 
-use super::{Arc, ShardEngine, StreamHandle, TailFields, queue_tail_key, stored_tail, tail_key};
+use super::{Arc, ShardEngine, StreamHandle, TailFields, stored_tail, tail_key};
 use crate::spill::pending::{PendingPages, pending_key};
 
 /// A stream's stored state as its handle is built from it: its durable
-/// tail, whether it is a native queue's (whose tail lives in the queue
-/// segment), and its unsealed pages.
+/// tail and its unsealed pages.
+#[derive(Default)]
 pub(super) struct LoadedTail {
     tail: TailFields,
-    native_queue: bool,
     pending: PendingPages,
 }
 
 impl ShardEngine {
-    /// `hash`'s handle, a native queue's: resident, or loaded as one.
-    pub(crate) async fn queue_stream_handle(
-        &self,
-        hash: [u8; 16],
-    ) -> Result<Arc<StreamHandle>, slatedb::Error> {
-        if let Some(h) = self.resident_handle(&hash) {
-            return Ok(h);
-        }
-        self.load_resident(hash, true).await
-    }
-
-    /// A stream's stored state: its tail from the stream segment, else the
-    /// queue segment (the default tail when neither holds one), and, for a
-    /// stream or queue with unsealed records, its pending row, whose pages must tile
+    /// A stream's stored state: its tail (the default one when it has none)
+    /// and, with unsealed records, its pending row, whose pages must tile
     /// `[absorbed, next)` exactly or the load fails (layout 6). Both are read
     /// from one snapshot: a seal that commits between two plain reads would
     /// pair the tail from before it with the pending row from after it.
-    /// With `prefer_queue` the queue segment is probed first, so a queue's
-    /// open avoids a guaranteed negative lookup across stream-segment SSTs.
-    pub(super) async fn load_tail(
-        &self,
-        hash: &[u8; 16],
-        prefer_queue: bool,
-    ) -> Result<LoadedTail, slatedb::Error> {
+    pub(super) async fn load_tail(&self, hash: &[u8; 16]) -> Result<LoadedTail, slatedb::Error> {
         if self.gc_state().purged(hash) {
             return Err(purged());
         }
         let snapshot = self.db.snapshot()?;
-        let probes = if prefer_queue {
-            [(queue_tail_key(hash), true), (tail_key(hash), false)]
-        } else {
-            [(tail_key(hash), false), (queue_tail_key(hash), true)]
-        };
-        for (key, native_queue) in probes {
-            let Some(raw) = snapshot.get(key).await? else {
-                continue;
-            };
-            let tail = stored_tail(&raw)?;
-            #[cfg(test)]
-            self.layout.seal.after_tail_load().await;
-            let pending = if tail.absorbed == tail.next {
-                PendingPages::default()
+        let Some(raw) = snapshot.get(tail_key(hash)).await? else {
+            return if self.purged_stream(hash).await? {
+                Err(purged())
             } else {
-                self.check_unsealed_index(&snapshot, hash).await?;
-                let raw = snapshot.get(pending_key(hash)).await?.unwrap_or_default();
-                PendingPages::tiled(&raw, tail.absorbed, tail.next).map_err(slatedb::Error::data)?
+                Ok(LoadedTail::default())
             };
-            // A purge staged while this load awaited the store: its rows go
-            // when its group writes, and no handle of it may be published.
-            if self.gc_state().purged(hash) {
-                return Err(purged());
-            }
-            return Ok(LoadedTail {
-                tail,
-                native_queue,
-                pending,
-            });
-        }
-        if self.purged_stream(hash).await? {
+        };
+        let tail = stored_tail(&raw)?;
+        #[cfg(test)]
+        self.layout.seal.after_tail_load().await;
+        let pending = if tail.absorbed == tail.next {
+            PendingPages::default()
+        } else {
+            self.check_unsealed_index(&snapshot, hash).await?;
+            let raw = snapshot.get(pending_key(hash)).await?.unwrap_or_default();
+            PendingPages::tiled(&raw, tail.absorbed, tail.next).map_err(slatedb::Error::data)?
+        };
+        // A purge staged while this load awaited the store: its rows go
+        // when its group writes, and no handle of it may be published.
+        if self.gc_state().purged(hash) {
             return Err(purged());
         }
-        Ok(LoadedTail {
-            tail: TailFields::default(),
-            native_queue: false,
-            pending: PendingPages::default(),
-        })
+        Ok(LoadedTail { tail, pending })
     }
 
     /// A new handle around a loaded stream. A load holds nothing for the
@@ -89,12 +55,8 @@ impl ShardEngine {
     /// handle it writes pages to, so a held stream is never evicted until a
     /// seal takes its pages.
     pub(super) fn new_handle(&self, hash: [u8; 16], loaded: LoadedTail) -> Arc<StreamHandle> {
-        let LoadedTail {
-            tail,
-            native_queue,
-            pending,
-        } = loaded;
-        self.fresh_handle(hash, tail, native_queue, pending)
+        let LoadedTail { tail, pending } = loaded;
+        self.fresh_handle(hash, tail, pending)
     }
 }
 

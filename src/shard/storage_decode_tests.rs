@@ -5,8 +5,9 @@ use crate::billing::tail_usage::TailUsage;
 use crate::spill::pending::pending_key;
 
 /// The v4 tail contract (layout 6): version 4 only, exactly its fields
-/// and seq, optionally followed by a billed stream's usage; flag bit 0
-/// (closed) is the only defined flag; a boundary past `next` is refused.
+/// and seq, optionally followed by a billed stream's usage; flag bits 0
+/// (closed) and 1 (a native queue's) are the only defined flags; a boundary
+/// past `next` is refused.
 #[test]
 fn r12_supported_tail_versions_and_extensions() {
     let tail = TailFields {
@@ -60,7 +61,7 @@ fn r12_supported_tail_versions_and_extensions() {
     let mut closed = base.clone();
     closed[33] = 1;
     assert!(stored_tail(&closed).unwrap().closed);
-    for bit in 1..8 {
+    for bit in 2..8 {
         let mut flags = base.clone();
         flags[33] = 1 << bit;
         assert!(stored_tail(&flags).is_err(), "flag bit {bit}");
@@ -399,6 +400,10 @@ fn each_stored_tail_field_alone_makes_the_row_differ() {
         },
         TailFields {
             closed: true,
+            ..base.clone()
+        },
+        TailFields {
+            is_queue: true,
             ..base.clone()
         },
         TailFields {

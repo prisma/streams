@@ -191,16 +191,14 @@ impl ShardEngine {
             .unevictable()
     }
 
-    /// `hash`'s handle, loaded from the store and resident from now;
-    /// `prefer_queue` as `load_tail` takes it.
+    /// `hash`'s handle, loaded from the store and resident from now.
     pub(in crate::shard) async fn load_resident(
         &self,
         hash: [u8; 16],
-        prefer_queue: bool,
     ) -> Result<Arc<StreamHandle>, slatedb::Error> {
         for _ in 0..64 {
             let evictions = self.streams.lock().map_err(poisoned)?.evictions(&hash);
-            let loaded = self.load_tail(&hash, prefer_queue).await?;
+            let loaded = self.load_tail(&hash).await?;
             let handle = self.new_handle(hash, loaded);
             if let Some(resident) = self.keep_resident(handle, evictions)? {
                 return Ok(resident);

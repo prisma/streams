@@ -222,18 +222,18 @@ impl HotRows {
 }
 
 impl ShardEngine {
-    /// A fresh handle for `hash` at the stored `tail` (a native queue's when
-    /// `native_queue`) holding its unsealed `pending` pages, no row resident.
+    /// A fresh handle for `hash` at the stored `tail`, holding its unsealed
+    /// `pending` pages, no row resident.
     pub(super) fn fresh_handle(
         &self,
         hash: [u8; 16],
         tail: TailFields,
-        native_queue: bool,
         pending: crate::spill::pending::PendingPages,
     ) -> Arc<StreamHandle> {
         Arc::new(StreamHandle {
             owner: Arc::downgrade(&self.db),
             hash,
+            native_queue: tail.is_queue.into(),
             state: Mutex::new(StreamState {
                 durable: tail.clone(),
                 applied: tail,
@@ -247,7 +247,6 @@ impl ShardEngine {
             ring_pins: 0.into(),
             last_touch_ms: now_ms().unsigned_abs().into(),
             pressure: std::sync::OnceLock::new(),
-            native_queue: native_queue.into(),
         })
     }
 

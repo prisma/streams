@@ -583,7 +583,7 @@ async fn a_deleted_queues_purge_reclaims_every_chunk_up_to_its_next_offset() {
     for id in &objects {
         assert_eq!(counted(&e, *id).await, 0, "{id:?}");
     }
-    let tail = db.get(crate::shard::queue_tail_key(&HASH)).await.unwrap();
+    let tail = db.get(crate::shard::tail_key(&HASH)).await.unwrap();
     assert!(tail.is_none(), "the queue's tail is gone");
 }
 

@@ -149,10 +149,9 @@ contiguous key range in a single compaction tree:
                                   (descriptors and tombstones live in the ops-bucket
                                   registry under `registry/v5/containers/...`, never
                                   in the shard log)
-<hash16> Q ...                    every native-queue row (state, metadata, indexes,
-                                  dedup, message pages, the queue stream's tail);
-                                  a queue's sealed message pages live in segment
-                                  objects like any stream's (docs/QUEUES-DESIGN.md)
+<hash16> Q ...                    every native-queue row (state, indexes,
+                                  deliveries, dedup); a queue's tail and message
+                                  pages are its stream's (docs/QUEUES-DESIGN.md)
 FF×16 Y                           shard identity row (`LAYOUT_VERSION u32 BE ‖ home u32 BE`,
                                   written once at log creation; `src/shard/open_index.rs`)
 FF×16 K <epoch> <seq>             seal directory row: one per seal, every chunk of
@@ -241,7 +240,7 @@ stalls the watermark until backpressure (429) surfaces.
   routing-key summary excludes the key without a GET, and filters fetched
   and unsealed pages by their clear headers. Unlimited key cardinality.
 
-### 3.6 The sealer (layout 6+, now `LAYOUT_VERSION = 10`)
+### 3.6 The sealer (layout 6+, now `LAYOUT_VERSION = 11`)
 
 Per shard, on the owner (`src/shard/seal.rs`): a committed page is appended
 to its stream's pending row as a merge operand and held in memory by the
@@ -701,7 +700,7 @@ Authoritative launch verdicts live in [docs/READINESS.md](./docs/READINESS.md),
 open work in [docs/reviews/2026-09-hardening/NEXT-WORK.md](./docs/reviews/2026-09-hardening/NEXT-WORK.md),
 and the full wire contract in [docs/refactor/WIRE-MATRIX.md](./docs/refactor/WIRE-MATRIX.md).
 
-- **Built — storage and shard engine (`LAYOUT_VERSION = 10`):**
+- **Built — storage and shard engine (`LAYOUT_VERSION = 11`):**
   SlateDB 0.17.0 (`prisma/slatedb` fork) per-shard committer/acker pipeline
   with group-commit pump (`WAL_FLUSH_GAP_MS=100` write tier, D22); entity-tagged
   shard keyspaces (`src/keyspace.rs`, `src/shard/open_index.rs`); per-page

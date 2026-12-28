@@ -51,7 +51,7 @@ async fn a_new_log_records_its_layout_and_home_and_reopens() {
     let path = crate::sharddir::shard_db_path("01");
     let db = open(&store, &path).await.unwrap();
     let stored = db.get(&super::identity_key()).await.unwrap().unwrap();
-    assert_eq!(crate::crypto::hex(&stored), "0000000a00000001");
+    assert_eq!(crate::crypto::hex(&stored), "0000000b00000001");
     assert_eq!(
         super::identity_key(),
         [[0xFF; 16].as_slice(), b"Y"].concat()
@@ -74,7 +74,8 @@ async fn an_open_refuses_a_log_of_another_layout_or_home() {
     let cases = [
         ("a layout 7 log: rows and no identity", vec![tail]),
         ("a layout 8 identity", vec![identity(8, 2)]),
-        ("another home's identity", vec![identity(10, 3)]),
+        ("a layout 10 identity", vec![identity(10, 2)]),
+        ("another home's identity", vec![identity(11, 3)]),
     ];
     for (case, rows) in cases {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -91,7 +92,7 @@ async fn an_open_refuses_a_log_of_another_layout_or_home() {
             "{case}: {message}"
         );
         assert!(
-            message.contains("this binary's 0000000a00000002"),
+            message.contains("this binary's 0000000b00000002"),
             "{case}: {message}"
         );
         // The refusal wrote nothing: the log holds exactly what it held.
@@ -154,12 +155,12 @@ async fn a_log_at_an_operation_born_home_opens_only_with_its_identity_row() {
     assert_eq!(super::recorded_home(&db).await.unwrap(), Some(7));
     db.close().await.unwrap();
     let other: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    seed(&other, "shards/10-7", &[identity(10, 2)]).await;
+    seed(&other, "shards/10-7", &[identity(11, 2)]).await;
     let refusal = open(&other, "shards/10-7").await.err().unwrap();
     assert!(
         refusal
             .to_string()
-            .contains("this binary's 0000000a00000007"),
+            .contains("this binary's 0000000b00000007"),
         "{refusal}"
     );
     for path in [
@@ -266,6 +267,17 @@ fn tail(absorbed: u64, next: u64, bytes: u64) -> Vec<u8> {
     })
 }
 
+/// A native queue's tail.
+fn queue_tail(absorbed: u64, next: u64, bytes: u64) -> Vec<u8> {
+    crate::shard::encode_tail(&crate::shard::TailFields {
+        absorbed,
+        next,
+        unabsorbed_bytes: bytes,
+        is_queue: true,
+        ..Default::default()
+    })
+}
+
 /// An open of a log carrying the repair marker recomputes the unsealed index from every tail (S3a
 /// §4.1): the unsealed stream gains its 'W' row, the sealed one none, and the marker goes. Without
 /// the marker the same log's open reads only the index: the missing row stays missing and the
@@ -313,15 +325,14 @@ async fn an_open_repairs_a_stale_unsealed_member() {
     assert_eq!(ledger.unabsorbed_frame_bytes, 70);
 }
 
-/// A queue's tail is its own key (`hash ‖ 'Q' ‖ 't'`, S3b-DESIGN §5.1) and its unsealed pages
-/// are named in 'W' like a stream's: an open reads a member's tail by either key, so an indexed
-/// queue keeps its row and its bytes in the ledger with no repair, and a repair finds queue tails
-/// as it finds stream tails.
+/// A queue's tail is its stream's, marked (layout 11), and its unsealed pages are named in 'W'
+/// like any stream's: an indexed queue keeps its row and its bytes in the ledger with no repair,
+/// and a repair finds queue tails as it finds stream tails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn an_open_and_a_repair_read_a_queues_tail_as_they_read_a_streams() {
     let (indexed, unindexed) = ([4; 16], [5; 16]);
     let mut rows = vec![
-        (crate::shard::queue_tail_key(&indexed), tail(0, 3, 90)),
+        (crate::shard::tail_key(&indexed), queue_tail(0, 3, 90)),
         (super::unsealed_key(&indexed), Vec::new()),
     ];
     let plain = seeded("queue-open", &rows).await;
@@ -334,7 +345,7 @@ async fn an_open_and_a_repair_read_a_queues_tail_as_they_read_a_streams() {
         (90, vec![indexed]),
         "the queue's row stays and its bytes are counted"
     );
-    rows.push((crate::shard::queue_tail_key(&unindexed), tail(2, 6, 40)));
+    rows.push((crate::shard::tail_key(&unindexed), queue_tail(2, 6, 40)));
     let marked = seeded("queue-repair", &rows).await;
     let repair = super::repair_indexes(&marked).await.unwrap();
     assert_eq!(
@@ -622,7 +633,7 @@ async fn a_flushed_shards_open_reads_its_members_tails_in_bounded_round_trips() 
 /// **The ranged tail reads find what the point gets find** (fix 2): on one log of stream
 /// members, queue members, a member whose tail is sealed, one whose tail is gone and one whose
 /// tail cannot be decoded, among streams that are not members, the scans of `run_tails` and the
-/// gets of `member_tail` return the same tail for every member.
+/// point gets return the same tail for every member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn the_ranged_tail_reads_find_what_the_point_gets_find() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -634,13 +645,11 @@ async fn the_ranged_tail_reads_find_what_the_point_gets_find() {
     };
     let mut batch = slatedb::WriteBatch::new();
     for n in 0..200u32 {
-        let key = match n % 5 {
-            0 => crate::shard::queue_tail_key(&hash(n)),
-            _ => crate::shard::tail_key(&hash(n)),
-        };
+        let key = crate::shard::tail_key(&hash(n));
         let value = match n % 7 {
             0 => tail(3, 3, 0),
             1 => b"not a tail".to_vec(),
+            2 => queue_tail(0, 3, u64::from(n)),
             _ => tail(0, 3, u64::from(n)),
         };
         if n % 11 != 0 {
@@ -649,7 +658,7 @@ async fn the_ranged_tail_reads_find_what_the_point_gets_find() {
     }
     flushed(&db, batch).await;
     let members: Vec<[u8; 16]> = (0..200u32).filter(|n| n % 3 != 0).map(hash).collect();
-    let gets = super::tails_by_gets(&db, &members, false).await.unwrap();
+    let gets = super::tails_by_gets(&db, &members).await.unwrap();
     let scans = super::run_tails(&db, &members).await.unwrap();
     assert_eq!(scans, gets, "the same tail for every member");
     assert!(

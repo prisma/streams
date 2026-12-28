@@ -128,8 +128,9 @@ The public documentation keeps these three boundaries prominent.
 All queue state lives in the owning **shard database**, written by the shard
 committer and durable on the same watermark as appends. A queue's messages
 are the pages of its own stream (`h16 ‖ 'S' ‖ …`), sealed into segment
-objects like any stream's (S3b part 2); its other rows are keyed
-`h16 ‖ 'Q' ‖ family ‖ suffix`, its tail among them (layout 8, SPEC.md §3.3).
+objects like any stream's (S3b part 2), and its tail is its stream's, marked
+as a queue's by a flag bit (layout 11); its other rows are keyed
+`h16 ‖ 'Q' ‖ family ‖ suffix` (SPEC.md §3.3).
 Index keys are big-endian, so key order is numeric order.
 
 ### 5.1 Message record
@@ -255,8 +256,8 @@ state. So:
 ### 5.6 Queue streams on segments
 
 A queue's pages are its stream's pages (S3b part 2). A send stages them into
-the stream's pending row, as an append does; the tail (in the queue segment,
-`h16 ‖ 'Q' ‖ 't'`) keeps `absorbed`, and the unsealed index names the queue
+the stream's pending row, as an append does; the stream's tail keeps
+`absorbed` (a queue that never held a page has none), and the unsealed index names the queue
 while it holds unsealed pages. The sealer takes a queue stream like any
 other, with two rules of its own (`shard/seal/queue_cut.rs`): a queue chunk
 holds at most 1 MiB of pages and never crosses a range row's 4,096-offset
@@ -280,7 +281,7 @@ a message. A sweep whose lane is due below the sealed boundary answers
 |---|---|
 | the sealer (`shard/seal/steps.rs`, `seal/queue_cut.rs`) | seals queue pages into queue chunks (above) |
 | the unsealed index, the maintenance ledger and stall latch | count a queue's unsealed pages as any stream's |
-| the open's index read and repair (`shard/open_index.rs`) | read a member's tail by stream key, else queue key |
+| the open's index read and repair (`shard/open_index.rs`) | read a member's tail as any stream's |
 | billing | none: no billing row, no usage final |
 | stream read paths | refuse queue streams; queue views read through `prepare.rs` |
 
@@ -1134,7 +1135,7 @@ The verification plan (TLA+, Kani, DSTs, SDK, Layer B, pilot) is in
 | D16 | Wake-up egress | §9.2 egress policy with a versioned derived secret |
 | D17 | Queue storage | Superseded (revision 9, S3b part 2): a queue's pages are its stream's, sealed into segment objects and given back by the trim (§5.6, §8.2) |
 | D18 | Groups | Only `default` first; named groups under §8.5 |
-| D19 | Tail format | Superseded (revision 9): layout 8 keeps a queue's tail in the queue segment (`h16 ‖ 'Q' ‖ 't'`); no flag bit |
+| D19 | Tail format | Superseded twice: layout 8 kept a queue's tail in the queue segment (`h16 ‖ 'Q' ‖ 't'`); layout 11 keeps it with its stream's rows, marked by a flag bit |
 | D20 | Collection | The compaction trigger in the shared shard database for queue rows; queue pages are sealed into segments and trimmed (revision 9); a separate queue database only if shared compaction proves too costly |
 | D21 | Shard capacity | Superseded (revision 9, edge #246): five category slices of the shard's queue-state bound, fair per container then per queue; no reservations at creation (SCALING-DECISIONS Q11) |
 | D22 | Quiet-shard GC completion | Accept one residual L0 file per shard; a SlateDB patch only if Q0 shows it matters |

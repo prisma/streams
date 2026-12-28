@@ -581,66 +581,47 @@ async fn a_sweep_reads_ahead_the_lane_only_once_its_expiry_is_due() {
     assert!(answers.iter().all(|a| matches!(a, Ok(NqOut::Swept { .. }))));
 }
 
+/// A queue's tail is its stream's, marked as a queue's (layout 11): a cold
+/// load of either reads the one key, `hash ‖ 'S' ‖ 't'`, and knows a queue by
+/// the mark. A row where layout 10 kept a queue's tail is not looked at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn cold_native_queue_loads_queue_tail_key_before_stream_tail_key() {
-    let (e, db) = engine("nq-cold-tail-order").await;
-    let h = hash(0);
-    assert!(e.resident_handle(&h).is_none());
-    // Seed a cold queue state row and distinct queue-segment vs stream-segment
-    // tails solely to prove probe order: a cold native-queue load must hit
-    // queue_tail_key first and never probe tail_key when queue_tail_key exists.
-    db.put(keys::state(&h), StateRow::default().encode())
-        .await
-        .unwrap();
-    let queue_tail = crate::shard::TailFields {
-        next: 7,
-        absorbed: 7,
-        ..crate::shard::TailFields::default()
+async fn a_cold_queue_loads_from_its_streams_tail_alone() {
+    let (e, db) = engine("nq-cold-one-tail").await;
+    let tail = |next: u64, flags: u8| {
+        let mut raw =
+            crate::shard::test_support::encode_tail_for_tests(&crate::shard::TailFields {
+                next,
+                absorbed: next,
+                ..Default::default()
+            });
+        raw[33] = flags;
+        raw
     };
-    db.put(
-        crate::shard::queue_tail_key(&h),
-        crate::shard::test_support::encode_tail_for_tests(&queue_tail),
-    )
-    .await
-    .unwrap();
-    let decoy = crate::shard::TailFields {
-        next: 99,
-        absorbed: 99,
-        ..crate::shard::TailFields::default()
-    };
-    db.put(
-        crate::shard::tail_key(&h),
-        crate::shard::test_support::encode_tail_for_tests(&decoy),
-    )
-    .await
-    .unwrap();
-
-    let container = super::CONTAINER;
-    let cfg = QueueConfig::default();
+    for (n, flags) in [(0, 0b10), (1, 0)] {
+        let h = hash(n);
+        let mut before = crate::keyspace::queue_row(&h, 1);
+        before.push(b't');
+        db.put(before, tail(99, 0)).await.unwrap();
+        db.put(crate::shard::tail_key(&h), tail(7, flags))
+            .await
+            .unwrap();
+        let loaded = e.stream_handle(h).await.unwrap();
+        let next = loaded.state.lock().unwrap().durable.next;
+        let queue = loaded
+            .native_queue
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!((next, queue), (7, flags != 0), "flags {flags:#04b}");
+    }
+    // A queue whose stream has no page yet has no tail to find it by: its
+    // first operation says what it is.
+    let h = hash(2);
+    let (cfg, container) = (QueueConfig::default(), super::CONTAINER);
     on(&e, h, NqOp::Create { cfg, container }).await;
-    let loaded = e.resident_handle(&h).expect("handle reloaded");
-    assert_eq!(
-        loaded.state.lock().unwrap().durable.next,
-        7,
-        "cold native queue load must probe queue_tail_key before tail_key"
+    assert_eq!(db.get(crate::shard::tail_key(&h)).await.unwrap(), None);
+    let created = e.resident_handle(&h).expect("resident");
+    assert!(
+        created
+            .native_queue
+            .load(std::sync::atomic::Ordering::Relaxed)
     );
-    let again = e.queue_stream_handle(h).await.unwrap();
-    assert!(Arc::ptr_eq(&loaded, &again), "resident hit reuses handle");
-
-    // Plain stream_handle still probes tail_key before queue_tail_key.
-    let h2 = hash(1);
-    db.put(
-        crate::shard::queue_tail_key(&h2),
-        crate::shard::test_support::encode_tail_for_tests(&queue_tail),
-    )
-    .await
-    .unwrap();
-    db.put(
-        crate::shard::tail_key(&h2),
-        crate::shard::test_support::encode_tail_for_tests(&decoy),
-    )
-    .await
-    .unwrap();
-    let stream_loaded = e.stream_handle(h2).await.unwrap();
-    assert_eq!(stream_loaded.state.lock().unwrap().durable.next, 99);
 }

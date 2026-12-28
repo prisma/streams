@@ -175,15 +175,14 @@ impl CommitTransaction<'_> {
     /// bytes leave the maintenance ledger with its pending row, and the
     /// bytes it owned leave its project's usage in this group too. A
     /// native queue is purged the same way (S3b-DESIGN §5.9 step 4.2): its
-    /// tail is the queue segment's, and its delete left no other queue row
-    /// but its released intervals, which the purge's second step deletes.
+    /// delete left no queue row but its released intervals, which the
+    /// purge's second step deletes.
     pub(super) async fn stage_purge(&mut self, step: PurgeStep) {
         let PurgeStep { hash, prior, resp } = step;
         match self.purge_refusal(hash).await {
             Ok(Purged {
                 next,
                 unsealed,
-                queue,
                 usage,
             }) => {
                 let purged = crate::spill::gc::Head {
@@ -191,12 +190,7 @@ impl CommitTransaction<'_> {
                     head: next.max(prior.head),
                     ..prior
                 };
-                let tail = if queue {
-                    crate::shard::queue_tail_key(&hash)
-                } else {
-                    crate::shard::tail_key(&hash)
-                };
-                self.batch.delete(tail);
+                self.batch.delete(crate::shard::tail_key(&hash));
                 self.batch.delete(crate::spill::pending::pending_key(&hash));
                 self.batch
                     .delete(crate::shard::open_index::unsealed_key(&hash));
@@ -233,7 +227,6 @@ impl CommitTransaction<'_> {
             .stream_handle(hash)
             .await
             .map_err(|e| e.to_string())?;
-        let queue = handle.native_queue.load(Ordering::Relaxed);
         let st = handle
             .state
             .lock()
@@ -242,17 +235,15 @@ impl CommitTransaction<'_> {
         Ok(Purged {
             next: st.applied.next.max(st.durable.next),
             unsealed,
-            queue,
             usage: st.applied.usage.clone(),
         })
     }
 }
 
-/// What a purge takes of its stream: its live next offset, its unsealed bytes,
-/// whether it is a native queue, and its usage.
+/// What a purge takes of its stream: its live next offset, its unsealed bytes
+/// and its usage.
 struct Purged {
     next: u64,
     unsealed: u64,
-    queue: bool,
     usage: Option<crate::billing::tail_usage::TailUsage>,
 }

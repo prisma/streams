@@ -181,9 +181,9 @@ pub(crate) struct PersistedDescriptor {
 }
 
 /// The storage-layout generation this binary writes and the ONLY one it
-/// reads; no layout bridges (pre-launch hard cutover). Layout 10 keeps a stream
-/// consumer as one durable cursor row (`consumer_cursor`) and refuses layout 9.
-pub(crate) const LAYOUT_VERSION: u32 = 10;
+/// reads; no layout bridges (pre-launch hard cutover). Layout 11 keeps a native
+/// queue's tail with its stream's rows (`shard::rows`) and refuses layout 10.
+pub(crate) const LAYOUT_VERSION: u32 = 11;
 
 /// Seal-in-progress marker (audit P0). Present = Sealing: normal
 /// appends are refused, only the matching seal operation may write its

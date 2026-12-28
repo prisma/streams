@@ -2,10 +2,11 @@
 //! every per-entity key starts with the entity's hash, then a family byte, so
 //! a shard's rows (a bit prefix of the hash) are one contiguous key range.
 //!
-//! - `hash16 ‖ 'S'`: stream state — tails, producers and sequences, seal
-//!   fences, pending rows (unsealed pages) and consumer cursors;
-//! - `hash16 ‖ 'Q'`: every native-queue row (state, metadata, the indexes,
-//!   dedup, message pages, the queue stream's tail);
+//! - `hash16 ‖ 'S'`: stream state — tails, a native queue's among them,
+//!   producers and sequences, seal fences, pending rows (unsealed pages) and
+//!   consumer cursors;
+//! - `hash16 ‖ 'Q'`: every native-queue row (state, the indexes, deliveries,
+//!   dedup);
 //! - `FF×16 ‖ tag`: the sentinel, the shard's own rows (the seal directory,
 //!   refcounts, garbage, purge heads, the projects' usage). The hash `FF×16`
 //!   names no entity, so the sentinel sorts after every entity's rows and
@@ -138,18 +139,11 @@ pub(crate) fn stream_row(hash: &[u8; 16], extra: usize) -> Vec<u8> {
     k
 }
 
-/// The stream whose tail row `key` is (`hash ‖ 'S' ‖ 't'`); `None` for any
-/// other key, the sentinel's included.
+/// The stream or native queue whose tail row `key` is (`hash ‖ 'S' ‖ 't'`);
+/// `None` for any other key, the sentinel's included.
 pub(crate) fn tail_hash(key: &[u8]) -> Option<[u8; 16]> {
     let (hash, rest) = key.split_first_chunk::<16>()?;
     (rest == [STREAM, TAIL_TAG] && *hash != SENTINEL).then_some(*hash)
-}
-
-/// The queue whose tail `key` is (`hash ‖ 'Q' ‖ 't'`, S3b-DESIGN §5.1: a
-/// queue's tail is its own key), or `None` for any other key.
-pub(crate) fn queue_tail_hash(key: &[u8]) -> Option<[u8; 16]> {
-    let (hash, rest) = key.split_first_chunk::<16>()?;
-    (rest == [QUEUE_TAG, TAIL_TAG] && *hash != SENTINEL).then_some(*hash)
 }
 
 /// A queue row key: the queue's hash and the `'Q'` family byte, with room
@@ -189,7 +183,7 @@ mod tests {
 
     /// Every sentinel tag of layout 8 (S3a-DESIGN rev 3 §2.4), the reserved ones included: the seal's
     /// and the gc's (`tag`), and those whose writers land later in 4a, in S3b, S4 and S6.
-    pub(crate) const SENTINEL_TAGS: [u8; 18] = [
+    pub(crate) const SENTINEL_TAGS: [u8; 17] = [
         super::tag::DIRECTORY,
         super::tag::REFCOUNT,
         super::tag::POINTER,
@@ -202,7 +196,6 @@ mod tests {
         super::tag::IDENTITY,
         super::tag::UNSEALED,
         super::tag::REPAIR,
-        b'D', // queue debt index (reserved for #150)
         super::tag::TRIM_HINT,
         super::tag::QUEUE_GAUGE,
         super::tag::RELEASE,
@@ -300,6 +293,14 @@ mod tests {
             [Some(MergeRule::Drop); 2],
             "a source's own garbage and its pending releases are not the merged leaf's"
         );
+    }
+
+    /// The queue debt index #150 reserved `'D'` for was never written and no queue records debt
+    /// any more (layout 11): the byte is no sentinel tag, so it has no rule.
+    #[test]
+    fn the_retired_debt_tag_has_no_rule() {
+        assert_eq!(super::split_rules::split_rule(b'D'), None);
+        assert_eq!(super::merge_rules::merge_rule(b'D'), None);
     }
 
     /// A routed sentinel key names the entity hash its rule routes by: the sixteen bytes after the
@@ -426,6 +427,8 @@ mod tests {
         let others = [
             crate::spill::pending::pending_key(&[7; 16]),
             crate::consumer_cursor::key(&[7; 16], "t"),
+            crate::native_queue::keys::state(&[7; 16]),
+            [&queue_row(&[7; 16], 1)[..], b"t"].concat(),
             sentinel_tail,
             [&[7; 16][..], b"t"].concat(),
             [&tail[..], b"x"].concat(),
@@ -433,22 +436,6 @@ mod tests {
         ];
         for key in others {
             assert_eq!(tail_hash(&key), None, "{key:02x?}");
-        }
-        let queue = crate::shard::queue_tail_key(&[7; 16]);
-        assert_eq!(
-            (tail_hash(&queue), super::queue_tail_hash(&queue)),
-            (None, Some([7; 16]))
-        );
-        let mut sentinel_queue = SENTINEL.to_vec();
-        sentinel_queue.extend_from_slice(&[QUEUE_TAG, b't']);
-        let not_queue_tails = [
-            tail,
-            crate::native_queue::keys::state(&[7; 16]),
-            [&queue[..], b"x"].concat(),
-            sentinel_queue,
-        ];
-        for key in not_queue_tails {
-            assert_eq!(super::queue_tail_hash(&key), None, "{key:02x?}");
         }
     }
 }

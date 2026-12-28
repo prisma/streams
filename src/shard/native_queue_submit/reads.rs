@@ -28,7 +28,7 @@ use crate::native_queue::range::{RangeRow, index_of};
 use crate::native_queue::rows::{DeliveryRow, MessageFacts, StateRow, decode_scheduled};
 use crate::native_queue::{DeliveryView, NqRefusal, keys};
 use crate::shard::record::RangeReadError;
-use crate::shard::{Deliver, RingScan, ShardEngine, queue_tail_key, stored_tail};
+use crate::shard::{Deliver, RingScan, ShardEngine, stored_tail, tail_key};
 use crate::spill::pending::{PendingPages, pending_key};
 
 /// The sealed pages one pending view reads at most (one segment chunk).
@@ -288,7 +288,7 @@ impl QueueSnapshot<'_> {
     /// `SEALED_VIEW_BYTES` of them and always the first, through the one
     /// stream read path (S3b-DESIGN §6.2).
     async fn sealed(&self, from: u64, to: u64) -> Result<Vec<(u64, Bytes)>, RangeReadError> {
-        let handle = self.engine.queue_stream_handle(self.hash).await?;
+        let handle = self.engine.stream_handle(self.hash).await?;
         let window = RingScan {
             from,
             to,
@@ -307,7 +307,7 @@ impl QueueSnapshot<'_> {
     /// The queue's stream, read with its first page.
     async fn stream(&self) -> Result<&Stream, slatedb::Error> {
         let read = || async {
-            let tail = match self.log.get(queue_tail_key(&self.hash)).await? {
+            let tail = match self.log.get(tail_key(&self.hash)).await? {
                 Some(raw) => stored_tail(&raw)?,
                 None => Default::default(),
             };

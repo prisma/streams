@@ -33,7 +33,7 @@ fn restart(name: &str, db: &Arc<slatedb::Db>, old: Arc<ShardEngine>) -> Arc<Shar
 
 /// Every row under the queue's prefix, as (family, offset or time) pairs:
 /// the pages, scheduled index, scheduled-time, delivery and range rows by
-/// their first suffix field; the state row and the tail by family alone.
+/// their first suffix field; the state row by family alone.
 async fn rows(db: &slatedb::Db) -> Vec<(u8, u64)> {
     let from = crate::keyspace::queue_row(&HASH, 17);
     let mut to = from.clone();
@@ -192,7 +192,6 @@ async fn second_claim(e: &ShardEngine, run: &Run) -> Vec<(u64, u32)> {
             (m, 1),
             (m, 4),
             (keys::STATE, 0),
-            (b't', 0),
             (keys::RANGE, 0),
         ],
         "exact rows after the second claim: no row for 3, no retry for 0, no page row"
@@ -205,8 +204,7 @@ async fn second_claim(e: &ShardEngine, run: &Run) -> Vec<(u64, u32)> {
 }
 
 /// After the acks and a second restart, the clock passes 1's retention
-/// end: the sweep takes it into the gap, and only the state row and the
-/// tail remain.
+/// end: the sweep takes it into the gap, and only the state row remains.
 async fn expiry(e: &ShardEngine, run: &Run) {
     let retention = state(&run.db).await.cfg.retention_ms;
     set_clock(e, &run.db, run.c + 10_000 + retention).await;
@@ -233,7 +231,7 @@ async fn expiry(e: &ShardEngine, run: &Run) {
         (0, 0, 0, 1, 1, 4, 1)
     );
     assert_eq!(range(&run.db).await, None, "the empty range row is deleted");
-    assert_eq!(rows(&run.db).await, [(keys::STATE, 0), (b't', 0)]);
+    assert_eq!(rows(&run.db).await, [(keys::STATE, 0)]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]

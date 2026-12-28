@@ -125,25 +125,30 @@ async fn queue_rows(db: &slatedb::Db) -> Vec<u8> {
 }
 
 /// An untaken immediate message costs no queue row (S3b-DESIGN §3.4,
-/// §15.2 step 1): after 1,000 sends the queue's rows are its state row and
-/// its tail, the messages' pages in its stream's pending row; after their
-/// seal the same two rows and no pending row, every page read back from
-/// the segments in offset order.
+/// §15.2 step 1): after 1,000 sends the queue's one row is its state row,
+/// its tail is its stream's (layout 11) and the messages' pages are in its
+/// stream's pending row; after their seal the same and no pending row, every
+/// page read back from the segments in offset order. A queue that never held
+/// a page has no tail at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_thousand_untaken_immediate_messages_cost_no_queue_row() {
     let (e, db, _c) = clocked("nq-sealed-rows", QueueConfig::default()).await;
+    let one = vec![crate::native_queue::keys::STATE];
+    let tail = crate::shard::tail_key(&HASH);
+    assert_eq!(queue_rows(&db).await, one);
+    assert_eq!(db.get(&tail).await.unwrap(), None, "no page, no tail");
     for round in 0..10 {
         let batch = (0..100).map(|n| msg(&format!("m{round}-{n}"))).collect();
         op(&e, send_op(batch)).await.unwrap();
     }
-    let two = vec![crate::native_queue::keys::STATE, b't'];
     let pending = crate::spill::pending::pending_key(&HASH);
-    assert_eq!(queue_rows(&db).await, two);
+    assert_eq!(queue_rows(&db).await, one);
+    assert!(db.get(&tail).await.unwrap().is_some(), "its stream's tail");
     assert!(db.get(&pending).await.unwrap().is_some(), "the pages");
     let st = state(&db).await;
     assert_eq!((st.queued_messages, st.frontier), (1_000, 0));
     seal(&e).await;
-    assert_eq!(queue_rows(&db).await, two);
+    assert_eq!(queue_rows(&db).await, one);
     assert_eq!(db.get(&pending).await.unwrap(), None, "all sealed");
     let (pages, through) = e.prepare_queue_pages(HASH, usize::MAX).await.unwrap();
     assert_eq!(

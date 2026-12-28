@@ -131,8 +131,7 @@ pub(crate) async fn repair_indexes(db: &Db) -> Result<Repair, slatedb::Error> {
     let mut tails = std::collections::BTreeMap::new();
     let mut rows = db.scan(..).await?;
     while let Some(row) = rows.next().await? {
-        let tail = crate::keyspace::tail_hash(&row.key);
-        let Some(hash) = tail.or_else(|| crate::keyspace::queue_tail_hash(&row.key)) else {
+        let Some(hash) = crate::keyspace::tail_hash(&row.key) else {
             continue;
         };
         if let Ok(tail) = stored_tail(&row.value) {
@@ -168,16 +167,7 @@ pub(crate) async fn repair_indexes(db: &Db) -> Result<Repair, slatedb::Error> {
     Ok(repair)
 }
 
-/// An unsealed-index member's stored tail: a stream's, else a queue's (its own key, S3b-DESIGN
-/// §5.1), whose unsealed pages the index names as it names a stream's.
-async fn member_tail(db: &Db, hash: &[u8; 16]) -> Result<Option<bytes::Bytes>, slatedb::Error> {
-    match db.get(&super::tail_key(hash)).await? {
-        Some(raw) => Ok(Some(raw)),
-        None => db.get(&super::queue_tail_key(hash)).await,
-    }
-}
-
-/// The members' stored tails (`member_tail`), in `members`' order. Up to `TAIL_GETS` members they
+/// The members' stored tails, in `members`' order. Up to `TAIL_GETS` members they
 /// are read by point gets, `TAIL_GETS` at once; above it by ranged scans (GATE-DECISION-f5-pause-
 /// log-reads-2026-11-17, fix 2): the sorted members cut into at most `TAIL_RUNS` contiguous runs,
 /// each run's span scanned with the sentinel's scan options, so the store requests do not grow with
@@ -189,7 +179,7 @@ async fn member_tails(
     members: &[[u8; 16]],
 ) -> Result<Vec<Option<bytes::Bytes>>, slatedb::Error> {
     if members.len() <= TAIL_GETS {
-        return tails_by_gets(db, members, false).await;
+        return tails_by_gets(db, members).await;
     }
     let run = members.len().div_ceil(TAIL_RUNS);
     let runs: Vec<Vec<[u8; 16]>> = members.chunks(run).map(<[_]>::to_vec).collect();
@@ -201,46 +191,25 @@ async fn member_tails(
     Ok(runs.concat())
 }
 
-/// Each of `members`' tails by a point get, `TAIL_GETS` at once, in `members`' order: its stored
-/// tail (`member_tail`), or with `queues` its queue tail only.
+/// Each of `members`' tails by a point get, `TAIL_GETS` at once, in `members`' order.
 async fn tails_by_gets(
     db: &Db,
     members: &[[u8; 16]],
-    queues: bool,
 ) -> Result<Vec<Option<bytes::Bytes>>, slatedb::Error> {
     futures_util::stream::iter(members.iter().copied())
-        .map(|hash| async move {
-            if queues {
-                db.get(&super::queue_tail_key(&hash)).await
-            } else {
-                member_tail(db, &hash).await
-            }
-        })
+        .map(|hash| async move { db.get(&super::tail_key(&hash)).await })
         .buffered(TAIL_GETS)
         .try_collect()
         .await
 }
 
-/// The tails of one sorted run of members: a scan of their stream tails' span, then of the queue
-/// tails' span for the members it found no stream tail for; the members a scan did not reach (its
-/// bound) are read by gets, as `member_tail` reads them.
+/// The tails of one sorted run of members: a scan of their tails' span; the members it did not
+/// reach (its bound) are read by gets.
 async fn run_tails(db: &Db, run: &[[u8; 16]]) -> Result<Vec<Option<bytes::Bytes>>, slatedb::Error> {
     let (mut tails, reached) = scanned(db, run, super::tail_key).await?;
-    let rest = tails_by_gets(db, &run[reached..], false).await?;
+    let rest = tails_by_gets(db, &run[reached..]).await?;
     tails.truncate(reached);
     tails.extend(rest);
-    let queued: Vec<usize> = (0..reached).filter(|&i| tails[i].is_none()).collect();
-    if queued.is_empty() {
-        return Ok(tails);
-    }
-    let hashes: Vec<[u8; 16]> = queued.iter().map(|&i| run[i]).collect();
-    let (mut found, reached) = scanned(db, &hashes, super::queue_tail_key).await?;
-    let rest = tails_by_gets(db, &hashes[reached..], true).await?;
-    found.truncate(reached);
-    found.extend(rest);
-    for (i, tail) in queued.into_iter().zip(found) {
-        tails[i] = tail;
-    }
     Ok(tails)
 }
 
@@ -248,7 +217,7 @@ async fn run_tails(db: &Db, run: &[[u8; 16]]) -> Result<Vec<Option<bytes::Bytes>
 /// the sentinel's scan options: each hash's row at `key_of` it, if any, and how many of `hashes`
 /// the scan reached. It stops once it passed more than `ROWS_PER_MEMBER` rows per hash reached (plus
 /// one) or more than `RUN_BYTES` of keys and values, so sparse members in a large log do not turn
-/// the open into a full read: at most `TAIL_RUNS` × 2 × `RUN_BYTES` (8 MiB) per open, then gets.
+/// the open into a full read: at most `TAIL_RUNS` × `RUN_BYTES` (4 MiB) per open, then gets.
 async fn scanned(
     db: &Db,
     hashes: &[[u8; 16]],

@@ -154,7 +154,7 @@ async fn load_or_rebuild_covers_present_missing_and_corrupt() {
     );
     db.close().await.unwrap();
 
-    // 3. Corrupt tails are left out; a queue tail is not counted.
+    // 3. Corrupt tails are left out, and so is one the index does not name.
     let db = crate::keyspace::db_builder("m3/shard", store.clone())
         .build()
         .await
@@ -169,7 +169,7 @@ async fn load_or_rebuild_covers_present_missing_and_corrupt() {
     wb.put(tail_key(&[1; 16]), unsealed(300));
     wb.put(tail_key(&[4; 16]), b"broken tail");
     wb.put(tail_key(&[5; 16]), encode_tail(&ahead));
-    wb.put(queue_tail_key(&[6; 16]), unsealed(50));
+    wb.put(tail_key(&[6; 16]), unsealed(50));
     for hash in [[1; 16], [4; 16], [5; 16]] {
         wb.put(crate::shard::open_index::unsealed_key(&hash), []);
     }
