@@ -111,7 +111,7 @@
     "http_serve_drain": 58,
     "http_serve_http2_bounds": 31,
     "http_telemetry_append": 7,
-    "keyspace_filter": 37,
+    "keyspace_filter": 39,
     "keyspace_range": 24,
     "keyspace_split_rules": 14,
     "lane_cache": 83,

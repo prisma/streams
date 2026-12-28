@@ -764,6 +764,7 @@ async fn clone_merged(
             .create_clone_builder_from_source(spec(&first))
             .with_source(spec(&second))
             .with_initial_rows(rows.clone())
+            .with_initial_filter_policies(crate::keyspace::filter::policies())
             .build()
     })
     .await

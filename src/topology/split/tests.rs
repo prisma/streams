@@ -69,6 +69,45 @@ fn a_childs_seed_holds_its_rows_counts_and_identity_in_order() {
     );
 }
 
+/// **A child's seed table carries the shard log's own filter** (`keyspace::filter`), as every table
+/// its engine will write does: a reader skips a table by a filter of that name alone, so a seed under
+/// SlateDB's default one was read by every scan the child makes until a compaction rewrote it. `00`
+/// cloned into `000` at home 5: the one table under the child's path names the filter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_childs_seed_table_carries_the_shard_logs_filter() {
+    let store: std::sync::Arc<dyn object_store::ObjectStore> =
+        std::sync::Arc::new(object_store::memory::InMemory::new());
+    let path = crate::sharddir::shard_db_path("00");
+    let db = crate::keyspace::db_builder(path.as_str(), store.clone());
+    let parent = crate::shard::ShardEngine::start(
+        "00".to_string(),
+        std::sync::Arc::new(db.build().await.unwrap()),
+        store.clone(),
+        crate::shard::ShardConfig::default(),
+        None,
+        Default::default(),
+    );
+    let options = slatedb::config::CheckpointOptions::default();
+    let checkpoint = parent
+        .db
+        .create_checkpoint(slatedb::config::CheckpointScope::All, &options)
+        .await
+        .unwrap();
+    let child = super::Child {
+        prefix: "000".to_string(),
+        home: 5,
+        range: crate::keyspace::range::Range::of("000"),
+    };
+    let seed = seed_rows(&[], &Counts::default(), child.home);
+    super::clone_child(&parent, &checkpoint, &child, seed)
+        .await
+        .unwrap();
+    let path = crate::topology::model::born_home_path("000", 5);
+    let tables = crate::keyspace::filter::tests::tables_by_filter(&*store, &path).await;
+    assert_eq!(tables, (1, 1, 0), "(tables, the log's filter, the default)");
+    parent.begin_close();
+}
+
 /// **A split's future is `Send`**, so a supervised task (package 1's policy loop) can run it: it
 /// holds nothing across an await that cannot cross threads. The check is the compiler's; the test
 /// only names it.

@@ -329,6 +329,30 @@ async fn preparing_stands_collection_down_the_undo_resumes_it_an_idle_pair_drain
     drop(dir.shutdown(std::time::Duration::from_secs(5)).await);
 }
 
+/// **`M`'s seed table carries the shard log's own filter** (`keyspace::filter`), as a split's child's
+/// does: `00` and `01` cloned into `0` at home 4, the one table under `M`'s path names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn the_merged_logs_seed_table_carries_the_shard_logs_filter() {
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let dir = engines(&store);
+    let pair = super::Pair {
+        sources: [(opened(&dir, "00").await, 0), (opened(&dir, "01").await, 1)],
+        prefix: "0".to_string(),
+        home: 4,
+    };
+    let mut checkpoints = Vec::new();
+    for (source, _) in &pair.sources {
+        checkpoints.push(super::checkpointed(source, "op-m").await.unwrap().0);
+    }
+    super::clone_merged(&pair, &checkpoints, Vec::new())
+        .await
+        .unwrap();
+    let path = crate::topology::model::born_home_path("0", 4);
+    let tables = crate::keyspace::filter::tests::tables_by_filter(&*store, &path).await;
+    assert_eq!(tables, (1, 1, 0), "(tables, the log's filter, the default)");
+    drop(dir.shutdown(std::time::Duration::from_secs(5)).await);
+}
+
 /// `source`'s committer queue once it holds `n` operations, within 5 s.
 async fn queued(source: &crate::shard::ShardEngine, n: usize) -> usize {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

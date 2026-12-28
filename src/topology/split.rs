@@ -873,6 +873,7 @@ async fn clone_child(
             .build()
             .create_clone_builder_from_source(source)
             .with_initial_rows(rows.clone())
+            .with_initial_filter_policies(crate::keyspace::filter::policies())
             .build()
     })
     .await

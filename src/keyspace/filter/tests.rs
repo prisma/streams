@@ -7,12 +7,14 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures_util::TryStreamExt;
+use object_store::ObjectStoreExt;
 use slatedb::config::{FlushOptions, FlushType, Settings};
 use slatedb::{
     BloomFilterPolicy, Filter, FilterPolicy, FilterQuery, PrefixExtractor, RowEntry, ValueDeletable,
 };
 
-use super::{Head, NAME, ShardFilterPolicy, head_len};
+use super::{BITS_PER_KEY, Head, NAME, ShardFilterPolicy, head_len};
 
 use crate::config::validation::shard_settings;
 use crate::config::{CliArgs, MapEnvironment, ServerConfig};
@@ -66,6 +68,28 @@ fn range(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> FilterQuery {
         lower.map(Bytes::copy_from_slice),
         upper.map(Bytes::copy_from_slice),
     )
+}
+
+/// The tables stored under the log at `path`: how many, how many of them name this filter, and how
+/// many SlateDB's default one. A table names each filter it holds after the name's length.
+pub(crate) async fn tables_by_filter(
+    store: &dyn object_store::ObjectStore,
+    path: &str,
+) -> (usize, usize, usize) {
+    let own = object_store::path::Path::from(format!("{path}/compacted"));
+    let listed: Vec<_> = store.list(Some(&own)).try_collect().await.unwrap();
+    let default = BloomFilterPolicy::new(BITS_PER_KEY);
+    let mut named = [0; 2];
+    for table in &listed {
+        let raw = store.get(&table.location).await.unwrap();
+        let raw = raw.bytes().await.unwrap();
+        for (count, name) in named.iter_mut().zip([NAME, default.name()]) {
+            let length = u16::try_from(name.len()).unwrap().to_be_bytes();
+            let entry = [&length[..], name.as_bytes()].concat();
+            *count += usize::from(raw.windows(entry.len()).any(|at| at == entry));
+        }
+    }
+    (listed.len(), named[0], named[1])
 }
 
 /// A row leads with its entity's hash, or with the sentinel and its tag; a key too short for
@@ -217,6 +241,11 @@ fn an_absent_sentinel_family_is_ruled_out() {
 #[test]
 fn the_policy_names_itself_and_answers_prefixes_and_ranges() {
     let policy = ShardFilterPolicy::new(10);
+    let given: Vec<_> = super::policies()
+        .iter()
+        .map(|p| (p.name().to_owned(), p.estimate_size(1_000)))
+        .collect();
+    assert_eq!(given, [("streams_entity_bf_v1".to_owned(), 1_252)]);
     assert_eq!(policy.name(), "streams_entity_bf_v1");
     assert_eq!(NAME, "streams_entity_bf_v1");
     assert_eq!(Head.name(), "entity");

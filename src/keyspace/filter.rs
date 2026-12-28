@@ -84,6 +84,12 @@ impl ShardFilterPolicy {
     }
 }
 
+/// The policies a shard log's tables are written with: a clone's seed table takes them here, as
+/// `db_builder` gives its log's the same one.
+pub(crate) fn policies() -> Vec<Arc<dyn FilterPolicy>> {
+    vec![Arc::new(ShardFilterPolicy::new(BITS_PER_KEY))]
+}
+
 impl FilterPolicy for ShardFilterPolicy {
     fn name(&self) -> &str {
         NAME
@@ -147,4 +153,4 @@ impl Filter for EntityFilter {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
