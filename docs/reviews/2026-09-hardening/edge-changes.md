@@ -4756,7 +4756,7 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Who is affected:** an operator script that names more than 1,000 messages in one request, or sends both `ids` and `all`. The SDK's `cancel`, `discard`, `redrive` and `republish` pass the refusal on (the SDK never sends both).
 - **Pinning tests:** `dst::dst_tests::queue_views::an_operator_verb_takes_at_most_a_thousand_ids` (red before: `/v1/queues/ids:cancel: {"cancelled":2}`, `left: (200, None)`, `right: (400, Some("invalid_request"))`).
 - **Risk grade and reason:** low: the same limit as a send batch and a settle; the refused requests were the ones that stalled every other client of the shard.
-- **Status:** RATIFIED by the owner on 2026-12-27 (question Q7, answer (a)) for the 1,000-id limit. The `ids` with `all` refusal is the wave blueprint's; it was written there as existing behaviour and is new.
+- **Status:** RATIFIED by the owner on 2026-12-27 (question Q7, answer (a)) for the 1,000-id limit, and on 2026-12-28 for refusing `:redrive` with both `ids` and `all`.
 - **Check against commit:** written with the change.
 
 ### #320 (this record's commit) — The failed view's cursor names a place in the view, so a page starts right after the last one at any depth
@@ -4793,7 +4793,7 @@ None of these changes alters a status or code on a path that worked before, and 
   - `sdk/scripts/queue-ops.test.mjs`, `sdk/scripts/queue-wakeup.test.mjs`.
   - Removed with the verb: `product::queues::ops_tests`, `queue_segments::ops_*`, `nq_batch_executes_mixed_ops_and_handles_refusals_truthfully` (#289).
 - **Risk grade and reason:** medium: a route is removed and an unknown verb's status changes. The claim's leases and settles use the paths the two routes already use.
-- **Status:** RATIFIED by the owner on 2026-12-27 (Queues 10x Wave Q1, Q4(a)). The 404 of other unknown verbs, which the blueprint does not spell out, follows from its 404 of `:ops`.
+- **Status:** RATIFIED by the owner on 2026-12-27 (Queues 10x Wave Q1, Q4(a)), and on 2026-12-28 for `404` on `POST` to any unknown queue verb.
 - **Check against commit:** written with the change.
 
 ### #322 (this record's commit) — An operator's reads of a queue do not pass through its shard's committer
@@ -4811,7 +4811,7 @@ None of these changes alters a status or code on a path that worked before, and 
   - `shard::native_queue_tests::views::` (new): `a_view_shows_one_moment_whatever_the_queue_does_after_it`, `an_unflushed_send_is_in_no_view_until_it_is_durable`, `a_read_after_a_reply_shows_what_it_said`, `a_pending_page_ends_where_its_sealed_read_reached`, `a_pending_page_passes_the_messages_cancelled_before_it`, `a_view_asks_for_the_flush_nobody_else_will`, `a_view_of_a_missing_a_deleting_or_a_closed_queue_is_refused`.
   - Removed with the race it pinned: `queue_product::a_view_a_seal_races_at_every_attempt_answers_503_read_failed` (#262).
 - **Risk grade and reason:** low: fewer refusals and the same answers; the durability rule (G1) is kept by waiting for the snapshot's own sequence, not by a per-read durable cap, which could tear a page.
-- **Status:** awaiting the owner's ratification. The change itself is the wave's approved blueprint.
+- **Status:** RATIFIED by the owner on 2026-12-28.
 - **Check against commit:** written with the change.
 
 ### #323 (this record's commit) — A parked claim is answered when its message falls due, a pause, a delete and a close answer it at once, and a send wakes one claim a message
@@ -4832,7 +4832,7 @@ None of these changes alters a status or code on a path that worked before, and 
   - `a_batch_reaches_every_claim_that_can_take_part_of_it`;
   - and `shard::transaction::native_queue::wakes::tests::a_group_wakes_the_claims_that_can_find_something`, `shard::waiters::tests::a_wake_reaches_the_claims_it_names_and_no_later_one`.
 - **Risk grade and reason:** medium: a lost wake is no longer repaired within 5 s, so each rule that wakes, and each claim that leaves, has to be right; the wakes ride the group's durable dispatch, not the handler that sent the operation, which may be gone.
-- **Status:** awaiting the owner's ratification. The change itself is the wave's approved blueprint.
+- **Status:** RATIFIED by the owner on 2026-12-28.
 - **Check against commit:** written with the change.
 
 ### #324 (this record's commit) — Only requests that wrote something pay for a WAL upload
@@ -4847,7 +4847,7 @@ None of these changes alters a status or code on a path that worked before, and 
 - **Who is affected:** writers on a shard whose traffic is mostly empty claims: their writes now wait out the gap once the 8-token burst is spent, as on any other lightly written shard (at most 100 ms). Operators who read requests per flush see fewer.
 - **Pinning tests:** `shard::transaction_tests::a_group_counts_only_the_requests_that_staged_a_write` (red before: `one of 41 operations wrote`, `left: 41`, `right: 1`).
 - **Risk grade and reason:** low: it restores the pacing the owner decided (2026-10-07, 2026-12-13) for requests that cost no WAL byte; no answer changes.
-- **Status:** awaiting the owner's ratification. The change itself is the wave's approved blueprint.
+- **Status:** RATIFIED by the owner on 2026-12-28.
 - **Check against commit:** written with the change.
 
 ### #325 (this record's commit) — A project is billed for its native queues, in queue operations and nothing else
