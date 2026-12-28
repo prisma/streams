@@ -115,8 +115,6 @@ enum Kept {
     Paused,
     /// At one of the queue's own caps, or at its group's `maxInFlight`.
     Full,
-    /// At the shard's active or failed line, over its container's share.
-    Limited,
 }
 
 impl Kept {
@@ -125,7 +123,7 @@ impl Kept {
         NqOut::Claimed {
             deliveries: Vec::new(),
             paused: self == Self::Paused,
-            limited: self == Self::Limited,
+            limited: false,
             next_due_at: None,
             settled: Vec::new(),
             ended_ops: 0,
@@ -140,6 +138,8 @@ struct ClaimBudget {
     lease_until: i64,
     /// The queue clock of this claim.
     t: i64,
+    /// Over its container's share at the shard's bound: lease no live lane page.
+    limited: bool,
 }
 
 impl ClaimBudget {
@@ -189,10 +189,10 @@ impl CommitTransaction<'_> {
             return Ok(Kept::Full.answer());
         }
         // Over its container's share at the shard's bound (S3b-DESIGN
-        // §8.2-§8.3): nothing new, and the reply says why.
-        if self.nq_limited(st) {
-            return Ok(Kept::Limited.answer());
-        }
+        // §8.2-§8.3): lease nothing new from the lane, while due retries and
+        // due scheduled entries still drain so the bound can clear.
+        self.nq_flush_gauges(st);
+        let limited = self.nq_limited(st);
         let (candidates, after) = self.nq_candidates(local, st, (max, &prepared), t).await?;
         let mut budget = ClaimBudget {
             max,
@@ -200,6 +200,7 @@ impl CommitTransaction<'_> {
             bytes: 0,
             lease_until: t + lease_ms,
             t,
+            limited,
         };
         let out = self
             .nq_take(&hash, st, &candidates, (&mut budget, next))
@@ -216,13 +217,15 @@ impl CommitTransaction<'_> {
         if st.state_dirty || !out.is_empty() {
             Self::nq_tick(st, t);
         }
+        self.nq_flush_gauges(st);
         let left = self.nq_claimable(local, st);
         let next_due_at = if left.due { Some(t) } else { left.next };
+        let empty = out.is_empty();
         Ok(NqOut::Claimed {
-            next_due_at: next_due_at.filter(|_| out.is_empty()),
+            next_due_at: next_due_at.filter(|_| empty),
             deliveries: out,
             paused: false,
-            limited: false,
+            limited: empty && left.limited,
             settled: Vec::new(),
             ended_ops: 0,
         })
@@ -321,7 +324,7 @@ impl CommitTransaction<'_> {
             return None;
         }
         let step = at_frontier(page.marks, page.ts, st.state.cfg.retention_ms, budget.t);
-        if step == AtFrontier::Live && !budget.fits(page.bytes()) {
+        if step == AtFrontier::Live && (budget.limited || !budget.fits(page.bytes())) {
             return None;
         }
         self.nq_frontier_step(hash, st, page, step);

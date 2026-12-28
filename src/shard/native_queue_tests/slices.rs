@@ -6,7 +6,7 @@
 //! and has its scheduled and fresh-keyed sends refused. Nothing else is
 //! refused.
 #![cfg(test)]
-use super::{HASH, claim, clocked, msg, op, owner, send_op, settle, state};
+use super::{HASH, claim, clocked, msg, next_inline, op, owner, send_op, set_clock, settle, state};
 use crate::native_queue::{NqOp, NqOut, NqRefusal, QueueConfig, SendMessage, SettleKind, keys};
 use crate::shard::ShardEngine;
 use crate::shard::layout::queue_gauges::{self, QueueGauges};
@@ -384,4 +384,87 @@ async fn a_groups_later_queue_operations_keep_its_earlier_gauge_moves() {
     assert_eq!(kept, three, "every move of the group counts");
     let read = persisted(&db).await.shard();
     assert_eq!(read, three, "and its rows carry them");
+}
+
+/// **No livelock at the pooled bound (`#246` A1):** a queue whose scheduled and
+/// retrying rows hold the shard at the bound still leases those due entries so
+/// workers can ack and drain them, while holding back untaken lane messages
+/// until the bound clears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_queue_at_the_bound_still_claims_due_scheduled_and_retrying_messages_to_drain() {
+    let (e, db, c) = clocked("nq-slices-drain-bound", QueueConfig::default()).await;
+    e.layout.queue_gauges.set_bound_for_tests(500);
+    let s0 = next_inline(&db).await;
+    let s1 = s0 + 1;
+    let sent = vec![
+        msg("m0"),
+        scheduled("s0", c + 1_000),
+        scheduled("s1", c + 1_000),
+        msg("m1"),
+    ];
+    op(&e, send_op(sent)).await.unwrap();
+    let d0 = claim(&e, 1).await;
+    assert_eq!(d0[0].offset, 0);
+    let retry = SettleKind::Retry {
+        delay_ms: Some(1_000),
+    };
+    op(&e, settle(vec![(0, d0[0].lease_gen, retry)]))
+        .await
+        .unwrap();
+    assert!(e.layout.queue_gauges.shard() >= 500, "at the bound");
+    assert_eq!(
+        claim_on(&e, HASH, 10).await,
+        (vec![], true),
+        "lane m1 blocked while retry and scheduled are not yet due"
+    );
+
+    set_clock(&db, c + 1_000).await;
+    let claim_op = NqOp::Claim {
+        settle: Vec::new(),
+        max: 10,
+        max_bytes: 1 << 20,
+        lease_ms: Some(30_000),
+        prepared: Vec::new(),
+    };
+    let NqOut::Claimed {
+        deliveries,
+        limited,
+        ..
+    } = op(&e, claim_op).await.unwrap()
+    else {
+        panic!("claim answered non-claimed");
+    };
+    let got: Vec<u64> = deliveries.iter().map(|d| d.offset).collect();
+    assert_eq!(
+        (got, limited),
+        (vec![0, s0, s1], false),
+        "due retry and scheduled drain while untaken lane m1 stays held"
+    );
+    assert_eq!(
+        claim_on(&e, HASH, 10).await,
+        (vec![], true),
+        "lane m1 still held while the three leases hold the bound"
+    );
+    let acks = deliveries
+        .iter()
+        .map(|d| (d.offset, d.lease_gen, SettleKind::Ack))
+        .collect();
+    op(&e, settle(acks)).await.unwrap();
+    assert_eq!(e.layout.queue_gauges.shard(), 0, "bound cleared");
+    assert_eq!(
+        claim_on(&e, HASH, 10).await,
+        (vec![1], false),
+        "lane m1 drains once the bound clears"
+    );
+    let s = state(&db).await;
+    assert_eq!(
+        (
+            s.queued_messages,
+            s.scheduled,
+            s.leased,
+            s.retrying,
+            s.frontier
+        ),
+        (1, 0, 1, 0, 2)
+    );
 }

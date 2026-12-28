@@ -14,8 +14,10 @@ use crate::shard::waiters::QueueWake;
 pub(in crate::shard::transaction) struct Claimable {
     /// Paused or being deleted: a claim answers so at once.
     pub held: bool,
-    /// The leases the queue's caps, and its container's share of the shard's
-    /// state, leave now.
+    /// Over its container's share at the shard's bound: live lane pages are
+    /// held back while due retries and due scheduled entries still drain.
+    pub limited: bool,
+    /// The leases the queue's caps leave now.
     pub room: u64,
     /// Whether a message is due now, a sealed one that takes a prepared read
     /// included.
@@ -37,8 +39,9 @@ impl Claimable {
             return QueueWake::None;
         }
         let room = u32::try_from(after.room).unwrap_or(u32::MAX);
-        // Parked at a cap, no claim was told of any message, due or to come.
-        let freed = self.room == 0;
+        // Parked at a cap or held back by the shard bound, no claim was told
+        // of untaken lane work now freed to drain.
+        let freed = self.room == 0 || (self.limited && !after.limited);
         let count = match (after.due, freed) {
             (false, _) => 0,
             (true, true) => room,
@@ -62,15 +65,16 @@ impl CommitTransaction<'_> {
     pub(super) fn nq_claimable(&self, local: &StreamOverlay, st: &NativeStage) -> Claimable {
         let s = &st.state;
         let group = u64::from(s.cfg.group.max_in_flight);
+        let limited = self.nq_limited(st);
         let capped = s.leased + s.retrying >= s.cfg.max_open_deliveries
-            || s.failed >= s.cfg.max_failed_messages
-            || self.nq_limited(st);
+            || s.failed >= s.cfg.max_failed_messages;
         let (due, next) = match s.next_available_at() {
             Some(at) if at <= st.now => (true, None),
-            next => (s.frontier < local.fields.next, next),
+            next => (!limited && s.frontier < local.fields.next, next),
         };
         Claimable {
             held: s.paused || s.deleting,
+            limited,
             room: if capped {
                 0
             } else {
@@ -90,6 +94,7 @@ mod tests {
 
     const OPEN: Claimable = Claimable {
         held: false,
+        limited: false,
         room: 10,
         due: false,
         next: None,
@@ -103,13 +108,14 @@ mod tests {
         let held = Claimable { held: true, ..OPEN };
         let full = Claimable { room: 0, ..OPEN };
         let due = Claimable { due: true, ..OPEN };
+        let limited = |c: Claimable| Claimable { limited: true, ..c };
         let room = |room, c: Claimable| Claimable { room, ..c };
         let next = |at| Claimable {
             next: Some(at),
             ..OPEN
         };
         let leased = |c: Claimable| Claimable { delivered: 1, ..c };
-        let cases: [(&str, Claimable, Claimable, u32, QueueWake); 21] = [
+        let cases: [(&str, Claimable, Claimable, u32, QueueWake); 23] = [
             ("an ack with room", OPEN, OPEN, 0, Claims(0)),
             ("a send of three", OPEN, due, 3, Claims(3)),
             ("a send of thirty", OPEN, due, 30, Claims(10)),
@@ -161,6 +167,20 @@ mod tests {
             ("a sooner scheduled send", next(50), next(49), 0, Claims(1)),
             ("a later scheduled send", next(50), next(50), 0, Claims(0)),
             ("the next one cancelled", next(50), next(60), 0, Claims(0)),
+            (
+                "a retry due at the bound",
+                limited(OPEN),
+                limited(due),
+                1,
+                Claims(1),
+            ),
+            (
+                "the bound clears with lane work",
+                limited(OPEN),
+                due,
+                0,
+                Claims(10),
+            ),
         ];
         for (case, found, left, became_due, want) in cases {
             assert_eq!(found.wakes(left, became_due), want, "{case}");

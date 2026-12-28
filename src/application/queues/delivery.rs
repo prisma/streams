@@ -452,20 +452,19 @@ impl Drop for Turn<'_> {
 /// shard's queue state holds back looks again after `LIMITED_NAP`, since the
 /// queues that release that state are not its own and wake no claim of it.
 fn nap(limited: bool, next_due_at: Option<i64>) -> Duration {
-    if limited {
-        return LIMITED_NAP;
-    }
+    let cap = if limited { LIMITED_NAP } else { Duration::MAX };
     let Some(at) = next_due_at else {
-        return Duration::MAX;
+        return cap;
     };
     let ahead = at.saturating_sub(crate::shard::now_ms());
-    match u64::try_from(ahead) {
+    let due = match u64::try_from(ahead) {
         // The clock rounds down: a millisecond more is never early.
         Ok(ms) if ms > 0 => Duration::from_millis(ms.saturating_add(1)),
         // Due, and yet not leased: a seal took its page, or the claim passed
         // only what had expired. It goes on after a breath.
         _ => DUE_NAP,
-    }
+    };
+    due.min(cap)
 }
 
 /// A claim's committer arguments, reissued on each long-poll round.
@@ -707,5 +706,10 @@ mod nap_tests {
         for at in [now, now - 60_000, 0] {
             assert_eq!(nap(false, Some(at)), Duration::from_millis(20));
         }
+        assert!(
+            nap(true, Some(now + 400)) <= Duration::from_millis(405),
+            "a limited claim still wakes on time for a soon due retry or scheduled message"
+        );
+        assert_eq!(nap(true, Some(now + 60_000)), Duration::from_secs(5));
     }
 }

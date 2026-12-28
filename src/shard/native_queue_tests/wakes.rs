@@ -201,4 +201,37 @@ async fn a_capped_queue_wakes_no_claim_for_every_cap() {
     })
     .await;
     assert_eq!(n, 0, "a failure at the bound suppresses wakes");
+
+    // 5. At the bound, a due retry still wakes a claim so it can drain, and
+    //    clearing the bound with an untaken lane page wakes a claim for it.
+    let (e, _db, _c) = clocked("nq-wakes-bound-drain", QueueConfig::default()).await;
+    e.layout.queue_gauges.set_bound_for_tests(SMALL_BOUND);
+    op(&e, send_op(vec![msg("a"), msg("b"), msg("c")]))
+        .await
+        .unwrap();
+    let d = claim(&e, 2).await;
+    assert!(e.layout.queue_gauges.shard() >= SMALL_BOUND);
+    let retry_now = SettleKind::Retry { delay_ms: Some(0) };
+    let n = woken(&e, 1, async {
+        op(&e, settle(vec![(d[0].offset, d[0].lease_gen, retry_now)]))
+            .await
+            .unwrap();
+    })
+    .await;
+    assert_eq!(n, 1, "due retry at the bound wakes a claim");
+    let r = claim(&e, 1).await;
+    assert_eq!(r[0].offset, d[0].offset);
+    let n = woken(&e, 1, async {
+        op(
+            &e,
+            settle(vec![
+                (r[0].offset, r[0].lease_gen, SettleKind::Ack),
+                (d[1].offset, d[1].lease_gen, SettleKind::Ack),
+            ]),
+        )
+        .await
+        .unwrap();
+    })
+    .await;
+    assert_eq!(n, 1, "clearing the bound with lane work wakes a claim");
 }
