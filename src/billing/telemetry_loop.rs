@@ -275,7 +275,7 @@ const HANDOFF_MAX: Duration = Duration::from_secs(2);
 async fn terminal_round(state: &Arc<crate::http::AppState>, bound: Duration) {
     let round = async {
         // First, so the round's own seal takes what the last sweeps did.
-        super::queue_ops::meter_swept(state).await;
+        super::queue_ops::meter_swept(state);
         state.billing.seal_aged_reads(0);
         drain_once(state).await
     };

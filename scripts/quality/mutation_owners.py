@@ -429,8 +429,6 @@ OWNERS = (
     # row on 2026-10-12 (OWNER-DECISIONS-2 X1 (b)).
     owner('registry_catalog', 'src/registry/catalog.rs',
           'registry::catalog:: dst_tests::shared_cell_capacity::'),
-    owner('registry_containers', 'src/registry/catalog/containers.rs',
-          'registry::catalog::containers:: dst_tests::billing_queue_operations::'),
     owner('commit_handoff', 'src/shard/commit_handoff.rs', 'shard::'),
     owner('commit_handoff_loom_tests', 'src/shard/commit_handoff/loom_tests.rs',
           'shard::commit_handoff::'),

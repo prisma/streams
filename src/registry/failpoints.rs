@@ -15,16 +15,6 @@ impl Registry {
             .insert(project.to_string());
     }
 
-    /// Fail the next listing of the containers (`projects_of`).
-    pub(crate) fn fail_next_container_list(&self) {
-        // No project's id is empty.
-        self.fail_next_list.lock().unwrap().insert(String::new());
-    }
-
-    pub(super) fn take_fail_next_container_list(&self) -> bool {
-        self.fail_next_list.lock().unwrap().remove("")
-    }
-
     pub(super) fn take_fail_next_list(&self, project: &crate::tenant::ProjectId) -> bool {
         self.fail_next_list.lock().unwrap().remove(project.as_str())
     }

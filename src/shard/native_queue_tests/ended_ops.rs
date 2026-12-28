@@ -4,7 +4,7 @@
 //! stored size, wherever it ends.
 #![cfg(test)]
 use super::{
-    CONTAINER, HASH, claim, claim_op, clocked, msg, op, send_op, set_clock, settle, state, stored,
+    HASH, claim, claim_op, clocked, msg, op, owner, send_op, set_clock, settle, state, stored,
 };
 use crate::native_queue::{
     DAY_MS, DeliveryView, NqOp, NqOut, QueueConfig, SendMessage, SettleKind, queue_ops_for_bytes,
@@ -51,11 +51,9 @@ async fn ended(e: &ShardEngine, operation: NqOp) -> u64 {
         | NqOut::Settled { ended_ops, .. }
         | NqOut::Ended { ended_ops, .. } => ended_ops,
         NqOut::Swept {
-            container,
-            ended_ops,
-            ..
+            project, ended_ops, ..
         } => {
-            assert_eq!(container, CONTAINER);
+            assert_eq!(project, Some(owner()));
             ended_ops
         }
         other => panic!("it answered {other:?}"),
@@ -203,7 +201,7 @@ async fn a_sweep_of_two_turns_counts_both() {
     set_clock(&e, &db, c + 40 * DAY_MS).await;
     let swept = e.sweep_queue(HASH).await.unwrap();
     let NqOut::Swept {
-        container,
+        project,
         ended_ops,
         lane_sealed,
         ..
@@ -212,7 +210,7 @@ async fn a_sweep_of_two_turns_counts_both() {
         panic!("a sweep answered {swept:?}");
     };
     assert_eq!(
-        (container, ended_ops, lane_sealed),
-        (CONTAINER, 1 + 2 + 1, false)
+        (project, ended_ops, lane_sealed),
+        (Some(owner()), 1 + 2 + 1, false)
     );
 }

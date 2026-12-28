@@ -134,7 +134,7 @@ async fn rig(label: &str, cfg: QueueConfig) -> (super::super::super::tests::Rig,
             hash,
             NqOp::Create {
                 cfg,
-                container: [5; 16],
+                project: crate::shard::project("p"),
             },
         )
         .await;

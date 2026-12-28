@@ -410,29 +410,29 @@ impl ShardEngine {
                 next_deadline,
                 wake,
                 lane_sealed,
-                container,
+                project,
                 ended_ops,
             }) => Ok(NqOut::Swept {
                 next_deadline,
                 wake: wake.or(first),
                 lane_sealed,
-                container,
+                project,
                 ended_ops: ended.saturating_add(ended_ops),
             }),
             Ok(_) | Err(_) => swept,
         }
     }
 
-    /// The messages a sweep ended are its queue's container's to pay for (edge
+    /// The messages a sweep ended are its queue's project's to pay for (edge
     /// change #325): the next usage drain does.
     fn note_ended(&self, swept: &crate::native_queue::NqResult) {
         if let Ok(crate::native_queue::NqOut::Swept {
-            container,
+            project: Some(project),
             ended_ops: ended @ 1..,
             ..
         }) = swept
         {
-            self.swept_ops().note(*container, *ended);
+            self.swept_ops().note(project, *ended);
         }
     }
 

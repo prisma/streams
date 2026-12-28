@@ -30,11 +30,15 @@ mod views;
 mod wakes;
 
 const HASH: [u8; 16] = [9; 16];
-/// The container the tests' queues belong to, as the shard's gauges key it.
-const CONTAINER: [u8; 16] = [5; 16];
+/// The project the tests' queues belong to.
+const PROJECT: &str = "proj-test";
 /// How long a test waits for a committer reply: one that never comes fails
 /// the test instead of hanging it.
 const REPLY_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn owner() -> crate::tenant::ProjectId {
+    project(PROJECT)
+}
 
 /// The engine and its database.
 async fn engine(name: &str) -> (Arc<ShardEngine>, Arc<Db>) {
@@ -129,8 +133,8 @@ fn send_op(msgs: Vec<SendMessage>) -> NqOp {
 
 /// An operation that changes nothing: creating the queue that is there.
 async fn touch(e: &ShardEngine, cfg: QueueConfig) {
-    let container = CONTAINER;
-    let out = op(e, NqOp::Create { cfg, container }).await.unwrap();
+    let project = owner();
+    let out = op(e, NqOp::Create { cfg, project }).await.unwrap();
     assert!(matches!(out, NqOut::Config { created: false, .. }));
 }
 
@@ -139,7 +143,7 @@ async fn create(e: &ShardEngine, cfg: QueueConfig) {
         e,
         NqOp::Create {
             cfg,
-            container: CONTAINER,
+            project: owner(),
         },
     )
     .await
@@ -942,7 +946,7 @@ async fn a_queue_of_an_earlier_row_format_is_refused_as_such() {
     let (e, db) = engine("nq-format").await;
     create(&e, QueueConfig::default()).await;
     let mut raw = db.get(keys::state(&HASH)).await.unwrap().unwrap().to_vec();
-    raw[..4].copy_from_slice(&3u32.to_le_bytes());
+    raw[..4].copy_from_slice(&4u32.to_le_bytes());
     db.put(keys::state(&HASH), &raw).await.unwrap();
     // A fresh engine on the same log: the stage loads the row from the store.
     drop(e);
@@ -958,7 +962,7 @@ async fn a_queue_of_an_earlier_row_format_is_refused_as_such() {
     let read = e.queue_snapshot(HASH).await.map(drop);
     for answer in [claimed, read] {
         match answer {
-            Err(NqRefusal::Format(why)) => assert!(why.contains("version 3"), "{why}"),
+            Err(NqRefusal::Format(why)) => assert!(why.contains("version 4"), "{why}"),
             other => panic!("an earlier format answered {other:?}"),
         }
     }

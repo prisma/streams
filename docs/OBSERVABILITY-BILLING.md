@@ -260,12 +260,10 @@ wake-up) and the messages a deleted queue still held are none.
   the committer does not know the size of a page it no longer holds, so its
   operation is counted by the claim or the sweep that passes it.
 - The sweep ends messages no request asks about. Its shard notes their
-  operations by the container digest in the queue's rows, in memory
-  (`shard::layout::swept_ops`); each usage drain names the project, from the
-  requests this instance metered or else from one listing of the catalog's
-  containers, and meters them (`billing::queue_ops`). A store that fails leaves
-  them noted. A process that dies, or a shard that moves away, before the next
-  drain (8 s) loses them: never billed twice, at most once.
+  operations for the project the queue's state row names, in memory
+  (`shard::layout::swept_ops`), and each usage drain meters them
+  (`billing::queue_ops`). A process that dies, or a shard that moves away,
+  before the next drain (8 s) loses them: never billed twice, at most once.
 
 ---
 

@@ -24,7 +24,7 @@ async fn the_mark_records_each_queue_a_group_wrote_while_it_was_set() {
         other,
         NqOp::Create {
             cfg,
-            container: super::CONTAINER,
+            project: super::owner(),
         },
     )
     .await

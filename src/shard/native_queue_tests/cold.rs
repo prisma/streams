@@ -52,7 +52,7 @@ async fn on_each(e: &ShardEngine, op: impl Fn(u8) -> NqOp) -> Vec<NqOut> {
 async fn queues(e: &ShardEngine) {
     on_each(e, |_| NqOp::Create {
         cfg: QueueConfig::default(),
-        container: super::CONTAINER,
+        project: super::owner(),
     })
     .await;
 }
@@ -155,7 +155,7 @@ async fn cold_creates_read_each_missing_state_once_and_keep_the_committed_queue(
     let held = hold_native_state_reads("nq-cold-create");
     let create = || NqOp::Create {
         cfg: QueueConfig::default(),
-        container: super::CONTAINER,
+        project: super::owner(),
     };
     let ops = (0..QUEUES).map(|_| create()).collect();
     let (together, answers) = held_group(&e, &held, ops).await;
@@ -165,7 +165,7 @@ async fn cold_creates_read_each_missing_state_once_and_keep_the_committed_queue(
         assert!(matches!(answer, Ok(NqOut::Config { created: true, .. })));
         let raw = db.get(keys::state(&hash(n))).await.unwrap().unwrap();
         let state = StateRow::decode(&raw).unwrap();
-        assert_eq!(state.container, super::CONTAINER);
+        assert_eq!(state.project_id, Some(super::owner()));
         assert_eq!(state.queued_messages, 0);
     }
     assert_eq!(held.total(), usize::from(QUEUES));
@@ -188,7 +188,7 @@ async fn cold_create_does_not_replace_a_state_row_that_failed_to_decode() {
             h,
             NqOp::Create {
                 cfg: QueueConfig::default(),
-                container: super::CONTAINER,
+                project: super::owner(),
             },
         )
         .await;
@@ -615,8 +615,8 @@ async fn a_cold_queue_loads_from_its_streams_tail_alone() {
     // A queue whose stream has no page yet has no tail to find it by: its
     // first operation says what it is.
     let h = hash(2);
-    let (cfg, container) = (QueueConfig::default(), super::CONTAINER);
-    on(&e, h, NqOp::Create { cfg, container }).await;
+    let (cfg, project) = (QueueConfig::default(), super::owner());
+    on(&e, h, NqOp::Create { cfg, project }).await;
     assert_eq!(db.get(crate::shard::tail_key(&h)).await.unwrap(), None);
     let created = e.resident_handle(&h).expect("resident");
     assert!(

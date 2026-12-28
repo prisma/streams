@@ -294,7 +294,7 @@ mod tests {
         // One-message window [0, 1) with frontier == 1 skip-seals to 1; frontier == 0 stays 0.
         let mut state = StateRow {
             cfg: QueueConfig::default(),
-            container: [0x11; 16],
+            project_id: Some(crate::shard::project("p")),
             ..StateRow::default()
         };
         db.put(keys::state(&h), state.encode()).await.unwrap();
@@ -381,7 +381,7 @@ mod tests {
         let h = [0x64u8; 16];
         let state = StateRow {
             cfg: QueueConfig::default(),
-            container: [0x11; 16],
+            project_id: Some(crate::shard::project("p")),
             frontier: 2 * SPAN,
             leased: 1,
             scheduled: 1,
@@ -422,7 +422,7 @@ mod tests {
         // Plant corrupt DELIVERY and RANGE rows that would fail closed to 0 if read.
         let state = StateRow {
             cfg: QueueConfig::default(),
-            container: [0x11; 16],
+            project_id: Some(crate::shard::project("p")),
             frontier: 4,
             leased: 0,
             retrying: 0,
@@ -476,7 +476,7 @@ mod tests {
                 h,
                 NqOp::Create {
                     cfg: QueueConfig::default(),
-                    container: [0x12; 16],
+                    project: crate::shard::project("p"),
                 },
             )
             .await
@@ -527,7 +527,7 @@ mod tests {
         let h2 = [0x63u8; 16];
         let s2 = StateRow {
             cfg: QueueConfig::default(),
-            container: [0x12; 16],
+            project_id: Some(crate::shard::project("p")),
             frontier: 2,
             ..StateRow::default()
         };

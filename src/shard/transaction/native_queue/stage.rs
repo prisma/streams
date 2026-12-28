@@ -14,6 +14,8 @@ pub(in crate::shard::transaction) struct NativeStage {
     pub state: StateRow,
     /// Whether the queue exists (its state row was found or created).
     pub exists: bool,
+    /// The queue's container in the shard's gauges (`StateRow::container`).
+    pub container: [u8; 16],
     pub state_dirty: bool,
     /// Staged rows: `Some` put, `None` delete.
     pub rows: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
@@ -102,6 +104,7 @@ impl NativeStage {
 
     pub(in crate::shard::transaction) fn from_cached(state: StateRow) -> Self {
         Self {
+            container: state.container(),
             gauged: queue_gauges::categories(&state),
             loaded_frontier: state.frontier,
             state,
@@ -114,6 +117,7 @@ impl NativeStage {
         Self {
             state: StateRow::default(),
             exists: false,
+            container: [0; 16],
             state_dirty: false,
             rows: BTreeMap::new(),
             ranges: BTreeMap::new(),
@@ -148,6 +152,7 @@ impl NativeStage {
         };
         let state = StateRow::stored(hash, &raw)?;
         Ok(Self {
+            container: state.container(),
             gauged: queue_gauges::categories(&state),
             loaded_frontier: state.frontier,
             state,

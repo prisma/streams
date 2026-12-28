@@ -1843,7 +1843,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "24c456791aae691eedfbc0444c96a2d8e1c4508bbb38b17c937ae621ac76f9e8",
+    "function_sha256": "06fe5f74b46f47d199ce0af8506aff29309a4aedce92490b31032e0bfa2e1060",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_queue_operations.rs",
@@ -13203,13 +13203,15 @@
     "scenarios": []
   },
   {
-    "name": "swept_operations_wait_for_the_store_that_names_their_project",
+    "name": "swept_operations_are_billed_to_the_project_their_queue_names",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "5ef3590f1ead1241a9b9ff6ea5feb03a238249684416c45be6f75300f4839088",
+    "function_sha256": "0533c5f0af5230068e83842026fced519b0d6d77a61540b93dcbd5b3474739e7",
     "mechanisms": [],
-    "configuration": [],
+    "configuration": [
+      "let store = FaultStore::uniform(mem(), 0x325, FaultPlan::CLEAN);"
+    ],
     "file": "src/dst/tests/billing_queue_operations.rs",
     "scenarios": []
   },

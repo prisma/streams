@@ -3,8 +3,8 @@
 //! #325): one queue operation for every 64 KiB, or part of it, of each message
 //! a request writes, returns or ends, as the message is stored, and nothing
 //! else a stream is billed for. A message that expires unread ends in a sweep
-//! no request made: its project is billed for it all the same, though the
-//! queue's rows name the project only by a digest.
+//! no request made: its project is billed for it all the same, by the name
+//! the queue's state row holds.
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -252,7 +252,7 @@ async fn billed(state: &State, addr: std::net::SocketAddr, ops: u64) -> Value {
 /// process sends three messages of two sizes and a duplicate, and fails one.
 /// The next one over the same store never serves a request of the queue: its
 /// sweeper ends the two unread messages and the failed one, and the project is
-/// billed for them, found by the digest the queue's rows hold. The usage
+/// billed for them, by the name the queue's state row holds. The usage
 /// answer has the exact operations and no ingest, no read and no storage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_queues_bill_is_its_operations_and_its_expiry_is_billed_too() {
@@ -309,32 +309,39 @@ fn window(state: &State) -> Vec<(String, u64)> {
     rows.into_iter().map(row).collect()
 }
 
-/// **A sweep's operations are billed once their project is known.** A project
-/// this process metered nothing of is looked up in the catalog; while the store
-/// fails, its operations stay noted and the drain does its other work. A
-/// container the catalog does not have is given up, and a project found once is
-/// remembered: no listing answers for it again.
+/// **A sweep's operations are billed to the project the queue's own row names.**
+/// This process served no request that moved a message of the queue, and the
+/// store fails every listing of the projects there are: the two messages its
+/// sweeper ends are billed all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn swept_operations_wait_for_the_store_that_names_their_project() {
-    let (state, addr) = http_rig(mem()).await;
+async fn swept_operations_are_billed_to_the_project_their_queue_names() {
+    use crate::dst::{FaultPlan, FaultStore, ObjClass, StoreOp};
+    let store = FaultStore::uniform(mem(), 0x325, FaultPlan::CLEAN);
+    let (state, addr) = http_rig(store.clone()).await;
     let (status, _) = call(addr, "PUT", JOBS, "").await;
     assert_eq!(status, 201);
-    let (engine, _) = queue_of(&state, "jobs").await;
-    let [known, unknown] = [PROJECT, "proj-none"].map(crate::native_queue::keys::container_key);
-    engine.swept_ops().note(known, 1);
-    engine.swept_ops().note(known, 2);
-    engine.swept_ops().note(unknown, 5);
-    state.registry.fail_next_container_list();
-    crate::billing::drain_once(&state).await.unwrap();
-    assert_eq!(window(&state), []);
-    assert_eq!(engine.swept_ops().containers().len(), 2, "noted still");
-    crate::billing::drain_once(&state).await.unwrap();
-    assert_eq!(window(&state), [(PROJECT.to_owned(), 3)]);
-    assert!(engine.swept_ops().containers().is_empty());
-    engine.swept_ops().note(known, 4);
-    state.registry.fail_next_container_list();
-    crate::billing::drain_once(&state).await.unwrap();
-    assert_eq!(window(&state), [(PROJECT.to_owned(), 7)], "remembered");
+    let (engine, hash) = queue_of(&state, "jobs").await;
+    let unread = |body: &'static [u8]| crate::native_queue::SendMessage {
+        envelope: bytes::Bytes::from_static(body),
+        deliver_at: None,
+        dedup_tag: None,
+    };
+    let send = crate::native_queue::NqOp::Send {
+        messages: vec![unread(b"a"), unread(b"b")],
+        subkey: [3; 32],
+        key_version: 0,
+    };
+    engine.submit_native_queue(hash, send).await.unwrap();
+    expire(&engine, hash).await;
+    for _ in 0..100 {
+        store.fail_next_under(StoreOp::List, ObjClass::Other, "registry/v5/containers");
+        crate::billing::drain_once(&state).await.unwrap();
+        if !window(&state).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(window(&state), [(PROJECT.to_owned(), 2)]);
     engine_shutdown(&state).await;
 }
 
@@ -359,8 +366,7 @@ async fn a_graceful_stop_bills_what_the_last_sweeps_ended() {
     let within = std::time::Duration::from_secs(5);
     tokio::time::timeout(within, first).await.unwrap();
     let (engine, _) = queue_of(&state, "jobs").await;
-    let container = crate::native_queue::keys::container_key(PROJECT);
-    engine.swept_ops().note(container, 3);
+    engine.swept_ops().note(&crate::shard::project(PROJECT), 3);
     let report = rig.tasks.shutdown(within).await;
     assert!(report.aborted.is_empty(), "{report:?}");
     let rollup = crate::rollup::UsageRollup::open(state.data_store.clone(), "", &state.config);

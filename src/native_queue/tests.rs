@@ -191,6 +191,7 @@ fn rows_round_trip_exactly() {
     assert!(DeliveryRow::decode(&unknown).is_err(), "an unknown flag");
     let st = StateRow {
         clock: 77,
+        project_id: Some(crate::shard::project("p")),
         ..StateRow::default()
     };
     assert_eq!(StateRow::decode(&st.encode()).unwrap(), st);
@@ -233,7 +234,7 @@ fn populated_state() -> StateRow {
     s.scheduled = 1_000_013;
     s.inline_bytes = 1_000_017;
     s.range_bytes = 1_000_018;
-    s.container = *b"project-sixteen!";
+    s.project_id = Some(crate::shard::project("project-sixteen-"));
     s.counters = rows::Counters {
         sent: 2_000_001,
         delivered: 2_000_002,
@@ -279,17 +280,18 @@ fn the_state_row_is_a_fixed_binary_layout_that_round_trips_exactly() {
     let raw = row.encode();
     assert_eq!(
         raw.len(),
-        552,
+        556,
         "4 version + 112 cfg + 40 clock/cursor/frontier/lane expiry + 1 flags + 80 counts \
-         + 16 container + 104 counters + 24 debt + (4 + 40) url + (4 + 31) name \
-         + 4 wakeup version + 24 notify + 8 jitter + 48 floors + 8 roster = 552"
+         + 104 counters + 24 debt + (4 + 16) project + (4 + 40) url + (4 + 31) name \
+         + 4 wakeup version + 24 notify + 8 jitter + 48 floors + 8 roster = 556"
     );
-    assert_eq!(raw[..4], [4, 0, 0, 0], "the layout's version leads the row");
+    assert_eq!(raw[..4], [5, 0, 0, 0], "the layout's version leads the row");
     assert_eq!(
-        raw[237..253],
-        *b"project-sixteen!",
-        "the container after the flags and the ten counts"
+        raw[365..385],
+        *b"\x10\0\0\0project-sixteen-",
+        "the project after the flags, the counts, the counters and the debt"
     );
+    assert_eq!(row.container(), keys::container_key("project-sixteen-"));
     assert_eq!(
         raw[156], 0b1_1001,
         "flags after version, cfg, clock, cursor, frontier and lane expiry: cursor \
@@ -305,18 +307,27 @@ fn the_state_row_is_a_fixed_binary_layout_that_round_trips_exactly() {
         StateRow::decode(&trailing),
         Err("queue row: trailing bytes".to_owned())
     );
-    let mut v3 = raw.clone();
-    v3[..4].copy_from_slice(&3u32.to_le_bytes());
+    let mut v4 = raw.clone();
+    v4[..4].copy_from_slice(&4u32.to_le_bytes());
     assert_eq!(
-        StateRow::decode(&v3),
-        Err("queue state row: version 3".to_owned())
+        StateRow::decode(&v4),
+        Err("queue state row: version 4".to_owned())
+    );
+    let nameless = StateRow {
+        project_id: None,
+        ..row
+    };
+    assert_eq!(
+        StateRow::decode(&nameless.encode()),
+        Err("queue state row: project".to_owned()),
+        "a stored row names its project"
     );
     let mut not_utf8 = raw.clone();
-    not_utf8[381 + 4 + 40 + 4] = 0xFF;
+    not_utf8[385 + 4 + 40 + 4] = 0xFF;
     assert_eq!(
         StateRow::decode(&not_utf8),
         Err("queue row: not UTF-8".to_owned()),
-        "the name's first byte, after the debt and the URL"
+        "the name's first byte, after the project and the URL"
     );
     let mut unknown_flag = raw;
     unknown_flag[156] |= 0b10_0000;
@@ -346,7 +357,8 @@ fn state_row_flags_and_optional_fields_round_trip_distinctly() {
     let flags: Vec<u8> = encoded.iter().map(|raw| raw[156]).collect();
     assert_eq!(flags, [0, 0b1_1000, 0b10, 0b100]);
     let lens: Vec<usize> = encoded.iter().map(Vec::len).collect();
-    assert_eq!(lens, [469 + 31, 469 + 31 + 4 + 8, 500, 500]);
+    let base = 457 + 16 + 31;
+    assert_eq!(lens, [base, base + 4 + 8, base, base]);
     for (s, raw) in variants.iter().zip(&encoded) {
         assert_eq!(&StateRow::decode(raw).unwrap(), s);
     }

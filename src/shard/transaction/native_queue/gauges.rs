@@ -66,7 +66,7 @@ impl CommitTransaction<'_> {
         }
         let changed = self.engine.layout.queue_gauges.stage(
             &self.engine.prefix,
-            st.state.container,
+            st.container,
             (st.gauged, after),
         );
         if !changed {
@@ -90,6 +90,6 @@ impl CommitTransaction<'_> {
         self.engine
             .layout
             .queue_gauges
-            .limited(st.state.container, cat, bytes)
+            .limited(st.container, cat, bytes)
     }
 }

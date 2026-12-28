@@ -131,6 +131,7 @@ async fn native_queue_collection_captures_every_roster_queue_with_debt_and_only_
     let oldest = crate::shard::now_ms();
     for (tag, debt) in [(1u8, 300u64), (2, 0)] {
         let s = StateRow {
+            project_id: Some(crate::shard::project("p")),
             debt_bytes: debt,
             debt_generation: 7,
             debt_oldest_at: oldest,
@@ -370,7 +371,7 @@ async fn stored(r: &Rig, hash: [u8; 16]) -> StateRow {
 async fn indebted(r: &Rig, hash: [u8; 16], debt: u64) -> StateRow {
     let create = NqOp::Create {
         cfg: QueueConfig::default(),
-        container: [5; 16],
+        project: crate::shard::project("p"),
     };
     r.engine.submit_native_queue(hash, create).await.unwrap();
     let mut s = stored(r, hash).await;
@@ -801,6 +802,7 @@ async fn native_queue_collection_captures_every_roster_queue_past_the_first_page
         let mut hash = [0u8; 16];
         hash[..4].copy_from_slice(&i.to_be_bytes());
         let s = StateRow {
+            project_id: Some(crate::shard::project("p")),
             debt_bytes: 10,
             debt_generation: 1,
             debt_oldest_at: oldest - i64::from(i),
@@ -830,6 +832,7 @@ async fn flush_indebted_pairs(db: &Db, oldest: i64) -> (String, String) {
         let mut hash = [0u8; 16];
         hash[..4].copy_from_slice(&i.to_be_bytes());
         let s = StateRow {
+            project_id: Some(crate::shard::project("p")),
             debt_bytes: 1024,
             debt_generation: 1,
             debt_oldest_at: oldest + i64::from(i),

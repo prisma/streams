@@ -26,7 +26,6 @@ struct Inner {
     /// (`billing::replaced`). An async lock: nothing to poison.
     debt_cursor: tokio::sync::Mutex<Option<String>>,
     usage_acks: crate::shard::project_usage::UsageAcks,
-    containers: crate::billing::queue_ops::ContainerNames,
 }
 
 #[derive(Default)]
@@ -80,7 +79,6 @@ impl BillingService {
                 drain_progress: Default::default(),
                 debt_cursor: tokio::sync::Mutex::new(None),
                 usage_acks: Default::default(),
-                containers: Default::default(),
             }),
         }
     }
@@ -96,11 +94,6 @@ impl BillingService {
     }
 
     // -- read metering ------------------------------------------------
-
-    /// The projects this instance metered queue operations of.
-    pub(crate) fn containers(&self) -> &crate::billing::queue_ops::ContainerNames {
-        &self.inner.containers
-    }
 
     /// Meter one read against a billing identity.
     pub(crate) fn meter_read(

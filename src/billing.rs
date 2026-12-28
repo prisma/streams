@@ -476,7 +476,7 @@ pub(crate) async fn drain_once(
     // SPOOL DURABLY before anything can forget them (round-21 blocker 3). The
     // ledger is fed from the spool, and a spooled batch is deleted only after
     // `_usage` acknowledged: an outage accumulates on disk, not in memory.
-    queue_ops::meter_swept(state).await;
+    queue_ops::meter_swept(state);
     state.billing.seal_aged_reads(READ_FLUSH_INTERVAL_MS);
     let mut spooled_keys: Vec<Vec<u8>> = Vec::new();
     let mut memless = state.billing.read_drain(0);

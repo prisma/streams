@@ -326,7 +326,7 @@ async fn a_routine_seal_leaves_a_queues_untaken_tip_unsealed() {
             hash,
             NqOp::Create {
                 cfg: QueueConfig::default(),
-                container: [0x11; 16],
+                project: crate::shard::project("p"),
             },
         )
         .await
@@ -415,7 +415,7 @@ async fn a_seal_skips_uploading_a_resolved_queue_prefix_to_object_storage() {
             hash,
             NqOp::Create {
                 cfg: QueueConfig::default(),
-                container: [0x12; 16],
+                project: crate::shard::project("p"),
             },
         )
         .await
@@ -492,7 +492,7 @@ async fn a_seal_skips_only_resolved_prefixes_and_protects_live_references() {
             hash,
             NqOp::Create {
                 cfg: QueueConfig::default(),
-                container: [0x13; 16],
+                project: crate::shard::project("p"),
             },
         )
     };

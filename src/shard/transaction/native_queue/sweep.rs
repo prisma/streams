@@ -42,7 +42,7 @@ impl CommitTransaction<'_> {
             next_deadline: Self::nq_roster_target(st, t, Some(more_due)),
             wake,
             lane_sealed: due != 0 && due <= t && st.state.frontier < local.fields.absorbed,
-            container: st.state.container,
+            project: st.state.project_id.clone(),
             ended_ops: st.ended_ops,
         })
     }

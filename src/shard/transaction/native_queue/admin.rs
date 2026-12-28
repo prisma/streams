@@ -5,6 +5,7 @@ use super::stage::{NativeStage, family_range};
 use super::*;
 use crate::native_queue::rows::{DState, StateRow};
 use crate::native_queue::{GroupConfig, QueueConfig};
+use crate::tenant::ProjectId;
 
 /// Every row family a queue owns, deleted family by family (§8.2), its
 /// state row last. Its pages are its stream's, not rows of these families.
@@ -28,9 +29,9 @@ impl CommitTransaction<'_> {
         local: &mut StreamOverlay,
         hash: [u8; 16],
         st: &mut NativeStage,
-        create: (QueueConfig, [u8; 16]),
+        create: (QueueConfig, ProjectId),
     ) -> NqResult {
-        let (cfg, container) = create;
+        let (cfg, project) = create;
         cfg.validate().map_err(NqRefusal::InvalidConfig)?;
         if st.exists {
             if st.state.deleting {
@@ -49,9 +50,10 @@ impl CommitTransaction<'_> {
             cfg: cfg.clone(),
             jitter: keys::jitter_seed(&hash),
             frontier: local.fields.next,
-            container,
+            project_id: Some(project),
             ..StateRow::default()
         };
+        st.container = st.state.container();
         st.exists = true;
         Self::nq_tick(st, now_ms());
         Ok(NqOut::Config { cfg, created: true })

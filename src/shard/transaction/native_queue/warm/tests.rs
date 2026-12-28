@@ -170,8 +170,8 @@ async fn cold(name: &str, left: Left) -> (Arc<ShardEngine>, Arc<Counted>, Vec<De
     let e = open(name, &store).await;
     let mut cfg = QueueConfig::default();
     cfg.group.max_batch = 1_000;
-    let container = [5; 16];
-    on(&e, NqOp::Create { cfg, container }).await;
+    let project = crate::shard::project("p");
+    on(&e, NqOp::Create { cfg, project }).await;
     let third = MESSAGES / 3;
     let later = Some(now_ms() + 3_600_000);
     let leases = if left == Left::Mixed {

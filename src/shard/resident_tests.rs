@@ -221,7 +221,7 @@ async fn native_group(
 async fn touched_state(rig: &Rig, hash: [u8; 16]) -> crate::native_queue::rows::StateRow {
     let again = crate::native_queue::NqOp::Create {
         cfg: Default::default(),
-        container: [0; 16],
+        project: project("p"),
     };
     native_group(&rig.engine, hash, again).await.unwrap();
     rig.engine.hot_native_state(&hash).unwrap()
@@ -256,7 +256,7 @@ async fn native_queue_hot_rows_skip_store_reads_and_drop_on_reject() {
         hash,
         NqOp::Create {
             cfg: QueueConfig::default(),
-            container: [0xaa; 16],
+            project: project("p"),
         },
     )
     .await;
@@ -495,7 +495,7 @@ async fn keep_hot_rows_tracks_staged_native_queue_debt_deltas_and_clears_prev() 
     let hash = [0x99; 16];
     let create = NqOp::Create {
         cfg: QueueConfig::default(),
-        container: [7; 16],
+        project: project("p"),
     };
     rig.engine.submit_native_queue(hash, create).await.unwrap();
 

@@ -6,14 +6,14 @@
 //! (active, failed; the reply says `limited`) or has its scheduled or
 //! fresh-keyed sends refused (delayed, dedup). Nothing else is refused.
 #![cfg(test)]
-use super::{CONTAINER, HASH, claim, clocked, msg, op, send_op, settle, state};
+use super::{HASH, claim, clocked, msg, op, owner, send_op, settle, state};
 use crate::native_queue::{NqOp, NqOut, NqRefusal, QueueConfig, SendMessage, SettleKind, keys};
 use crate::shard::ShardEngine;
 use crate::shard::layout::queue_gauges::{self, QueueGauges};
 
-/// A second queue, of another container.
+/// A second queue, of another project.
 const OTHER: [u8; 16] = [4; 16];
-const OTHER_CONTAINER: [u8; 16] = [6; 16];
+const OTHER_PROJECT: &str = "proj-other";
 /// A bound whose slices are 300, 200, 200, 200 and 100 bytes.
 const SMALL_BOUND: u64 = 1_000;
 
@@ -37,11 +37,11 @@ async fn op_on(e: &ShardEngine, hash: [u8; 16], op: NqOp) -> Result<NqOut, NqRef
         .expect("the committer never answered")
 }
 
-/// Queue `OTHER` of `OTHER_CONTAINER` beside the test's own.
+/// Queue `OTHER` of `OTHER_PROJECT` beside the test's own.
 async fn other_queue(e: &ShardEngine) {
     let create = NqOp::Create {
         cfg: QueueConfig::default(),
-        container: OTHER_CONTAINER,
+        project: crate::shard::project(OTHER_PROJECT),
     };
     let out = op_on(e, OTHER, create).await.unwrap();
     assert!(matches!(out, NqOut::Config { created: true, .. }));
@@ -289,7 +289,7 @@ async fn a_fresh_keyed_send_over_its_share_at_the_dedup_line_is_refused_and_a_du
         NqRefusal::ShardQueueStateFull
     );
     let s = state(&db).await;
-    assert_eq!((s.container, s.dedup_entries), (CONTAINER, 2));
+    assert_eq!((s.project_id, s.dedup_entries), (Some(owner()), 2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
@@ -322,7 +322,8 @@ async fn a_group_whose_batch_was_not_written_leaves_the_sums_as_the_rows_hold_th
         "the send's group settled as written"
     );
     // As a group that staged a move and was rejected: nothing written.
-    gauges.apply("test", CONTAINER, ([0; 5], [0, 0, 0, 1_000, 0]));
+    let container = keys::container_key(super::PROJECT);
+    gauges.apply("test", container, ([0; 5], [0, 0, 0, 1_000, 0]));
     assert_eq!(gauges.shard()[3], 1_336);
     super::touch(&e, QueueConfig::default()).await;
     assert_eq!(

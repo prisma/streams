@@ -329,7 +329,7 @@ async fn the_cleaners_read_gives_each_chunk_its_latest_hold() {
     assert_eq!(e.queue_view(&NEIGHBOUR).await.unwrap(), QueueView::NotQueue);
     let create = NqOp::Create {
         cfg,
-        container: super::CONTAINER,
+        project: super::owner(),
     };
     e.submit_native_queue(NEIGHBOUR, create).await.unwrap();
     e.submit_native_queue(NEIGHBOUR, NqOp::BeginDelete)
@@ -478,7 +478,7 @@ async fn a_purge_decrements_no_chunk_the_trim_released() {
     let neighbour = |op| e.submit_native_queue(NEIGHBOUR, op);
     let create = NqOp::Create {
         cfg: QueueConfig::default(),
-        container: super::CONTAINER,
+        project: super::owner(),
     };
     neighbour(create).await.unwrap();
     send_sealed(&e, msg("a")).await;

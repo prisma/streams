@@ -5,8 +5,6 @@
 //! object key names.
 use super::*;
 
-mod containers;
-
 /// A stored descriptor a page reads is at most this long; a longer one
 /// fails its page closed.
 const MAX_DESCRIPTOR_BYTES: usize = 128 * 1024;

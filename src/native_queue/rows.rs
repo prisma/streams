@@ -15,7 +15,8 @@
 //! leased, retrying, failed, dedup_entries, gap_count, scheduled u64; the 11
 //! counters
 //! (13) u64 in struct order; debt_bytes u64, debt_oldest_at i64,
-//! debt_generation u64; wakeup_url (u32 length + UTF-8) when present;
+//! debt_generation u64; project_id (u32 length + UTF-8); wakeup_url (u32
+//! length + UTF-8) when present;
 //! wakeup_name (u32 length + UTF-8); wakeup_version u32;
 //! last_useful_claim_at, last_notified_at, notify_backoff_ms i64; jitter
 //! u64; floors avail, leases, retries, fail_expiry, dedup_expiry,
@@ -23,13 +24,14 @@
 use serde::{Deserialize, Serialize};
 
 use super::{Backoff, GroupConfig, NqRefusal, QueueConfig};
+use crate::tenant::ProjectId;
 
 /// The state row's layout version: the first four bytes of every state
 /// row, and the only one `StateRow::decode` accepts.
-pub(crate) const STATE_ROW_VERSION: u32 = 4;
-/// The state row's length without its variable parts (the wake-up URL and
-/// name bytes, the URL's length, `roster_at`).
-const STATE_ROW_FIXED: usize = 469;
+pub(crate) const STATE_ROW_VERSION: u32 = 5;
+/// The state row's length without its variable parts (the project id, the
+/// wake-up URL and name bytes, the URL's length, `roster_at`).
+const STATE_ROW_FIXED: usize = 457;
 const FLAG_CURSOR_STARTED: u8 = 1;
 const FLAG_PAUSED: u8 = 1 << 1;
 const FLAG_DELETING: u8 = 1 << 2;
@@ -138,8 +140,9 @@ pub(crate) struct StateRow {
     /// Stored bytes of the queue's range rows (keys, values, entry
     /// overhead).
     pub range_bytes: u64,
-    /// The queue's container, as the shard's gauges key it.
-    pub container: [u8; 16],
+    /// The project the queue is billed to. `None` only in the row of a queue
+    /// that does not exist, which is never stored.
+    pub project_id: Option<ProjectId>,
     pub counters: Counters,
     /// Deletion debt (§8.2 stage 2): bytes deleted and not yet collected.
     pub debt_bytes: u64,
@@ -241,8 +244,10 @@ impl StateRow {
     /// The row in the module's layout, `STATE_ROW_VERSION` first.
     pub(crate) fn encode(&self) -> Vec<u8> {
         let url = self.wakeup_url.as_deref();
+        let project = self.project_id.as_ref().map_or("", ProjectId::as_str);
         let mut v = Vec::with_capacity(
             STATE_ROW_FIXED
+                + project.len()
                 + url.map_or(0, |u| 4 + u.len())
                 + self.wakeup_name.len()
                 + self.roster_at.map_or(0, |_| 8),
@@ -276,7 +281,6 @@ impl StateRow {
             .map(u64::to_le_bytes)
             .as_flattened(),
         );
-        v.extend_from_slice(&self.container);
         self.counters.put(&mut v);
         v.extend_from_slice(
             [
@@ -286,6 +290,7 @@ impl StateRow {
             ]
             .as_flattened(),
         );
+        put_str(&mut v, project);
         if let Some(url) = url {
             put_str(&mut v, url);
         }
@@ -370,14 +375,12 @@ impl StateRow {
         let scheduled = r.u64()?;
         let inline_bytes = r.u64()?;
         let range_bytes = r.u64()?;
-        let container: [u8; 16] = r
-            .bytes(16)?
-            .try_into()
-            .map_err(|_| "queue state row: container")?;
         let counters = Counters::read(&mut r)?;
         let debt_bytes = r.u64()?;
         let debt_oldest_at = r.i64()?;
         let debt_generation = r.u64()?;
+        let project_id = ProjectId::new(&r.string()?);
+        let project_id = project_id.map_err(|_| "queue state row: project")?;
         let wakeup_url = if flags & FLAG_WAKEUP_URL != 0 {
             Some(r.string()?)
         } else {
@@ -416,7 +419,7 @@ impl StateRow {
             scheduled,
             inline_bytes,
             range_bytes,
-            container,
+            project_id: Some(project_id),
             counters,
             debt_bytes,
             debt_oldest_at,
@@ -432,6 +435,13 @@ impl StateRow {
             roster_at,
         })
     }
+
+    /// The queue's container as the shard's gauges key it: its project's.
+    pub(crate) fn container(&self) -> [u8; 16] {
+        let project = self.project_id.as_ref();
+        project.map_or([0; 16], |p| super::keys::container_key(p.as_str()))
+    }
+
     /// When the queue's next message falls due by time alone: the earlier of
     /// the first scheduled message past the cursor and the first retry, by
     /// their indexes' floors, so never later than the truth and at worst a

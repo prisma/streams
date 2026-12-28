@@ -14,7 +14,7 @@
 //! - **The waiters** (`shard::waiters`): what each stream's parked readers
 //!   wait on, whether or not its handle is resident.
 //! - **The sweeps' queue operations** (`swept_ops`): what the messages the
-//!   sweeper ended count, by container, until the usage drain bills them.
+//!   sweeper ended count, by project, until the usage drain bills them.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;

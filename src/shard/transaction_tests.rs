@@ -535,8 +535,8 @@ async fn a_group_counts_only_the_requests_that_staged_a_write() {
         prepared: Vec::new(),
     };
     let cfg = QueueConfig::default();
-    let container = [5; 16];
-    let create = NqOp::Create { cfg, container };
+    let project = project("p");
+    let create = NqOp::Create { cfg, project };
     engine.submit_native_queue(QUEUE, create).await.unwrap();
     let (first, first_reply) = fixture.append(HASH, 0, AppendFinish::Open);
     fixture.commit(vec![first]).await;

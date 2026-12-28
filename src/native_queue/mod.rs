@@ -19,6 +19,8 @@ pub(crate) mod wakeup;
 
 use serde::{Deserialize, Serialize};
 
+use crate::tenant::ProjectId;
+
 /// The persisted queue kind (§4, D17): a queue's stream descriptor carries
 /// this content type, the format of the envelopes its records hold. A
 /// stream of this kind is reached only through `/v1/queues`.
@@ -269,8 +271,8 @@ pub(crate) type PreparedPage = (u64, bytes::Bytes);
 pub(crate) enum NqOp {
     Create {
         cfg: QueueConfig,
-        /// The queue's container (`keys::container_key`).
-        container: [u8; 16],
+        /// The project the queue is billed to.
+        project: ProjectId,
     },
     Update {
         group: GroupConfig,
@@ -529,9 +531,9 @@ pub(crate) enum NqOut {
         /// boundary, whose pages the committer does not hold: a sweep with
         /// them prepared walks it (S3b-DESIGN §6.2).
         lane_sealed: bool,
-        /// The queue's container, and the queue operations of the messages the
+        /// The queue's project, and the queue operations of the messages the
         /// sweep ended for it.
-        container: [u8; 16],
+        project: Option<ProjectId>,
         ended_ops: u64,
     },
     Wakeup {
