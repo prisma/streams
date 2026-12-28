@@ -1,13 +1,12 @@
-//! The rows a group leaves on its streams' resident handles
+//! What a group leaves on its streams' resident handles
 //! (`shard::resident`).
 use super::CommitTransaction;
 use crate::keyspace::EntityHash;
 
 impl CommitTransaction<'_> {
-    /// Leave every staged stream's native queue hot rows
-    /// on its handle (its billing meta rides its applied tail, layout 6 f3)
-    /// with the wakes the group owes the queue's parked claims,
-    /// note what each took for the next heartbeat (`resident::growth`), and
+    /// Leave every staged native queue's frontier on its handle with the wakes
+    /// the group owes the queue's parked claims (a stream's billing meta rides
+    /// its applied tail, layout 6 f3), note what each took for the next heartbeat (`resident::growth`), and
     /// settle staged queue gauge moves in memory. Called once the group
     /// can no longer be refused before its write: a failed write retires the
     /// engine and its handles with it.
@@ -43,13 +42,9 @@ impl CommitTransaction<'_> {
 }
 
 fn keep_stream_hot(local: &mut super::overlay::StreamOverlay) {
-    let native = local.queue.native.take();
-    if let Some(st) = &native {
+    if let Some(st) = local.queue.native.take() {
         local.handle.owe_claims(st.wake);
+        let frontier = st.exists.then_some(st.state.frontier);
+        local.handle.keep_native_frontier(frontier);
     }
-    local.handle.hot(|hot| {
-        if let Some(st) = native {
-            hot.keep_native(st.state, st.exists, st.rows);
-        }
-    });
 }

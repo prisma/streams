@@ -152,7 +152,7 @@ async fn a_capped_queue_wakes_no_claim_for_every_cap() {
 
     // 1. `max_open_deliveries` alone: `999 + 1 == 1_000` (kills `+ -> *`, `+ -> -`, `>= -> >`).
     let (e, db, _c) = clocked("nq-wakes-cap-open", cfg.clone()).await;
-    edit_state(&e, &db, |s| {
+    edit_state(&db, |s| {
         s.leased = 999;
         s.retrying = 1;
     })
@@ -165,7 +165,7 @@ async fn a_capped_queue_wakes_no_claim_for_every_cap() {
 
     // 2. `max_failed_messages` alone.
     let (e, db, _c) = clocked("nq-wakes-cap-failed", cfg).await;
-    edit_state(&e, &db, |s| s.failed = 1_000).await;
+    edit_state(&db, |s| s.failed = 1_000).await;
     let n = woken(&e, 1, async {
         op(&e, send_op(vec![msg("failed")])).await.unwrap();
     })

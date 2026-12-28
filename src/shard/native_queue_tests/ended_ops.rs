@@ -166,7 +166,7 @@ async fn an_expired_message_counts_in_the_claim_or_the_sweep_that_ends_it() {
     let (e, db, c) = clocked("nq-ops-expiry", QueueConfig::default()).await;
     let due = || at(large(), c + 1_000);
     send(&e, vec![msg("a"), due()]).await;
-    set_clock(&e, &db, c + 1_000 + RETENTION).await;
+    set_clock(&db, c + 1_000 + RETENTION).await;
     assert_eq!(ended(&e, claim_op(1)).await, 1 + 2, "passed by a claim");
 
     let c = c + 1_000 + RETENTION;
@@ -176,12 +176,12 @@ async fn an_expired_message_counts_in_the_claim_or_the_sweep_that_ends_it() {
     let fail = settle(vec![of(&d[0], SettleKind::Fail)]);
     assert_eq!(ended(&e, fail).await, 0);
     assert_eq!(ended(&e, cancel(5)).await, 0);
-    set_clock(&e, &db, c + DAY_MS).await;
+    set_clock(&db, c + DAY_MS).await;
     assert_eq!(ended(&e, sweep()).await, 0, "a lease expired");
-    set_clock(&e, &db, c + 1_000 + RETENTION).await;
+    set_clock(&db, c + 1_000 + RETENTION).await;
     let lane_and_scheduled = 2 + 1 + 2;
     assert_eq!(ended(&e, sweep()).await, lane_and_scheduled);
-    set_clock(&e, &db, c + 40 * DAY_MS).await;
+    set_clock(&db, c + 40 * DAY_MS).await;
     let failed = state(&db).await.failed;
     assert_eq!(ended(&e, sweep()).await, failed);
     assert!(failed >= 1);
@@ -198,7 +198,7 @@ async fn a_sweep_of_two_turns_counts_both() {
     ended(&e, settle(vec![of(&d[0], SettleKind::Fail)])).await;
     let requested = crate::shard::seal::Trigger::Requested;
     assert_eq!(e.seal_once(requested).await.unwrap().pages, 3);
-    set_clock(&e, &db, c + 40 * DAY_MS).await;
+    set_clock(&db, c + 40 * DAY_MS).await;
     let swept = e.sweep_queue(HASH).await.unwrap();
     let NqOut::Swept {
         project,

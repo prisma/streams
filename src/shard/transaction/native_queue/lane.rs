@@ -44,7 +44,12 @@ impl CommitTransaction<'_> {
             return Ok(row.clone());
         }
         let key = keys::range(hash, offset);
-        let raw = self.nq_get(st, &key).await.map_err(NqRefusal::Internal)?;
+        // A queue that stores no range row has none to read.
+        let raw = if st.state.range_bytes == 0 {
+            None
+        } else {
+            self.nq_get(st, &key).await.map_err(NqRefusal::Internal)?
+        };
         let row = match &raw {
             Some(raw) => RangeRow::decode(raw).map_err(NqRefusal::Internal)?,
             None => RangeRow::default(),

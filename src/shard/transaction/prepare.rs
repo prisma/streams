@@ -1,6 +1,5 @@
 use super::consumer_cursor::CursorRows;
 use super::*;
-use crate::shard::resident::HotRow;
 use futures_util::StreamExt;
 
 /// At most this many cold streams of a group load at once. A cell of tiny
@@ -88,23 +87,12 @@ impl CommitTransaction<'_> {
     /// Make `hash`'s handle resident, and read what its native-queue ops
     /// will read beside it.
     async fn warm(engine: &ShardEngine, hash: [u8; 16], cold: Cold) {
-        let resident = engine.resident_handle(&hash);
         let native = async {
-            match &cold.native {
-                Some(reads) => Self::warm_native(engine, &hash, resident.as_ref(), reads).await,
-                None => HotRow::Miss,
+            if let Some(reads) = &cold.native {
+                Self::warm_native(engine, &hash, reads).await;
             }
         };
-        let load = async {
-            match &resident {
-                Some(handle) => Ok(handle.clone()),
-                None => engine.stream_handle(hash).await,
-            }
-        };
-        let (handle, seeded) = futures_util::future::join(load, native).await;
-        if let (Ok(handle), HotRow::Hit(seeded)) = (handle, seeded) {
-            handle.hot(|hot| hot.seed_native_if_absent(seeded));
-        }
+        let (_loaded, ()) = futures_util::future::join(engine.stream_handle(hash), native).await;
     }
 }
 

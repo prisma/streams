@@ -9,15 +9,13 @@
 //! The rows an operator's verb names are cold whenever it is used: a cancel
 //! of 1,000 ids that read them one after another held the shard 1.7 s.
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use futures_util::StreamExt;
 
 use super::stage::{NativeStage, family_range, index_range, key_time};
 use crate::native_queue::{NqOp, keys};
-use crate::shard::resident::{HotRow, HotRows, NativeHot};
 use crate::shard::transaction::CommitTransaction;
-use crate::shard::{ShardEngine, StreamHandle, now_ms};
+use crate::shard::{ShardEngine, now_ms};
 
 /// The rows of one queue a read-ahead keeps in flight.
 const ROWS_AT_ONCE: usize = 16;
@@ -99,82 +97,39 @@ impl NativeReads {
 struct WarmTarget<'a> {
     engine: &'a ShardEngine,
     hash: &'a [u8; 16],
-    handle: Option<&'a Arc<StreamHandle>>,
 }
 
 impl WarmTarget<'_> {
-    fn seed(&self, seeded: &mut Option<NativeHot>, f: impl FnOnce(&mut NativeHot)) {
-        if let Some(hot) = seeded.as_mut() {
-            f(hot);
-            return;
-        }
-        let Some(h) = self.handle else {
-            return;
-        };
-        h.hot(|hot| {
-            if let Some(n) = hot.native_mut() {
-                f(n);
-            }
-        });
-    }
-
-    /// Whether the handle's hot rows, or those seeded so far, hold a row.
-    fn held(&self, seeded: Option<&NativeHot>, row: Row) -> bool {
-        let holds = |hot: &NativeHot| match row {
-            Row::Delivery(offset) => hot.has_delivery(offset),
-            Row::Range(index) => hot.has_range(index),
-            Row::Scheduled(_) | Row::Dedup(_) => false,
-        };
-        let resident = self
-            .handle
-            .and_then(|h| h.hot(|hot| hot.native().is_some_and(holds)));
-        resident.unwrap_or(false) || seeded.is_some_and(holds)
-    }
-
     /// One stored row of the queue: `None` when there is none, or when it
     /// could not be read (staging reads it again and reports the error).
-    async fn get(&self, key: Vec<u8>) -> Option<Option<Vec<u8>>> {
+    async fn get(&self, key: Vec<u8>) -> Option<bytes::Bytes> {
         #[cfg(test)]
         crate::shard::test_support::held_native_row_read(&self.engine.prefix).await;
-        let raw = self.engine.db.get(key).await.ok()?;
-        Some(raw.map(|row| row.to_vec()))
+        self.engine.db.get(key).await.ok()?
     }
 
-    /// Read `row`, leaving its block cached, and answer it when a handle can
-    /// hold it (`seed_row`).
-    async fn read(&self, row: Row) -> (Row, Option<Option<Vec<u8>>>) {
-        let found = match row {
+    /// Read `row`, leaving its block cached for the operation that stages.
+    async fn read(&self, row: Row) {
+        match row {
             Row::Delivery(offset) => {
-                self.get(keys::by_offset(self.hash, keys::DELIVERY, offset))
-                    .await
+                let key = keys::by_offset(self.hash, keys::DELIVERY, offset);
+                self.get(key).await;
             }
             Row::Range(index) => {
-                self.get(keys::by_offset(self.hash, keys::RANGE, index))
-                    .await
+                let key = keys::by_offset(self.hash, keys::RANGE, index);
+                self.get(key).await;
             }
-            Row::Dedup(tag) => self.get(keys::dedup(self.hash, &tag)).await,
+            Row::Dedup(tag) => {
+                self.get(keys::dedup(self.hash, &tag)).await;
+            }
             Row::Scheduled(offset) => {
                 let at = self.get(keys::by_offset(self.hash, keys::SCHEDULED_AT, offset));
-                let at = at.await.flatten();
-                let at = at.and_then(|raw| <[u8; 8]>::try_from(raw).ok());
+                let at = at.await.and_then(|raw| <[u8; 8]>::try_from(&raw[..]).ok());
                 if let Some(at) = at.map(i64::from_le_bytes) {
                     self.get(keys::by_time(self.hash, keys::AVAIL, at, offset))
                         .await;
                 }
-                None
             }
-        };
-        (row, found)
-    }
-
-    /// Leave a row read ahead where staging looks first.
-    fn seed_row(&self, seeded: &mut Option<NativeHot>, row: Row, found: Option<Vec<u8>>) {
-        match (row, found) {
-            (Row::Delivery(offset), Some(raw)) => {
-                self.seed(seeded, |n| n.seed_delivery(offset, raw));
-            }
-            (Row::Range(index), found) => self.seed(seeded, |n| n.seed_range(index, found)),
-            _ => {}
         }
     }
 }
@@ -182,57 +137,35 @@ impl WarmTarget<'_> {
 impl CommitTransaction<'_> {
     /// Read what the group's operations on the native queue `hash` will
     /// read: its state row, the stored rows a claim's or a sweep's walk of
-    /// each index reads, and the rows its other operations name. Rows
-    /// already resident on `handle`'s `HotRows` are skipped. A successful
-    /// lookup seeds the handle even when the row was absent. A failed
-    /// lookup leaves staging to load the row and report any error.
+    /// each index reads, and the rows its other operations name. A row that
+    /// cannot be read here is read again, and refuses its operation, when the
+    /// operation stages.
     pub(in crate::shard::transaction) async fn warm_native(
         engine: &ShardEngine,
         hash: &[u8; 16],
-        handle: Option<&Arc<StreamHandle>>,
         reads: &NativeReads,
-    ) -> HotRow<NativeHot> {
-        let target = WarmTarget {
-            engine,
-            hash,
-            handle,
+    ) {
+        let Ok(mut st) = NativeStage::load(engine, hash).await else {
+            return;
         };
-        let mut seeded: Option<NativeHot> = None;
-        // Discard any unconsumed absence from a group aborted before staging.
-        let cached = handle.and_then(|h| h.hot(HotRows::take_native_state));
-        let mut st = match cached {
-            Some(HotRow::Hit(Some(state))) => NativeStage::from_cached(state),
-            _ => {
-                let Ok(st) = NativeStage::load(engine, hash).await else {
-                    return HotRow::Miss;
-                };
-                if !st.exists {
-                    return HotRow::Hit(None);
-                }
-                seeded = Some(NativeHot::new(st.state.clone()));
-                st
-            }
-        };
+        if !st.exists {
+            return;
+        }
+        let target = WarmTarget { engine, hash };
         if reads.claim > 0 {
-            Self::warm_claim(&target, &mut seeded, &mut st, reads.claim).await;
+            Self::warm_claim(&target, &mut st, reads.claim).await;
         }
         if reads.sweep {
-            Self::warm_sweep(&target, &mut seeded, &mut st).await;
+            Self::warm_sweep(&target, &mut st).await;
         }
         let failed = Self::warm_failed(&target, reads.redrive).await;
         let rows = reads.rows.iter().copied().chain(failed);
-        Self::warm_rows(&target, &mut seeded, rows).await;
-        seeded.map_or(HotRow::Miss, |hot| HotRow::Hit(Some(hot)))
+        Self::warm_rows(&target, &st, rows).await;
     }
 
     /// The stored rows a claim of at most `max` messages walks, of each
     /// index whose floor says something is due (`nq_candidates`).
-    async fn warm_claim(
-        target: &WarmTarget<'_>,
-        seeded: &mut Option<NativeHot>,
-        st: &mut NativeStage,
-        max: usize,
-    ) {
+    async fn warm_claim(target: &WarmTarget<'_>, st: &mut NativeStage, max: usize) {
         let t = now_ms().max(st.state.clock);
         let want = super::claim::due_want(max);
         for fam in super::claim::FAMILIES {
@@ -240,16 +173,12 @@ impl CommitTransaction<'_> {
                 Self::warm_index(target.engine, target.hash, st, fam, (want, Some(t))).await;
             }
         }
-        Self::warm_lane(target, seeded, st).await;
+        Self::warm_lane(target, st).await;
     }
 
     /// The stored rows a sweep walks: every family it sweeps, the retry
     /// index only once a retry's cycle deadline has come (`nq_sweep`).
-    async fn warm_sweep(
-        target: &WarmTarget<'_>,
-        seeded: &mut Option<NativeHot>,
-        st: &mut NativeStage,
-    ) {
+    async fn warm_sweep(target: &WarmTarget<'_>, st: &mut NativeStage) {
         let t = now_ms().max(st.state.clock);
         let step = crate::native_queue::SWEEP_STEP;
         for fam in SWEPT {
@@ -259,29 +188,20 @@ impl CommitTransaction<'_> {
         }
         let lane_due = st.state.lane_expire_at;
         if lane_due != 0 && lane_due <= t {
-            Self::warm_lane(target, seeded, st).await;
+            Self::warm_lane(target, st).await;
         }
     }
 
-    /// The rows the group's operations name, `ROWS_AT_ONCE` at a time. A
-    /// handle keeps a bounded number of them; the rest are found again in the
-    /// blocks these reads cached.
-    async fn warm_rows(
-        target: &WarmTarget<'_>,
-        seeded: &mut Option<NativeHot>,
-        rows: impl Iterator<Item = Row>,
-    ) {
-        let cold: Vec<Row> = rows
-            .filter(|row| !target.held(seeded.as_ref(), *row))
-            .collect();
-        let mut read = futures_util::stream::iter(cold)
+    /// The rows the group's operations name, `ROWS_AT_ONCE` at a time; none
+    /// of the range rows of a queue that stores none.
+    async fn warm_rows(target: &WarmTarget<'_>, st: &NativeStage, rows: impl Iterator<Item = Row>) {
+        let ranges = st.state.range_bytes != 0;
+        let stored = rows.filter(|row| ranges || !matches!(row, Row::Range(_)));
+        futures_util::stream::iter(stored)
             .map(|row| target.read(row))
-            .buffer_unordered(ROWS_AT_ONCE);
-        while let Some((row, found)) = read.next().await {
-            if let Some(found) = found {
-                target.seed_row(seeded, row, found);
-            }
-        }
+            .buffer_unordered(ROWS_AT_ONCE)
+            .collect::<()>()
+            .await;
     }
 
     /// The delivery rows a redrive of `limit` unnamed failed deliveries
@@ -312,9 +232,9 @@ impl CommitTransaction<'_> {
     /// The range row at the lane's frontier, which a claim or a sweep of
     /// the lane reads (`nq_range`). The lane's pages are unsealed in the
     /// handle the group loads beside this (S3b-DESIGN §6.1).
-    async fn warm_lane(target: &WarmTarget<'_>, seeded: &mut Option<NativeHot>, st: &NativeStage) {
+    async fn warm_lane(target: &WarmTarget<'_>, st: &NativeStage) {
         let index = crate::native_queue::range::index_of(st.state.frontier);
-        Self::warm_rows(target, seeded, std::iter::once(Row::Range(index))).await;
+        Self::warm_rows(target, st, std::iter::once(Row::Range(index))).await;
     }
 
     /// The stored rows a walk of `fam` reads: from where it starts

@@ -56,9 +56,9 @@ async fn a_dedup_key_costs_one_row_and_blocks_duplicates_for_its_window_exactly(
     let row = db.get_key_value(keys::dedup(&HASH, &[1; 16])).await;
     let row = row.unwrap().expect("the key's row");
     assert_eq!(row.expire_ts, Some(c + DAY_MS), "the store's own deadline");
-    set_clock(&e, &db, c + DAY_MS - 1).await;
+    set_clock(&db, c + DAY_MS - 1).await;
     assert_eq!(send(&e, &[1]).await, Ok(vec![(0, true)]));
-    set_clock(&e, &db, c + DAY_MS).await;
+    set_clock(&db, c + DAY_MS).await;
     assert_eq!(send(&e, &[1]).await, Ok(vec![(1, false)]));
 }
 
@@ -70,21 +70,21 @@ async fn the_dedup_budget_comes_back_as_the_windows_sixteenths_pass() {
     let (e, db, c) = clocked("nq-dedup-ring", budget(3)).await;
     // The queue's clock at the start of a sixteenth.
     let c = (c / SIXTEENTH + 1) * SIXTEENTH;
-    set_clock(&e, &db, c).await;
+    set_clock(&db, c).await;
     send(&e, &[1, 2]).await.unwrap();
-    set_clock(&e, &db, c + 15 * SIXTEENTH).await;
+    set_clock(&db, c + 15 * SIXTEENTH).await;
     send(&e, &[3]).await.unwrap();
-    set_clock(&e, &db, c + 16 * SIXTEENTH - 1).await;
+    set_clock(&db, c + 16 * SIXTEENTH - 1).await;
     assert_eq!(send(&e, &[4]).await, Err(NqRefusal::DedupFull));
     assert_eq!(send(&e, &[1]).await, Ok(vec![(0, true)]), "a duplicate");
-    set_clock(&e, &db, c + 16 * SIXTEENTH).await;
+    set_clock(&db, c + 16 * SIXTEENTH).await;
     assert_eq!(send(&e, &[4, 5]).await, Ok(vec![(3, false), (4, false)]));
     assert_eq!(
         send(&e, &[6]).await,
         Err(NqRefusal::DedupFull),
         "three again"
     );
-    set_clock(&e, &db, c + 200 * SIXTEENTH).await;
+    set_clock(&db, c + 200 * SIXTEENTH).await;
     send(&e, &[7, 8, 9]).await.unwrap();
 }
 
@@ -95,7 +95,7 @@ async fn the_dedup_budget_comes_back_as_the_windows_sixteenths_pass() {
 async fn an_idle_queues_keys_leave_the_shards_slice_in_one_sweep_at_their_windows_end() {
     let (e, db, c) = clocked("nq-dedup-idle", QueueConfig::default()).await;
     let c = (c / SIXTEENTH + 1) * SIXTEENTH;
-    set_clock(&e, &db, c + 5).await;
+    set_clock(&db, c + 5).await;
     send(&e, &[1, 2]).await.unwrap();
     let d = claim(&e, 2).await;
     let acks = d.iter().map(|d| (d.offset, d.lease_gen, SettleKind::Ack));
@@ -103,10 +103,10 @@ async fn an_idle_queues_keys_leave_the_shards_slice_in_one_sweep_at_their_window
     assert_eq!(swept(&e).await.0, Some(c + DAY_MS));
     assert_eq!(roster(&db).await, Some(c + DAY_MS));
     let slice = |e: &ShardEngine| e.layout.queue_gauges.shard()[queue_gauges::DEDUP];
-    set_clock(&e, &db, c + DAY_MS - 1).await;
+    set_clock(&db, c + DAY_MS - 1).await;
     assert_eq!(swept(&e).await.0, Some(c + DAY_MS), "a millisecond early");
     assert_eq!(slice(&e), 2 * queue_gauges::W_DEDUP);
-    set_clock(&e, &db, c + DAY_MS).await;
+    set_clock(&db, c + DAY_MS).await;
     assert_eq!(swept(&e).await.0, None, "nothing pending");
     let s = state(&db).await;
     assert_eq!((s.dedup.live(), slice(&e), s.clock), (0, 0, c + DAY_MS));
@@ -119,9 +119,9 @@ async fn an_idle_queues_keys_leave_the_shards_slice_in_one_sweep_at_their_window
 async fn a_refused_send_that_forgets_keys_writes_the_count_its_gauges_follow() {
     let (e, db, c) = clocked("nq-dedup-refused", budget(1)).await;
     let c = (c / SIXTEENTH + 1) * SIXTEENTH;
-    set_clock(&e, &db, c).await;
+    set_clock(&db, c).await;
     send(&e, &[1]).await.unwrap();
-    set_clock(&e, &db, c + DAY_MS).await;
+    set_clock(&db, c + DAY_MS).await;
     assert_eq!(send(&e, &[2, 3]).await, Err(NqRefusal::DedupFull));
     let s = state(&db).await;
     let slice = e.layout.queue_gauges.shard()[queue_gauges::DEDUP];

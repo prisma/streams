@@ -1,6 +1,6 @@
 //! What a group's cold streams load before it stages, and what stays on a
-//! resident handle for the next group: a native queue's hot rows (`HotRows`)
-//! among it. A group refused before its write leaves nothing behind.
+//! resident handle for the next group: a native queue's frontier among it. A
+//! group refused before its write leaves nothing behind.
 #![cfg(test)]
 use super::*;
 
@@ -217,31 +217,19 @@ async fn native_group(
         .unwrap()
 }
 
-/// The queue's state row as a group that changes nothing leaves it resident.
-async fn touched_state(rig: &Rig, hash: [u8; 16]) -> crate::native_queue::rows::StateRow {
-    let again = crate::native_queue::NqOp::Create {
-        cfg: Default::default(),
-        project: project("p"),
-    };
-    native_group(&rig.engine, hash, again).await.unwrap();
-    rig.engine.hot_native_state(&hash).unwrap()
-}
-
+/// A group leaves its queue's frontier on the handle, for the queue's seals and
+/// its claims' preparations, and settles the gauges it moved. One refused
+/// before its write leaves what the one before it left, and a deleted queue's
+/// leaves none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
-async fn native_queue_hot_rows_skip_store_reads_and_drop_on_reject() {
-    use crate::native_queue::{
-        NqOp, NqOut, QueueConfig, SendMessage, SettleItem, SettleKind, Token,
-    };
-    let rig = Rig::start("resident-native-hot").await;
+async fn a_group_leaves_its_queues_frontier_on_the_handle() {
+    use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage};
+    let rig = Rig::start("resident-native-frontier").await;
     let hash = [0x6a; 16];
-    let send = |body: &[u8]| NqOp::Send {
-        messages: vec![SendMessage {
-            envelope: bytes::Bytes::copy_from_slice(body),
-            deliver_at: None,
-            dedup_tag: None,
-        }],
-        subkey: [0x11; 32],
-        key_version: 0,
+    let message = |body: &'static [u8]| SendMessage {
+        envelope: bytes::Bytes::from_static(body),
+        deliver_at: None,
+        dedup_tag: None,
     };
     let claim = || NqOp::Claim {
         settle: Vec::new(),
@@ -250,86 +238,41 @@ async fn native_queue_hot_rows_skip_store_reads_and_drop_on_reject() {
         lease_ms: Some(30_000),
         prepared: Vec::new(),
     };
-    // Prime the queue and resident handle.
-    let created = native_group(
-        &rig.engine,
-        hash,
-        NqOp::Create {
-            cfg: QueueConfig::default(),
-            project: project("p"),
-        },
-    )
-    .await;
-    assert!(matches!(created, Ok(NqOut::Config { created: true, .. })));
-
-    let state_reads = super::test_support::hold_native_state_reads("resident-native-hot");
-    let row_reads = super::test_support::hold_native_row_reads("resident-native-hot");
-    state_reads.release();
-    row_reads.release();
-
-    // Full send -> claim -> ack across 3 separate commit groups on the hot handle:
-    // zero store reads and gauges settled in memory after each commit.
-    assert!(matches!(
-        native_group(&rig.engine, hash, send(b"m1")).await,
-        Ok(NqOut::Sent(ref v)) if v.len() == 1
-    ));
-    assert_eq!(
-        rig.engine.layout.queue_gauges.staged_generation(),
-        None,
-        "committed group must settle staged queue gauges in memory"
-    );
-    let NqOut::Claimed { deliveries, .. } = native_group(&rig.engine, hash, claim()).await.unwrap()
-    else {
-        panic!("expected claimed");
+    let create = NqOp::Create {
+        cfg: QueueConfig::default(),
+        project: project("p"),
     };
-    assert_eq!(deliveries.len(), 1);
-    assert_eq!(rig.engine.layout.queue_gauges.staged_generation(), None);
-    let tok = Token {
-        offset: deliveries[0].offset,
-        lease_gen: deliveries[0].lease_gen,
+    let send = NqOp::Send {
+        messages: vec![message(b"m1"), message(b"m2"), message(b"m3")],
+        subkey: [0x11; 32],
+        key_version: 0,
     };
-    let ack = NqOp::Settle {
-        items: vec![SettleItem {
-            token: tok,
-            kind: SettleKind::Ack,
-            code: None,
-        }],
-    };
-    assert!(matches!(
-        native_group(&rig.engine, hash, ack).await,
-        Ok(NqOut::Settled { results: ref v, .. }) if v.len() == 1
-    ));
-    assert_eq!(rig.engine.layout.queue_gauges.staged_generation(), None);
-    assert_eq!(
-        (state_reads.total(), row_reads.total()),
-        (0, 0),
-        "hot resident native queue must execute send+claim+ack with 0 store reads"
-    );
-
-    // A rejected group (failpoint) must not publish provisional state to HotRows.
+    let handle = rig.engine.stream_handle(hash).await.unwrap();
+    let staged = || rig.engine.layout.queue_gauges.staged_generation();
+    assert_eq!(handle.native_frontier(), None, "no group staged it");
+    for (op, frontier) in [(create, 0), (send, 0), (claim(), 1), (claim(), 2)] {
+        native_group(&rig.engine, hash, op).await.unwrap();
+        assert_eq!((handle.native_frontier(), staged()), (Some(frontier), None));
+    }
     rig.engine.fail_next_group_for(SEGMENT);
     let (trip, trip_reply) = append_op(b"trip");
-    let (nq_resp, nq_reply) = oneshot::channel();
-    rig.engine
-        .commit_group(vec![
-            CommitOp::NativeQueue {
-                hash,
-                op: send(b"dropped"),
-                resp: nq_resp,
-            },
-            trip,
-        ])
-        .await;
+    let (resp, reply) = oneshot::channel();
+    let op = claim();
+    let refused = CommitOp::NativeQueue { hash, op, resp };
+    rig.engine.commit_group(vec![refused, trip]).await;
     assert!(trip_reply.await.unwrap().is_err());
-    assert!(nq_reply.await.unwrap().is_err());
-    let stats = touched_state(&rig, hash).await;
-    assert_eq!(stats.counters.sent, 1);
-    assert_eq!(stats.counters.acked, 1);
-    assert_eq!(stats.queued_messages, 0);
-    // Clearing hot native rows forces a clean reload from SlateDB.
-    rig.engine.clear_hot_native();
-    assert_eq!(touched_state(&rig, hash).await, stats);
-    assert!(state_reads.total() >= 1);
+    assert!(reply.await.unwrap().is_err());
+    assert_eq!(handle.native_frontier(), Some(2), "a refused group");
+    native_group(&rig.engine, hash, NqOp::BeginDelete)
+        .await
+        .unwrap();
+    let step = NqOp::DeleteStep { max_rows: 1_000 };
+    let last = native_group(&rig.engine, hash, step).await;
+    assert!(matches!(
+        last,
+        Ok(NqOut::DeleteStepped { remaining: false })
+    ));
+    assert_eq!(handle.native_frontier(), None, "a deleted queue");
     assert_pressure_binding(&rig.engine, &hash);
     rig.stop().await;
 }
@@ -344,106 +287,4 @@ fn assert_pressure_binding(engine: &ShardEngine, hash: &[u8; 16]) {
         .unwrap();
     handle.bind_pressure(quotas.pressure_handle(&pid).unwrap());
     assert!(handle.has_pressure());
-}
-
-#[test]
-fn native_hot_cache_bounds_key_parsing_and_row_lookup() {
-    use super::resident::{HotRow, HotRows, NativeHot, parse_native_offset_key};
-    use crate::native_queue::keys;
-    use crate::native_queue::rows::StateRow;
-    use std::collections::BTreeMap;
-
-    let hash = [0x42u8; 16];
-    let dkey = keys::by_offset(&hash, keys::DELIVERY, 7);
-    let rkey = keys::by_offset(&hash, keys::RANGE, 3);
-    assert_eq!(parse_native_offset_key(&dkey), Some((keys::DELIVERY, 7)));
-    assert_eq!(parse_native_offset_key(&rkey), Some((keys::RANGE, 3)));
-    assert_eq!(parse_native_offset_key(&dkey[..25]), None);
-    let mut bad_tag = dkey;
-    bad_tag[16] = b'S';
-    assert_eq!(parse_native_offset_key(&bad_tag), None);
-
-    let mut hot = NativeHot::new(StateRow {
-        range_bytes: 64,
-        ..StateRow::default()
-    });
-    assert!(!hot.has_delivery(0));
-    assert!(!hot.has_range(0));
-    for i in 0..256u64 {
-        hot.seed_delivery(i, vec![1]);
-    }
-    assert!(hot.has_delivery(0) && hot.has_delivery(255));
-    // Updating an existing delivery at exact cap must not wipe sibling entries.
-    hot.seed_delivery(0, vec![5]);
-    assert!(hot.has_delivery(0) && hot.has_delivery(255));
-    // 257th distinct insert evicts only the oldest (lowest-offset) entry so
-    // hot sibling entries survive without cyclic cold reloads.
-    hot.seed_delivery(256, vec![9]);
-    assert!(
-        !hot.has_delivery(0)
-            && hot.has_delivery(1)
-            && hot.has_delivery(255)
-            && hot.has_delivery(256)
-    );
-
-    for i in 0..32u64 {
-        hot.seed_range(i, Some(vec![2]));
-    }
-    assert!(hot.has_range(0) && hot.has_range(31));
-    // Updating an existing range at exact cap must not wipe sibling entries.
-    hot.seed_range(0, Some(vec![6]));
-    assert!(hot.has_range(0) && hot.has_range(31));
-    hot.seed_range(32, None);
-    assert!(!hot.has_range(0) && hot.has_range(1) && hot.has_range(31) && hot.has_range(32));
-
-    let mut rows = HotRows::default();
-    assert!(rows.native_mut().is_none());
-    assert!(matches!(rows.native_row(keys::DELIVERY, 1), HotRow::Miss));
-    rows.seed_native_if_absent(None);
-    assert!(matches!(rows.take_native_state(), HotRow::Hit(None)));
-    assert!(matches!(rows.take_native_state(), HotRow::Miss));
-    rows.seed_native_if_absent(Some(hot));
-    assert!(rows.native().is_some());
-    assert!(rows.native_mut().is_some());
-    // Second seed_native_if_absent does not overwrite an already-resident cache.
-    let other = StateRow {
-        frontier: 99,
-        ..StateRow::default()
-    };
-    rows.seed_native_if_absent(Some(NativeHot::new(other)));
-    assert_eq!(rows.native().unwrap().state.frontier, 0);
-    assert!(matches!(
-        rows.native_row(keys::DELIVERY, 256),
-        HotRow::Hit(Some(ref v)) if v == &[9]
-    ));
-    assert!(matches!(
-        rows.native_row(keys::RANGE, 32),
-        HotRow::Hit(None)
-    ));
-    assert!(matches!(rows.native_row(keys::LEASES, 0), HotRow::Miss));
-
-    // Applying a stage updates deliveries/ranges, clears on delete, and drops when !exists.
-    let mut staged = BTreeMap::new();
-    staged.insert(keys::by_offset(&hash, keys::DELIVERY, 256), None);
-    staged.insert(keys::by_offset(&hash, keys::DELIVERY, 10), Some(vec![7]));
-    staged.insert(keys::by_offset(&hash, keys::RANGE, 5), Some(vec![8]));
-    let mut st = StateRow {
-        range_bytes: 10,
-        ..StateRow::default()
-    };
-    rows.keep_native(st.clone(), true, staged);
-    assert!(matches!(rows.native_row(keys::DELIVERY, 256), HotRow::Miss));
-    assert!(matches!(
-        rows.native_row(keys::DELIVERY, 10),
-        HotRow::Hit(Some(ref v)) if v == &[7]
-    ));
-    assert!(matches!(
-        rows.native_row(keys::RANGE, 5),
-        HotRow::Hit(Some(ref v)) if v == &[8]
-    ));
-    st.deleting = true;
-    rows.keep_native(st.clone(), true, BTreeMap::new());
-    assert!(matches!(rows.native_row(keys::DELIVERY, 10), HotRow::Miss));
-    rows.keep_native(st, false, BTreeMap::new());
-    assert!(rows.native().is_none());
 }

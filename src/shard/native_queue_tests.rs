@@ -76,20 +76,19 @@ async fn clocked(name: &str, cfg: QueueConfig) -> (Arc<ShardEngine>, Arc<Db>, i6
     let (e, db) = engine(name).await;
     create(&e, cfg).await;
     let c = now_ms() + crate::native_queue::DAY_MS;
-    set_clock(&e, &db, c).await;
+    set_clock(&db, c).await;
     (e, db, c)
 }
 
 /// Rewrite the stored state row; the next operation loads it.
-async fn edit_state(e: &ShardEngine, db: &Db, edit: impl FnOnce(&mut StateRow)) {
+async fn edit_state(db: &Db, edit: impl FnOnce(&mut StateRow)) {
     let mut s = state(db).await;
     edit(&mut s);
     db.put(keys::state(&HASH), s.encode()).await.unwrap();
-    e.clear_hot_native();
 }
 
-async fn set_clock(e: &ShardEngine, db: &Db, at: i64) {
-    edit_state(e, db, |s| s.clock = at).await;
+async fn set_clock(db: &Db, at: i64) {
+    edit_state(db, |s| s.clock = at).await;
 }
 
 /// The queue's roster deadline, if it is on the roster.

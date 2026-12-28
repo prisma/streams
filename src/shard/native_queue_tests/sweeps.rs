@@ -39,7 +39,7 @@ async fn the_roster_holds_a_queue_while_any_one_count_is_pending() {
         ("deleting", |s| s.deleting = true),
     ];
     for (what, set) in cases {
-        edit_state(&e, &db, set).await;
+        edit_state(&db, set).await;
         // A state change looks again now; BeginDelete is what a deleting
         // queue still accepts.
         let change = if what == "deleting" {
@@ -55,7 +55,7 @@ async fn the_roster_holds_a_queue_while_any_one_count_is_pending() {
             Some(c + HOUR_MS),
             "{what} alone keeps the queue"
         );
-        edit_state(&e, &db, clear_counts).await;
+        edit_state(&db, clear_counts).await;
         op(&e, NqOp::Pause { paused: false }).await.unwrap();
         assert_eq!(roster(&db).await, None, "nothing pending after {what}");
     }
@@ -150,7 +150,7 @@ async fn a_wake_up_fires_at_its_backoff_exactly_and_doubles_it_while_unanswered(
     };
     op(&e, subscribe).await.unwrap();
     op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
-    set_clock(&e, &db, c + 500).await;
+    set_clock(&db, c + 500).await;
     let (next, wake) = swept(&e).await;
     let w = wake.expect("due work wakes the receiver");
     assert_eq!(
@@ -160,9 +160,9 @@ async fn a_wake_up_fires_at_its_backoff_exactly_and_doubles_it_while_unanswered(
     assert_eq!(next, Some(c + 1_500), "the next notification may go 1 s on");
     let s = state(&db).await;
     assert_eq!((s.last_notified_at, s.notify_backoff_ms), (c + 500, 1_000));
-    set_clock(&e, &db, c + 1_499).await;
+    set_clock(&db, c + 1_499).await;
     assert!(swept(&e).await.1.is_none(), "a millisecond early: nothing");
-    set_clock(&e, &db, c + 1_500).await;
+    set_clock(&db, c + 1_500).await;
     let w = swept(&e).await.1.expect("at the backoff exactly, again");
     assert_eq!(w.oldest_due_age_ms, 1_500);
     let s = state(&db).await;
@@ -173,11 +173,11 @@ async fn a_wake_up_fires_at_its_backoff_exactly_and_doubles_it_while_unanswered(
     // A useful claim in the notification's millisecond answers it: the
     // next one waits the base second again.
     assert_eq!(claim(&e, 1).await.len(), 1);
-    set_clock(&e, &db, c + 2_500).await;
+    set_clock(&db, c + 2_500).await;
     assert!(swept(&e).await.1.is_some(), "the rest is due a second on");
     assert_eq!(state(&db).await.notify_backoff_ms, 1_000);
     op(&e, NqOp::Pause { paused: true }).await.unwrap();
-    set_clock(&e, &db, c + 10_000).await;
+    set_clock(&db, c + 10_000).await;
     assert!(swept(&e).await.1.is_none(), "a paused queue wakes nobody");
 }
 
@@ -185,10 +185,10 @@ async fn a_wake_up_fires_at_its_backoff_exactly_and_doubles_it_while_unanswered(
 async fn an_untaken_message_enters_the_gap_at_its_retention_end_exactly() {
     let (e, db, c) = clocked("nq-untaken-expiry", QueueConfig::default()).await;
     op(&e, send_op(vec![msg("a")])).await.unwrap();
-    set_clock(&e, &db, c + RETENTION - 1).await;
+    set_clock(&db, c + RETENTION - 1).await;
     assert_eq!(swept(&e).await.0, Some(c + RETENTION));
     assert_eq!(state(&db).await.gap_count, 0, "a millisecond early: kept");
-    set_clock(&e, &db, c + RETENTION).await;
+    set_clock(&db, c + RETENTION).await;
     assert_eq!(swept(&e).await.0, None, "nothing is left");
     let s = state(&db).await;
     assert_eq!(
@@ -210,10 +210,10 @@ async fn a_failed_message_is_discarded_at_its_failure_expiry_exactly() {
     op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Fail)]))
         .await
         .unwrap();
-    set_clock(&e, &db, expiry - 1).await;
+    set_clock(&db, expiry - 1).await;
     assert_eq!(swept(&e).await.0, Some(expiry));
     assert_eq!(state(&db).await.failed, 1, "a millisecond early: kept");
-    set_clock(&e, &db, expiry).await;
+    set_clock(&db, expiry).await;
     assert_eq!(swept(&e).await.0, None, "nothing is left");
     let s = state(&db).await;
     assert_eq!((s.failed, s.counters.discarded), (0, 1));
@@ -259,7 +259,7 @@ async fn a_retry_due_at_its_cycle_deadline_fails_in_a_sweep_at_that_millisecond(
         (c + RETENTION, c + RETENTION),
         "due exactly at its cycle deadline"
     );
-    set_clock(&e, &db, c + RETENTION).await;
+    set_clock(&db, c + RETENTION).await;
     swept(&e).await;
     let s = state(&db).await;
     assert_eq!(
@@ -282,7 +282,7 @@ async fn a_sweep_that_runs_after_a_retrys_cycle_deadline_still_fails_it() {
         .unwrap();
     assert_eq!(state(&db).await.floors.retry_cycle, c + RETENTION);
     // The sweeper comes five seconds late (a restart, a busy shard).
-    set_clock(&e, &db, c + RETENTION + 5_000).await;
+    set_clock(&db, c + RETENTION + 5_000).await;
     swept(&e).await;
     let s = state(&db).await;
     assert_eq!(
@@ -314,7 +314,7 @@ async fn a_sweep_that_fills_its_step_looks_again_in_a_second() {
     .unwrap();
     // Every retry is still waiting at its cycle deadline: one full step
     // fails them all, and more may be due.
-    set_clock(&e, &db, c + RETENTION).await;
+    set_clock(&db, c + RETENTION).await;
     assert_eq!(swept(&e).await.0, Some(c + RETENTION + 1_000));
     let s = state(&db).await;
     assert_eq!((s.retrying, s.failed), (0, u64::try_from(n).unwrap()));
@@ -328,7 +328,7 @@ async fn a_retention_sweep_that_fills_its_step_looks_again_in_a_second() {
     let n = crate::native_queue::SWEEP_STEP;
     let one_past_the_step = (0..=n).map(|_| msg("m"));
     op(&e, send_op(one_past_the_step.collect())).await.unwrap();
-    set_clock(&e, &db, c + RETENTION).await;
+    set_clock(&db, c + RETENTION).await;
     let untaken = swept(&e).await.0;
     assert_eq!(untaken, Some(c + RETENTION + 1_000), "untaken step");
     assert_eq!(state(&db).await.gap_count, u64::try_from(n).unwrap());
@@ -347,7 +347,7 @@ async fn a_sweep_walks_the_lane_only_once_its_expiry_is_due() {
     op(&e, send_op(vec![later, msg("now")])).await.unwrap();
     swept(&e).await;
     assert_eq!(state(&db).await.frontier, 0, "the lane is not due");
-    set_clock(&e, &db, c + RETENTION + 5_000).await;
+    set_clock(&db, c + RETENTION + 5_000).await;
     swept(&e).await;
     let s = state(&db).await;
     let walked = (
@@ -387,7 +387,7 @@ async fn a_sweep_expiring_a_full_step_of_scheduled_messages_looks_again_in_a_sec
     assert_eq!((sent.lane_expire_at, sent.scheduled), (0, 257));
     assert!(sent.inline_bytes > 0, "their pages ride inline");
     let t = at + RETENTION;
-    set_clock(&e, &db, t).await;
+    set_clock(&db, t).await;
     let (next, _) = swept(&e).await;
     assert_eq!(next, Some(t + 1_000), "a full step looks again in a second");
     let s = state(&db).await;

@@ -315,7 +315,7 @@ async fn a_claim_takes_the_message_at_the_frontier_and_skips_one_past_its_retent
     assert_eq!(delivery(&db, 0).await.state, DState::Leased);
     assert_eq!(state(&db).await.frontier, 1);
     // The second message's retention ends: a claim skips it into the gap.
-    set_clock(&e, &db, c + RETENTION).await;
+    set_clock(&db, c + RETENTION).await;
     assert!(claim(&e, 1).await.is_empty());
     let s = state(&db).await;
     assert_eq!(
@@ -381,7 +381,7 @@ async fn a_policy_retry_waits_its_jittered_backoff_and_fails_once_attempts_are_s
         .await
         .unwrap();
     assert_eq!(delivery(&db, 0).await.due_at, c + delay);
-    set_clock(&e, &db, c + delay).await;
+    set_clock(&db, c + delay).await;
     let d = claim(&e, 1).await;
     assert_eq!(d[0].attempt, 2);
     op(&e, settle(vec![(0, d[0].lease_gen, policy)]))
@@ -404,7 +404,7 @@ async fn a_retry_scheduled_later_is_not_claimed_before_its_time_nor_failed_by_a_
         .await
         .unwrap();
     assert!(claim(&e, 1).await.is_empty(), "an hour early");
-    set_clock(&e, &db, c + HOUR_MS).await;
+    set_clock(&db, c + HOUR_MS).await;
     // Due but inside its cycle: the sweep leaves it for a claim.
     op(
         &e,

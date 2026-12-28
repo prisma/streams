@@ -35,13 +35,17 @@ impl ShardEngine {
         if sealed == 0 {
             return Ok((Vec::new(), 0));
         }
-        let Some(start) = self.queue_frontier(hash).await? else {
+        let handle = self.stream_handle(hash).await.map_err(|e| e.to_string())?;
+        let start = match handle.native_frontier() {
+            Some(frontier) => Some(frontier),
+            None => self.queue_frontier(hash).await?,
+        };
+        let Some(start) = start else {
             return Ok((Vec::new(), sealed));
         };
         if start >= sealed {
             return Ok((Vec::new(), sealed));
         }
-        let handle = self.stream_handle(hash).await.map_err(|e| e.to_string())?;
         let window = RingScan {
             from: start,
             to: sealed,
@@ -64,9 +68,6 @@ impl ShardEngine {
     /// later than the committer's own and the committer drops what it has
     /// passed.
     async fn queue_frontier(&self, hash: [u8; 16]) -> Result<Option<u64>, String> {
-        if let Some(state) = self.hot_native_state(&hash) {
-            return Ok(Some(state.frontier));
-        }
         let raw = self.db.get(keys::state(&hash)).await;
         let raw = raw.map_err(|e| e.to_string())?;
         raw.map(|raw| StateRow::decode(&raw).map(|state| state.frontier))

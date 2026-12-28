@@ -151,6 +151,8 @@ pub(crate) struct StreamHandle {
     /// Whether this stream is a native queue: its tail said so at load
     /// (`TailFields::is_queue`), or its first native-queue operation did.
     pub native_queue: std::sync::atomic::AtomicBool,
+    /// The queue's frontier, for `StreamHandle::native_frontier`.
+    native_frontier: std::sync::atomic::AtomicU64,
 }
 
 impl StreamHandle {

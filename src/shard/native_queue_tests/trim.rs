@@ -683,7 +683,7 @@ async fn clocked_on_faults(
     e.gc_state().configure(|s| s.auto = false);
     super::create(&e, QueueConfig::default()).await;
     let c = crate::shard::now_ms() + crate::native_queue::DAY_MS;
-    super::set_clock(&e, &db, c).await;
+    super::set_clock(&db, c).await;
     (e, db, c, store)
 }
 

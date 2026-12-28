@@ -796,11 +796,7 @@ fn trim_hot_queue_tips(windows: Vec<Window>, trigger: Trigger) -> Vec<Window> {
     windows
         .into_iter()
         .map(|mut w| {
-            let Some(frontier) = w
-                .handle
-                .hot(|h| h.native().map(|n| n.state.frontier))
-                .flatten()
-            else {
+            let Some(frontier) = w.handle.native_frontier() else {
                 return w;
             };
             let split = w.pages.partition_point(|(_, last, _)| *last < frontier);

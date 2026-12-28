@@ -226,7 +226,6 @@ async fn expire(engine: &Engine, hash: [u8; 16]) {
     batch.put(keys::roster(now, &hash), []);
     batch.put(keys::state(&hash), state.encode());
     engine.db.write(batch).await.unwrap();
-    engine.clear_hot_native();
 }
 
 /// The project's usage once the ledger holds `ops` queue operations for it.
