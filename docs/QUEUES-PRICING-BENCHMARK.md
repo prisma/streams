@@ -1,7 +1,7 @@
 # Native queues — pricing goal and cost benchmark
 
-Status: **benchmark definition, 2026-10-23; first results 2026-10-24 (§9): goal not met yet; the
-baseline before the Queues 10x waves is §13 (2026-12-27).** It sets the price goal for
+Status: **benchmark definition, 2026-10-23; first results 2026-10-24 (§9): goal not met yet;
+Wave Q0 baseline §13 (2026-12-27); post-Wave Q3 validation §14 (2026-12-28).** It sets the price goal for
 native queues ([QUEUES-DESIGN.md](QUEUES-DESIGN.md)), builds a scenario from
 Prisma's own queue traffic, prices that scenario on Cloudflare Queues, and
 defines how we measure our cost of running the same scenario. Q0 runs a
@@ -698,3 +698,153 @@ About 30 minutes for the baseline, plus the ceiling steps. An `ab` run exits 1
 when `cf_bill.py` prints `NOT MET`, as all three did; its verdict sets a
 busiest-hour month against the average month's ceiling, so read the
 per-million figures instead. The raw files stay under `target/`.
+
+## 14. After the Queues 10x waves (Wave Q3, 2026-12-28)
+
+Exact apples-to-apples rerun of §13.6 at `d8a7d6d5f` (`LAYOUT_VERSION` 12:
+Waves Q1–Q3 plus Round 5 Parts 1–2) on the same Mac rig, same posture
+(`TOKIO_WORKERS=2`, `ADMIT_RSS_SHED_MB=500`, s3lite 25 ms, `COMPRESS=160`,
+`--delay-scale 0.25`, 45 s warm-up, 90 s measured, 120 s in coexistence),
+run one arm at a time into `target/q3-val/campaign`. Every arm's mark records
+`d8a7d6d5fbebfc0407fecf5614d1d395db1e7dd9`. As in §13, these are short Mac
+windows; cost and deployment acceptance stay with the owner.
+
+### 14.1 Cost and latency by scale (`65b2930fc` → `d8a7d6d5f`)
+
+Same definitions as §13.1. Parentheses show the Wave Q0 (`65b2930fc`) baseline
+where changed.
+
+| | 1x, 2 shards | 10x, 2 shards | 100x, 2 shards | 100x, 1 shard | 200x, 1 shard |
+|---|---:|---:|---:|---:|---:|
+| Messages sent a second | 17.2 | 171.6 | 1,715 | 1,721 | 3,392 |
+| Messages completed a second | 17.3 | 173.4 | 1,733 | 1,736 | 3,444 |
+| Send, ms (p50 / p99) | 85 / 142 *(75 / 138)* | 93 / 146 *(72 / 143)* | 54 / 125 *(51 / 85)* | 58 / 117 *(64 / 147)* | 61 / 132 *(65 / 213)* |
+| Claim of work already due | 89 / 135 *(100 / 135)* | 88 / 138 *(99 / 107)* | 60 / 132 *(68 / 109)* | 63 / 131 *(61 / 97)* | 60 / 128 *(61 / 94)* |
+| Settle | 89 / 135 *(73 / 135)* | 88 / 138 *(61 / 131)* | 60 / 132 *(55 / 106)* | 63 / 131 *(56 / 134)* | 60 / 128 *(58 / 197)* |
+| Lag | 115 / 231 *(161 / 3,741)* | 118 / 387 *(94 / 532)* | 75 / 169 *(66 / 182)* | 72 / 150 *(64 / 171)* | 65 / 142 *(63 / 184)* |
+| Class A per 1,000 messages | 466 *(616, -24%)* | 48.1 *(131, -63%)* | 16.0 *(24.7, -35%)* | 14.1 *(19.7, -28%)* | 9.07 *(10.0, -9%)* |
+| of which WAL PUTs | 443 *(582, -24%)* | 45.4 *(124, -63%)* | 15.1 *(23.3, -35%)* | 13.3 *(18.7, -29%)* | 8.53 *(9.4, -9%)* |
+| Class B per 1,000 messages | 98.3 *(115, -15%)* | 20.9 *(49.6, -58%)* | 21.3 *(36.5, -42%)* | 27.5 *(37.2, -26%)* | 29.2 *(33.9, -14%)* |
+| of which SST GETs | 50.5 *(74.3, -32%)* | 17.5 *(39.6, -56%)* | 20.2 *(34.6, -42%)* | 24.7 *(34.0, -27%)* | 27.7 *(32.2, -14%)* |
+| Bytes into the store per message | 1,372 *(1,653, -17%)* | 799 *(1,047, -24%)* | 779 *(883, -12%)* | 786 *(920, -15%)* | 799 *(922, -13%)* |
+| CPU, ms per 1,000 messages | 2,419 *(3,618, -33%)* | 790 *(1,119, -29%)* | 240 *(201, +19%)* | 229 *(196, +17%)* | 126 *(128, -2%)* |
+| Peak RSS in the window, MiB | 55 *(56)* | 85 *(95, -11%)* | 255 *(270, -6%)* | 234 *(278, -16%)* | 279 *(321, -13%)* |
+| Marginal, $ per million sent | 1.85 *(2.44, -24%)* | 0.215 *(0.543, -60%)* | 0.084 *(0.122, -31%)* | 0.079 *(0.104, -24%)* | 0.059 *(0.065, -9%)* |
+| Fully loaded, $ per million sent | 2.00 *(2.66, -25%)* | 0.263 *(0.612, -57%)* | 0.099 *(0.134, -26%)* | 0.093 *(0.116, -20%)* | 0.067 *(0.073, -9%)* |
+| Valid | yes | yes | yes | yes | no |
+
+- **100x at 2 shards now meets `cf_bill.py`'s stricter busiest-hour month check
+  (`goal MET`, 84.0% margin: $438.00 fully loaded against the $549.05 ceiling).**
+  On actual messages sent, 100x at 2 shards is **$0.099/M fully loaded**
+  ($0.084/M marginal; 91.8% margin against Cloudflare's $1.207/M), and 10x at
+  2 shards dropped **2.3x** ($0.612 → $0.263/M fully loaded; $0.215/M marginal,
+  below Cloudflare's $0.241/M 80%-margin bar).
+- **1x hits the 100 ms WAL floor.** Arm A's baseline streams keep the two
+  shards at 71% and 58% of the 10/s gap; filling the remaining 7.1 WAL slots/s
+  at 17.2 messages/s sets the floor at ~412 WAL PUTs per 1,000 messages (§13.2).
+  Wave Q3 measures 443 (down from 582), and 1x delivery lag p99 dropped **16.2x**
+  (3,741 → 231 ms).
+- **Peak RSS dropped across every high-rate arm** (-11% at 10x, -16% at 100x
+  1-shard, -13% at 200x) after dropping in-RAM shadow row copies (Wave Q2 `L11`).
+  CPU dropped 29–33% at 1x–10x and ticked up +33–39 ms/1k (~0.03 ms/msg) at 100x.
+- **200x on 1 shard is still just past the admission line**, though far cleaner:
+  18 `claim_429_rate_limited` errors in a 2.2 s burst 23 s into the window
+  (0 send 429s, 0 settle 429s, 0 lost, peak RSS 279 MiB), down from 571 send
+  and 144 settle 429s (321 MiB RSS) at `65b2930fc`.
+
+### 14.2 Empty-wake WAL amplification is gone
+
+Count-targeted wakes (Wave Q1 `L1a`) eliminated self-funded flushes from empty
+claims. At 1x, 10x, and 10x-beside-streams the pump now sits right on the
+100 ms gap (10.0 flushes/s) and hits §13.2's theoretical WAL floor:
+
+| | WAL flushes/s, busiest shard | Requests a flush | WAL PUTs per 1,000 messages | §13.2 gap floor |
+|---|---:|---:|---:|---:|
+| 1x, 2 shards | 10.0 *(12.4)* | 4.6 *(18)* | 443 *(582)* | 412 |
+| 10x, 2 shards | 10.0 *(23.3)* | 16.5 *(35)* | 45.4 *(124)* | 41 |
+| 100x, 2 shards | 19.6 *(31.7)* | 23.8 *(78)* | 15.1 *(23.3)* | 4.1 |
+| 100x, 1 shard | 22.6 *(31.8)* | 39.3 *(100)* | 13.3 *(18.7)* | 5.8 |
+| 10x beside streams, 1 shard | 10.0 *(24.6)* | 21.6 *(36)* | 24.4 *(107)* | 20 |
+
+At 100x (1,715/s) real client requests still cross the pump's 32-request bypass,
+trading extra WAL PUTs for ~54–60 ms send/claim/settle p50. At 1x and 10x,
+honoring the 100 ms gap trades ~10–21 ms of p50 send/settle latency for the
+24–63% Class A reduction above.
+
+### 14.3 Streams and queues on one shard
+
+`run-ab.sh coexist` (1 shard, same 6 appends/s + 8 reads/s stream load beside
+10x queue at 172.8 sent/s, 173.9 completed/s). p50 / p99 / max in ms:
+
+| | Streams alone | Beside the queue | Change at p50 / p99 | §13.3 before |
+|---|---:|---:|---:|---:|
+| Append | 35.5 / 69.5 / 71.9 | 85.6 / 139.3 / 155.2 | +50.1 ms / +69.8 ms | 59.5 / 134 / 307 |
+| Tail read | 3.8 / 8.5 / 34.9 | 3.8 / 6.2 / 6.4 | none measurable | 4.1 / 30.1 / 32.7 |
+| Scan from the start | 4.6 / 32.7 / 35.0 | 4.6 / 31.3 / 33.7 | none measurable | 5.0 / 10.0 / 35.0 |
+| Peak RSS, MiB | 48 | 103 | +55 | 54 → 117 (+63) |
+| WAL PUTs a minute | 367 | 620 | **+253** | 381 → 1,494 (+1,113) |
+
+- **Marginal WAL PUTs dropped 4.4x** (+1,113 → +253/min), **Class A per 1,000
+  messages dropped 4.4x** (114 → **26.2**, of which WAL PUTs 107 → **24.4**),
+  **Class B dropped 3.2x** (57.8 → **18.1**, of which SST GETs 50.0 → **16.0**),
+  and bytes into the store dropped **21%** (1,067 → **839 B/msg**).
+- **Stream append max halved** (307 → 155.2 ms). Stream append p50 rose from
+  59.5 to 85.6 ms solely because the shard now flushes at the configured 10.0/s
+  gap instead of 24.6/s driven by empty claim wakes (average half-gap wait ~50 ms
+  plus ~35 ms S3 PUT). The queue beside them: send 97 / 147, claim of due work
+  93 / 140, settle 93 / 140, lag 118 / 387 (scheduled lag 110 / 383).
+
+### 14.4 Idle queues and scheduled wake lag
+
+66 parked long-poll consumers on 6 empty queues of one shard, 120 s:
+
+- **Zero store cost while parked:** 0 WAL PUTs/min and 0 SST GETs/min over the
+  same queues unwatched; 198 empty claims/min (the 20 s long-poll timeout),
+  peak RSS 36 MiB.
+- **Exact `next_due_at` naps eliminated the 5 s scheduled wake stall** (measured
+  from `availableAt`, p50 / p99 / max in ms):
+
+| | Probes | After (`d8a7d6d5f`) | Before (`65b2930fc`) | Improvement (p50 / p99) |
+|---|---:|---:|---:|---:|
+| Sent for now, idle queue | 24 | 126 / 225 / 225 | 117 / 181 / 181 | — |
+| Scheduled, idle queue | 48 | **35 / 51 / 51** | 1,646 / 4,647 / 4,647 | **47x / 91x** |
+| Scheduled, 1x replay | 1,414 | **90 / 195 / 450** | 182 / 4,343 / 4,993 | **2.0x / 22x** |
+| Scheduled, 10x replay | 14,154 | **110 / 383 / 729** | 85 / 554 / 5,009 | max **6.9x** |
+| Scheduled, 100x replay, 2 shards | 141,527 | **73 / 147 / 213** | 63 / 173 / 284 | — |
+
+### 14.5 Operator requests no longer stall reads or fail appends
+
+Same arm D setup (1 shard, 40 stream appends/s, 12,000 failed + 100,000
+scheduled). Edge change `#319` caps `:cancel` at 1,000 ids per request (a
+10,000-id request now fails immediately with `400 invalid_request`), so the
+10,000-id cancel step runs as `10 × 1,000` at concurrency 4:
+
+| Window | Lasted | Stream appends (p50 / p99 / max) | Failed appends | Operator request, p50 | §13.5 before (appends / failed) |
+|---|---:|---:|---:|---:|---:|
+| Quiet | 30.1 s | 81.0 / 132.7 / 137.6 | 0 | | 85 / 133 / 143 (0) |
+| List failed, one pass, 1,000 a page | 9.3 s | **82.2 / 133.7 / 136.1** | 0 | 794 ms | 417 / 1,583 / 1,661 (0) |
+| List failed, 4 at once, rows cached | 15.2 s | **80.9 / 131.0 / 132.8** | 0 | 98 ms | 122 / 205 / 235 (0) |
+| Cancel 8 × 1,000 ids, 4 at once | 12.7 s | 3,895 / 6,532 / 6,585 | 0 | 6,150 ms | 3,292 / 7,069 / 7,143 (0) |
+| Cancel 10 × 1,000 ids, 4 at once | 16.5 s | 4,213 / 6,548 / 6,609 | **0** | 6,425 ms | 5,099 / 9,958 / 10,004 (**308/708**, 503) |
+
+- **Operator reads cause zero stream stall:** `list_pass` and `list_burst` read
+  through `QueueSnapshot` outside the committer, keeping stream appends
+  indistinguishable from the quiet window (82.2 / 133.7 vs 81.0 / 132.7 ms).
+- **All 12,000 failed messages are now reachable** (`listed_in_one_pass: 12,000`
+  in 12 pages via the `fc_` cursor, fixing §13.5's silent truncation at 11,000).
+- **Zero append failures and zero admin timeouts** across all 18,000 cancelled
+  messages. Cold-row cancel mutations still read uncached rows inside the
+  committer, so 4 concurrent 1,000-id cold cancels still serialize behind each
+  other (~4.2 s p50 / 6.6 s max stream append delay) without dropping requests;
+  eliminating that residual delay would require prefetching cold rows on a
+  durable snapshot before entering the committer.
+
+### 14.6 Operational notes and follow-ups
+
+- **Failed-message trim pinning (`L7`, `LAYOUT_VERSION` 12):** prefix-only trim
+  stops at the first chunk still referenced by any open or failed message. A
+  queue holding failed messages (14-day default retention) keeps later sealed
+  chunks retained until the oldest failed message expires or is discarded.
+- **Next:** real-infrastructure validation on Habanero (streams + queues
+  coexisting on a 1 GiB / 1 GB disk cell) once `d8a7d6d5f` clears CI. Raw
+  campaign files stay under `target/q3-val/campaign` (uncommitted).
