@@ -2,8 +2,8 @@
 //! publishes locators before withdrawing seeds. The GC pin in read_sealed
 //! protects either generation across an atomic locator replacement.
 use super::{
-    Candidate, MAX_CHUNKS_LOOKED_AT, Ordering, Plan, RangeReadError, RingScan, ShardEngine, Span,
-    Step, directory_window, sealed_corrupt, tile,
+    Candidate, MAX_CHUNKS_LOOKED_AT, Ordering, Plan, PlanCache, RangeReadError, RingScan,
+    ShardEngine, Span, Step, directory_window, sealed_corrupt, tile,
 };
 use crate::spill::cache::{IndexValue, index_cache};
 use crate::spill::directory::DirEntry;
@@ -279,8 +279,7 @@ impl Plans {
                 end: page.byte + page.len,
                 first: page.first,
                 next: page.last.saturating_add(1),
-                whole: false,
-                single_anchor: false,
+                cache: PlanCache::SinglePage,
             });
         }
         if !self.full() {

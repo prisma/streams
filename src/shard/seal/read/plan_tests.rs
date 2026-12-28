@@ -6,8 +6,8 @@
 //! cannot hold its pages.
 
 use super::{
-    Candidate, MAX_CHUNKS_LOOKED_AT, MAX_CHUNKS_PER_READ, Plan, Step, directory_window, plan_steps,
-    whole_last_groups,
+    Candidate, MAX_CHUNKS_LOOKED_AT, MAX_CHUNKS_PER_READ, Plan, PlanCache, Step, directory_window,
+    plan_steps, whole_last_groups,
 };
 use crate::shard::RingScan;
 use crate::shard::seal::SealCounters;
@@ -239,14 +239,17 @@ fn a_plan_from_an_anchor_fetches_and_claims_exactly_its_span() {
     };
     let plan = Plan::of(entry, 3, 4, u64::MAX).expect("a plan");
     assert_eq!(
-        (plan.start, plan.end, plan.whole, plan.single_anchor),
-        (5_000, pages_end, false, true)
+        (plan.start, plan.end, plan.cache),
+        (5_000, pages_end, PlanCache::AnchorAligned)
     );
     assert_eq!(plan.len(), u64::from(pages_end - 5_000));
 }
 
+/// The spans of a chunk with anchors at 4,000 and 8,000 that a plan covers:
+/// each starts at the first page or an anchor and ends at the next anchor or
+/// the pages' end, and every read plans the same ones.
 #[test]
-fn plan_single_anchor_classifies_whole_single_and_multi_anchor_spans() {
+fn a_plan_covers_its_chunks_anchor_spans() {
     let entry = DirEntry {
         object: ObjectId {
             home: 0,
@@ -273,134 +276,235 @@ fn plan_single_anchor_classifies_whole_single_and_multi_anchor_spans() {
             },
         ],
     };
+    let first = u32::try_from(super::CHUNK_HEADER_LEN + 9 * super::DIR_ENTRY_LEN).unwrap();
+    let end = 12_000 - u32::try_from(super::CHUNK_CRC_LEN).unwrap();
+    let spans = [(first, 4_000), (4_000, 8_000), (8_000, end)];
     let whole = Plan::of(entry.clone(), 0, 9, u64::MAX).unwrap();
-    assert!((whole.whole, whole.single_anchor) == (true, false));
-
-    let a0 = Plan::of(entry.clone(), 0, 1, u64::MAX).unwrap();
-    assert!((a0.whole, a0.single_anchor) == (false, true));
-
-    let a1 = Plan::of(entry.clone(), 3, 4, u64::MAX).unwrap();
-    assert_eq!(
-        (a1.start, a1.end, a1.whole, a1.single_anchor),
-        (4_000, 8_000, false, true)
-    );
-
-    let a2 = Plan::of(entry.clone(), 7, 8, u64::MAX).unwrap();
-    assert!((a2.whole, a2.single_anchor) == (false, true));
-
-    let multi_from_0 = Plan::of(entry.clone(), 0, 6, u64::MAX).unwrap();
-    assert_eq!(
-        (
-            multi_from_0.end,
-            multi_from_0.whole,
-            multi_from_0.single_anchor
-        ),
-        (8_000, false, false)
-    );
-
-    let multi_from_a0 = Plan::of(entry, 3, 9, u64::MAX).unwrap();
-    assert_eq!(
-        (
-            multi_from_a0.start,
-            multi_from_a0.whole,
-            multi_from_a0.single_anchor
-        ),
-        (4_000, false, false)
-    );
+    assert_eq!(whole.cache, PlanCache::Whole);
+    assert_eq!((whole.start, whole.end), (0, 12_000));
+    for (due, upto, covered) in [
+        (0, 1, 0..1),
+        (3, 4, 1..2),
+        (7, 8, 2..3),
+        (0, 6, 0..2),
+        (3, 9, 1..3),
+    ] {
+        let plan = Plan::of(entry.clone(), due, upto, u64::MAX).unwrap();
+        assert_eq!(plan.cache, PlanCache::AnchorAligned);
+        let covered = &spans[covered];
+        assert_eq!(plan.anchor_spans(), covered, "[{due}, {upto})");
+        let ends = (covered[0].0, covered[covered.len() - 1].1);
+        assert_eq!((plan.start, plan.end), ends);
+    }
+    // One page, in a span or from its first byte to its last.
+    for (start, end, span) in [(first, first + 10, 0), (4_000, 8_000, 1), (7_999, 8_000, 1)] {
+        let page = Plan {
+            start,
+            end,
+            cache: PlanCache::SinglePage,
+            ..whole.clone()
+        };
+        assert_eq!(page.anchor_spans(), [spans[span]], "[{start}, {end})");
+        assert_eq!(page.page_slice(), (1 << 63) + 1_000 + u64::from(start));
+    }
+    let empty = DirEntry {
+        chunk_len: first,
+        ..entry
+    };
+    let none = Plan {
+        entry: empty,
+        ..whole
+    };
+    assert_eq!(none.anchor_spans(), [], "an entry too short for its pages");
 }
 
-/// Single-anchor slices of a chunk over 256 KiB are cached at
-/// `chunk_off + start` so repeated point reads (such as queue claims) avoid
-/// re-fetching the 256 KiB anchor interval, while a wider multi-anchor read
-/// starting at the same offset never hits the shorter slice.
+/// A chunk over 256 KiB is cached span by span, each at `chunk_off` and its
+/// first byte: repeated point reads (such as queue claims) and reads of
+/// several spans serve each other, and a read of a span the cache does not
+/// hold fetches all it plans.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
-async fn single_anchor_slices_are_cached_without_colliding_with_multi_anchor_reads() {
+async fn point_reads_and_reads_of_several_spans_share_the_spans_they_cache() {
     use crate::shard::Deliver;
-    use crate::shard::seal::Trigger;
-    use crate::shard::seal::tests::{append_lane, hashes, manual, random_bytes, rig_with};
-    use rand::{SeedableRng, rngs::StdRng};
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
 
-    let rig = rig_with("anchor-cache", manual(), 0, Duration::from_millis(2)).await;
-    let mut rng = StdRng::seed_from_u64(0xA4C0);
-    let hash = hashes(&mut rng, 1)[0];
-    for _ in 0..12 {
-        append_lane(
-            &rig.engine,
-            hash,
-            "",
-            vec![random_bytes(&mut rng, 64 << 10)],
-        )
-        .await;
-    }
-    rig.engine.seal_once(Trigger::Requested).await.unwrap();
-    let entries = rig
-        .engine
-        .layout
-        .seal
-        .directory
-        .read()
-        .unwrap()
-        .from(&hash, 0, 2);
-    assert_eq!(entries.len(), 1);
-    assert!(
-        entries[0].anchors.len() >= 2,
-        "need >= 2 anchors: {:?}",
-        entries[0].anchors
-    );
-
-    let handle = rig.engine.stream_handle(hash).await.unwrap();
-    let c = &rig.engine.layout.seal.counters;
-    let gets = || c.sealed_gets.load(Ordering::Relaxed);
-    let hits = || c.chunk_cache_hits.load(Ordering::Relaxed);
-    let read = |from, to, max_bytes| {
-        let w = RingScan {
-            from,
-            to,
-            max_bytes,
-        };
-        rig.engine
-            .read_stream_window(&handle, w, None, Deliver::Durable)
+    let chunk = OneChunk::sealed("anchor-cache", 24, &[""]).await;
+    let [a0, a1] = chunk.entry.anchors[..] else {
+        panic!("three spans: {:?}", chunk.entry.anchors)
     };
+    let engine = &chunk.rig.engine;
+    let handle = engine.stream_handle(chunk.hash).await.unwrap();
+    let c = &engine.layout.seal.counters;
+    let read = async |from, to| {
+        let seen = || {
+            let n = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+            (n(&c.sealed_gets), n(&c.chunk_cache_hits))
+        };
+        let before = seen();
+        let window = scan(from, to, usize::MAX);
+        let read = engine.read_stream_window(&handle, window, None, Deliver::Durable);
+        assert_eq!(read.await.unwrap().last_offset, Some(to - 1));
+        let after = seen();
+        (after.0 - before.0, after.1 - before.1)
+    };
+    let (get, hit) = ((1, 0), (0, 1));
+    assert_eq!(read(0, 1).await, get, "span 0");
+    assert_eq!(read(1, 2).await, hit, "span 0 again");
+    assert_eq!(read(0, a1.offset).await, get, "spans 0 and 1");
+    assert_eq!(read(a0.offset, a0.offset + 1).await, hit, "span 1");
+    assert_eq!(read(0, a1.offset).await, hit, "spans 0 and 1 again");
+    assert_eq!(read(a0.offset, 24).await, get, "spans 1 and 2");
+    assert_eq!(read(23, 24).await, hit, "span 2");
+    let span = u64::from(a1.byte - a0.byte);
+    assert_eq!(chunk.cached(u64::from(a0.byte)), Some(span), "span 1 alone");
+    assert_eq!(chunk.cached(0), None, "never as the whole chunk");
+    engine.begin_close();
+}
 
-    assert_eq!(read(0, 1, usize::MAX).await.unwrap().last_offset, Some(0));
-    assert_eq!(gets(), 1);
+/// A stream sealed into one chunk: a page a record of 32 KiB, the `i`th under
+/// `keys[i % keys.len()]`.
+struct OneChunk {
+    rig: crate::shard::seal::tests::Rig,
+    hash: [u8; 16],
+    entry: DirEntry,
+    keys: &'static [&'static str],
+    records: Vec<bytes::Bytes>,
+}
 
-    let hits_before = hits();
-    assert_eq!(read(1, 2, usize::MAX).await.unwrap().last_offset, Some(1));
-    assert_eq!(gets(), 1, "second point read in anchor 0 must hit cache");
-    assert_eq!(hits() - hits_before, 1);
+impl OneChunk {
+    async fn sealed(label: &str, pages: usize, keys: &'static [&'static str]) -> Self {
+        use crate::shard::seal::tests::{append_lane, hashes, manual, random_bytes, rig_with};
+        use rand::{SeedableRng, rngs::StdRng};
+        let gap = std::time::Duration::from_millis(2);
+        let rig = rig_with(label, manual(), 0, gap).await;
+        let mut rng = StdRng::seed_from_u64(0x317);
+        let hash = hashes(&mut rng, 1)[0];
+        let records: Vec<_> = (0..pages)
+            .map(|_| random_bytes(&mut rng, 32 << 10))
+            .collect();
+        for (record, key) in records.iter().zip(keys.iter().cycle()) {
+            append_lane(&rig.engine, hash, key, vec![record.clone()]).await;
+        }
+        let trigger = crate::shard::seal::Trigger::Requested;
+        rig.engine.seal_once(trigger).await.unwrap();
+        let directory = &rig.engine.layout.seal.directory;
+        let entries = directory.read().unwrap().from(&hash, 0, 2);
+        let [entry] = &entries[..] else {
+            panic!("one chunk: {entries:?}")
+        };
+        Self {
+            entry: entry.clone(),
+            rig,
+            hash,
+            keys,
+            records,
+        }
+    }
 
-    let multi = read(0, 10, 350 << 10).await.unwrap();
-    assert!(multi.frames.len() >= 6);
-    assert_eq!(gets(), 2);
+    /// The GETs of a walk of the records under `key` (or every one) in reads
+    /// of `max_bytes`, which finds each of them once, as it was appended.
+    async fn walk(&self, key: Option<&str>, max_bytes: usize) -> u64 {
+        use crate::shard::seal::tests::{ReadAt, merged};
+        let gets = &self.rig.engine.layout.seal.counters.sealed_gets;
+        let before = gets.load(std::sync::atomic::Ordering::Relaxed);
+        let mut due = (0..self.records.len()).filter(|i| {
+            let of = self.keys[i % self.keys.len()];
+            key.is_none_or(|key| key == of)
+        });
+        let mut from = 0;
+        while from < self.records.len() as u64 {
+            let at = ReadAt {
+                from,
+                selector: key,
+                max_bytes,
+            };
+            let deliver = crate::shard::Deliver::Durable;
+            let page = merged(&self.rig.engine, self.hash, at, deliver)
+                .await
+                .unwrap();
+            for read in page.recs.iter() {
+                let i = due.next().expect("a record due");
+                assert_eq!(read.off, i as u64);
+                assert!(read.payload[..] == self.records[i][..], "record {i}");
+            }
+            let last = page.last.filter(|last| *last >= from);
+            from = last.expect("progress") + 1;
+        }
+        assert_eq!(due.next(), None, "a record not read");
+        gets.load(std::sync::atomic::Ordering::Relaxed) - before
+    }
 
-    let a0 = entries[0].anchors[0];
-    let path = crate::spill::object_path(&rig.path, entries[0].object);
-    let cache_key = rig.engine.layout.seal.fold.cache_scope.key(&path);
-    assert_eq!(
-        read(a0.offset, 12, usize::MAX).await.unwrap().last_offset,
-        Some(11)
-    );
-    assert!(
+    /// The length of what the chunk cache holds at `offset` of the chunk.
+    fn cached(&self, offset: u64) -> Option<u64> {
+        let path = crate::spill::object_path(&self.rig.path, self.entry.object);
+        let key = self.rig.engine.layout.seal.fold.cache_scope.key(&path);
         crate::spill::cache::chunk_cache()
-            .get(&cache_key, entries[0].chunk_off + u64::from(a0.byte))
-            .is_none(),
-        "multi-anchor partial read must not insert into the chunk cache"
-    );
+            .get(&key, self.entry.chunk_off + offset)
+            .map(|bytes| bytes.len() as u64)
+    }
+}
 
-    assert_eq!(
-        read(11, 12, usize::MAX).await.unwrap().last_offset,
-        Some(11)
-    );
-    assert_eq!(gets(), 4);
-    let hits_before = hits();
-    assert_eq!(
-        read(10, 11, usize::MAX).await.unwrap().last_offset,
-        Some(10)
-    );
-    assert_eq!(gets(), 4, "second point read in trailing anchor must hit");
-    assert_eq!(hits() - hits_before, 1);
-    rig.engine.begin_close();
+/// A walk in reads of 1 MiB over a chunk too large to be cached whole leaves
+/// its anchor spans in the cache: a second walk costs no GET, nor does one in
+/// reads of 64 KiB, and one of those leaves the same for reads of 1 MiB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_chunk_over_a_mebibyte_is_walked_again_with_no_get() {
+    let chunk = OneChunk::sealed("span-walk", 64, &[""]).await;
+    assert!(chunk.entry.chunk_len > 2 << 20, "{:?}", chunk.entry);
+    let first = chunk.walk(None, 1 << 20).await;
+    assert!(first >= 2, "{first} GETs");
+    let again = [
+        chunk.walk(None, 1 << 20).await,
+        chunk.walk(None, 64 << 10).await,
+    ];
+    assert_eq!(again, [0, 0], "GETs of a walk by 1 MiB and one by 64 KiB");
+    chunk.rig.engine.begin_close();
+
+    let chunk = OneChunk::sealed("span-walk-small", 64, &[""]).await;
+    let spans = chunk.entry.anchors.len() as u64 + 1;
+    assert_eq!(chunk.walk(None, 64 << 10).await, spans, "a GET a span");
+    assert_eq!(chunk.walk(None, 1 << 20).await, 0);
+    chunk.rig.engine.begin_close();
+}
+
+/// A key's pages of a chunk it shares are cached one by one, at offsets no
+/// anchor span has: the first page of a span and the span are both held, each
+/// at its length, and serve their own reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_keys_pages_of_a_mixed_chunk_are_read_again_with_no_get() {
+    let chunk = OneChunk::sealed("page-slices", 24, &["a", "b"]).await;
+    assert_eq!(chunk.walk(Some("a"), 1 << 20).await, 12, "a GET a page");
+    assert_eq!(chunk.walk(Some("a"), 1 << 20).await, 0, "cached");
+    assert_eq!(chunk.walk(Some("b"), 1 << 20).await, 12, "not b's");
+
+    let anchor = chunk.entry.anchors[0];
+    assert_eq!(chunk.cached(u64::from(anchor.byte)), None);
+    let page = chunk.cached((1 << 63) + u64::from(anchor.byte)).unwrap();
+    let spans = chunk.entry.anchors.len() as u64 + 1;
+    assert_eq!(chunk.walk(None, 64 << 10).await, spans, "a GET a span");
+    let span = chunk.cached(u64::from(anchor.byte)).unwrap();
+    assert!(page < 40 << 10 && span >= 256 << 10, "{page} and {span} B");
+    for key in [Some("a"), Some("b"), None] {
+        assert_eq!(chunk.walk(key, 64 << 10).await, 0, "{key:?}");
+    }
+    chunk.rig.engine.begin_close();
+}
+
+/// A key's pages are cut from the anchor spans an unkeyed walk left, and from
+/// the whole chunk an unkeyed read left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_keys_pages_come_from_what_an_unkeyed_read_cached() {
+    let chunk = OneChunk::sealed("page-of-span", 24, &["a", "b"]).await;
+    assert!(chunk.walk(None, 300 << 10).await > 0);
+    assert_eq!(chunk.cached(0), None, "not whole");
+    assert_eq!(chunk.walk(Some("b"), 1 << 20).await, 0, "from its spans");
+    chunk.rig.engine.begin_close();
+
+    let chunk = OneChunk::sealed("page-of-chunk", 24, &["a", "b"]).await;
+    assert_eq!(chunk.walk(None, 8 << 20).await, 1);
+    let whole = u64::from(chunk.entry.chunk_len);
+    assert_eq!(chunk.cached(0), Some(whole));
+    for key in [Some("b"), None] {
+        assert_eq!(chunk.walk(key, 64 << 10).await, 0, "{key:?}");
+    }
+    chunk.rig.engine.begin_close();
 }

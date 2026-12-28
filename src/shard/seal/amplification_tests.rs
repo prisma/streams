@@ -561,16 +561,23 @@ async fn three_matches_in_102000_mixed_pages_fetch_only_their_three_ranges() {
         state.durable.next = 102_000;
         state.durable.absorbed = 102_000;
     }
-    check_historic_hits(&rig, hash).await;
+    check_historic_hits(&rig, hash, HITS.len()).await;
     while let Some(result) = rig.engine.merge_once().await {
         result.unwrap();
     }
-    assert_eq!(rig.engine.layout.seal.fold.set().len(), 1);
-    check_historic_hits(&rig, hash).await;
+    let fold = &rig.engine.layout.seal.fold;
+    assert_eq!(fold.set().len(), 1);
+    // The merge moved the index, not the pages the first read cached.
+    check_historic_hits(&rig, hash, 0).await;
+    let cold = crate::spill::cache::Scope::default();
+    fold.cache_scope.adopt(cold);
+    check_historic_hits(&rig, hash, HITS.len()).await;
     rig.engine.begin_close();
 }
 
-async fn check_historic_hits(rig: &super::tests::Rig, hash: [u8; 16]) {
+/// A read of a key no page has costs no GET, and one of the key three pages
+/// have finds them at `gets` GETs, each of about its page.
+async fn check_historic_hits(rig: &super::tests::Rig, hash: [u8; 16], gets: usize) {
     let sp = &rig.engine.layout.seal;
     for selector in ["absent", "pk=42"] {
         let data = get(&sp.counters.sealed_gets);
@@ -589,10 +596,10 @@ async fn check_historic_hits(rig: &super::tests::Rig, hash: [u8; 16]) {
         )
         .await
         .unwrap();
-        let want = if selector == "absent" {
-            &[][..]
+        let (want, gets) = if selector == "absent" {
+            (&[][..], 0)
         } else {
-            &HITS[..]
+            (&HITS[..], gets)
         };
         let got: Vec<_> = page
             .recs
@@ -605,8 +612,8 @@ async fn check_historic_hits(rig: &super::tests::Rig, hash: [u8; 16]) {
         assert_eq!(got, want);
         assert_eq!(page.last, Some(101_999));
         assert!(page.completed);
-        assert_eq!(get(&sp.counters.sealed_gets) - data, want.len() as u64);
-        assert!(get(&sp.hooks.get_bytes) - bytes <= 512 * want.len() as u64);
+        assert_eq!(get(&sp.counters.sealed_gets) - data, gets as u64);
+        assert!(get(&sp.hooks.get_bytes) - bytes <= 512 * gets as u64);
         assert!(get(&sp.hooks.index_gets) - index <= 12);
         assert!(get(&sp.hooks.index_bytes) - ib <= 80 << 10);
     }

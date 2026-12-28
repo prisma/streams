@@ -14,7 +14,7 @@
 //!    a cleaner's joined chunk wins), one ranged GET per
 //!    chunk (from the last anchor at or before the offset due to the first
 //!    anchor past the window or the byte budget) unless the chunk cache
-//!    holds it whole, at most `MAX_IN_FLIGHT` at
+//!    holds its bytes (`PlanCache`), at most `MAX_IN_FLIGHT` at
 //!    once, every page admitted, tiled and clipped. A keyed read skips a
 //!    dense run its bloom excludes and a chunk its key summary excludes
 //!    without a GET (their offsets still count as consumed), and filters a
@@ -69,11 +69,29 @@ struct Plan {
     entry: DirEntry,
     start: u32,
     end: u32,
-    whole: bool,
-    single_anchor: bool,
+    cache: PlanCache,
     first: u64,
     next: u64,
 }
+
+/// What a plan's bytes are, which says where in the chunk cache they are kept
+/// and looked for. The cache's keys carry no length, so each kind of entry has
+/// offsets of its own: one offset never has two lengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanCache {
+    /// The whole chunk, header and CRC included, kept at its offset.
+    Whole,
+    /// Pages from the first or an anchor to an anchor or the last, kept as the
+    /// chunk's anchor spans they cover (`Plan::anchor_spans`), each at its
+    /// first page's offset, which is past the chunk's header.
+    AnchorAligned,
+    /// One page, kept at its offset and `PAGE_SLICE_TAG`: an anchor's first
+    /// page starts where its span does.
+    SinglePage,
+}
+
+/// Added to a single page's offset in the chunk cache: no object reaches it.
+const PAGE_SLICE_TAG: u64 = 1 << 63;
 
 /// One step of a sealed read.
 enum Step {
@@ -418,51 +436,23 @@ impl ShardEngine {
         }
     }
 
-    /// A plan's bytes: from the chunk cache when it holds the whole chunk or
-    /// the plan's exact single-anchor slice, else one ranged GET (whole chunks
-    /// and single-anchor slices within `CHUNK_CACHE_MAX_ITEM` are then cached).
+    /// A plan's bytes: from the chunk cache when it holds them, else one
+    /// ranged GET, whose bytes the cache then keeps.
     async fn fetch_chunk(
         &self,
         plan: &Plan,
         retries: Option<&AtomicUsize>,
     ) -> Result<Bytes, RangeReadError> {
+        let sp = &self.layout.seal;
         let path =
             crate::spill::object_path(&self.object_root(plan.entry.object.home), plan.entry.object);
-        let key = self.layout.seal.fold.cache_scope.key(&path);
-        let cache = chunk_cache();
-        if let Some(chunk) = cache.get(&key, plan.entry.chunk_off) {
-            let range = plan.start as usize..plan.end as usize;
-            if let Some(body) = chunk.get(range.clone()).map(|_| chunk.slice(range)) {
-                self.layout
-                    .seal
-                    .counters
-                    .chunk_cache_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(body);
-            }
-        }
-        if plan.single_anchor
-            && let Some(slice) = cache.get(&key, plan.entry.chunk_off + u64::from(plan.start))
-        {
-            self.layout
-                .seal
-                .counters
-                .chunk_cache_hits
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(slice);
+        let key = sp.fold.cache_scope.key(&path);
+        if let Some(body) = plan.cached(&key) {
+            sp.counters.chunk_cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(body);
         }
         let body = self.get_chunk(plan, retries).await?;
-        if (plan.whole || plan.single_anchor) && body.len() as u64 <= CHUNK_CACHE_MAX_ITEM {
-            // The cache's own copy: over HTTP the body is a slice of the
-            // connection's read buffer, whose whole 8 KiB the slice would pin.
-            let owned = Bytes::copy_from_slice(&body);
-            cache.insert(
-                &key,
-                plan.entry.chunk_off + u64::from(plan.start),
-                owned,
-                body.len() as u64,
-            );
-        }
+        plan.keep(&key, &body);
         Ok(body)
     }
 
@@ -535,12 +525,7 @@ impl Plan {
     /// when that is every page. None for an entry whose sizes cannot hold
     /// its pages.
     fn of(entry: DirEntry, due: u64, upto: u64, budget: u64) -> Option<Self> {
-        let region =
-            u32::try_from(CHUNK_HEADER_LEN + DIR_ENTRY_LEN * entry.page_count as usize).ok()?;
-        let pages_end = entry
-            .chunk_len
-            .checked_sub(u32::try_from(CHUNK_CRC_LEN).ok()?)
-            .filter(|end| *end >= region)?;
+        let (region, pages_end) = page_region(&entry)?;
         let (page, first, start) = entry
             .start_for(due)
             .map_or((0, entry.first, region), |a| (a.page, a.offset, a.byte));
@@ -552,24 +537,113 @@ impl Plan {
             .iter()
             .find(|a| a.offset >= upto || u64::from(a.byte.saturating_sub(start)) >= budget);
         let (end, next) = end_anchor.map_or((pages_end, entry.last + 1), |a| (a.byte, a.offset));
-        let whole = page == 0 && end_anchor.is_none();
-        let next_anchor = entry.anchors.iter().find(|a| a.byte > start);
-        let single_anchor = !whole && end == next_anchor.map_or(pages_end, |a| a.byte);
-        let (start, end) = if whole {
-            (0, entry.chunk_len)
+        let (start, end, cache) = if page == 0 && end_anchor.is_none() {
+            (0, entry.chunk_len, PlanCache::Whole)
         } else {
-            (start, end)
+            (start, end, PlanCache::AnchorAligned)
         };
         Some(Self {
             entry,
             start,
             end,
-            whole,
-            single_anchor,
+            cache,
             first,
             next,
         })
     }
+
+    /// The chunk's anchor spans that hold a byte of the plan's, in order: a
+    /// span is the pages from the first or an anchor up to the next anchor or
+    /// the last page's end, so whoever plans it, its offset has one length.
+    fn anchor_spans(&self) -> Vec<(u32, u32)> {
+        let Some((region, pages_end)) = page_region(&self.entry) else {
+            return Vec::new();
+        };
+        let anchors = self.entry.anchors.iter().map(|a| a.byte);
+        let starts = std::iter::once(region).chain(anchors.clone());
+        starts
+            .zip(anchors.chain([pages_end]))
+            .filter(|&(from, to)| from < self.end && to > self.start)
+            .collect()
+    }
+
+    /// Where the chunk cache keeps the plan's page alone.
+    fn page_slice(&self) -> u64 {
+        PAGE_SLICE_TAG + self.entry.chunk_off + u64::from(self.start)
+    }
+
+    /// The plan's bytes, if the chunk cache holds them under `key`: in the
+    /// whole chunk, as the page they are, or in the anchor spans they lie in.
+    fn cached(&self, key: &str) -> Option<Bytes> {
+        let at = self.entry.chunk_off;
+        let held = |offset, len| {
+            let held = chunk_cache().get(key, offset)?;
+            (held.len() == len as usize).then_some(held)
+        };
+        let part = |held: &Bytes, from: u32, to: u32| {
+            let range = from as usize..to as usize;
+            held.get(range.clone()).map(|_| held.slice(range))
+        };
+        if let Some(chunk) = held(at, self.entry.chunk_len) {
+            return part(&chunk, self.start, self.end);
+        }
+        match self.cache {
+            PlanCache::Whole => return None,
+            PlanCache::SinglePage => {
+                if let Some(page) = held(self.page_slice(), self.end - self.start) {
+                    return Some(page);
+                }
+            }
+            PlanCache::AnchorAligned => {}
+        }
+        let mut parts = Vec::new();
+        for (from, to) in self.anchor_spans() {
+            let span = held(at + u64::from(from), to - from)?;
+            let (from, to) = (self.start.max(from) - from, self.end.min(to) - from);
+            parts.push(part(&span, from, to)?);
+        }
+        match &parts[..] {
+            [] => None,
+            [part] => Some(part.clone()),
+            parts => Some(parts.concat().into()),
+        }
+    }
+
+    /// Keep `body`, the plan's bytes as the store sent them, in the chunk cache
+    /// under `key`. Each entry is a copy of its own: the body is a slice of the
+    /// connection's read buffer, and a span of the whole GET's, which an entry
+    /// would pin.
+    fn keep(&self, key: &str, body: &Bytes) {
+        let keep = |offset: u64, bytes: Option<&[u8]>| {
+            if let Some(bytes) = bytes
+                && bytes.len() as u64 <= CHUNK_CACHE_MAX_ITEM
+            {
+                let owned = Bytes::copy_from_slice(bytes);
+                chunk_cache().insert(key, offset, owned, bytes.len() as u64);
+            }
+        };
+        let at = self.entry.chunk_off;
+        match self.cache {
+            PlanCache::Whole => keep(at, Some(body)),
+            PlanCache::SinglePage => keep(self.page_slice(), Some(body)),
+            PlanCache::AnchorAligned => {
+                for (from, to) in self.anchor_spans() {
+                    let range = (from - self.start) as usize..(to - self.start) as usize;
+                    keep(at + u64::from(from), body.get(range));
+                }
+            }
+        }
+    }
+}
+
+/// The bytes of `entry`'s chunk its pages take: past the header and the page
+/// directory, before the CRC. None for an entry whose sizes cannot hold them.
+fn page_region(entry: &DirEntry) -> Option<(u32, u32)> {
+    let region = CHUNK_HEADER_LEN + DIR_ENTRY_LEN * entry.page_count as usize;
+    let region = u32::try_from(region).ok()?;
+    let crc = u32::try_from(CHUNK_CRC_LEN).ok()?;
+    let end = entry.chunk_len.checked_sub(crc)?;
+    (end >= region).then_some((region, end))
 }
 
 /// At most `max` of the directory's `entries` (ordered by last offset, then
@@ -779,7 +853,7 @@ fn admit_plan(
             plan.entry.object.seq
         ))
     };
-    let raw: Vec<(u64, Bytes)> = if plan.whole {
+    let raw: Vec<(u64, Bytes)> = if plan.cache == PlanCache::Whole {
         let chunk = object::decode_chunk(body).map_err(|e| corrupt(format!("{e:?}")))?;
         // The pages are checked against the plan's first and last offsets
         // below; the stream and the page count only here.

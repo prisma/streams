@@ -527,7 +527,9 @@ was death (§3.6).
   process's index cache, `seal.caches.index_cache`, serves repeats),
   `seal.chunk_cache_hits` the chunks served from the chunk cache
   (`seal.caches.chunk_cache`: 32 MiB for the process since edge change #317,
-  chunks of at most 1 MiB). Clients that replay history fill it; under churn
+  which holds chunks of at most 1 MiB whole, the 256 KiB anchor spans of any
+  chunk a read took part of, and the single pages a keyed read took from a
+  chunk its key shares). Clients that replay history fill it; under churn
   mimalloc holds 1.1 to 2.6 resident bytes for each cached one, so an instance
   near `ADMIT_RSS_SHED_MB` while it serves replays may be holding this cache.
   `seal.fold.footer_gets` counts the whole footers folds and merges read; no
