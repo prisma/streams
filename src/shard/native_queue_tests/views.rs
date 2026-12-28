@@ -69,6 +69,7 @@ async fn a_view_shows_one_moment_whatever_the_queue_does_after_it() {
 
     let view = snapshot(&e).await;
     seal(&e).await;
+    let sealed = snapshot(&e).await;
     op(&e, settle(vec![(0, d[0].lease_gen, SettleKind::Ack)]))
         .await
         .unwrap();
@@ -113,11 +114,21 @@ async fn a_view_shows_one_moment_whatever_the_queue_does_after_it() {
     let (dead, _) = view.failed(None, 10).await.unwrap();
     assert_eq!(shown(&dead), [(2, Failed)]);
     assert_eq!(view.message(6).await.map(drop), Err(NqRefusal::Reclaimed));
+    assert_eq!(
+        sealed.message(6).await.map(drop),
+        Err(NqRefusal::Reclaimed),
+        "post-seal snapshot does not read live unsealed offset at sealed boundary"
+    );
 
     let now = snapshot(&e).await;
     let (items, next) = now.pending(None, 10).await.unwrap();
     let left = vec![(2, Retrying), (4, Pending), (6, Pending)];
     assert_eq!((shown(&items), next), (left, None));
+    assert_eq!(
+        now.message(4).await.unwrap().offset,
+        4,
+        "sealed page below boundary"
+    );
     assert_eq!(
         now.message(6).await.unwrap().offset,
         6,

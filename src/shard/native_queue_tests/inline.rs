@@ -323,15 +323,23 @@ async fn the_pending_view_lists_both_kinds_of_message_once_across_its_pages() {
 
 /// Every pending message, by pages of `limit`.
 async fn walked(view: &QueueSnapshot<'_>, limit: usize) -> Vec<(u64, DeliveryState)> {
-    let (mut seen, mut after) = (Vec::new(), None);
+    let (mut seen, mut pages, mut after) = (Vec::new(), 0usize, None);
     loop {
         let (items, next) = view.pending(after, limit).await.unwrap();
+        pages += 1;
         assert!(items.len() <= limit);
         seen.extend(items.iter().map(|v| (v.offset, v.state)));
         if next.is_none() {
             return seen;
         }
-        assert!(seen.len() <= 32, "pending pagination did not end: {seen:?}");
+        assert!(
+            pages <= 16,
+            "pending pagination did not end after {pages} pages: {seen:?}"
+        );
+        assert!(
+            next > after,
+            "pending cursor did not advance: {after:?} -> {next:?}"
+        );
         after = next;
     }
 }
