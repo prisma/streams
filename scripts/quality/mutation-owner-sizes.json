@@ -326,7 +326,7 @@
     "topology": 108,
     "topology_actor": 27,
     "topology_fence": 38,
-    "topology_gate": 44,
+    "topology_gate": 39,
     "topology_gate_pace": 33,
     "topology_gate_parked": 2,
     "topology_intent": 48,

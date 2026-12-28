@@ -27,7 +27,6 @@ mod roster;
 mod sealed;
 mod slices;
 mod sweeps;
-mod touched;
 mod trim;
 mod unlease;
 mod views;

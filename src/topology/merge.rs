@@ -526,9 +526,7 @@ async fn prepare(
                 break;
             };
         }
-        let gate = &source.gc_state().gate;
-        gate.set_collection_off(true);
-        gate.start_marking();
+        source.gc_state().gate.set_collection_off(true);
     }
     let lists = lists_of(&merged_rows(pair).await?)?;
     let reference: super::lists::PathOf = lineage::reference_list_path;
@@ -941,10 +939,10 @@ async fn open_merged(dir: &ShardDirectory, prefix: &str) -> Result<Arc<ShardEngi
         .unwrap_or_else(|_| Err(format!("open {prefix}: still opening after {OPEN_WAIT:?}")))
 }
 
-/// Undo a merge before `'T'`: collection resumes on both sources, their touched marks are dropped
-/// and `M`'s lists are deleted, under every home `prepared` (Preparing's lists, if it PUT them)
-/// names and every home the sources' rows name now. `M`'s path, if a clone began, is left for the
-/// never-leaf sweeper, and the intent's `RolledBack` is the actor's (`Started::finish`).
+/// Undo a merge before `'T'`: collection resumes on both sources and `M`'s lists are deleted, under
+/// every home `prepared` (Preparing's lists, if it PUT them) names and every home the sources' rows
+/// name now. `M`'s path, if a clone began, is left for the never-leaf sweeper, and the intent's
+/// `RolledBack` is the actor's (`Started::finish`).
 async fn undo(
     dir: &ShardDirectory,
     store: &dyn ObjectStore,
@@ -952,9 +950,7 @@ async fn undo(
     prepared: Option<&Lists>,
 ) {
     for (source, _) in &pair.sources {
-        let gate = &source.gc_state().gate;
-        gate.set_collection_off(false);
-        drop(gate.take_touched());
+        source.gc_state().gate.set_collection_off(false);
     }
     let now = match merged_rows(pair).await {
         Ok(merged) => lists_of(&merged).unwrap_or_default(),

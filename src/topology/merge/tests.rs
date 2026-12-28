@@ -267,9 +267,8 @@ async fn a_merge_is_refused_for_no_siblings_a_live_intent_or_a_retired_source() 
     drop(dir.shutdown(std::time::Duration::from_secs(5)).await);
 }
 
-/// **Preparing stands both sources' collection down and starts their touched-queue marks; the
-/// undo resumes collection and drops the marks; an idle pair drains at once; each source's `'T'`
-/// names the next version.**
+/// **Preparing stands both sources' collection down and the undo resumes it; an idle pair drains at
+/// once; each source's `'T'` names the next version.**
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn preparing_stands_collection_down_the_undo_resumes_it_an_idle_pair_drains_and_t_names_the_next_version()
  {
@@ -290,9 +289,6 @@ async fn preparing_stands_collection_down_the_undo_resumes_it_an_idle_pair_drain
             "{}: collection stands down",
             source.prefix
         );
-        gate.mark_touched(&[7; 16]);
-        assert_eq!(gate.take_touched().len(), 1, "{}: marking", source.prefix);
-        gate.start_marking();
     }
     super::undo(&dir, &*store, &pair, None).await;
     for (source, _) in &pair.sources {
@@ -300,12 +296,6 @@ async fn preparing_stands_collection_down_the_undo_resumes_it_an_idle_pair_drain
         assert!(
             !gate.collection_off(),
             "{}: collection resumes",
-            source.prefix
-        );
-        gate.mark_touched(&[8; 16]);
-        assert!(
-            gate.take_touched().is_empty(),
-            "{}: the mark is dropped",
             source.prefix
         );
     }

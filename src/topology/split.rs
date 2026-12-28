@@ -602,7 +602,6 @@ async fn prepare(
     if gate.moving() {
         return Err("a planned move holds the parent".to_string());
     }
-    gate.start_marking();
     let seen = warm::compacted_views(parent);
     let log = log_reads(parent, None).await?;
     stages.mark("reads");
@@ -960,18 +959,16 @@ async fn publish(
     })
 }
 
-/// Roll back before `'T'` (S4-DESIGN §6.4's first rows): collection resumes and the touched mark is
-/// dropped, then the claimant's deletions run on the split's own intent (`recover::clear`); the
-/// actor ends the intent once its renewals stop.
+/// Roll back before `'T'` (S4-DESIGN §6.4's first rows): collection resumes, then the claimant's
+/// deletions run on the split's own intent (`recover::clear`); the actor ends the intent once its
+/// renewals stop.
 async fn roll_back(
     dir: &ShardDirectory,
     parent: &ShardEngine,
     held: &intent::Held,
     why: String,
 ) -> Refused {
-    let gate = &parent.gc_state().gate;
-    gate.set_collection_off(false);
-    drop(gate.take_touched());
+    parent.gc_state().gate.set_collection_off(false);
     let shards = dir.prefixes().shards.clone();
     let roots = shards
         .leaves

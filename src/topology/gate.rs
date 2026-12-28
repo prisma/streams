@@ -21,9 +21,6 @@
 //!   published, the parent is **retired**: each append goes to the child engine this instance
 //!   owns for its route ([`Reroute`]), and every other operation is answered as in the hold,
 //!   which its handler turns into the new owner's `409` (`application::append::submit`).
-//! - **The touched-queue mark** ([`MaintenanceGate::mark_touched`], S4-DESIGN §7.2): from the
-//!   split's snapshot pass until the release, the committer records every queue whose state row
-//!   a group writes, so the delta re-reads exactly those.
 //! - **"Collection off"** ([`MaintenanceGate::collection_off`]): while a split prepares, the
 //!   passes that delete or rewrite objects stand down (the orphan sweep, the cleaner, purge
 //!   reclaim and the run-index merge). Seals, folds, trims and `request_purge`
@@ -34,7 +31,6 @@
 //!   gets it once the operation drops its hold writes no batch (`write_index_batch_held` refuses,
 //!   `request_purge` answers `Busy`), so the source's rows stay exactly what its successors copied.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -72,8 +68,6 @@ pub(crate) struct MaintenanceGate {
     handed_off: AtomicBool,
     /// The source wrote `'T'`: set once, never cleared.
     final_log: AtomicBool,
-    marking: AtomicBool,
-    touched: Mutex<HashSet<[u8; 16]>>,
     /// Tests: where a split pauses once its barrier parks (`pause_at_park`).
     #[cfg(test)]
     pause: Mutex<Option<PausePoint>>,
@@ -231,33 +225,6 @@ impl MaintenanceGate {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
-    }
-
-    /// The committer's touched-queue mark (S4-DESIGN §7.2): while it is set, every queue whose
-    /// state row a commit group writes. Bounded by the shard's distinct queues.
-    pub(crate) fn mark_touched(&self, hash: &[u8; 16]) {
-        if self.marking.load(Ordering::Acquire) {
-            self.touched
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(*hash);
-        }
-    }
-
-    /// The split's Preparing sets it: the mark starts empty.
-    pub(crate) fn start_marking(&self) {
-        self.touched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.marking.store(true, Ordering::Release);
-    }
-
-    /// The split's delta takes it: the queues marked, and the mark's
-    /// release.
-    pub(crate) fn take_touched(&self) -> HashSet<[u8; 16]> {
-        self.marking.store(false, Ordering::Release);
-        std::mem::take(&mut *self.touched.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Whether a split's barrier holds the committer (from the park until a resume): such an

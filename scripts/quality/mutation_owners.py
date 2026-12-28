@@ -177,7 +177,7 @@ OWNERS = (
     # A request write parked at a split's barrier takes a waiting place (Addendum 25): the barrier DSTs
     # at the cap, at the line, and for appends, queue sends and creates through a pause.
     owner('topology_gate_parked', 'src/topology/gate/parked.rs', 'dst_tests::parked_waits::writes_ dst_tests::parked_waits::other_leaves_ dst_tests::parked_waits::a_queues_sends_ dst_tests::parked_waits::creates_with_content_'),
-    owner('topology_gate', 'src/topology/gate.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'shard::seal::gc::gate_tests:: dst_tests::split_barrier:: shard::native_queue_tests::touched dst_tests::parked_waits::writes_parked_at ' 'dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
+    owner('topology_gate', 'src/topology/gate.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'shard::seal::gc::gate_tests:: dst_tests::split_barrier:: dst_tests::parked_waits::writes_parked_at ' 'dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
     owner('topology_gate_pace', 'src/topology/gate/pace.rs',
           'topology::gate::pace:: dst_tests::split_release_hold:: dst_tests::split_release_bound::'),
     owner('topology_intent', 'src/topology/intent.rs', 'topology::intent:: dst_tests::open_fence:: dst_tests::fleet_topology:: dst_tests::topology_reclaim::'),

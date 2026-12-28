@@ -557,7 +557,8 @@ routed by trailing hash). No entity-range scan.
   Objects named by `'I'` rows the diff adds are read.
   - A `'K'` key the diff finds added (a seal) is copied to both plans; one it finds deleted (a background
     fold between the snapshot and the gate) is deleted from both. No per-entry work (K-SPLIT-DECISION §4).
-- **The touched-queue mark:**
+- **The touched-queue mark** (built, and removed on 2026-12-28 by Queues 10x Wave Q3: a split takes no delta, so
+  nothing ever read what it recorded)**:**
   - when the snapshot pass sets it, the committer starts recording the hash of every queue whose state row a
     group writes (send, claim, settle, lane expiry, trim inside the committer);
   - it stops at release;
