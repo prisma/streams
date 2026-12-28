@@ -424,6 +424,8 @@ OWNERS = (
           'quota:: dst_tests::quota_tracker::'),
     owner('registry_cache', 'src/registry/cache.rs', 'registry::'),
     owner('registry_cache_retained', 'src/registry/cache/retained.rs', 'registry::cache::'),
+    owner('registry_cache_disk', 'src/registry/cache/retained/disk.rs',
+          'registry::cache::retained:: registry::cache::retained_tests::'),
     # The catalog page's byte bounds (phase B item B5); the owner decided the
     # row on 2026-10-12 (OWNER-DECISIONS-2 X1 (b)).
     owner('registry_catalog', 'src/registry/catalog.rs',

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::registry::Registry;
 use crate::registry::tests::{CountingStore, desc, ts};
 
-const EPOCH: &str = "00000000000000000000000000000001";
+pub(super) const EPOCH: &str = "00000000000000000000000000000001";
 
 fn rig() -> (Arc<Registry>, Arc<CountingStore>) {
     let store = Arc::new(CountingStore {
@@ -27,7 +27,7 @@ fn rig() -> (Arc<Registry>, Arc<CountingStore>) {
 }
 
 /// (GETs, conditional GETs, 304s) the store has seen.
-trait Reads {
+pub(super) trait Reads {
     fn reads(&self) -> (u64, u64, u64);
 }
 
@@ -42,7 +42,7 @@ impl Reads for CountingStore {
     }
 }
 
-fn delta(after: (u64, u64, u64), before: (u64, u64, u64)) -> (u64, u64, u64) {
+pub(super) fn delta(after: (u64, u64, u64), before: (u64, u64, u64)) -> (u64, u64, u64) {
     (after.0 - before.0, after.1 - before.1, after.2 - before.2)
 }
 
@@ -78,7 +78,7 @@ fn sweep_out(reg: &Registry, names: &[String]) {
     assert_eq!(reg.sweep_cache(), names.len(), "every expired slot swept");
 }
 
-fn names(prefix: &str, n: usize) -> Vec<String> {
+pub(super) fn names(prefix: &str, n: usize) -> Vec<String> {
     (0..n).map(|i| format!("{prefix}{i:05}")).collect()
 }
 
@@ -255,7 +255,7 @@ fn an_ordinary_entry_is_charged_86_bytes_and_one_with_a_ttl_180() {
 /// Past its budget the tier sheds the least recently kept entries first:
 /// with room for about 100 entries, of 400 swept out in order the first
 /// ones are gone (an unconditional GET) and the last ones still revalidate
-/// (a 304).
+/// (a 304). (The in-memory store's ETags are not hex, so none goes to disk.)
 #[tokio::test(crate = "crate::test_rt")]
 async fn past_its_budget_the_tier_sheds_the_least_recently_kept() {
     let (reg, store) = rig();
@@ -386,7 +386,7 @@ fn held(name: &str) -> crate::registry::CachedDesc {
 }
 
 /// One entry's charge (every `held` entry is charged the same).
-fn one() -> usize {
+pub(super) fn one() -> usize {
     86
 }
 
@@ -394,7 +394,7 @@ fn one() -> usize {
 /// a take, a forget, and a budget met exactly (nothing shed at it).
 #[test]
 fn the_ledger_is_exact_through_keep_replace_take_forget_and_an_exact_budget() {
-    let mut tier = super::retained::Retained::new(4 * one());
+    let mut tier = super::retained::Retained::ram_only(4 * one());
     tier.keep(&ts("a"), &held("a"));
     assert_eq!((tier.len(), tier.bytes()), (1, one()), "kept");
     tier.keep(&ts("a"), &held("a"));
@@ -417,7 +417,7 @@ fn the_ledger_is_exact_through_keep_replace_take_forget_and_an_exact_budget() {
 /// 16 oldest go one at a time, and the tier stays full.
 #[test]
 fn a_keep_over_budget_sheds_the_oldest_from_a_queue_of_the_oldest_sixteenth() {
-    let mut tier = super::retained::Retained::new(48 * one());
+    let mut tier = super::retained::Retained::ram_only(48 * one());
     let names: Vec<String> = names("k", 64);
     for (i, name) in names.iter().enumerate() {
         tier.keep(&ts(name), &held(name));
@@ -446,7 +446,7 @@ fn a_keep_over_budget_sheds_the_oldest_from_a_queue_of_the_oldest_sixteenth() {
 /// slot, since the pass is not what is shed: the next oldest goes.
 #[test]
 fn the_shed_queue_passes_over_an_entry_taken_or_kept_again_since() {
-    let mut tier = super::retained::Retained::new(64 * one());
+    let mut tier = super::retained::Retained::ram_only(64 * one());
     let names: Vec<String> = names("q", 70);
     for name in &names[..65] {
         tier.keep(&ts(name), &held(name));
@@ -467,7 +467,7 @@ fn the_shed_queue_passes_over_an_entry_taken_or_kept_again_since() {
 /// The keep counter wraps, and the oldest is still what is shed.
 #[test]
 fn the_oldest_is_shed_across_the_keep_counters_wrap() {
-    let mut tier = super::retained::Retained::new(4 * one());
+    let mut tier = super::retained::Retained::ram_only(4 * one());
     tier.set_kept_for_tests(u32::MAX - 2);
     let names: Vec<String> = names("w", 6);
     for name in &names {
@@ -484,7 +484,7 @@ fn the_oldest_is_shed_across_the_keep_counters_wrap() {
 /// against room for 5 leave exactly 5, the newest.
 #[test]
 fn a_lower_budget_sheds_down_to_exactly_the_budget() {
-    let mut tier = super::retained::Retained::new(64 * one());
+    let mut tier = super::retained::Retained::ram_only(64 * one());
     let names: Vec<String> = names("l", 16);
     for name in &names {
         tier.keep(&ts(name), &held(name));
@@ -514,7 +514,7 @@ fn hex_fingerprints_and_etags_round_trip_every_byte_value() {
 
 #[test]
 fn trim_and_shrink_sheds_to_target_prunes_interned_and_shrinks_capacity() {
-    let mut tier = super::retained::Retained::new(64 * one());
+    let mut tier = super::retained::Retained::ram_only(64 * one());
     for name in names("tr", 32) {
         tier.keep(&ts(&name), &held(&name));
     }
@@ -551,7 +551,7 @@ fn trim_and_shrink_sheds_to_target_prunes_interned_and_shrinks_capacity() {
 
 #[test]
 fn content_type_interning_releases_reuses_and_falls_back_past_cap() {
-    let mut tier = super::retained::Retained::new(1 << 20);
+    let mut tier = super::retained::Retained::ram_only(1 << 20);
     let make = |name: &str, ct: &str| {
         let mut d = desc(name, EPOCH, false);
         d.content_type = ct.into();
@@ -609,7 +609,7 @@ fn content_type_interning_releases_reuses_and_falls_back_past_cap() {
     );
 
     // Fill past MAX_INTERNED_CONTENT_TYPES (1024) so the 1025th falls back to Extra.
-    let mut overflow = super::retained::Retained::new(16 << 20);
+    let mut overflow = super::retained::Retained::ram_only(16 << 20);
     for i in 0..1024 {
         let name = format!("ct-{i}");
         let ct = format!("application/x-ct-{i}");
@@ -733,7 +733,7 @@ fn a_ttl_round_trips_in_its_row_up_to_u32_max_seconds_and_past_it_on_the_heap() 
 fn a_full_tier_packs_86_bytes_an_entry_and_allocates_no_more_than_its_budget() {
     const BUDGET: usize = 1 << 20;
     let full = BUDGET / one();
-    let mut tier = super::retained::Retained::new(BUDGET);
+    let mut tier = super::retained::Retained::ram_only(BUDGET);
     let names = names("f", 13_000);
     for name in &names {
         tier.keep(&ts(name), &held(name));
@@ -785,7 +785,7 @@ fn the_side_table_holds_only_entries_with_extras_and_shrinks_after_them() {
         }
     };
     let mut tier =
-        super::retained::Retained::new(100 * (one() + super::retained::extra_charge(false)));
+        super::retained::Retained::ram_only(100 * (one() + super::retained::extra_charge(false)));
     let names: Vec<String> = names("t", 400);
     for name in &names[..100] {
         tier.keep(&ts(name), &ttl(name));
@@ -800,4 +800,65 @@ fn the_side_table_holds_only_entries_with_extras_and_shrinks_after_them() {
     }
     assert_eq!(tier.extras(), (0, 0), "(rows, capacity)");
     assert_eq!(tier.len(), 100 * 180 / 86);
+}
+
+/// What the budget sheds is on disk as it was kept, once, unless a field of it
+/// is rare; a forget reaches it there.
+#[test]
+fn what_the_budget_sheds_is_taken_from_disk_unless_it_is_rare() {
+    let mut tier = super::retained::Retained::new(4 * one());
+    let names = names("d", 40);
+    for (i, name) in names.iter().enumerate() {
+        let mut d = held(name).desc.unwrap().to_persisted();
+        d.created_ms = i64::try_from(i).unwrap();
+        d.content_type = format!("text/{}", i % 3);
+        d.seal_gen_counter = u64::from(i == 7);
+        tier.keep(
+            &ts(name),
+            &crate::registry::CachedDesc {
+                desc: Some(crate::registry::StreamDesc::try_from(d).unwrap()),
+                ..held(name)
+            },
+        );
+    }
+    assert_eq!((tier.len(), tier.bytes()), (4, 4 * one()));
+    tier.forget(&ts(&names[8]));
+    for (i, name) in names.iter().enumerate() {
+        let back = tier.take(&ts(name));
+        assert_eq!(back.is_some(), i != 7 && i != 8, "{name}");
+        if let Some((etag, d)) = back {
+            assert_eq!(etag, "\"0123456789abcdef0123456789abcdef\"");
+            assert_eq!(d.created_ms, i64::try_from(i).unwrap());
+            assert_eq!(d.content_type, format!("text/{}", i % 3));
+        }
+        assert!(tier.take(&ts(name)).is_none(), "{name} taken once");
+    }
+    assert_eq!(tier.table_capacity().1, 0, "no content type held");
+}
+
+/// A trim to part of the tier writes the oldest 16,384 entries it sheds to
+/// disk and drops the rest; a trim to nothing writes none.
+#[test]
+fn a_trim_writes_a_bounded_number_of_entries_to_disk() {
+    let count = 16_384 + 200;
+    let names = names("sp", count);
+    let mut tier = super::retained::Retained::new(count * one());
+    for name in &names {
+        tier.keep(&ts(name), &held(name));
+    }
+    tier.trim_and_shrink(100 * one());
+    let kept: Vec<usize> = (0..count)
+        .filter(|&i| tier.take(&ts(&names[i])).is_some())
+        .collect();
+    let expected: Vec<usize> = (0..16_384).chain(count - 100..count).collect();
+    assert!(kept == expected, "{} kept", kept.len());
+    for name in &names[..10] {
+        tier.keep(&ts(name), &held(name));
+    }
+    tier.trim_and_shrink(0);
+    assert!(
+        names[..10]
+            .iter()
+            .all(|name| tier.take(&ts(name)).is_none())
+    );
 }

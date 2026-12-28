@@ -16,6 +16,9 @@
 //! The tier's memory is its budget: ordinary entries are 80-byte slots of an
 //! arena (`Arena`) reserved once at the most the budget holds, never doubled,
 //! and what few entries carry beside their slot is in a side table (`Extra`).
+//! What the budget has no room for goes to local disk (`disk`), where a read
+//! finds it as it would have here.
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, TryReserveError};
 use std::hash::{BuildHasher, RandomState};
@@ -24,6 +27,9 @@ use std::hash::{BuildHasher, RandomState};
 use crate::registry::CachedDesc;
 use crate::registry::{LAYOUT_VERSION, PersistedDescriptor, StreamDesc};
 use crate::tenant::TenantStreamRef;
+
+mod disk;
+use disk::DiskRetained;
 
 /// The retained tier's byte budget until it is configurable: 64 MiB.
 pub(super) const RETAIN_BYTES: usize = 64 << 20;
@@ -45,6 +51,11 @@ const SHED_FRACTION: usize = 16;
 /// What an entry in the side table is charged beside its slot: its row at the
 /// emptiest the table is after it doubles (7/16 full).
 const EXTRA_CHARGE: usize = ((std::mem::size_of::<([u8; 16], Extra)>() + 1) * 16).div_ceil(7);
+/// The most entries one partial trim writes to disk, the oldest: the registry's
+/// lock is held over them, about 0.2 s for this many (M1 Ultra). Partial trims
+/// are 30 s apart at least, so a cell held at its trim line keeps what
+/// 500 streams a second leave.
+const TRIM_SPILL_MAX: usize = 16_384;
 
 const DELETED: u16 = 1;
 const SOFT_DELETED: u16 = 1 << 1;
@@ -332,7 +343,8 @@ impl Entry {
     }
 
     /// The descriptor this entry was made from, for the stream `sref`.
-    fn rebuild(&self, sref: &TenantStreamRef, content_types: &ContentTypes) -> PersistedDescriptor {
+    /// `content_type` is what its slot's id names, if it names one.
+    fn rebuild(&self, sref: &TenantStreamRef, content_type: Option<&str>) -> PersistedDescriptor {
         let slot = &self.slot;
         let rare = self.rare();
         PersistedDescriptor {
@@ -356,7 +368,7 @@ impl Entry {
             forked_from: None,
             fork_children: Vec::new(),
             init: None,
-            content_type: content_types.get(slot.content_type).map_or_else(
+            content_type: content_type.map_or_else(
                 || self.rare_text(|rare| &rare.content_type),
                 ToOwned::to_owned,
             ),
@@ -577,6 +589,9 @@ pub(super) struct Retained {
     /// Keeps so far, wrapping: each kept entry's `touched`.
     kept: u32,
     queue: ShedQueue,
+    /// Opened by the first entry the budget sheds, so a server whose tier never
+    /// fills makes no file; `None` once the host refused one.
+    disk: OnceCell<Option<DiskRetained>>,
 }
 
 /// The key of `sref` in the tier.
@@ -595,6 +610,7 @@ impl Retained {
             budget,
             kept: 0,
             queue: ShedQueue::default(),
+            disk: OnceCell::new(),
         }
     }
 
@@ -621,7 +637,7 @@ impl Retained {
         self.kept = self.kept.wrapping_add(1);
         entry.slot.touched = self.kept;
         if let Some(room) = self.budget.checked_sub(entry.bytes()) {
-            self.shed_to(room);
+            self.shed_to(room, usize::MAX);
             self.hold(entry);
         } else {
             self.content_types.release(entry.slot.content_type);
@@ -654,15 +670,45 @@ impl Retained {
         Some(entry)
     }
 
-    /// The ETag and rebuilt descriptor retained for `sref`, taken out of
-    /// the tier (the read that takes it fills a hot slot); `None` when
-    /// nothing is retained or the rebuilt descriptor does not validate.
+    /// The ETag and rebuilt descriptor retained for `sref`, in memory or on
+    /// disk, taken out of the tier (the read that takes it fills a hot slot);
+    /// `None` when nothing is retained or the rebuilt descriptor does not
+    /// validate.
     pub(super) fn take(&mut self, sref: &TenantStreamRef) -> Option<(String, StreamDesc)> {
-        let entry = self.remove(&route(sref))?;
-        let rebuilt = entry.rebuild(sref, &self.content_types);
-        self.content_types.release(entry.slot.content_type);
+        let route = route(sref);
+        let (entry, rebuilt) = if let Some(entry) = self.remove(&route) {
+            let content_type = self.content_types.get(entry.slot.content_type);
+            let rebuilt = entry.rebuild(sref, content_type);
+            self.content_types.release(entry.slot.content_type);
+            (entry, rebuilt)
+        } else {
+            let (entry, content_type) = self.on_disk()?.take(&route)?;
+            let rebuilt = entry.rebuild(sref, Some(&content_type));
+            (entry, rebuilt)
+        };
         let desc = StreamDesc::try_from(rebuilt).ok()?;
         Some((entry.etag_text(), desc))
+    }
+
+    /// The disk tier, if something was ever shed to it.
+    fn on_disk(&self) -> Option<&DiskRetained> {
+        self.disk.get()?.as_ref()
+    }
+
+    /// Write an entry the budget has no room for to disk.
+    fn spill(&self, entry: &Entry) {
+        let disk = self.disk.get_or_init(|| {
+            DiskRetained::open()
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "no local disk for retained descriptors: past REGISTRY_RETAIN_MB their streams pay a GET");
+                })
+                .ok()
+        });
+        if let Some(disk) = disk
+            && let Some(content_type) = self.content_types.get(entry.slot.content_type)
+        {
+            disk.put(entry, content_type);
+        }
     }
 
     /// Hold at most `budget` bytes from now on, shedding the least recently
@@ -678,7 +724,9 @@ impl Retained {
 
     /// Shed least-recently-kept entries down to `target_bytes` without
     /// changing the configured budget, prune unreferenced interned strings,
-    /// and pack the tables so mimalloc can reclaim pages.
+    /// and pack the tables so mimalloc can reclaim pages. A trim to nothing
+    /// (memory pressure, or a cell gone idle) writes nothing to disk; a
+    /// partial one writes at most `TRIM_SPILL_MAX` entries.
     /// Returns the number of charged bytes freed.
     pub(super) fn trim_and_shrink(&mut self, target_bytes: usize) -> usize {
         let before = self.bytes;
@@ -690,7 +738,7 @@ impl Retained {
             self.extras.clear();
             self.bytes = 0;
         } else {
-            self.shed_to(target_bytes);
+            self.shed_to(target_bytes, TRIM_SPILL_MAX);
             self.arena.repack(self.budget);
         }
         self.queue = ShedQueue::default();
@@ -702,7 +750,11 @@ impl Retained {
     /// Drop what is retained for `sref` (a write, or a hot slot taking the
     /// stream over).
     pub(super) fn forget(&mut self, sref: &TenantStreamRef) {
-        self.forget_route(&route(sref));
+        let route = route(sref);
+        self.forget_route(&route);
+        if let Some(disk) = self.on_disk() {
+            disk.forget(&route);
+        }
     }
 
     fn forget_route(&mut self, route: &[u8; 16]) {
@@ -712,12 +764,16 @@ impl Retained {
     }
 
     /// Shed the least recently kept entries until at most `target_bytes` are
-    /// held.
-    fn shed_to(&mut self, target_bytes: usize) {
+    /// held, the first `spills` of them to disk.
+    fn shed_to(&mut self, target_bytes: usize, spills: usize) {
+        let mut spills = 0..spills;
         while self.bytes > target_bytes {
             let Some(entry) = self.shed() else {
                 break;
             };
+            if spills.next().is_some() {
+                self.spill(&entry);
+            }
             self.content_types.release(entry.slot.content_type);
         }
     }
@@ -740,6 +796,14 @@ impl Retained {
 
 #[cfg(test)]
 impl Retained {
+    /// A tier on a host that refuses it a file.
+    pub(super) fn ram_only(budget: usize) -> Self {
+        Self {
+            disk: OnceCell::from(None),
+            ..Self::new(budget)
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         self.arena.live
     }
@@ -807,6 +871,7 @@ pub(super) fn round_trip(
     sref: &TenantStreamRef,
 ) -> Option<(PersistedDescriptor, String)> {
     let mut content_types = ContentTypes::default();
-    Entry::of(route(sref), d, etag, &mut content_types)
-        .map(|e| (e.rebuild(sref, &content_types), e.etag_text()))
+    let entry = Entry::of(route(sref), d, etag, &mut content_types)?;
+    let rebuilt = entry.rebuild(sref, content_types.get(entry.slot.content_type));
+    Some((rebuilt, entry.etag_text()))
 }

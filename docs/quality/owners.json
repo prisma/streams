@@ -5825,6 +5825,14 @@
       "syntax": "std :: sync :: atomic :: AtomicU64"
     },
     {
+      "category": "effect",
+      "count": 1,
+      "owner": "crate::threads_in_one_bucket_lose_no_entry",
+      "path": "src/registry/cache/retained/disk/tests.rs",
+      "reason": "Disk-tier regression owns eight scoped threads; every one joins before the test returns, even on panic, and they read, change and write one bucket of the file at once, which one thread cannot do.",
+      "syntax": "std::thread::scope"
+    },
+    {
       "category": "global",
       "count": 1,
       "owner": "crate::lane_cache::CACHE",
