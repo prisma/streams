@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use super::{HASH, clocked, msg, op, send_op, set_clock, settle};
 use crate::dst::{FaultStore, ObjClass, StoreOp};
-use crate::native_queue::{NqOp, NqOut, QueueConfig, SendMessage, SettleKind, hints, keys};
+use crate::native_queue::{
+    DeliveryView, NqOp, NqOut, QueueConfig, SendMessage, SettleItem, SettleKind, hints, keys,
+};
 use crate::shard::ShardEngine;
 use crate::shard::seal::test_hooks::Hold;
 use crate::spill::gc::{self, Head, HeadState};
@@ -38,9 +40,10 @@ async fn send_sealed(e: &Arc<ShardEngine>, m: SendMessage) {
     seal(e).await;
 }
 
-/// A claim of up to `max` with the lane's sealed pages prepared.
-async fn claim(e: &ShardEngine, max: usize) -> Vec<(u64, u32)> {
-    let (prepared, _) = e.prepare_queue_pages(HASH, usize::MAX).await.unwrap();
+/// What a claim of up to `max` of the queue `hash` leases, the lane's sealed
+/// pages prepared.
+async fn leased_of(e: &ShardEngine, hash: [u8; 16], max: usize) -> Vec<DeliveryView> {
+    let (prepared, _) = e.prepare_queue_pages(hash, usize::MAX).await.unwrap();
     let claim = NqOp::Claim {
         settle: Vec::new(),
         max,
@@ -48,10 +51,17 @@ async fn claim(e: &ShardEngine, max: usize) -> Vec<(u64, u32)> {
         lease_ms: Some(30_000),
         prepared,
     };
-    let NqOut::Claimed { deliveries, .. } = op(e, claim).await.unwrap() else {
+    let claimed = e.submit_native_queue(hash, claim).await.unwrap();
+    let NqOut::Claimed { deliveries, .. } = claimed else {
         panic!("a claim answers deliveries");
     };
-    deliveries.iter().map(|d| (d.offset, d.lease_gen)).collect()
+    deliveries
+}
+
+/// The offsets and generations a claim of up to `max` leases.
+async fn claim(e: &ShardEngine, max: usize) -> Vec<(u64, u32)> {
+    let leased = leased_of(e, HASH, max).await;
+    leased.iter().map(|d| (d.offset, d.lease_gen)).collect()
 }
 
 async fn ack(e: &ShardEngine, leases: &[(u64, u32)]) {
@@ -760,6 +770,13 @@ async fn parked(held: &Hold, what: &str) {
     until(what, || async { held.entered.load(Ordering::Acquire) > 0 }).await;
 }
 
+/// Once `held`'s batch parked, let the WAL land and the batch go on.
+async fn land(store: &FaultStore, held: &Hold, what: &str) {
+    parked(held, what).await;
+    store.release_hold();
+    held.release();
+}
+
 /// Whether memory holds a Trimming row of the queue.
 async fn trimmed(e: &ShardEngine) -> bool {
     head(e).await.is_some()
@@ -814,6 +831,80 @@ async fn a_pass_that_releases_a_chunk_on_an_undurable_cancel_lands_after_it() {
     assert_eq!((report.examined, report.released), (1, 1));
     assert_eq!(before, (false, false), "(cancelled, released), durably");
     assert_eq!(durable(&e).await, (true, true));
+}
+
+/// **A fold drops only what the shard log durably holds as released**:
+/// while a pass's grown prefix waits for its WAL write, a fold drops the
+/// entry of the chunk released before and keeps the one that pass released
+/// (a later fold drops it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_fold_drops_no_entry_of_a_prefix_whose_wal_write_has_not_landed() {
+    let (e, _db, _c, store) = clocked_on_faults("nq-trim-durable-prefix").await;
+    for body in ["a", "b", "c", "d"] {
+        send_sealed(&e, msg(body)).await;
+    }
+    let leased = claim(&e, 4).await;
+    ack(&e, &leased[..1]).await;
+    e.trim_pass().await.unwrap();
+    assert_eq!(head(&e).await, Some(Head::trimming(4, 1)));
+    ack(&e, &leased[1..2]).await;
+    hold_the_wal(&store);
+    let grown = Some(Head::trimming(4, 2));
+    let fold = async {
+        until("the pass's prefix is in memory", || async {
+            head(&e).await == grown
+        })
+        .await;
+        let held = hold_index_batches(&e);
+        let release = land(&store, &held, "the fold parked its batch");
+        let (folded, ()) = futures_util::future::join(e.fold_once(), release).await;
+        folded.unwrap();
+    };
+    let (report, ()) = futures_util::future::join(e.trim_pass(), fold).await;
+    assert_eq!(report.unwrap().released, 1);
+    assert_eq!(spans(&e).await, [(1, 1), (2, 2), (3, 3)], "[1, 1] kept");
+}
+
+/// **A fold reads every `'H'` row in one scan, and keeps only its own streams'**:
+/// of three queues sealed together two were trimmed; a fold over the three
+/// makes one read, not one a stream, and one stream's question is answered
+/// with that stream alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_fold_reads_the_heads_in_one_scan_and_keeps_its_own_streams() {
+    const TRIMMED: [u8; 16] = [7; 16];
+    const UNTRIMMED: [u8; 16] = [5; 16];
+    let (e, _db, _c) = clocked("nq-trim-heads-scan", QueueConfig::default()).await;
+    for hash in [TRIMMED, UNTRIMMED] {
+        let create = NqOp::Create {
+            cfg: QueueConfig::default(),
+            project: super::owner(),
+        };
+        e.submit_native_queue(hash, create).await.unwrap();
+    }
+    for body in ["a", "b"] {
+        for hash in [HASH, TRIMMED, UNTRIMMED] {
+            let sent = e.submit_native_queue(hash, send_op(vec![msg(body)])).await;
+            sent.unwrap();
+        }
+        seal(&e).await;
+    }
+    for hash in [HASH, TRIMMED] {
+        let first = SettleItem {
+            token: leased_of(&e, hash, 2).await[0].token(),
+            kind: SettleKind::Ack,
+            code: None,
+        };
+        let ack = NqOp::Settle { items: vec![first] };
+        e.submit_native_queue(hash, ack).await.unwrap();
+    }
+    assert_eq!(e.trim_pass().await.unwrap().released, 2);
+    let reads = || e.gc_state().counters.head_reads.load(Ordering::Relaxed);
+    let before = reads();
+    let released = e.reclaimed_heads([HASH]).await.unwrap();
+    assert_eq!(released, std::collections::BTreeMap::from([(HASH, 1)]));
+    assert_eq!(reads(), before + 1);
+    e.fold_once().await.unwrap();
+    assert_eq!(reads(), before + 2, "one scan for the fold's three streams");
 }
 
 /// Skip-sealed resolved prefixes leave no chunks in the directory; when a later

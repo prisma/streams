@@ -132,8 +132,8 @@ pub(crate) struct GcCounters {
     pub(crate) inexact: AtomicU64,
     /// `'G'`, `'H'` or `'R'` rows that did not decode (left in place).
     pub(crate) corrupt_rows: AtomicU64,
-    /// `'H'` rows folds and merges read (`reclaimed_heads`): none while no
-    /// `'H'` row exists.
+    /// The scans folds and merges made of the `'H'` rows (`reclaimed_heads`):
+    /// none while no `'H'` row exists.
     pub(crate) head_reads: AtomicU64,
     /// A purged stream's other rows deleted, and the batches that did.
     pub(crate) rows_deleted: AtomicU64,

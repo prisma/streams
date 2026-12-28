@@ -238,7 +238,7 @@
     "shard_resident_peak": 8,
     "shard_rows": 75,
     "shard_seal": 97,
-    "shard_seal_fold": 92,
+    "shard_seal_fold": 93,
     "shard_seal_fold_merge": 56,
     "shard_seal_gc": 105,
     "shard_seal_gc_clean": 157,

@@ -475,31 +475,41 @@ impl ShardEngine {
         Ok(report)
     }
 
-    /// What each of `hashes` that has an `'H'` row (a dead stream, or a
-    /// trimmed queue) released (`spill::gc`), in every state: a fold or merge
-    /// drops the entries ending below its `reclaimed` offset, every one of
-    /// them already decremented, and a split's recount does the same. One
-    /// point read per stream (an absent `'H'` row costs a bloom probe; the
-    /// gc's `head_reads`), none on a shard with no `'H'` row.
+    /// The `reclaimed` offset of each of `hashes` that has an `'H'` row (a dead
+    /// stream, or a trimmed queue; `spill::gc`), in every state: a fold or
+    /// merge drops the entries ending below it, every one of them already
+    /// decremented. One scan of the shard's `'H'` rows whatever the number of
+    /// streams (the gc's `head_reads`), and none on a shard with no `'H'` row: a
+    /// fold may hold 100,000 streams, and a read of each cost a round trip.
+    /// Remote, not Memory: what a run-index object, stored at once, leaves out
+    /// was released durably, whatever becomes of the batch that names it.
     pub(crate) async fn reclaimed_heads(
         &self,
         hashes: impl IntoIterator<Item = [u8; 16]>,
     ) -> Result<Reclaimed, FoldError> {
+        use crate::spill::gc;
         let mut out = Reclaimed::new();
         if !self.gc_state().heads_exist() {
             return Ok(out);
         }
-        for hash in hashes {
-            self.gc_state()
-                .counters
-                .head_reads
-                .fetch_add(1, Ordering::Relaxed);
-            let head = self
-                .head_row(&hash)
-                .await
-                .map_err(|e| FoldError::Store(e.to_string()))?;
-            if let Some(h) = head {
-                out.insert(hash, h.reclaimed);
+        let wanted: std::collections::BTreeSet<[u8; 16]> = hashes.into_iter().collect();
+        let reads = &self.gc_state().counters.head_reads;
+        reads.fetch_add(1, Ordering::Relaxed);
+        let options = slatedb::config::ScanOptions {
+            durability_filter: slatedb::config::DurabilityLevel::Remote,
+            ..crate::shard::open_index::sentinel_scan_opts()
+        };
+        let store = |e: slatedb::Error| FoldError::Store(e.to_string());
+        let prefix = sentinel_prefix(gc::HEAD_TAG);
+        let mut rows = self
+            .db
+            .scan_prefix_with_options(&prefix[..], .., &options)
+            .await
+            .map_err(store)?;
+        while let Some(kv) = rows.next().await.map_err(store)? {
+            let row = gc::parse_head_key(&kv.key).zip(gc::decode_head(&kv.value));
+            if let Some((hash, head)) = row.filter(|(hash, _)| wanted.contains(hash)) {
+                out.insert(hash, head.reclaimed);
             }
         }
         Ok(out)

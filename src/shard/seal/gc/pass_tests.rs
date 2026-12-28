@@ -472,7 +472,7 @@ async fn an_open_finds_the_heads_and_a_request_is_not_a_purge() {
     assert!(answer.await.unwrap().is_ok(), "a requested stream loads");
     objects_of(&rig, other, 1, 0x6C27).await;
     rig.engine.fold_once().await.unwrap();
-    assert!(reads(&rig) > 0, "with an 'H' row, the fold reads the heads");
+    assert_eq!(reads(&rig), 1, "with an 'H' row, the fold reads the heads");
     rig.engine.begin_close();
 }
 
