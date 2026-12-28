@@ -175,3 +175,159 @@ async fn a_claim_settles_and_leases_in_one_commit_group() {
     op(&e, settling(Vec::new())).await.unwrap();
     assert_eq!(groups(), before, "an empty claim writes nothing");
 }
+
+/// A `DeleteStep` that shares its commit group with a partial `Seal` (or a
+/// `Send` on a ring-enabled shard) still deletes the stream's pending row and
+/// clears staged ring pages, leaving zero unabsorbed bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_delete_step_in_a_seals_or_sends_commit_group_leaves_no_pending_row_or_ring_page() {
+    use crate::shard::seal::{SealAdvance, SealBatch, SealCommit};
+    use crate::shard::{CommitOp, decode_tail_for_tests, tail_key};
+    use crate::spill::pending::pending_key;
+    use tokio::sync::oneshot;
+
+    let (e, db, _c) = clocked("nq-admin-delete-seal-group", QueueConfig::default()).await;
+    op(&e, send_op(vec![msg("0"), msg("1"), msg("2")]))
+        .await
+        .unwrap();
+    let _ = claim(&e, 1).await;
+    let b0 = stored(&e, 0);
+    op(&e, NqOp::BeginDelete).await.unwrap();
+
+    let (seal_tx, seal_rx) = oneshot::channel();
+    let (del_tx, del_rx) = oneshot::channel();
+    let seal = SealCommit::Seal(SealBatch {
+        object: None,
+        streams: vec![SealAdvance {
+            hash: HASH,
+            from: 0,
+            sealed_from: 1,
+            upto: 1,
+            bytes: b0,
+            snapshot_remainder: Vec::new(),
+        }],
+        resp: seal_tx,
+    });
+    e.commit_group(vec![
+        CommitOp::Seal(Box::new(seal)),
+        CommitOp::NativeQueue {
+            hash: HASH,
+            op: NqOp::DeleteStep { max_rows: 100 },
+            resp: del_tx,
+        },
+    ])
+    .await;
+    assert!(seal_rx.await.is_err(), "accepted seal drops its reply");
+    assert!(matches!(
+        del_rx.await.unwrap(),
+        Ok(NqOut::DeleteStepped { remaining: false })
+    ));
+    assert!(
+        db.get(pending_key(&HASH)).await.unwrap().is_none(),
+        "pending row deleted despite same-group partial seal"
+    );
+    assert!(
+        db.get(crate::shard::open_index::unsealed_key(&HASH))
+            .await
+            .unwrap()
+            .is_none(),
+        "unsealed index cleared"
+    );
+    assert_eq!(e.maintenance_snapshot().unabsorbed_frame_bytes, 0);
+    let raw_tail = db.get(tail_key(&HASH)).await.unwrap().unwrap();
+    let tail = decode_tail_for_tests(&raw_tail).unwrap();
+    assert_eq!((tail.absorbed, tail.next, tail.unabsorbed_bytes), (3, 3, 0));
+}
+
+/// A `DeleteStep` sharing a commit group with a `Send` on a ring-enabled shard
+/// leaves no pending row, no ring bytes, and zero unabsorbed frame bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_delete_step_in_a_sends_commit_group_leaves_no_pending_row_or_ring_page() {
+    use crate::shard::{CommitOp, ShardConfig, ShardEngine};
+    use crate::spill::pending::pending_key;
+    use tokio::sync::oneshot;
+
+    let store = std::sync::Arc::new(object_store::memory::InMemory::new());
+    let db2 = std::sync::Arc::new(
+        crate::keyspace::db_builder("nq-admin-delete-send-ring", store.clone())
+            .build()
+            .await
+            .unwrap(),
+    );
+    let cfg = ShardConfig {
+        tail_ring_bytes: 1 << 20,
+        ..ShardConfig::default()
+    };
+    let e2 = ShardEngine::start(
+        "nq-admin-delete-send-ring".into(),
+        db2.clone(),
+        store,
+        cfg,
+        None,
+        Default::default(),
+    );
+    create(&e2, QueueConfig::default()).await;
+    let (s_tx, s_rx) = oneshot::channel();
+    let (b_tx, b_rx) = oneshot::channel();
+    let (d_tx, d_rx) = oneshot::channel();
+    e2.commit_group(vec![
+        CommitOp::NativeQueue {
+            hash: HASH,
+            op: send_op(vec![msg("a"), msg("b")]),
+            resp: s_tx,
+        },
+        CommitOp::NativeQueue {
+            hash: HASH,
+            op: NqOp::BeginDelete,
+            resp: b_tx,
+        },
+        CommitOp::NativeQueue {
+            hash: HASH,
+            op: NqOp::DeleteStep { max_rows: 100 },
+            resp: d_tx,
+        },
+    ])
+    .await;
+    assert!(s_rx.await.unwrap().is_ok());
+    assert!(b_rx.await.unwrap().is_ok());
+    assert!(matches!(
+        d_rx.await.unwrap(),
+        Ok(NqOut::DeleteStepped { remaining: false })
+    ));
+    assert!(db2.get(pending_key(&HASH)).await.unwrap().is_none());
+    let handle = e2.resident_handle(&HASH).unwrap();
+    assert_eq!(handle.ring.lock().unwrap().bytes, 0);
+    assert_eq!(e2.maintenance_snapshot().unabsorbed_frame_bytes, 0);
+}
+
+/// `Discard` and `Redrive` act only on `Failed` deliveries and leave a
+/// `Retrying` delivery untouched (`nq_failed` state guard).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn discard_and_redrive_ignore_retrying_deliveries() {
+    let (e, db, _c) = clocked("nq-admin-retrying-guard", QueueConfig::default()).await;
+    op(&e, send_op(vec![msg("r")])).await.unwrap();
+    let d = claim(&e, 1).await;
+    let retry = SettleKind::Retry {
+        delay_ms: Some(60_000),
+    };
+    op(&e, settle(vec![(d[0].offset, d[0].lease_gen, retry)]))
+        .await
+        .unwrap();
+    let discarded = op(&e, NqOp::Discard { offsets: vec![0] }).await.unwrap();
+    assert_eq!(discarded.count(), 0, "cannot discard a retrying delivery");
+    let redriven = op(
+        &e,
+        NqOp::Redrive {
+            offsets: vec![0],
+            all: false,
+            limit: 0,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(redriven, NqOut::Redriven { redriven: 0, .. }),
+        "cannot redrive a retrying delivery: {redriven:?}"
+    );
+    assert_eq!(state(&db).await.retrying, 1, "retrying delivery stays");
+}

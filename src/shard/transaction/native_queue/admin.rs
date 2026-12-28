@@ -121,6 +121,9 @@ impl CommitTransaction<'_> {
         // the shard's unsealed ledger.
         let unsealed = local.fields.unabsorbed_bytes;
         self.batch.delete(crate::spill::pending::pending_key(&hash));
+        local.frames.pending.clear();
+        local.frames.ring = Default::default();
+        local.frames.sealed = None;
         local.frames.retired_bytes += unsealed;
         local.fields.unabsorbed_bytes = 0;
         local.fields.absorbed = local.fields.next;

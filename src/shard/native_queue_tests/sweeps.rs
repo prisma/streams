@@ -399,3 +399,31 @@ async fn a_sweep_expiring_a_full_step_of_scheduled_messages_looks_again_in_a_sec
     let s = state(&db).await;
     assert_eq!((s.scheduled, s.inline_bytes, s.queued_bytes), (0, 0, 0));
 }
+
+/// When a sweep expires the earliest lease while another lease remains live,
+/// `nq_refresh_floors` raises `floors.leases` (and `roster_at`) to the next
+/// live lease's deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn a_sweep_raises_each_families_floor_to_its_next_live_entry() {
+    let (e, db, c) = clocked("nq-sweep-refresh-floors", QueueConfig::default()).await;
+    op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
+    let claim_for = |lease_ms| NqOp::Claim {
+        settle: Vec::new(),
+        max: 1,
+        max_bytes: 1 << 20,
+        lease_ms: Some(lease_ms),
+        prepared: Vec::new(),
+    };
+    op(&e, claim_for(10_000)).await.unwrap();
+    op(&e, claim_for(60_000)).await.unwrap();
+    assert_eq!(state(&db).await.floors.leases, c + 10_000);
+    set_clock(&db, c + 10_000).await;
+    swept(&e).await;
+    let s = state(&db).await;
+    assert_eq!(s.leased, 1, "second lease still live");
+    assert_eq!(
+        s.floors.leases,
+        c + 60_000,
+        "lease floor raised to the next live lease"
+    );
+}

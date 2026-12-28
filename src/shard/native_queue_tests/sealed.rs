@@ -317,3 +317,50 @@ async fn a_sweep_asks_for_sealed_pages_only_once_the_lanes_expiry_is_due() {
     let early = op(&e, sweep()).await.unwrap();
     assert!(!swept_sealed(&early), "not yet due: {early:?}");
 }
+
+/// On a cold handle (`native_frontier() == None` after reopen),
+/// `prepare_queue_pages` reads `frontier` from the queue's state row so it
+/// fetches only offsets at or above `frontier`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn prepare_queue_pages_reads_a_cold_queues_frontier_from_its_state_row() {
+    const NAME: &str = "nq-sealed-cold-frontier";
+    let (e, db, _c) = clocked(NAME, QueueConfig::default()).await;
+    op(&e, send_op(vec![msg("0"), msg("1"), msg("2")]))
+        .await
+        .unwrap();
+    seal(&e).await;
+    let (pages, _) = e.prepare_queue_pages(HASH, usize::MAX).await.unwrap();
+    assert_eq!(offsets(&pages), [0, 1, 2]);
+    let take = NqOp::Claim {
+        settle: Vec::new(),
+        max: 2,
+        max_bytes: 1 << 20,
+        lease_ms: Some(30_000),
+        prepared: pages,
+    };
+    let NqOut::Claimed { deliveries, .. } = op(&e, take).await.unwrap() else {
+        panic!("claim answered non-claimed");
+    };
+    assert_eq!(deliveries.len(), 2);
+    assert_eq!(state(&db).await.frontier, 2);
+
+    let store = e.data_store().clone();
+    drop(e);
+    let reopened = ShardEngine::start(
+        NAME.to_owned(),
+        db,
+        store,
+        crate::shard::ShardConfig::default(),
+        None,
+        Default::default(),
+    );
+    let (cold_pages, through) = reopened
+        .prepare_queue_pages(HASH, usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        (offsets(&cold_pages), through),
+        (vec![2], 3),
+        "cold prepare starts at persisted frontier 2"
+    );
+}

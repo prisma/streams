@@ -144,7 +144,7 @@ impl CommitTransaction<'_> {
     ) -> Result<Vec<Numbered>, NqRefusal> {
         let (hash, st) = queue;
         let mut offset = local.fields.next;
-        let mut inline = keys::INLINE_BIT | st.state.next_inline_id;
+        let mut inline = keys::INLINE_BIT + st.state.next_inline_id;
         let mut inline_bytes = st.state.inline_bytes;
         let mut out = Vec::with_capacity(new.len());
         for m in new {

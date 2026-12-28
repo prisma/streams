@@ -936,3 +936,30 @@ async fn trim_pass_collapses_skip_sealed_gaps_into_reclaimed() {
     assert_eq!(head(&e).await, Some(Head::trimming(4, 4)));
     assert_eq!(counted(&e, obj).await, 0);
 }
+
+/// `queue_refs` reads the queue's durable frontier (`DurabilityLevel::Remote`)
+/// so an unflushed claim cannot advance the frontier visible to trim/GC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn queue_refs_reads_the_durable_frontier_while_a_claim_waits_for_the_wal() {
+    let (e, db, _c, store) = clocked_on_faults("nq-trim-refs-durable").await;
+    op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
+    hold_the_wal(&store);
+    let check = async {
+        until("in-memory claim moves frontier to 1", || async {
+            super::state(&db).await.frontier == 1
+        })
+        .await;
+        let refs = e.queue_refs(&HASH).await.unwrap().expect("live queue");
+        let frontier = refs.frontier;
+        store.release_hold();
+        frontier
+    };
+    let (leased, seen_frontier) = futures_util::future::join(claim(&e, 1), check).await;
+    assert_eq!(leased.len(), 1);
+    assert_eq!(seen_frontier, 0, "durable frontier before WAL flush");
+    assert_eq!(
+        e.queue_refs(&HASH).await.unwrap().unwrap().frontier,
+        1,
+        "durable frontier after WAL flush"
+    );
+}
