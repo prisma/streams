@@ -185,6 +185,42 @@ fn raw_position_start(
         }
     }
 }
+/// Parse the raw read start position, refreshing the descriptor cache once if
+/// a segmented offset token arrives while this node still cached an unsplit
+/// descriptor (`S-7`).
+async fn resolve_raw_start(
+    state: &AppState,
+    desc: StreamDesc,
+    params: &ReadParams,
+    headers: &HeaderMap,
+    (head_only, may_refresh): (bool, bool),
+) -> Result<(StreamDesc, ReadStart), ReadFailure> {
+    if head_only
+        && desc
+            .segments
+            .as_ref()
+            .is_none_or(|map| map.segments.len() <= 1 && map.pending.is_none())
+    {
+        return Ok((desc, ReadStart::Beginning));
+    }
+    match raw_start(&desc, params, headers) {
+        Ok(start) => Ok((desc, start)),
+        Err(ReadFailure::InvalidCursor) if may_refresh && !segmented(&desc) => {
+            let sref = desc.sref();
+            state.registry.invalidate(&sref);
+            let fresh = state
+                .registry
+                .get(&sref)
+                .await
+                .map_err(|e| ReadFailure::Storage(e.into()))?
+                .ok_or(ReadFailure::Missing)?;
+            let start = raw_start(&fresh, params, headers)?;
+            Ok((fresh, start))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "read_inner; the handler receives the request's typed context parts separately as the router extracted them; a bundle struct would exist for this single call site"
@@ -227,19 +263,11 @@ pub(crate) async fn read_inner(
         },
         None => None,
     };
-    let start = if head_only
-        && desc
-            .segments
-            .as_ref()
-            .is_none_or(|map| map.segments.len() <= 1 && map.pending.is_none())
-    {
-        ReadStart::Beginning
-    } else {
-        match raw_start(&desc, &params, &headers) {
-            Ok(start) => start,
+    let (desc, start) =
+        match resolve_raw_start(&state, desc, &params, &headers, (head_only, may_refresh)).await {
+            Ok(resolved) => resolved,
             Err(error) => return read_failure_response(error),
-        }
-    };
+        };
     let command = ReadCommand {
         descriptor: desc,
         key: key.clone(),

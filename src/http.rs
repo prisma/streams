@@ -123,6 +123,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::crypto::{FrameHeader, StreamKey, derive_subkey, encrypt_frame};
+use crate::product::internal::{InternalTargetKind, resolve_internal_target};
 use crate::product::{internal_segment_scan, internal_sref, verify_internal_target};
 use crate::registry::{Registry, StreamDesc};
 use crate::shard::{ShardEngine, now_ms};
@@ -2515,20 +2516,17 @@ async fn internal_segment_close(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let desc = match state.registry.get(&sref).await {
-        Ok(Some(desc)) if desc_alive(&desc) => desc,
-        Ok(_) => return err_resp(StatusCode::NOT_FOUND, "not_found", "stream not found"),
-        Err(e) => {
-            return err_resp(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                &e.to_string(),
-            );
-        }
+    let (desc, _, _) = match resolve_internal_target(
+        &state.registry,
+        &sref,
+        &headers,
+        InternalTargetKind::CurrentAlive,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(r) => return *r,
     };
-    if let Err(r) = crate::product::verify_internal_target(&desc, &headers) {
-        return r;
-    }
     // The claimed identity must equal what THIS registry derives.
     let identity = desc.dynamic_segment_identity(params.seg_id);
     let claimed = headers
@@ -2629,20 +2627,10 @@ async fn internal_segment_read(
         Ok(s) => s,
         Err(r) => return r,
     };
-    match state.registry.get_whole(&sref).await {
-        Ok(Some(desc)) => {
-            if let Err(r) = verify_internal_target(&desc, &headers) {
-                return r;
-            }
-        }
-        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "not_found", "stream not found"),
-        Err(e) => {
-            return err_resp(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                &e.to_string(),
-            );
-        }
+    if let Err(r) =
+        resolve_internal_target(&state.registry, &sref, &headers, InternalTargetKind::Whole).await
+    {
+        return *r;
     }
     read_inner(
         state,

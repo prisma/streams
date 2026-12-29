@@ -140,6 +140,28 @@ pub(crate) async fn remote_span_page(
     unreachable!("two hops always return")
 }
 
+trait ScanConflict {
+    fn into_scan_result(
+        self,
+        replay: Option<String>,
+    ) -> Result<super::read::ReadPage, RemoteSpanError>;
+}
+
+impl ScanConflict for Option<String> {
+    fn into_scan_result(
+        self,
+        replay: Option<String>,
+    ) -> Result<super::read::ReadPage, RemoteSpanError> {
+        Err(match (self.as_deref(), replay) {
+            (Some("not_ring_owner"), Some(owner)) => RemoteSpanError::WrongOwner { owner },
+            (Some("stale_target" | "target_mismatch" | "invalid_target"), _) => {
+                RemoteSpanError::TargetMismatch
+            }
+            (c, _) => RemoteSpanError::InvalidResponse(format!("409 with code {c:?}")),
+        })
+    }
+}
+
 /// One page against ONE peer base, with the full response mapping.
 #[expect(
     clippy::too_many_arguments,
@@ -209,15 +231,7 @@ async fn scan_page_once(
             .await
             .ok()
             .and_then(|v| v["error"]["code"].as_str().map(str::to_string));
-        return match (code.as_deref(), replay) {
-            (Some("not_ring_owner"), Some(owner)) => Err(RemoteSpanError::WrongOwner { owner }),
-            (Some("target_mismatch") | Some("invalid_target"), _) => {
-                Err(RemoteSpanError::TargetMismatch)
-            }
-            (c, _) => Err(RemoteSpanError::InvalidResponse(format!(
-                "409 with code {c:?}"
-            ))),
-        };
+        return code.into_scan_result(replay);
     }
     if !(200..300).contains(&status) {
         return Err(RemoteSpanError::InvalidResponse(format!("status {status}")));

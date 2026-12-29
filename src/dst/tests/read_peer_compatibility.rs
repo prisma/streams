@@ -357,3 +357,202 @@ async fn o2c_registry_store_error_on_a_receiver_is_retryable_not_gone() {
     engine_shutdown(&rig.state).await;
     rig.tasks.shutdown(Duration::from_secs(5)).await;
 }
+
+fn segmented_map_two() -> crate::segmap::SegmentMap {
+    crate::segmap::SegmentMap {
+        archive_pages: Vec::new(),
+        version: 2,
+        next_seg_id: 2,
+        pending: None,
+        segments: vec![
+            crate::segmap::SegmentDesc {
+                seg_id: 0,
+                lo: 0,
+                hi: crate::segmap::KEYSPACE_END,
+                shard_prefix: String::new(),
+                route_hash: [0u8; 16],
+                created_ms: 1,
+                predecessors: Vec::new(),
+                successors: vec![1],
+                sealed_ms: Some(2),
+                sealed_next_offset: Some(1),
+            },
+            crate::segmap::SegmentDesc {
+                seg_id: 1,
+                lo: 0,
+                hi: crate::segmap::KEYSPACE_END,
+                shard_prefix: String::new(),
+                route_hash: [0u8; 16],
+                created_ms: 2,
+                predecessors: vec![0],
+                successors: Vec::new(),
+                sealed_ms: None,
+                sealed_next_offset: None,
+            },
+        ],
+    }
+}
+
+async fn assert_internal_receivers_refresh(
+    rig: &HttpRig,
+    sref: &crate::tenant::TenantStreamRef,
+    target: &InternalTarget,
+    stale_desc: &crate::registry::StreamDesc,
+) {
+    rig.state
+        .registry
+        .test_poison_cache(sref, stale_desc.clone());
+    assert_eq!(request(rig, target).send().await.unwrap().status(), 200);
+    rig.state.registry.test_poison_cache_absent(sref);
+    assert_eq!(request(rig, target).send().await.unwrap().status(), 200);
+
+    rig.state
+        .registry
+        .test_poison_cache(sref, stale_desc.clone());
+    let read_req = internal(
+        rig,
+        target,
+        reqwest::Method::GET,
+        "segment-read/compat?offset=-1",
+    )
+    .header("stream-encryption-key", PRISMA_KEY);
+    assert_eq!(read_req.send().await.unwrap().status(), 200);
+
+    rig.state
+        .registry
+        .test_poison_cache(sref, stale_desc.clone());
+    let heat_req = internal(rig, target, reqwest::Method::POST, "segment-heat/compat");
+    assert_eq!(heat_req.send().await.unwrap().status(), 200);
+
+    rig.state
+        .registry
+        .test_poison_cache(sref, stale_desc.clone());
+    let close_req = internal(
+        rig,
+        target,
+        reqwest::Method::POST,
+        "segment-close/compat?seg_id=0&seal_gen=0",
+    );
+    assert_eq!(close_req.send().await.unwrap().status(), 200);
+}
+
+/// Regression test for `S-7`: internal receivers refresh a stale cached
+/// descriptor once; `scan_page` maps `409 stale_target` to `TargetMismatch`;
+/// raw `read_inner` refreshes an unsplit cache once on a segmented offset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn stale_cache_refreshes_once_on_internal_endpoints_and_raw_read() {
+    let rig = http_rig_build(
+        mem(),
+        RigRuntime::first(),
+        HttpRigOptions {
+            seal: Some(cold_sealer),
+            ..Default::default()
+        },
+    )
+    .await;
+    let desc = seed(&rig).await;
+    let sref = desc.sref();
+    let target = InternalTarget::of(&desc, 0).unwrap();
+    let mut stale_p = desc.to_persisted();
+    stale_p.stream_epoch = "ffffffffffffffffffffffffffffffff".to_string();
+    let stale_desc = crate::registry::StreamDesc::try_from(stale_p).unwrap();
+
+    // 1. All four internal receivers refresh past stale epoch / negative cache.
+    assert_internal_receivers_refresh(&rig, &sref, &target, &stale_desc).await;
+
+    // 2. Real epoch mismatch on segment-scan decodes as TargetMismatch.
+    rig.state
+        .peer
+        .set_peer("self", &format!("http://{}", rig.addr));
+    let stale_target = InternalTarget::of(&stale_desc, 0).unwrap();
+    let scan_err = crate::application::read_remote::remote_span_page(
+        &rig.state.peer,
+        "self",
+        &stale_desc,
+        &stale_target,
+        crate::application::read::ReadRange::open(0),
+        1024,
+        PRISMA_KEY,
+    )
+    .await
+    .err()
+    .expect("stale target must fail");
+    assert!(
+        matches!(
+            scan_err,
+            crate::application::read_remote::RemoteSpanError::TargetMismatch
+        ),
+        "409 stale_target must decode as TargetMismatch, got: {scan_err:?}"
+    );
+
+    // 3. Raw read with segmented offset refreshes past stale unsplit cache.
+    let mut seg_p = desc.to_persisted();
+    seg_p.segments = Some(segmented_map_two());
+    let _ = rig
+        .state
+        .registry
+        .mutate_incarnation(&sref, &desc.stream_epoch, |_| {
+            crate::registry::Mutation::Write(seg_p.clone(), ())
+        })
+        .await
+        .unwrap();
+    rig.state.registry.test_poison_cache(&sref, desc);
+    let seg_offset = crate::offsets::encode(1, 0);
+    let raw_resp = crate::peer::client()
+        .get(format!(
+            "http://{}/v1/stream/compat?offset={seg_offset}",
+            rig.addr
+        ))
+        .header("stream-encryption-key", PRISMA_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        raw_resp.status(),
+        200,
+        "raw read must refresh past stale unsplit cache"
+    );
+
+    // 4. Dead stream: segment-close (`CurrentAlive`) answers 404, while
+    //    segment-scan (`Whole`) still serves the tombstone's bound incarnation.
+    let _ = rig
+        .state
+        .registry
+        .mutate_incarnation(&sref, &target_epoch(&rig, &sref).await, |d| {
+            let mut n = d.to_persisted();
+            n.deleted = true;
+            crate::registry::Mutation::Write(n, ())
+        })
+        .await
+        .unwrap();
+    let close_dead = internal(
+        &rig,
+        &target,
+        reqwest::Method::POST,
+        "segment-close/compat?seg_id=0&seal_gen=0",
+    );
+    assert_eq!(
+        close_dead.send().await.unwrap().status(),
+        404,
+        "segment-close requires an alive descriptor"
+    );
+    assert_eq!(
+        request(&rig, &target).send().await.unwrap().status(),
+        200,
+        "segment-scan still serves a deleted descriptor's bound incarnation"
+    );
+
+    engine_shutdown(&rig.state).await;
+    rig.tasks.shutdown(Duration::from_secs(5)).await;
+}
+
+async fn target_epoch(rig: &HttpRig, sref: &crate::tenant::TenantStreamRef) -> String {
+    rig.state
+        .registry
+        .get(sref)
+        .await
+        .unwrap()
+        .unwrap()
+        .stream_epoch
+        .clone()
+}

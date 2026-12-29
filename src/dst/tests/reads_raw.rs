@@ -796,3 +796,141 @@ async fn format_frames_reencrypts_each_record_of_a_paged_stream() {
     engine_shutdown(&rig.state).await;
     rig.tasks.shutdown(std::time::Duration::from_secs(5)).await;
 }
+
+fn two_seg_map() -> crate::segmap::SegmentMap {
+    crate::segmap::SegmentMap {
+        archive_pages: Vec::new(),
+        version: 2,
+        next_seg_id: 2,
+        pending: None,
+        segments: vec![
+            crate::segmap::SegmentDesc {
+                seg_id: 0,
+                lo: 0,
+                hi: crate::segmap::KEYSPACE_END,
+                shard_prefix: String::new(),
+                route_hash: [0u8; 16],
+                created_ms: 1,
+                predecessors: Vec::new(),
+                successors: vec![1],
+                sealed_ms: Some(2),
+                sealed_next_offset: Some(0),
+            },
+            crate::segmap::SegmentDesc {
+                seg_id: 1,
+                lo: 0,
+                hi: crate::segmap::KEYSPACE_END,
+                shard_prefix: String::new(),
+                route_hash: [0u8; 16],
+                created_ms: 2,
+                predecessors: vec![0],
+                successors: Vec::new(),
+                sealed_ms: None,
+                sealed_next_offset: None,
+            },
+        ],
+    }
+}
+
+/// Regression test for `S-7` under the `http_read` mutation owner: a raw read
+/// presenting a segmented offset token against a stale unsplit cache refreshes
+/// once when `may_refresh && !segmented(&desc)`, but does not issue an extra
+/// registry fetch when already segmented or when `may_refresh` is false.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn raw_read_refreshes_stale_unsplit_cache_on_segmented_offset_once() {
+    use super::fixture_http::{HttpRigOptions, cold_sealer, http_rig_build};
+    use super::fixture_runtime::RigRuntime;
+    let rig = http_rig_build(
+        mem(),
+        RigRuntime::first(),
+        HttpRigOptions {
+            seal: Some(cold_sealer),
+            ..Default::default()
+        },
+    )
+    .await;
+    let ct = [("content-type", "application/json")];
+    let (st, _, _) = hreq(rig.addr, "PUT", "/v1/stream/rawsplit", &ct, b"").await;
+    assert!(st == 200 || st == 201, "create: {st}");
+    let sref = rig.state.deployment.raw_adapter_sref("rawsplit");
+    let unsplit = rig.state.registry.get(&sref).await.unwrap().unwrap();
+    let mut seg_p = unsplit.to_persisted();
+    seg_p.segments = Some(two_seg_map());
+    let _ = rig
+        .state
+        .registry
+        .mutate_incarnation(&sref, &unsplit.stream_epoch, |_| {
+            crate::registry::Mutation::Write(seg_p.clone(), ())
+        })
+        .await
+        .unwrap();
+
+    // 1. Stale unsplit cache + segmented offset -> refreshes once and returns 200.
+    rig.state.registry.test_poison_cache(&sref, unsplit.clone());
+    let seg_offset = crate::offsets::encode(1, 0);
+    let (st, _, _) = hreq(
+        rig.addr,
+        "GET",
+        &format!("/v1/stream/rawsplit?offset={seg_offset}"),
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(
+        st, 200,
+        "segmented offset refreshes past stale unsplit cache"
+    );
+
+    // 2. Already segmented in cache + garbage offset -> 400 without extra refresh.
+    let mut stale_seg_p = seg_p.clone();
+    stale_seg_p.stream_epoch = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string();
+    let stale_seg = crate::registry::StreamDesc::try_from(stale_seg_p).unwrap();
+    rig.state.registry.test_poison_cache(&sref, stale_seg);
+    let (st, _, _) = hreq(
+        rig.addr,
+        "GET",
+        "/v1/stream/rawsplit?offset=not-an-offset",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert_eq!(
+        rig.state
+            .registry
+            .held_descriptor(&sref)
+            .and_then(|(d, _)| d)
+            .map(|d| d.stream_epoch.clone()),
+        Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string()),
+        "garbage offset on already-segmented cache must not invalidate/refresh"
+    );
+
+    // 3. `may_refresh = false` + stale unsplit cache + segmented offset -> 400 without refresh.
+    rig.state.registry.test_poison_cache(&sref, unsplit);
+    let params = crate::http::ReadParams {
+        offset: Some(seg_offset),
+        ..Default::default()
+    };
+    let resp = crate::http::read_inner(
+        rig.state.clone(),
+        sref.clone(),
+        params,
+        axum::http::HeaderMap::new(),
+        false,
+        false,
+        crate::http::SseSurface::Raw,
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+    assert!(
+        rig.state
+            .registry
+            .held_descriptor(&sref)
+            .and_then(|(d, _)| d)
+            .is_some_and(|d| d.segments.is_none()),
+        "may_refresh=false must not refresh on InvalidCursor"
+    );
+
+    engine_shutdown(&rig.state).await;
+    rig.tasks.shutdown(std::time::Duration::from_secs(5)).await;
+}

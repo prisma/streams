@@ -11896,6 +11896,17 @@
     ]
   },
   {
+    "name": "raw_read_refreshes_stale_unsplit_cache_on_segmented_offset_once",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "3b11b5fe494a6ed2978249c23f4979ec0b2ce4668e13b9620a509e7f07af823d",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/reads_raw.rs",
+    "scenarios": []
+  },
+  {
     "name": "raw_route_is_the_default_key_view_across_splits",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -12921,6 +12932,19 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/sse_delivery.rs",
+    "scenarios": []
+  },
+  {
+    "name": "stale_cache_refreshes_once_on_internal_endpoints_and_raw_read",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "891724d75a655217edae3cde35f344fb737a396bf53c459a3cbc11de69727971",
+    "mechanisms": [],
+    "configuration": [
+      "let desc = seed(&rig).await;"
+    ],
+    "file": "src/dst/tests/read_peer_compatibility.rs",
     "scenarios": []
   },
   {

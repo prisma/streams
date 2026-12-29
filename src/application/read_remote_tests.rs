@@ -199,3 +199,27 @@ fn a_relayed_continuation_recovers_at_the_page_durable_position_and_fits_next() 
         );
     }
 }
+
+#[test]
+fn scan_conflict_maps_stale_target_and_other_codes() {
+    for code in ["stale_target", "target_mismatch", "invalid_target"] {
+        let err = Some(code.to_string())
+            .into_scan_result(None)
+            .err()
+            .expect("conflict must fail");
+        assert!(
+            matches!(err, RemoteSpanError::TargetMismatch),
+            "{code} -> {err:?}"
+        );
+    }
+    let wrong = Some("not_ring_owner".to_string())
+        .into_scan_result(Some("inst-b".to_string()))
+        .err()
+        .expect("wrong owner must fail");
+    assert!(matches!(wrong, RemoteSpanError::WrongOwner { ref owner } if owner == "inst-b"));
+    let other = Some("other".to_string())
+        .into_scan_result(None)
+        .err()
+        .expect("unknown 409 must fail");
+    assert!(matches!(other, RemoteSpanError::InvalidResponse(_)));
+}

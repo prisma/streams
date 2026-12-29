@@ -33,17 +33,16 @@ pub(super) async fn segment_heat(
         Err(refused) => return refused,
     };
     let refused = |status, code, message: &str| super::super::err_resp(status, code, message);
-    let desc = match state.registry.get(&sref).await {
-        Ok(Some(desc)) => desc,
-        Ok(None) => return refused(StatusCode::NOT_FOUND, "not_found", "stream not found"),
-        Err(error) => {
-            let unavailable = StatusCode::SERVICE_UNAVAILABLE;
-            return refused(unavailable, "temporarily_unavailable", &error.to_string());
-        }
-    };
-    let (seg_id, _) = match super::super::verify_internal_target(&desc, &headers) {
+    let (desc, seg_id, _) = match super::super::resolve_internal_target(
+        &state.registry,
+        &sref,
+        &headers,
+        super::super::InternalTargetKind::Current,
+    )
+    .await
+    {
         Ok(target) => target,
-        Err(stale) => return stale,
+        Err(stale) => return *stale,
     };
     let Some(route) = desc.segment_route_by_id(seg_id) else {
         let message = "segment is not part of this incarnation";

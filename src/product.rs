@@ -2202,16 +2202,12 @@ pub(crate) async fn internal_segment_scan(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let desc = match internal::internal_desc(&state.registry, &sref).await {
-        Ok(d) => d,
-        Err(r) => return r,
-    };
-    // ABA GUARD: never serve a recreated stream's records to a caller
-    // that asked about the previous incarnation.
-    let (seg_id, identity) = match verify_internal_target(&desc, &headers) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let target = internal::InternalTargetKind::Whole;
+    let (desc, seg_id, identity) =
+        match internal::resolve_internal_target(&state.registry, &sref, &headers, target).await {
+            Ok(v) => v,
+            Err(r) => return *r,
+        };
     let (skey, epoch) = match crate::http::check_key(Some(key_b64), &desc) {
         crate::http::KeyCheck::Ok(k, e) => (k, e),
         _ => return perr(StatusCode::FORBIDDEN, "wrong_key", "key", None, false),
@@ -2433,7 +2429,7 @@ use append_body::{capacity_refused, names_a_producer, parse_append_body, refuse_
 mod append_error;
 use append_error::render_product_append_error;
 mod consumers;
-mod internal;
+pub(crate) mod internal;
 pub(crate) mod live_wait;
 mod operation;
 pub(crate) mod ownership;
