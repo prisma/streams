@@ -231,7 +231,7 @@ impl ShardEngine {
     }
 
     /// Step 1 through the committer: true once the group is applied.
-    async fn purge_step(&self, hash: [u8; 16], prior: Head) -> Result<bool, GcError> {
+    pub(super) async fn purge_step(&self, hash: [u8; 16], prior: Head) -> Result<bool, GcError> {
         let (resp, mut answer) = tokio::sync::oneshot::channel();
         let step = PurgeStep { hash, prior, resp };
         self.tx
@@ -274,11 +274,15 @@ impl ShardEngine {
     /// of them shares with another stream would reach zero while that stream
     /// still needs it.
     async fn reclaim_locked(&self, hash: [u8; 16], head: Head) -> Result<u64, GcError> {
-        if !head.owes() {
-            return Ok(0);
-        }
         self.delete_stream_rows(hash).await?;
         let last = self.locator_keys(&hash).await?;
+        if !head.owes() {
+            if !last.is_empty() {
+                self.write_reclaim(hash, &Decrements::new(), head, &last)
+                    .await?;
+            }
+            return Ok(0);
+        }
         let gc = self.gc_state();
         let batch_max = gc.settings().reclaim_batch.max(1);
         let live = self.live_chunks(hash).await?;
@@ -417,6 +421,28 @@ impl ShardEngine {
             if !kv.key.starts_with(&locators) {
                 keys.push(kv.key.to_vec());
             }
+        }
+        Ok(keys)
+    }
+
+    /// At most `max` keys of `hash`'s `'S'` rows (including `'J'` locators),
+    /// for atomic Step 1 cleanup when a purged stream owes zero chunk decrements (`S-4`).
+    pub(crate) async fn all_stream_row_keys(
+        &self,
+        hash: [u8; 16],
+        max: usize,
+    ) -> Result<Vec<Vec<u8>>, slatedb::Error> {
+        if hash == [0xFF; 16] {
+            return Ok(Vec::new());
+        }
+        let prefix = crate::keyspace::stream_row(&hash, 0);
+        let mut keys = Vec::new();
+        let mut rows = self.db.scan_prefix(&prefix[..], ..).await?;
+        while keys.len() < max {
+            let Some(kv) = rows.next().await? else {
+                break;
+            };
+            keys.push(kv.key.to_vec());
         }
         Ok(keys)
     }

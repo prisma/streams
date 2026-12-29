@@ -199,6 +199,14 @@ impl CommitTransaction<'_> {
                     crate::spill::gc::head_key(&hash),
                     crate::spill::gc::encode_head(&purged),
                 );
+                if !purged.owes() {
+                    let limit = self.engine.gc_state().settings().reclaim_batch.max(1);
+                    if let Ok(keys) = self.engine.all_stream_row_keys(hash, limit).await {
+                        for k in keys {
+                            self.batch.delete(k);
+                        }
+                    }
+                }
                 if let Some(usage) = usage {
                     self.rows
                         .usage

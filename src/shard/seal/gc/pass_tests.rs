@@ -619,3 +619,85 @@ async fn a_merge_drops_reclaimed_entries_and_its_inputs_are_pinned_by_earlier_re
     drop(after);
     rig.engine.begin_close();
 }
+
+/// Regression test for `S-4`: purging an empty stream (`head == 0, reclaimed == 0`)
+/// or a fully-trimmed queue (`reclaimed == head`) must still delete remaining `'S'`
+/// rows and `'J'` locators instead of returning early on `!head.owes()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn purge_cleans_stream_rows_and_locators_when_head_owes_nothing() {
+    let rig = gc_rig("s4-purge-zero-owes").await;
+    let empty = [0x46; 16];
+    // Stage a consumer cursor and seal-fence `'S'` row on an empty stream.
+    let mut consumer_key = crate::keyspace::stream_row(&empty, 5);
+    consumer_key.push(b'c');
+    consumer_key.extend_from_slice(b"cg-1");
+    let mut fence_key = crate::keyspace::stream_row(&empty, 1);
+    fence_key.push(b'G');
+    rig.engine.db.put(&consumer_key, b"cur").await.unwrap();
+    rig.engine.db.put(&fence_key, b"fence").await.unwrap();
+    assert_eq!(
+        rig.engine
+            .all_stream_row_keys(empty, 1)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "all_stream_row_keys must honor the max bound"
+    );
+    assert!(
+        rig.engine
+            .all_stream_row_keys([0xFF; 16], 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "sentinel hash must never be scanned"
+    );
+
+    // Step 1 alone (`stage_purge`) atomically removes bounded `'S'` rows when `!owes()`.
+    put_head(&rig, empty, Head::requested(0)).await;
+    assert!(
+        rig.engine
+            .purge_step(empty, Head::requested(0))
+            .await
+            .unwrap()
+    );
+    assert!(
+        stream_rows(&rig, empty).await.is_empty(),
+        "empty deleted stream must not leak 'S' rows even if process crashes after Step 1"
+    );
+
+    // Fully-trimmed queue (`reclaimed == head`) with folded `'J'` locators and
+    // an `'S'` row: both Step 2 (`reclaim_locked` on an already-`Purged` head)
+    // and full `purge_now` clean all `'S'` and `'J'` rows when `!head.owes()`.
+    let trimmed = [0x47; 16];
+    let mut rng = StdRng::seed_from_u64(0x6C47);
+    let oracle = Mutex::new(Oracle::new());
+    rounds(&rig, &mut rng, &[trimmed], &oracle, 1).await;
+    rig.engine.fold_once().await.unwrap();
+    let chunks = rig.engine.live_chunks(trimmed).await.unwrap();
+    let end = chunks.iter().map(|e| e.last + 1).max().unwrap();
+    let mut trim_fence = crate::keyspace::stream_row(&trimmed, 1);
+    trim_fence.push(b'G');
+    rig.engine.db.put(&trim_fence, b"fence").await.unwrap();
+    put_head(
+        &rig,
+        trimmed,
+        Head {
+            state: HeadState::Purged,
+            not_before_ms: 0,
+            head: end,
+            reclaimed: end,
+        },
+    )
+    .await;
+    assert_eq!(
+        bounded(rig.engine.purge_stream(trimmed)).await.unwrap(),
+        PurgeOutcome::Reclaimed { chunks: 0 }
+    );
+    let remaining = stream_rows(&rig, trimmed).await;
+    assert!(
+        remaining.is_empty(),
+        "fully-trimmed deleted queue must not leak 'S' or 'J' rows: {remaining:?}"
+    );
+    rig.engine.begin_close();
+}
