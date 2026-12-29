@@ -641,6 +641,8 @@ async fn merge_skips_unlocated_inherited_runs() {
         )
         .await
         .unwrap();
+    engine.db.flush().await.unwrap();
+    engine.gc_state().signal_heads();
 
     let l1 = engine.merge_once().await.unwrap().unwrap().unwrap();
     let l1_footer = engine.fetch_footer(&l1).await.unwrap();
