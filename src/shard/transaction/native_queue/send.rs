@@ -19,6 +19,14 @@ type SendArgs = (Vec<SendMessage>, [u8; 32], u32, i64);
 /// A new message's id, and its one page sealed at it.
 type Numbered = (u64, crate::crypto_page::SealedPage);
 
+/// How each message in a send batch resolves against stored and earlier
+/// intra-batch dedup keys (`Q-6`).
+enum SendSlot {
+    StoredDup(SendResult),
+    Fresh(usize),
+    IntraDup(usize),
+}
+
 /// Whether a message sent at `t` waits for its time.
 fn is_scheduled(m: &SendMessage, t: i64) -> bool {
     m.deliver_at.is_some_and(|at| at > t)
@@ -35,25 +43,9 @@ impl CommitTransaction<'_> {
         let (messages, subkey, key_version, t) = args;
         let cfg = st.state.cfg.clone();
         Self::nq_forget_dedup(st, t);
-        // Duplicates first: they write nothing and take no budget.
-        let mut results: Vec<Option<SendResult>> = Vec::with_capacity(messages.len());
-        let mut fresh_tags = 0u64;
-        for m in &messages {
-            let dup = match &m.dedup_tag {
-                Some(tag) => self.nq_dedup_hit(hash, st, tag, t).await?,
-                None => None,
-            };
-            if dup.is_none() && m.dedup_tag.is_some() {
-                fresh_tags += 1;
-            }
-            results.push(dup);
-        }
-        let new: Vec<&SendMessage> = messages
-            .iter()
-            .zip(&results)
-            .filter(|(_, r)| r.is_none())
-            .map(|(m, _)| m)
-            .collect();
+        // Duplicates first (stored and earlier in this batch): they write
+        // nothing and take no budget (`Q-6`).
+        let (slots, new, fresh_tags) = self.nq_classify_batch(hash, st, &messages, t).await?;
         for m in &new {
             if m.deliver_at.is_some_and(|at| at > t + cfg.retention_ms) {
                 return Err(NqRefusal::DeliverAtBeyondRetention);
@@ -87,13 +79,57 @@ impl CommitTransaction<'_> {
         for (m, page) in new.into_iter().zip(pages) {
             sent.push(self.nq_send_one(local, hash, st, (m, page, t)));
         }
-        let mut sent = sent.into_iter();
-        let out = results
-            .into_iter()
-            .filter_map(|r| r.or_else(|| sent.next()))
-            .collect();
+        let mut out = Vec::with_capacity(slots.len());
+        for slot in slots {
+            match slot {
+                SendSlot::StoredDup(r) => out.push(r),
+                SendSlot::Fresh(i) => out.push(sent[i].clone()),
+                SendSlot::IntraDup(i) => {
+                    st.state.counters.duplicates += 1;
+                    st.state_dirty = true;
+                    out.push(SendResult {
+                        offset: sent[i].offset,
+                        enqueued_at: 0,
+                        available_at: 0,
+                        duplicate: true,
+                        ops: 0,
+                    });
+                }
+            }
+        }
         Self::nq_tick(st, t);
         Ok(NqOut::Sent(out))
+    }
+
+    async fn nq_classify_batch<'a>(
+        &self,
+        hash: [u8; 16],
+        st: &mut NativeStage,
+        messages: &'a [SendMessage],
+        t: i64,
+    ) -> Result<(Vec<SendSlot>, Vec<&'a SendMessage>, u64), NqRefusal> {
+        let mut slots = Vec::with_capacity(messages.len());
+        let mut new = Vec::with_capacity(messages.len());
+        let mut seen = std::collections::BTreeMap::<[u8; 16], usize>::new();
+        let mut fresh_tags = 0u64;
+        for m in messages {
+            if let Some(tag) = &m.dedup_tag {
+                if let Some(dup) = self.nq_dedup_hit(hash, st, tag, t).await? {
+                    slots.push(SendSlot::StoredDup(dup));
+                    continue;
+                }
+                if let Some(&first) = seen.get(tag) {
+                    slots.push(SendSlot::IntraDup(first));
+                    continue;
+                }
+                seen.insert(*tag, new.len());
+                fresh_tags += 1;
+            }
+            let idx = new.len();
+            new.push(m);
+            slots.push(SendSlot::Fresh(idx));
+        }
+        Ok((slots, new, fresh_tags))
     }
 
     /// The dedup keys whose window is over at `t` count no more (§8.4). The

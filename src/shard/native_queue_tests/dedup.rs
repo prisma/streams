@@ -142,3 +142,37 @@ async fn a_refused_send_that_forgets_keys_writes_the_count_its_gauges_follow() {
     let gauge = e.layout.queue_gauges.shard();
     assert_eq!((s.dedup.live(), gauge), (0, 0));
 }
+
+/// Regression test for `Q-6`: duplicate `dedupKey`s within a single send batch
+/// must enqueue only the first occurrence, return `duplicate: true` with that
+/// first offset for later duplicates, and charge `DedupRing` and `'N'` gauges
+/// once per unique key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn intra_batch_duplicate_dedup_keys_enqueue_once_and_charge_one_slot() {
+    let cfg = QueueConfig {
+        max_queued_messages: Some(2),
+        max_dedup_entries: 2,
+        ..QueueConfig::default()
+    };
+    let (e, db, _c) = clocked("nq-dedup-intrabatch", cfg).await;
+    assert_eq!(
+        send(&e, &[1, 1, 2, 1]).await,
+        Ok(vec![(0, false), (0, true), (1, false), (0, true)]),
+        "intra-batch duplicate keys must resolve to the first occurrence's offset"
+    );
+    let s = state(&db).await;
+    assert_eq!(
+        (
+            s.queued_messages,
+            s.dedup.live(),
+            s.counters.duplicates,
+            e.layout.queue_gauges.shard()
+        ),
+        (2, 2, 2, 2 * W_DEDUP)
+    );
+    assert_eq!(
+        send(&e, &[1]).await,
+        Ok(vec![(0, true)]),
+        "subsequent batch must also deduplicate to the first offset"
+    );
+}
