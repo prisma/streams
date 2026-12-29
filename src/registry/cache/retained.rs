@@ -22,6 +22,7 @@ use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, TryReserveError};
 use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
 
 #[cfg(test)]
 use crate::registry::CachedDesc;
@@ -51,11 +52,6 @@ const SHED_FRACTION: usize = 16;
 /// What an entry in the side table is charged beside its slot: its row at the
 /// emptiest the table is after it doubles (7/16 full).
 const EXTRA_CHARGE: usize = ((std::mem::size_of::<([u8; 16], Extra)>() + 1) * 16).div_ceil(7);
-/// The most entries one partial trim writes to disk, the oldest: the registry's
-/// lock is held over them, about 0.2 s for this many (M1 Ultra). Partial trims
-/// are 30 s apart at least, so a cell held at its trim line keeps what
-/// 500 streams a second leave.
-const TRIM_SPILL_MAX: usize = 16_384;
 
 const DELETED: u16 = 1;
 const SOFT_DELETED: u16 = 1 << 1;
@@ -157,6 +153,18 @@ impl ContentTypes {
         while matches!(self.slots.last(), Some(None)) {
             self.slots.pop();
         }
+        self.slots.shrink_to_fit();
+    }
+
+    fn snapshot(&self) -> Vec<Option<Box<str>>> {
+        self.slots
+            .iter()
+            .map(|slot| slot.as_ref().map(|(text, _)| text.clone()))
+            .collect()
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
         self.slots.shrink_to_fit();
     }
 
@@ -591,7 +599,29 @@ pub(super) struct Retained {
     queue: ShedQueue,
     /// Opened by the first entry the budget sheds, so a server whose tier never
     /// fills makes no file; `None` once the host refused one.
-    disk: OnceCell<Option<DiskRetained>>,
+    disk: OnceCell<Option<Arc<DiskRetained>>>,
+}
+
+/// Trimmed entries detached from the RAM tier under the registry lock and
+/// written to `DiskRetained` off-lock, grouped by 4 KiB bucket.
+pub(super) struct PendingSpill {
+    disk: Arc<DiskRetained>,
+    slots: Vec<Slot80>,
+    extras: HashMap<[u8; 16], Extra>,
+    content_types: Vec<Option<Box<str>>>,
+}
+
+impl PendingSpill {
+    pub(super) fn flush(self) {
+        self.disk
+            .put_batch(self.slots, &self.extras, &self.content_types);
+    }
+
+    pub(super) async fn flush_async(self) {
+        self.disk
+            .put_batch_async(self.slots, &self.extras, &self.content_types)
+            .await;
+    }
 }
 
 /// The key of `sref` in the tier.
@@ -637,7 +667,7 @@ impl Retained {
         self.kept = self.kept.wrapping_add(1);
         entry.slot.touched = self.kept;
         if let Some(room) = self.budget.checked_sub(entry.bytes()) {
-            self.shed_to(room, usize::MAX);
+            self.shed_to(room);
             self.hold(entry);
         } else {
             self.content_types.release(entry.slot.content_type);
@@ -692,30 +722,45 @@ impl Retained {
 
     /// The disk tier, if something was ever shed to it.
     fn on_disk(&self) -> Option<&DiskRetained> {
-        self.disk.get()?.as_ref()
+        self.disk.get()?.as_deref()
+    }
+
+    fn disk_arc(&self) -> Option<Arc<DiskRetained>> {
+        self.disk
+            .get_or_init(|| {
+                DiskRetained::open()
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "no local disk for retained descriptors: past REGISTRY_RETAIN_MB their streams pay a GET");
+                    })
+                    .ok()
+                    .map(Arc::new)
+            })
+            .clone()
     }
 
     /// Write an entry the budget has no room for to disk.
     fn spill(&self, entry: &Entry) {
-        let disk = self.disk.get_or_init(|| {
-            DiskRetained::open()
-                .inspect_err(|error| {
-                    tracing::warn!(%error, "no local disk for retained descriptors: past REGISTRY_RETAIN_MB their streams pay a GET");
-                })
-                .ok()
-        });
-        if let Some(disk) = disk
+        if let Some(disk) = self.disk_arc()
             && let Some(content_type) = self.content_types.get(entry.slot.content_type)
         {
             disk.put(entry, content_type);
         }
     }
 
+    /// Hold at most `budget` bytes from now on, returning any shed entries to
+    /// flush to disk off-lock.
+    pub(super) fn take_set_budget_spill(&mut self, budget: usize) -> Option<PendingSpill> {
+        self.budget = budget.min(MAX_BUDGET);
+        self.take_trim_spill(self.budget).1
+    }
+
     /// Hold at most `budget` bytes from now on, shedding the least recently
     /// kept entries while over it and sizing the tables for it.
+    #[cfg(test)]
     pub(super) fn set_budget(&mut self, budget: usize) {
-        self.budget = budget.min(MAX_BUDGET);
-        let _ = self.trim_and_shrink(self.budget);
+        if let Some(spill) = self.take_set_budget_spill(budget) {
+            spill.flush();
+        }
     }
 
     pub(super) fn budget(&self) -> usize {
@@ -724,27 +769,80 @@ impl Retained {
 
     /// Shed least-recently-kept entries down to `target_bytes` without
     /// changing the configured budget, prune unreferenced interned strings,
-    /// and pack the tables so mimalloc can reclaim pages. A trim to nothing
-    /// (memory pressure, or a cell gone idle) writes nothing to disk; a
-    /// partial one writes at most `TRIM_SPILL_MAX` entries.
-    /// Returns the number of charged bytes freed.
-    pub(super) fn trim_and_shrink(&mut self, target_bytes: usize) -> usize {
+    /// and pack the tables so mimalloc can reclaim pages. Returns the charged
+    /// bytes freed and any detached entries to write to `DiskRetained`
+    /// off-lock.
+    pub(super) fn take_trim_spill(&mut self, target_bytes: usize) -> (usize, Option<PendingSpill>) {
         let before = self.bytes;
-        if target_bytes == 0 {
-            for (_, slot) in self.arena.held() {
-                self.content_types.release(slot.content_type);
-            }
-            self.arena = Arena::new(self.budget);
-            self.extras.clear();
-            self.bytes = 0;
+        let spill = if target_bytes == 0 {
+            self.take_all_spill()
         } else {
-            self.shed_to(target_bytes, TRIM_SPILL_MAX);
-            self.arena.repack(self.budget);
-        }
+            self.take_partial_spill(target_bytes)
+        };
         self.queue = ShedQueue::default();
         self.extras.shrink_to_fit();
         self.content_types.prune();
-        before.saturating_sub(self.bytes)
+        (before.saturating_sub(self.bytes), spill)
+    }
+
+    fn take_all_spill(&mut self) -> Option<PendingSpill> {
+        let disk = (self.bytes > 0).then(|| self.disk_arc()).flatten();
+        let content_types = disk
+            .as_ref()
+            .map(|_| self.content_types.snapshot())
+            .unwrap_or_default();
+        let old = std::mem::replace(&mut self.arena, Arena::new(self.budget));
+        let extras = std::mem::take(&mut self.extras);
+        self.content_types.clear();
+        self.bytes = 0;
+        disk.map(|disk| PendingSpill {
+            disk,
+            slots: old.slots,
+            extras,
+            content_types,
+        })
+    }
+
+    fn take_partial_spill(&mut self, target_bytes: usize) -> Option<PendingSpill> {
+        let disk = (self.bytes > target_bytes)
+            .then(|| self.disk_arc())
+            .flatten();
+        let content_types = disk
+            .as_ref()
+            .map(|_| self.content_types.snapshot())
+            .unwrap_or_default();
+        let (mut slots, mut extras) = (Vec::new(), HashMap::new());
+        while self.bytes > target_bytes {
+            let Some(entry) = self.shed() else {
+                break;
+            };
+            self.content_types.release(entry.slot.content_type);
+            if disk.is_none() {
+                continue;
+            }
+            if let Some(extra) = entry.extra {
+                extras.insert(entry.slot.route, extra);
+            }
+            slots.push(entry.slot);
+        }
+        self.arena.repack(self.budget);
+        disk.map(|disk| PendingSpill {
+            disk,
+            slots,
+            extras,
+            content_types,
+        })
+    }
+
+    /// Shed least-recently-kept entries down to `target_bytes` and flush them
+    /// to disk synchronously.
+    #[cfg(test)]
+    pub(super) fn trim_and_shrink(&mut self, target_bytes: usize) -> usize {
+        let (freed, spill) = self.take_trim_spill(target_bytes);
+        if let Some(spill) = spill {
+            spill.flush();
+        }
+        freed
     }
 
     /// Drop what is retained for `sref` (a write, or a hot slot taking the
@@ -764,16 +862,13 @@ impl Retained {
     }
 
     /// Shed the least recently kept entries until at most `target_bytes` are
-    /// held, the first `spills` of them to disk.
-    fn shed_to(&mut self, target_bytes: usize, spills: usize) {
-        let mut spills = 0..spills;
+    /// held, writing each victim to disk.
+    fn shed_to(&mut self, target_bytes: usize) {
         while self.bytes > target_bytes {
             let Some(entry) = self.shed() else {
                 break;
             };
-            if spills.next().is_some() {
-                self.spill(&entry);
-            }
+            self.spill(&entry);
             self.content_types.release(entry.slot.content_type);
         }
     }
@@ -848,6 +943,10 @@ impl Retained {
 
     pub(super) fn set_kept_for_tests(&mut self, kept: u32) {
         self.kept = kept;
+    }
+
+    pub(super) fn disk_opened(&self) -> bool {
+        self.disk.get().is_some()
     }
 }
 

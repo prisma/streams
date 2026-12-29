@@ -16,13 +16,14 @@
 //! as empty. A read or a write the disk refuses keeps nothing and finds
 //! nothing. What survives both is still only an ETag to revalidate with: the
 //! store answers a stale one with the descriptor's bytes.
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use super::{Entry, Extra, HAS_EXTRA, Slot80};
+use super::{Entry, Extra, HAS_EXTRA, Slot80, VACANT};
 use crate::spill::crc32c::crc32c;
 
 const BUCKETS: usize = 1 << 16;
@@ -86,9 +87,78 @@ impl DiskRetained {
             && let Some(id) = self.content_type_id(content_type)
             && let Some(mut bucket) = self.bucket(&entry.slot.route)
         {
-            bucket.put(entry, id);
+            bucket.put_slot(&entry.slot, entry.extra.as_ref(), id);
             self.write(&bucket);
         }
+    }
+
+    /// Keep every live, non-rare slot in `slots` (with optional `extras` and
+    /// `content_types` table), grouped by bucket so each touched 4 KiB page is
+    /// read and written once.
+    pub(super) fn put_batch(
+        &self,
+        slots: Vec<Slot80>,
+        extras: &HashMap<[u8; 16], Extra>,
+        content_types: &[Option<Box<str>>],
+    ) {
+        let slots = self.prepare_batch(slots, extras, content_types);
+        for group in slots.chunk_by(|a, b| bucket_index(&a.route) == bucket_index(&b.route)) {
+            self.put_bucket_group(group, extras);
+        }
+    }
+
+    /// Cooperative async variant of [`Self::put_batch`]: yields to the runtime
+    /// between written buckets so HTTP handlers stay responsive while spilling
+    /// large arenas off-lock.
+    pub(super) async fn put_batch_async(
+        &self,
+        slots: Vec<Slot80>,
+        extras: &HashMap<[u8; 16], Extra>,
+        content_types: &[Option<Box<str>>],
+    ) {
+        let slots = self.prepare_batch(slots, extras, content_types);
+        for group in slots.chunk_by(|a, b| bucket_index(&a.route) == bucket_index(&b.route)) {
+            self.put_bucket_group(group, extras);
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn prepare_batch(
+        &self,
+        mut slots: Vec<Slot80>,
+        extras: &HashMap<[u8; 16], Extra>,
+        content_types: &[Option<Box<str>>],
+    ) -> Vec<Slot80> {
+        let ct_ids: Vec<Option<u16>> = content_types
+            .iter()
+            .map(|text| text.as_deref().and_then(|t| self.content_type_id(t)))
+            .collect();
+        slots.retain_mut(|slot| {
+            if slot.has(VACANT) {
+                return false;
+            }
+            if slot.has(HAS_EXTRA) && extras.get(&slot.route).is_some_and(|e| e.rare.is_some()) {
+                return false;
+            }
+            let Some(id) = ct_ids.get(usize::from(slot.content_type)).copied().flatten() else {
+                return false;
+            };
+            slot.content_type = id;
+            true
+        });
+        slots.sort_unstable_by_key(|slot| bucket_index(&slot.route));
+        slots
+    }
+
+    fn put_bucket_group(&self, group: &[Slot80], extras: &HashMap<[u8; 16], Extra>) {
+        let Some(mut bucket) = self.bucket(&group[0].route) else {
+            return;
+        };
+        for slot in group {
+            let extra = slot.has(HAS_EXTRA).then(|| extras.get(&slot.route)).flatten();
+            bucket.put_slot(slot, extra, slot.content_type);
+        }
+        self.write(&bucket);
     }
 
     /// The entry of `route` and its content type, taken out; its record is
@@ -121,7 +191,7 @@ impl DiskRetained {
     /// The bucket of `route`, its lock held until it is written or dropped;
     /// `None` when the disk does not read.
     fn bucket(&self, route: &[u8; 16]) -> Option<Bucket<'_>> {
-        let index = usize::from(u16::from_be_bytes([route[0], route[1]]));
+        let index = usize::from(bucket_index(route));
         // The lock guards no memory: whoever died with it left the file as a
         // crash would, which the CRC answers for.
         let stripe = self.stripes[index % STRIPES]
@@ -220,11 +290,11 @@ impl<'a> Bucket<'a> {
         self.named(route).filter(|at| self.held & bit(*at) != 0)
     }
 
-    /// Write `entry` over the record that named it, with the mark that left
-    /// there, or else over an empty one (one no entry may come back to, if
-    /// there is one), or the one the clock gives up.
-    fn put(&mut self, entry: &Entry, content_type: u16) {
-        let at = self.named(&entry.slot.route).unwrap_or_else(|| {
+    /// Write `slot` (with optional `extra`) over the record that named it, with
+    /// the mark that left there, or else over an empty one (one no entry may
+    /// come back to, if there is one), or the one the clock gives up.
+    fn put_slot(&mut self, slot: &Slot80, extra: Option<&Extra>, content_type: u16) {
+        let at = self.named(&slot.route).unwrap_or_else(|| {
             let empty = !self.held;
             let at = first(empty & !self.returned)
                 .or_else(|| first(empty))
@@ -233,7 +303,8 @@ impl<'a> Bucket<'a> {
             at
         });
         self.held |= bit(at);
-        self.page[HEADER + at * RECORD..][..RECORD].copy_from_slice(&encode(entry, content_type));
+        self.page[HEADER + at * RECORD..][..RECORD]
+            .copy_from_slice(&encode_slot(slot, extra, content_type));
     }
 
     /// The first record from the hand on whose entry never came back; one that
@@ -264,13 +335,14 @@ fn first(map: u64) -> Option<usize> {
     (0..RECORDS).find(|&at| map & bit(at) != 0)
 }
 
-/// `entry`, which has no rare field, as a record.
-fn encode(entry: &Entry, content_type: u16) -> [u8; RECORD] {
-    let slot = &entry.slot;
-    let (expires_at_ms, ttl_secs) = entry
-        .extra
-        .as_ref()
-        .map_or((0, 0), |extra| (extra.expires_at_ms, extra.ttl_secs));
+fn bucket_index(route: &[u8; 16]) -> u16 {
+    u16::from_be_bytes([route[0], route[1]])
+}
+
+/// `slot` (and its optional non-rare `extra`) as a record.
+fn encode_slot(slot: &Slot80, extra: Option<&Extra>, content_type: u16) -> [u8; RECORD] {
+    let (expires_at_ms, ttl_secs) =
+        extra.map_or((0, 0), |extra| (extra.expires_at_ms, extra.ttl_secs));
     let mut record = [0; RECORD];
     let mut rest = &mut record[..];
     for field in [

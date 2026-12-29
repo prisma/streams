@@ -724,9 +724,12 @@ impl Registry {
     }
 
     /// Size the retained tier to `bytes` (`REGISTRY_RETAIN_MB`), shedding its
-    /// least recently kept entries if it holds more.
+    /// least recently kept entries if it holds more and flushing them off-lock.
     pub(crate) fn set_retain_budget(&self, bytes: usize) {
-        self.cache.slots().retained.set_budget(bytes);
+        let spill = self.cache.slots().retained.take_set_budget_spill(bytes);
+        if let Some(spill) = spill {
+            spill.flush();
+        }
     }
 
     /// The retained tier's configured byte budget.
@@ -734,10 +737,27 @@ impl Registry {
         self.cache.slots().retained.budget()
     }
 
-    /// Shed least-recently-kept retained entries down to `target_bytes` and
-    /// shrink the retained tables so allocator pages can be reclaimed.
+    /// Shed least-recently-kept retained entries down to `target_bytes`,
+    /// shrink the retained tables, and spill shed entries to disk off-lock.
+    #[cfg(test)]
     pub(crate) fn trim_retained(&self, target_bytes: usize) -> usize {
-        self.cache.slots().retained.trim_and_shrink(target_bytes)
+        let (freed, spill) = self.cache.slots().retained.take_trim_spill(target_bytes);
+        if let Some(spill) = spill {
+            spill.flush();
+        }
+        freed
+    }
+
+    /// Async [`Self::trim_retained`]: detaches trimmed entries under the lock
+    /// and writes them to `DiskRetained` off-lock, yielding cooperatively
+    /// between bucket batches so neither the registry mutex nor HTTP workers
+    /// stall on disk I/O.
+    pub(crate) async fn trim_retained_async(&self, target_bytes: usize) -> usize {
+        let (freed, spill) = self.cache.slots().retained.take_trim_spill(target_bytes);
+        if let Some(spill) = spill {
+            spill.flush_async().await;
+        }
+        freed
     }
 
     /// Purges every descriptor slot untouched for a TTL and gives back the

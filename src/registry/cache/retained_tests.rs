@@ -836,29 +836,77 @@ fn what_the_budget_sheds_is_taken_from_disk_unless_it_is_rare() {
     assert_eq!(tier.table_capacity().1, 0, "no content type held");
 }
 
-/// A trim to part of the tier writes the oldest 16,384 entries it sheds to
-/// disk and drops the rest; a trim to nothing writes none.
+/// Both a partial trim past 16,384 entries and a trim to zero spill every
+/// shed non-rare entry to disk while freeing all RAM tables.
 #[test]
-fn a_trim_writes_a_bounded_number_of_entries_to_disk() {
+fn a_trim_spills_every_shed_entry_to_disk_including_zero() {
     let count = 16_384 + 200;
     let names = names("sp", count);
-    let mut tier = super::retained::Retained::new(count * one());
-    for name in &names {
+    let mut tier = super::retained::Retained::new((count + 4) * one());
+    let mut ttl_desc = desc(&names[0], EPOCH, false);
+    ttl_desc.key_fingerprint = crate::crypto::hex(&[7u8; 16]);
+    ttl_desc.ttl_secs = Some(120);
+    let ttl_held = crate::registry::CachedDesc {
+        desc: Some(crate::registry::StreamDesc::try_from(ttl_desc).unwrap()),
+        ..held(&names[0])
+    };
+    tier.keep(&ts(&names[0]), &ttl_held);
+    for name in &names[1..] {
         tier.keep(&ts(name), &held(name));
     }
-    tier.trim_and_shrink(100 * one());
-    let kept: Vec<usize> = (0..count)
+    let freed_partial = tier.trim_and_shrink(100 * one());
+    assert!(freed_partial >= (count - 100) * one());
+    assert_eq!(tier.len(), 100);
+    let (_, first_desc) = tier.take(&ts(&names[0])).expect("oldest ttl entry spilled");
+    assert_eq!(first_desc.ttl_secs, Some(120), "partial spill preserves ttl");
+    let kept: Vec<usize> = (1..count)
         .filter(|&i| tier.take(&ts(&names[i])).is_some())
         .collect();
-    let expected: Vec<usize> = (0..16_384).chain(count - 100..count).collect();
-    assert!(kept == expected, "{} kept", kept.len());
+    assert_eq!(
+        kept.len(),
+        count - 1,
+        "partial trim must spill all shed entries to disk"
+    );
     for name in &names[..10] {
         tier.keep(&ts(name), &held(name));
     }
-    tier.trim_and_shrink(0);
-    assert!(
-        names[..10]
-            .iter()
-            .all(|name| tier.take(&ts(name)).is_none())
-    );
+    let freed_zero = tier.trim_and_shrink(0);
+    assert_eq!(freed_zero, 10 * one());
+    assert_eq!(tier.bytes(), 0);
+    assert_eq!(tier.table_capacity(), (0, 0));
+    let survived_zero = names[..10]
+        .iter()
+        .filter(|name| tier.take(&ts(name)).is_some())
+        .count();
+    assert_eq!(survived_zero, 10, "trim(0) must spill all entries to disk");
+
+    // Trimming when already at or below target opens no disk file.
+    let mut fresh = super::retained::Retained::new(4 * one());
+    assert_eq!(fresh.trim_and_shrink(0), 0);
+    assert!(!fresh.disk_opened(), "empty trim(0) opens no disk file");
+    fresh.keep(&ts("no-spill"), &held("no-spill"));
+    assert_eq!(fresh.trim_and_shrink(one()), 0);
+    assert!(!fresh.disk_opened(), "no-op partial trim opens no disk file");
+}
+
+/// `trim_retained_async(0)` empties the RAM tier and spills non-rare entries to
+/// `DiskRetained` off-lock so they remain retrievable from the disk tier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn trim_retained_async_spills_off_lock_to_disk() {
+    let (reg, _store) = rig();
+    let names = names("as", 32);
+    for name in &names {
+        reg.cache.slots().retained.keep(&ts(name), &held(name));
+    }
+    let before = reg.retained_bytes();
+    assert_eq!(before, 32 * one());
+    let freed = reg.trim_retained_async(0).await;
+    assert_eq!((freed, reg.retained_bytes()), (before, 0));
+    assert_eq!(reg.cache.slots().retained.table_capacity(), (0, 0));
+    let mut slots = reg.cache.slots();
+    let recovered = names
+        .iter()
+        .filter(|name| slots.retained.take(&ts(name)).is_some())
+        .count();
+    assert_eq!(recovered, 32);
 }

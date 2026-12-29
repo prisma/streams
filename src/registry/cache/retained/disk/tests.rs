@@ -358,3 +358,64 @@ fn threads_in_one_bucket_lose_no_entry() {
         }
     }
 }
+
+/// `put_batch` groups entries across buckets, preserves TTL extras, and drops
+/// vacant, rare, or unmapped-content-type slots without corrupting neighbors.
+#[test]
+fn put_batch_groups_buckets_preserves_extras_and_skips_unspillable_slots() {
+    use std::collections::HashMap;
+    let disk = disk();
+    let cts: Vec<Option<Box<str>>> = vec![Some(JSON.into()), None, Some("text/plain".into())];
+    let mut extras = HashMap::new();
+    let mut s_plain = entry(route(9, 1)).slot;
+    s_plain.content_type = 0;
+    let mut s_ttl = entry(route(9, 2)).slot;
+    s_ttl.content_type = 2;
+    s_ttl.flags |= HAS_EXTRA | EXPIRES_AT_SET | TTL_INLINE_SET;
+    extras.insert(
+        s_ttl.route,
+        Extra {
+            expires_at_ms: 99_000,
+            ttl_secs: 60,
+            rare: None,
+        },
+    );
+    let mut s_other_bucket = entry(route(20, 0)).slot;
+    s_other_bucket.content_type = 0;
+    let mut s_vacant = entry(route(9, 3)).slot;
+    s_vacant.content_type = 0;
+    s_vacant.flags = super::super::VACANT;
+    let mut s_rare = entry(route(9, 4)).slot;
+    s_rare.content_type = 0;
+    s_rare.flags |= HAS_EXTRA;
+    extras.insert(
+        s_rare.route,
+        Extra {
+            expires_at_ms: 0,
+            ttl_secs: 0,
+            rare: Some(Box::new(Rare {
+                seal_gen_counter: 1,
+                ..Rare::default()
+            })),
+        },
+    );
+    let mut s_bad_ct = entry(route(9, 5)).slot;
+    s_bad_ct.content_type = 1;
+    disk.put_batch(
+        vec![s_other_bucket, s_vacant, s_ttl, s_rare, s_bad_ct, s_plain],
+        &extras,
+        &cts,
+    );
+    let (plain, ct) = disk.take(&s_plain.route).expect("plain spilled");
+    assert_eq!((&*ct, plain.extra.is_none()), (JSON, true));
+    let (ttl, ct) = disk.take(&s_ttl.route).expect("ttl spilled");
+    let extra = ttl.extra.expect("ttl extra");
+    assert_eq!(
+        (&*ct, extra.expires_at_ms, extra.ttl_secs),
+        ("text/plain", 99_000, 60)
+    );
+    assert!(disk.take(&s_other_bucket.route).is_some(), "other bucket");
+    assert!(disk.take(&s_vacant.route).is_none(), "vacant skipped");
+    assert!(disk.take(&s_rare.route).is_none(), "rare skipped");
+    assert!(disk.take(&s_bad_ct.route).is_none(), "unmapped ct skipped");
+}

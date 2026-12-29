@@ -255,13 +255,13 @@ async fn run(targets: IdleTargets, cancel: Cancellation) -> TaskResult {
             // A request that arrived during the flush ends the quiet period,
             // and with it this release and its collect rounds.
             if !policy.arrived(&read(&targets.admission, &targets.shards, &targets.runtime)) {
-                release(&targets.runtime, &targets.registry, "idle");
+                release(&targets.runtime, &targets.registry, "idle").await;
             }
         }
         // Under load the workers are not held for a collect: each collects
         // its empty pages at its next park.
         if policy.pressure_release_due(&reading) {
-            release(&targets.runtime, &targets.registry, "memory pressure");
+            release(&targets.runtime, &targets.registry, "memory pressure").await;
             super::allocator::request_collect();
         }
         if policy.warm_trim_due(&reading) {
@@ -324,7 +324,9 @@ fn at_warm_trim_line(rss_mb: u64, line_mb: u64) -> bool {
 /// does not hold closed-shard pages.
 async fn warm_trim(registry: &Registry, quotas: &QuotaRegistry, open_shards: usize) {
     let descriptors = registry.sweep_cache();
-    let retained_freed = registry.trim_retained(registry.retain_budget() / 2);
+    let retained_freed = registry
+        .trim_retained_async(registry.retain_budget() / 2)
+        .await;
     let quota_trackers = quotas.sweep_idle(crate::shard::now_ms());
     super::allocator::request_collect();
     super::allocator::collect_if_requested();
@@ -370,11 +372,11 @@ async fn flush_memtables(shards: &ShardDirectory) {
 /// descriptor slots, at idle or under memory pressure (`why`); the release
 /// is tested after a quiet period and beside live keyed reads, appends and
 /// installs (DST `idle_release`).
-fn release(runtime: &RuntimeCaps, registry: &Registry, why: &'static str) {
+async fn release(runtime: &RuntimeCaps, registry: &Registry, why: &'static str) {
     let shared = runtime.shared_cache.release();
     let telemetry = runtime.telemetry.cache.release();
     let descriptors = registry.sweep_cache();
-    let retained_freed = registry.trim_retained(0);
+    let retained_freed = registry.trim_retained_async(0).await;
     // The byte counts are what writes inserted into each released generation
     // since the release before it (evicted entries included), not what it
     // held: foyer does not expose its usage.
