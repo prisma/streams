@@ -21,9 +21,10 @@ impl CommitTransaction<'_> {
         t: i64,
     ) -> NqResult {
         let hash = local.handle.hash;
+        let (retries_moved, retries_more) = self.nq_sweep_retries(&hash, st, t).await?;
         let steps = [
             self.nq_sweep_leases(&hash, st, t).await?,
-            self.nq_sweep_retries(&hash, st, t).await?,
+            retries_moved,
             self.nq_sweep_untaken(&hash, st, t).await?,
             self.nq_sweep_lane(local, st, (prepared, t)).await?,
             self.nq_sweep_failures(&hash, st, t).await?,
@@ -32,7 +33,7 @@ impl CommitTransaction<'_> {
         Self::nq_forget_dedup(st, t);
         // A step that filled its budget has more due now: look again in a
         // second rather than at the next deadline.
-        let more_due = steps.iter().any(|n| *n >= SWEEP_STEP);
+        let more_due = retries_more || steps.iter().any(|n| *n >= SWEEP_STEP);
         if moved > 0 {
             Self::nq_tick(st, t);
         }
@@ -95,32 +96,50 @@ impl CommitTransaction<'_> {
     /// step runs only once the earliest cycle deadline has come, and then
     /// recomputes that floor from what it inspected: every due retry it
     /// read, and a lower bound for the rest (a retry's cycle deadline is
-    /// never before its due time).
+    /// never before its due time). When `SWEEP_STEP` due retries fill a page
+    /// without reaching future entries, an in-memory cursor lets the next
+    /// sweep continue past them instead of starving expired retries behind
+    /// them (`Q-8A`).
     async fn nq_sweep_retries(
         &mut self,
         hash: &[u8; 16],
         st: &mut NativeStage,
         t: i64,
-    ) -> Result<usize, NqRefusal> {
+    ) -> Result<(usize, bool), NqRefusal> {
+        let cursor = self.engine.layout.take_retry_sweep_cursor(hash);
         if st.state.floors.retry_cycle > t {
-            return Ok(0);
+            return Ok((0, false));
         }
         let prefix = keys::family(hash, keys::RETRIES).len();
-        let rows = self
-            .nq_index_scan(hash, st, keys::RETRIES, SWEEP_STEP)
-            .await
-            .map_err(NqRefusal::Internal)?;
-        let full = rows.len() >= SWEEP_STEP;
-        let mut floor = i64::MAX;
+        let rows = match cursor {
+            Some(c) => {
+                let mut start = keys::by_time(hash, keys::RETRIES, c.after.0, c.after.1);
+                start.push(0);
+                let end = super::stage::family_range(hash, keys::RETRIES).1;
+                self.nq_scan(st, (start, end), SWEEP_STEP)
+                    .await
+                    .map_err(NqRefusal::Internal)?
+            }
+            None => self
+                .nq_index_scan(hash, st, keys::RETRIES, SWEEP_STEP)
+                .await
+                .map_err(NqRefusal::Internal)?,
+        };
+        let full = rows.len() == SWEEP_STEP;
+        let mut floor = cursor.map_or(i64::MAX, |c| c.min_floor);
         let mut moved = 0;
+        let mut last_due = None;
+        let mut reached_future = false;
         for (at, off) in rows
             .iter()
             .filter_map(|(k, _)| keys::decode_time_key(prefix, k))
         {
             if at > t {
                 floor = floor.min(at);
+                reached_future = true;
                 break;
             }
+            last_due = Some((at, off));
             let Some(DeliveryRow::Unleased(mut row)) = self.nq_delivery(hash, st, off).await?
             else {
                 continue;
@@ -132,13 +151,21 @@ impl CommitTransaction<'_> {
             } else {
                 floor = floor.min(row.cycle_deadline);
             }
-            if full {
-                // Retries past the page are due no earlier than this one.
-                floor = floor.min(at);
+        }
+        if full && !reached_future {
+            if let Some(after) = last_due {
+                self.engine.layout.set_retry_sweep_cursor(
+                    *hash,
+                    crate::shard::layout::RetrySweepCursor {
+                        after,
+                        min_floor: floor,
+                    },
+                );
+                return Ok((moved, true));
             }
         }
         st.state.floors.retry_cycle = floor;
-        Ok(moved)
+        Ok((moved, false))
     }
 
     /// Untaken scheduled messages past retention: the cursor skips them

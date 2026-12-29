@@ -42,7 +42,6 @@ impl CommitTransaction<'_> {
     ) -> NqResult {
         let (messages, subkey, key_version, t) = args;
         let cfg = st.state.cfg.clone();
-        Self::nq_forget_dedup(st, t);
         // Duplicates first (stored and earlier in this batch): they write
         // nothing and take no budget (`Q-6`).
         let (slots, new, fresh_tags) = self.nq_classify_batch(hash, st, &messages, t).await?;
@@ -82,7 +81,11 @@ impl CommitTransaction<'_> {
         let mut out = Vec::with_capacity(slots.len());
         for slot in slots {
             match slot {
-                SendSlot::StoredDup(r) => out.push(r),
+                SendSlot::StoredDup(r) => {
+                    st.state.counters.duplicates += 1;
+                    st.state_dirty = true;
+                    out.push(r);
+                }
                 SendSlot::Fresh(i) => out.push(sent[i].clone()),
                 SendSlot::IntraDup(i) => {
                     st.state.counters.duplicates += 1;
@@ -104,7 +107,7 @@ impl CommitTransaction<'_> {
     async fn nq_classify_batch<'a>(
         &self,
         hash: [u8; 16],
-        st: &mut NativeStage,
+        st: &NativeStage,
         messages: &'a [SendMessage],
         t: i64,
     ) -> Result<(Vec<SendSlot>, Vec<&'a SendMessage>, u64), NqRefusal> {
@@ -145,7 +148,7 @@ impl CommitTransaction<'_> {
     async fn nq_dedup_hit(
         &self,
         hash: [u8; 16],
-        st: &mut NativeStage,
+        st: &NativeStage,
         tag: &[u8; 16],
         t: i64,
     ) -> Result<Option<SendResult>, NqRefusal> {
@@ -158,8 +161,6 @@ impl CommitTransaction<'_> {
         if expires_at <= t {
             return Ok(None);
         }
-        st.state.counters.duplicates += 1;
-        st.state_dirty = true;
         Ok(Some(SendResult {
             offset,
             enqueued_at: 0,

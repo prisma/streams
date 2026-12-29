@@ -176,3 +176,62 @@ async fn intra_batch_duplicate_dedup_keys_enqueue_once_and_charge_one_slot() {
         "subsequent batch must also deduplicate to the first offset"
     );
 }
+
+/// Regression test for `Q-8B` (send path): (1) forgetting expired dedup keys
+/// must flush `'N'` gauges before `nq_limited` checks the shard bound; and
+/// (2) a refused mixed batch containing a stored duplicate must not durably
+/// increment `counters.duplicates`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn refused_send_flushes_forgotten_dedup_before_bound_check_and_does_not_count_duplicates() {
+    let (e, db, c) = clocked("nq-q8b-send", QueueConfig::default()).await;
+    let c = (c / SIXTEENTH + 1) * SIXTEENTH;
+    set_clock(&db, c).await;
+    // Second queue in the same container holding 1 dedup key so Q1 stays at
+    // or above its container share (`2 * W_DEDUP >= 4 * W_DEDUP / 2`) unless
+    // forgetting Q1's expired key flushes `'N'` before `nq_limited`.
+    let q2 = [0x99u8; 16];
+    e.submit_native_queue(
+        q2,
+        crate::native_queue::NqOp::Create {
+            cfg: QueueConfig::default(),
+            project: crate::tenant::ProjectId::new("proj-test").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    e.submit_native_queue(q2, send_op(vec![keyed(99)]))
+        .await
+        .unwrap();
+    // Q1: key 1 at `c`, keys 2 and 3 at `c + DAY_MS / 2` -> Q1 = 3 * W_DEDUP,
+    // Q2 = 1 * W_DEDUP, shard = 4 * W_DEDUP == bound.
+    assert_eq!(send(&e, &[1]).await, Ok(vec![(0, false)]));
+    set_clock(&db, c + DAY_MS / 2).await;
+    assert_eq!(send(&e, &[2, 3]).await, Ok(vec![(1, false), (2, false)]));
+    e.layout.queue_gauges.set_bound_for_tests(4 * W_DEDUP);
+    assert_eq!(e.layout.queue_gauges.shard(), 4 * W_DEDUP);
+
+    // Key 1 has expired: forgetting it drops the shard gauge from 4 * W_DEDUP
+    // to 3 * W_DEDUP (< bound) before `nq_limited`, so key 4 must succeed.
+    set_clock(&db, c + DAY_MS).await;
+    assert_eq!(
+        send(&e, &[4]).await,
+        Ok(vec![(3, false)]),
+        "Q-8B: expired dedup keys must release gauge bytes before nq_limited"
+    );
+
+    // Mixed batch [stored dup(4), invalid deliverAt beyond retention]: refused
+    // whole and must not increment counters.duplicates.
+    let too_far = SendMessage {
+        deliver_at: Some(c + DAY_MS + QueueConfig::default().retention_ms + 60_000),
+        ..msg("far")
+    };
+    assert_eq!(
+        op(&e, send_op(vec![keyed(4), too_far])).await.err(),
+        Some(NqRefusal::DeliverAtBeyondRetention)
+    );
+    assert_eq!(
+        state(&db).await.counters.duplicates,
+        0,
+        "Q-8B: refused batch must not persist counters.duplicates"
+    );
+}

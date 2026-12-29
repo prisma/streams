@@ -101,6 +101,31 @@ impl CommitTransaction<'_> {
         if st.state.deleting && !matches!(op, NqOp::DeleteStep { .. } | NqOp::BeginDelete) {
             return Err(NqRefusal::Deleting);
         }
+        // Forgetting expired dedup keys precedes send refusal checks and
+        // flushes `'N'` gauges immediately so `nq_limited` sees the freed
+        // bytes and refused sends still persist the updated count (`Q-8B`).
+        if matches!(op, NqOp::Send { .. }) {
+            Self::nq_forget_dedup(st, t);
+            self.nq_flush_gauges(st);
+        }
+        let checkpoint = st.checkpoint();
+        let out = self.nq_dispatch_live(local, hash, st, op, t).await;
+        if out.is_ok() {
+            self.nq_commit_op_writes(st);
+        } else {
+            st.restore(checkpoint);
+        }
+        out
+    }
+
+    async fn nq_dispatch_live(
+        &mut self,
+        local: &mut StreamOverlay,
+        hash: [u8; 16],
+        st: &mut NativeStage,
+        op: NqOp,
+        t: i64,
+    ) -> NqResult {
         match op {
             NqOp::Create { .. } => unreachable!("handled above"),
             NqOp::Update {

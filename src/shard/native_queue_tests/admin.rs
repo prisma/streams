@@ -386,3 +386,54 @@ async fn delete_step_finishes_when_state_row_consumes_final_budget_slot() {
     assert_eq!(super::roster(&db).await, None);
     assert_eq!(e.layout.queue_gauges.shard(), 0);
 }
+
+/// Regression test for `Q-8B` (claim + settle path): when `NqOp::Claim`
+/// settles a lease first and then fails during the claim phase (e.g. a
+/// corrupt prepared sealed page), no partial settle write or state change may
+/// be committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn failed_claim_with_settle_commits_no_partial_settle() {
+    let (e, db, _c) = clocked("nq-q8b-claim-rollback", QueueConfig::default()).await;
+    op(&e, send_op(vec![msg("0"), msg("1")])).await.unwrap();
+    let d0 = claim(&e, 1).await;
+    let g0 = d0[0].lease_gen;
+    e.seal_once(crate::shard::seal::Trigger::Requested)
+        .await
+        .unwrap();
+
+    let NqOp::Settle { items: settle_one } = settle(vec![(0, g0, SettleKind::Ack)]) else {
+        unreachable!();
+    };
+    let res = op(
+        &e,
+        NqOp::Claim {
+            settle: settle_one,
+            max: 1,
+            max_bytes: 1 << 20,
+            lease_ms: Some(30_000),
+            prepared: vec![(1, bytes::Bytes::from_static(b"corrupt-page"))],
+        },
+    )
+    .await;
+    assert!(
+        matches!(res, Err(NqRefusal::Internal(_))),
+        "corrupt prepared page must fail the claim, got {res:?}"
+    );
+    let s = state(&db).await;
+    assert_eq!(
+        (s.leased, s.counters.acked),
+        (1, 0),
+        "Q-8B: failed claim must roll back settled state"
+    );
+    let acked = op(&e, settle(vec![(0, g0, SettleKind::Ack)]))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            acked,
+            NqOut::Settled { ref results, .. }
+                if results.len() == 1 && results[0].outcome == SettleOutcome::Ok
+        ),
+        "Q-8B: lease 0 must still exist in the store after failed claim, got {acked:?}"
+    );
+}

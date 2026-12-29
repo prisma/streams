@@ -494,3 +494,63 @@ async fn cancelled_lane_and_large_scheduled_messages_stay_rostered_until_swept()
     );
     assert_eq!(roster(&db2).await, None);
 }
+
+/// Regression test for `Q-8A`: 256 due non-expired retries at the head of
+/// `keys::RETRIES` must not starve an expired retry behind them; sweep 1 must
+/// reschedule in 1 s (`more_due`) and save a cursor so sweep 2 advances past
+/// them, fails the expired retry with `Cause::Retention`, and updates
+/// `floors.retry_cycle`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn retry_sweep_reaches_expired_retry_past_256_due_non_expired_retries() {
+    let mut cfg = QueueConfig::default();
+    cfg.group.max_batch = 1_000;
+    let (e, db, c) = clocked("nq-q8a-retry-hol", cfg).await;
+    // Offset 0: due later (`c + 60_000`) but expires first (`c + RETENTION`).
+    op(&e, send_op(vec![msg("old")])).await.unwrap();
+    let d0 = claim(&e, 1).await;
+    op(
+        &e,
+        settle(vec![(
+            0,
+            d0[0].lease_gen,
+            SettleKind::Retry {
+                delay_ms: Some(60_000),
+            },
+        )]),
+    )
+    .await
+    .unwrap();
+
+    // Offsets 1..=256: due earlier (`c + 11_000`), expire later (`c + 10_000 + RETENTION`).
+    set_clock(&db, c + 10_000).await;
+    let n = crate::native_queue::SWEEP_STEP;
+    op(&e, send_op((0..n).map(|_| msg("blocker")).collect()))
+        .await
+        .unwrap();
+    let d = claim(&e, n).await;
+    assert_eq!(d.len(), n);
+    let head_retry = SettleKind::Retry {
+        delay_ms: Some(1_000),
+    };
+    let settles = d
+        .iter()
+        .map(|v| (v.offset, v.lease_gen, head_retry.clone()))
+        .collect();
+    op(&e, settle(settles)).await.unwrap();
+
+    let t = c + RETENTION;
+    set_clock(&db, t).await;
+    assert_eq!(
+        swept(&e).await.0,
+        Some(t + 1_000),
+        "Q-8A: full due retry page must reschedule in 1 s rather than park 60 s"
+    );
+    let _ = swept(&e).await;
+    let s = state(&db).await;
+    assert_eq!(
+        (s.retrying, s.failed, s.floors.retry_cycle),
+        (n as u64, 1, c + 10_000 + RETENTION),
+        "Q-8A: second sweep must advance past the 256 due head retries and fail offset 0"
+    );
+    assert_eq!(failures(&e).await, vec![(0, "retention")]);
+}

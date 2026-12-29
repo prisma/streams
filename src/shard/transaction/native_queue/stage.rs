@@ -9,6 +9,27 @@ use crate::native_queue::rows::StateRow;
 use crate::native_queue::{NqRefusal, keys};
 use crate::shard::layout::queue_gauges;
 
+/// A row write staged by one queue operation, flushed into the commit
+/// group's `WriteBatch` only when that operation succeeds (`Q-8B`).
+pub(in crate::shard::transaction) enum OpWrite {
+    Put(Vec<u8>, Vec<u8>),
+    PutUntil(Vec<u8>, Vec<u8>, i64),
+    Delete(Vec<u8>),
+}
+
+/// Snapshot of a `NativeStage` before one operation, restored if the
+/// operation returns `Err` (`Q-8B`).
+pub(in crate::shard::transaction) struct StageCheckpoint {
+    state: StateRow,
+    exists: bool,
+    container: [u8; 16],
+    state_dirty: bool,
+    rows: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    hints: crate::native_queue::hints::HintRanges,
+    became_due: u32,
+    ended_ops: u64,
+}
+
 pub(in crate::shard::transaction) struct NativeStage {
     pub state: StateRow,
     /// Whether the queue exists (its state row was found or created).
@@ -18,6 +39,8 @@ pub(in crate::shard::transaction) struct NativeStage {
     pub state_dirty: bool,
     /// Staged rows: `Some` put, `None` delete.
     pub rows: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Buffered row writes for the operation currently in flight (`Q-8B`).
+    pub op_writes: Vec<OpWrite>,
     /// The queue's bytes per category the shard's gauges hold for it.
     pub gauged: u64,
     /// Whether this queue's operations staged gauge moves in this group.
@@ -97,6 +120,7 @@ impl NativeStage {
             container: [0; 16],
             state_dirty: false,
             rows: BTreeMap::new(),
+            op_writes: Vec::new(),
             gauged: 0,
             gauges_staged: false,
             loaded_frontier: 0,
@@ -134,6 +158,31 @@ impl NativeStage {
             ..Self::absent()
         })
     }
+
+    pub(in crate::shard::transaction) fn checkpoint(&self) -> StageCheckpoint {
+        StageCheckpoint {
+            state: self.state.clone(),
+            exists: self.exists,
+            container: self.container,
+            state_dirty: self.state_dirty,
+            rows: self.rows.clone(),
+            hints: self.hints.clone(),
+            became_due: self.became_due,
+            ended_ops: self.ended_ops,
+        }
+    }
+
+    pub(in crate::shard::transaction) fn restore(&mut self, cp: StageCheckpoint) {
+        self.state = cp.state;
+        self.exists = cp.exists;
+        self.container = cp.container;
+        self.state_dirty = cp.state_dirty;
+        self.rows = cp.rows;
+        self.hints = cp.hints;
+        self.became_due = cp.became_due;
+        self.ended_ops = cp.ended_ops;
+        self.op_writes.clear();
+    }
 }
 
 impl super::super::CommitTransaction<'_> {
@@ -143,9 +192,8 @@ impl super::super::CommitTransaction<'_> {
 
     pub(super) fn nq_put(&mut self, st: &mut NativeStage, key: Vec<u8>, value: Vec<u8>) {
         st.lower_floor(&key);
-        self.batch.put(&key, &value);
-        st.rows.insert(key, Some(value));
-        self.extra_writes = true;
+        st.rows.insert(key.clone(), Some(value.clone()));
+        st.op_writes.push(OpWrite::Put(key, value));
     }
 
     /// [`Self::nq_put`] of a row the store drops by itself from `expires_at` on.
@@ -156,17 +204,31 @@ impl super::super::CommitTransaction<'_> {
         expires_at: i64,
     ) {
         let (key, value) = row;
-        let ttl = slatedb::config::Ttl::ExpireAtMillis(expires_at);
-        let options = slatedb::config::PutOptions { ttl };
-        self.batch.put_with_options(&key, &value, &options);
-        st.rows.insert(key, Some(value));
-        self.extra_writes = true;
+        st.rows.insert(key.clone(), Some(value.clone()));
+        st.op_writes.push(OpWrite::PutUntil(key, value, expires_at));
     }
 
     pub(super) fn nq_delete(&mut self, st: &mut NativeStage, key: Vec<u8>) {
-        self.batch.delete(&key);
-        st.rows.insert(key, None);
-        self.extra_writes = true;
+        st.rows.insert(key.clone(), None);
+        st.op_writes.push(OpWrite::Delete(key));
+    }
+
+    /// Flush buffered row writes of a succeeded queue operation into the
+    /// commit group's `WriteBatch` (`Q-8B`).
+    pub(super) fn nq_commit_op_writes(&mut self, st: &mut NativeStage) {
+        for write in st.op_writes.drain(..) {
+            match write {
+                OpWrite::Put(key, value) => self.batch.put(&key, &value),
+                OpWrite::PutUntil(key, value, expires_at) => {
+                    let options = slatedb::config::PutOptions {
+                        ttl: slatedb::config::Ttl::ExpireAtMillis(expires_at),
+                    };
+                    self.batch.put_with_options(&key, &value, &options);
+                }
+                OpWrite::Delete(key) => self.batch.delete(&key),
+            }
+            self.extra_writes = true;
+        }
     }
 
     pub(super) async fn nq_get(

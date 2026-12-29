@@ -23,6 +23,15 @@ pub(crate) mod l0_watermark;
 pub(crate) mod queue_gauges;
 pub(crate) mod swept_ops;
 
+/// In-memory cursor for a multi-step retry cycle-expiry sweep (`Q-8A`).
+/// Resets on restart, which is safe because `floors.retry_cycle` stays `<= t`
+/// until a sweep finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RetrySweepCursor {
+    pub after: (i64, u64),
+    pub min_floor: i64,
+}
+
 /// The engine's layout 6 state.
 #[derive(Default)]
 pub(crate) struct LayoutState {
@@ -47,6 +56,8 @@ pub(crate) struct LayoutState {
     pub(crate) trim_seq: std::sync::atomic::AtomicU64,
     /// What the sweeps owe the bill (`swept_ops`).
     swept_ops: swept_ops::SweptOps,
+    /// In-memory cursors for multi-step retry cycle-expiry sweeps (`Q-8A`).
+    retry_sweep_cursors: Mutex<BTreeMap<[u8; 16], RetrySweepCursor>>,
     /// Where the log lives in the cell's topology, and the topology (S4 route A).
     place: Place,
 }
@@ -154,5 +165,21 @@ impl LayoutState {
         if let Ok(mut set) = self.unsealed.lock() {
             set.remove(hash);
         }
+    }
+
+    /// Take and remove the in-memory retry sweep cursor for `hash` (`Q-8A`).
+    pub(crate) fn take_retry_sweep_cursor(&self, hash: &[u8; 16]) -> Option<RetrySweepCursor> {
+        self.retry_sweep_cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(hash)
+    }
+
+    /// Save an in-memory retry sweep cursor for `hash` (`Q-8A`).
+    pub(crate) fn set_retry_sweep_cursor(&self, hash: [u8; 16], cursor: RetrySweepCursor) {
+        self.retry_sweep_cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(hash, cursor);
     }
 }
