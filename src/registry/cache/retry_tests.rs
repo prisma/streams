@@ -235,3 +235,68 @@ async fn invalidation_wakes_coalesced_waiter_without_waiting_for_stale_leader() 
         "00000000000000000000000000000002"
     );
 }
+
+/// Regression test for `S-5`: if a concurrent `DELETE` (or any mutation)
+/// commits and invalidates the cache after `Registry::create`'s
+/// `PutMode::Create` wrote the object but before `create()` finishes,
+/// `create()` must not overwrite the cache with the stale pre-delete
+/// descriptor.
+#[tokio::test(crate = "crate::test_rt")]
+async fn create_cannot_overwrite_concurrent_delete_in_cache() {
+    use crate::registry::{Mutation, MutationResult};
+
+    let store = FailingGets::over(Arc::new(object_store::memory::InMemory::new()));
+    let reg = Arc::new(Registry::new(
+        store.clone(),
+        &crate::tenant::CellId::new("test-cell").unwrap(),
+    ));
+    let epoch = "00000000000000000000000000000011";
+    let sref = ts("create-race");
+    let (committed, release) = store.pause_next_create();
+
+    let create_fut = reg.create(desc("create-race", epoch, false));
+    let race_fut = async {
+        // Wait until `PutMode::Create` has committed in the store.
+        committed.notified().await;
+        // Concurrently tombstone the stream and invalidate the cache.
+        let del = reg
+            .mutate_incarnation(&sref, epoch, |d| {
+                let mut next = d.to_persisted();
+                next.deleted = true;
+                Mutation::Write(next, ())
+            })
+            .await
+            .unwrap();
+        assert_eq!(del, MutationResult::Applied(()));
+        // Allow `create()` to finish its post-PUT cache settlement.
+        release.notify_one();
+    };
+    let (create_res, ()) = futures_util::future::join(create_fut, race_fut).await;
+    let (created, _) = create_res.unwrap();
+    assert!(created);
+
+    // Subsequent cache read must observe the tombstone, never the stale live
+    // descriptor from `create()`.
+    let got = reg.get(&sref).await.unwrap().unwrap();
+    assert!(
+        got.deleted,
+        "stale create() must not resurrect a concurrently deleted stream in cache"
+    );
+
+    // An uncontended create still settles into the hot cache without an extra
+    // store GET on the immediately following `get()`.
+    let clean = ts("create-clean");
+    store.fail(&descriptor_suffix("create-clean"), 0);
+    let (created, _) = reg
+        .create(desc("create-clean", epoch, false))
+        .await
+        .unwrap();
+    assert!(created);
+    let hit = reg.get(&clean).await.unwrap().unwrap();
+    assert_eq!(hit.name, "create-clean");
+    assert_eq!(
+        store.gets(),
+        0,
+        "uncontended create settles the hot cache slot"
+    );
+}

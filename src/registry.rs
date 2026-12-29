@@ -4,7 +4,9 @@
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion};
@@ -754,6 +756,7 @@ pub(crate) struct Registry {
     fail_next_put: Mutex<std::collections::HashSet<String>>,
 }
 
+#[cfg(test)]
 struct CachedDesc {
     desc: Option<StreamDesc>,
     at: Instant,
@@ -834,17 +837,15 @@ impl Registry {
     }
 
     /// Create a descriptor; on a lost CAS race, return the winner's.
-    #[expect(
-        clippy::expect_used,
-        reason = "Registry::create; the value serializes to JSON from plain fields with string keys, so encoding it cannot fail; a fallible encode would report a storage error for a value the registry itself produced"
-    )]
     pub(crate) async fn create(
         &self,
         desc: impl Into<PersistedDescriptor>,
     ) -> Result<(bool, StreamDesc), object_store::Error> {
         let desc = StreamDesc::try_from(desc.into())?;
         let sref = desc.sref();
-        let raw = serde_json::to_vec(&desc).expect("desc json");
+        let raw = serde_json::to_vec(&desc)
+            .map_err(|_| invalid_descriptor(&desc.name, "unencodable descriptor"))?;
+        let seen = self.cache_claim(&sref);
         match self
             .store
             .put_opts(
@@ -855,14 +856,7 @@ impl Registry {
             .await
         {
             Ok(put) => {
-                self.cache_insert(
-                    sref.clone(),
-                    CachedDesc {
-                        desc: Some(desc.clone()),
-                        at: Instant::now(),
-                        etag: put.e_tag,
-                    },
-                );
+                self.cache_settle_created(&sref, seen, &desc, put.e_tag);
                 Ok((true, desc))
             }
             Err(object_store::Error::AlreadyExists { .. }) => {

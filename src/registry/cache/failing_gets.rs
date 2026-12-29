@@ -16,11 +16,16 @@ struct Rule {
     gets: u64,
 }
 
-/// An `ObjectStore` over `inner` whose armed path's GETs fail.
+type PauseHook = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+/// An `ObjectStore` over `inner` whose armed path's GETs fail, and whose
+/// `put_opts` can pause after committing or return an ambiguous error after
+/// committing for registry cache race tests.
 #[derive(Debug)]
 pub(crate) struct FailingGets {
     pub(crate) inner: Arc<dyn ObjectStore>,
     rule: Mutex<Rule>,
+    pause_after_create: Mutex<Option<PauseHook>>,
 }
 
 impl FailingGets {
@@ -28,7 +33,17 @@ impl FailingGets {
         Arc::new(Self {
             inner,
             rule: Mutex::default(),
+            pause_after_create: Mutex::new(None),
         })
+    }
+
+    /// Arm one `PutMode::Create` pause: after the underlying store commits the
+    /// create, notify `committed` and wait on `release` before returning.
+    pub(crate) fn pause_next_create(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let committed = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self.pause_after_create.lock().unwrap() = Some((committed.clone(), release.clone()));
+        (committed, release)
     }
 
     /// Fail the next `failing` GETs of the path ending in `suffix`
@@ -79,7 +94,16 @@ impl ObjectStore for FailingGets {
         payload: object_store::PutPayload,
         opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, opts).await
+        let is_create = matches!(opts.mode, object_store::PutMode::Create);
+        let res = self.inner.put_opts(location, payload, opts).await;
+        if is_create && res.is_ok() {
+            let hook = self.pause_after_create.lock().unwrap().take();
+            if let Some((committed, release)) = hook {
+                committed.notify_one();
+                release.notified().await;
+            }
+        }
+        res
     }
     async fn put_multipart_opts(
         &self,

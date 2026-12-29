@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 
 use object_store::path::Path as ObjPath;
 
-use super::{CachedDesc, Registry, StreamDesc, decode_desc, desc_path};
+#[cfg(test)]
+use super::CachedDesc;
+use super::{Registry, StreamDesc, decode_desc, desc_path};
 
 mod retained;
 
@@ -107,6 +109,7 @@ struct SlotEntry {
     etag: Option<String>,
 }
 
+#[cfg(test)]
 impl From<CachedDesc> for SlotEntry {
     fn from(entry: CachedDesc) -> Self {
         Self {
@@ -412,10 +415,17 @@ impl DescriptorCache {
         self.slots().bytes
     }
 
-    /// A writer's fill (what `create` wrote) published under a fresh
-    /// generation, unconditionally.
+    /// Test-only unconditional slot fill (for stale-cache fixtures).
+    #[cfg(test)]
     fn insert(&self, sref: crate::tenant::TenantStreamRef, entry: CachedDesc) {
         self.slots().put(sref, Some(SlotEntry::from(entry)));
+    }
+
+    /// Claim an empty slot under a fresh generation before a conditional create
+    /// write: `settle` will populate it only if no concurrent invalidation,
+    /// read, or write moved the generation before the create returns.
+    fn claim(&self, sref: &crate::tenant::TenantStreamRef) -> u64 {
+        self.slots().put(sref.clone(), None)
     }
 
     /// A write's publication: the slot is emptied under a fresh
@@ -576,8 +586,31 @@ impl DescriptorCache {
 impl Registry {
     /// A writer's fill: `create` publishes what it wrote, with the ETag
     /// the store returned for it.
+    #[cfg(test)]
     pub(super) fn cache_insert(&self, sref: crate::tenant::TenantStreamRef, entry: CachedDesc) {
         self.cache.insert(sref, entry);
+    }
+
+    pub(super) fn cache_claim(&self, sref: &crate::tenant::TenantStreamRef) -> u64 {
+        self.cache.claim(sref)
+    }
+
+    pub(super) fn cache_settle_created(
+        &self,
+        sref: &crate::tenant::TenantStreamRef,
+        seen: u64,
+        desc: &StreamDesc,
+        etag: Option<String>,
+    ) {
+        self.cache.settle(
+            sref,
+            seen,
+            SlotEntry {
+                desc: Some(Arc::new(desc.clone())),
+                at: Instant::now(),
+                etag,
+            },
+        );
     }
 
     pub(crate) fn cache_len(&self) -> usize {
