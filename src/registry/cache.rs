@@ -527,6 +527,19 @@ impl DescriptorCache {
         }
     }
 
+    /// Publish a freshly created descriptor only if no concurrent read or write
+    /// moved the slot since `claim`; otherwise invalidate the slot so a racing
+    /// `NotFound` read cannot leave a stale 30 s negative entry while a racing
+    /// delete or recreate is never overwritten by the earlier create (`S-5`).
+    fn settle_created(&self, sref: &crate::tenant::TenantStreamRef, seen: u64, entry: SlotEntry) {
+        let mut slots = self.slots();
+        if slots.generation(sref) == Some(seen) {
+            slots.put(sref.clone(), Some(entry));
+        } else {
+            slots.put(sref.clone(), None);
+        }
+    }
+
     /// Serve `sref` from the cache as a shared `Arc<StreamDesc>`, or `fetch` it
     /// (handing over the ETag to revalidate against, if any) and publish the
     /// answer under the contract above.
@@ -638,7 +651,7 @@ impl Registry {
         desc: &StreamDesc,
         etag: Option<String>,
     ) {
-        self.cache.settle(
+        self.cache.settle_created(
             sref,
             seen,
             SlotEntry {

@@ -301,6 +301,48 @@ async fn create_cannot_overwrite_concurrent_delete_in_cache() {
     );
 }
 
+/// A concurrent `get()` that observed `NotFound` and settled a negative entry
+/// while `create()` was in flight moves the slot generation; `create()` must
+/// invalidate that stale negative entry instead of leaving the newly created
+/// stream invisible for the 30 s TTL.
+#[tokio::test(crate = "crate::test_rt")]
+async fn create_invalidates_racing_negative_cache_entry() {
+    let store = FailingGets::over(Arc::new(object_store::memory::InMemory::new()));
+    let reg = Arc::new(Registry::new(
+        store.clone(),
+        &crate::tenant::CellId::new("test-cell").unwrap(),
+    ));
+    let epoch = "00000000000000000000000000000012";
+    let sref = ts("create-neg-race");
+    let (committed, release) = store.pause_next_create();
+
+    let create_fut = reg.create(desc("create-neg-race", epoch, false));
+    let race_fut = async {
+        committed.notified().await;
+        // Simulate a concurrent `get()` that read `NotFound` before the PUT
+        // landed and settled a fresh negative `None` entry, bumping the slot
+        // generation past `create()`'s claimed generation.
+        reg.cache_insert(
+            sref.clone(),
+            crate::registry::CachedDesc {
+                desc: None,
+                at: std::time::Instant::now(),
+                etag: None,
+            },
+        );
+        release.notify_one();
+    };
+    let (create_res, ()) = futures_util::future::join(create_fut, race_fut).await;
+    assert!(create_res.unwrap().0);
+
+    // Must observe the newly created stream immediately, never the stale `None`.
+    let got = reg.get(&sref).await.unwrap();
+    assert!(
+        got.is_some(),
+        "create() must invalidate a racing negative cache entry instead of leaving None cached"
+    );
+}
+
 /// Regression test for `S-6`: an ambiguous PUT error (store committed, caller
 /// received an error) or future cancellation during `recreate`, `create`, or
 /// `mutate_incarnation` must still invalidate any stale cached descriptor.
