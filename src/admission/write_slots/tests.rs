@@ -182,3 +182,62 @@ async fn holds_waiting_place_tracks_waits_on_owner_for_the_served_request() {
     drop(resp.await);
     assert!(!crate::admission::park::holds_waiting_place());
 }
+
+/// A non-write-gated request (long-poll read or queue claim) that waited on a
+/// shard move/open (`waits_on_owner`) and later enters a parked wait (`park`)
+/// must be excluded from `judged()` once, not twice (`W-3`).
+#[tokio::test(crate = "crate::test_rt")]
+async fn waiting_then_parked_request_is_not_subtracted_twice_from_judged() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c = controller(2);
+    let resp = c.enter(true).serve(false, async {
+        assert_eq!(c.judged(), 1, "counted from arrival");
+        crate::admission::park::waits_on_owner();
+        assert_eq!(c.judged(), 0, "waiting excludes it once");
+        assert_eq!(c.inner.judged.waiting.load(Relaxed), 1);
+        let parked = crate::admission::park::park().expect("live pool is unlimited");
+        assert_eq!(
+            c.judged(),
+            0,
+            "parking while already waiting must not double-subtract into negative judged()"
+        );
+        assert_eq!(c.inner.judged.waiting.load(Relaxed), 0);
+        drop(parked);
+        assert_eq!(c.judged(), 0, "unparking restores waiting-only exclusion");
+        assert_eq!(c.inner.judged.waiting.load(Relaxed), 1);
+        axum::response::IntoResponse::into_response(())
+    });
+    drop(resp.await);
+    assert_eq!(c.judged(), 0);
+    assert_eq!(c.inner.judged.waiting.load(Relaxed), 0);
+
+    // Reverse order: parked first, then waits_on_owner, then unpark.
+    let rev = c.enter(true).serve(false, async {
+        let parked = crate::admission::park::park().expect("live pool is unlimited");
+        assert_eq!(c.judged(), 0);
+        crate::admission::park::waits_on_owner();
+        assert_eq!(
+            c.judged(),
+            0,
+            "waits_on_owner while parked does not double-subtract"
+        );
+        assert_eq!(c.inner.judged.waiting.load(Relaxed), 0);
+        drop(parked);
+        assert_eq!(c.judged(), 0, "unparking hands exclusion to judged.waiting");
+        assert_eq!(c.inner.judged.waiting.load(Relaxed), 1);
+        axum::response::IntoResponse::into_response(())
+    });
+    drop(rev.await);
+    assert_eq!(c.judged(), 0);
+    assert_eq!(c.inner.judged.waiting.load(Relaxed), 0);
+
+    // Gated request that waits_on_owner then forwards (`count()` with prev == WAITING).
+    let fwd = Slot::new(&c, true);
+    fwd.waits();
+    fwd.leaves_by_another_door();
+    assert_eq!(c.judged(), 0);
+    assert_eq!(c.inner.judged.waiting.load(Relaxed), 1);
+    drop(fwd);
+    assert_eq!(c.judged(), 0);
+    assert_eq!(c.inner.judged.waiting.load(Relaxed), 0);
+}

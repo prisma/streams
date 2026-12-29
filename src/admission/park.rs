@@ -419,6 +419,7 @@ pub(crate) async fn reserve_read(bytes: u64) -> Result<(), ReadRefusal> {
 /// While held, the served request is parked in a wait.
 pub(crate) struct Parked {
     _instance: ParkedTicket,
+    _slot: super::write_slots::SlotParked,
     _project: Option<ProjectParked>,
 }
 
@@ -436,8 +437,11 @@ pub(crate) fn park() -> Option<Parked> {
                 Some(share) => Some(share.park()?),
                 None => None,
             };
+            let slot = request.slot.enter_park();
+            let instance = request.ticket.ctl.park()?;
             Some(Parked {
-                _instance: request.ticket.ctl.park()?,
+                _instance: instance,
+                _slot: slot,
                 _project: project,
             })
         })

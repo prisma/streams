@@ -20,9 +20,19 @@
 //! request the count holds. A request leaves the count when it is answered. The pre-auth survival
 //! bound, the heartbeat's in-flight count and the RSS gates read `inflight` as before.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 
 use super::AdmissionController;
+
+const COUNTED: u8 = 1;
+const WAITING: u8 = 2;
+const PARKED_ONE: u8 = 4;
+/// `COUNTED | WAITING` (`1 | 2 = 3`) with `parked_depth == 0`: this slot is
+/// counted in `judged.waiting` (excluded via waiting, not via `inner.parked`).
+const WAITING_ONLY: u8 = 3;
 
 /// The judged count's two parts on one controller.
 #[derive(Debug, Default)]
@@ -45,14 +55,36 @@ pub(crate) struct Judged {
     pub(crate) verdicts: [std::sync::atomic::AtomicU64; 4],
 }
 
+struct SlotInner {
+    ctl: AdmissionController,
+    /// Bitmask of `COUNTED`, `WAITING`, and `parked_depth * PARKED_ONE`.
+    state: AtomicU8,
+}
+
+/// RAII park mark on a served request's `Slot`: suppresses `judged.waiting`
+/// exclusion while the request already holds a `ParkedTicket` in
+/// `inner.parked`, so `judged()` never subtracts the same request twice.
+pub(super) struct SlotParked(Arc<SlotInner>);
+
+impl Drop for SlotParked {
+    fn drop(&mut self) {
+        let prev = self.0.state.fetch_sub(PARKED_ONE, Ordering::Relaxed);
+        if prev - PARKED_ONE == WAITING_ONLY {
+            self.0
+                .ctl
+                .inner
+                .judged
+                .waiting
+                .fetch_add(1, Ordering::Relaxed);
+            self.0.ctl.lowered();
+        }
+    }
+}
+
 /// One served request's place in the judged count (`park::Request`), returned when it is
 /// answered.
 pub(crate) struct Slot {
-    ctl: AdmissionController,
-    /// The count holds it.
-    counted: AtomicBool,
-    /// It holds a place among the requests waiting on a move or an open.
-    waiting: AtomicBool,
+    inner: Arc<SlotInner>,
     /// It entered at 0 (`product::operation::meets_write_gate`).
     #[cfg(test)]
     gated: bool,
@@ -65,9 +97,10 @@ impl Slot {
     /// A served request's slot: counted from its arrival unless it will meet the gate.
     pub(super) fn new(ctl: &AdmissionController, gated: bool) -> Self {
         let slot = Self {
-            ctl: ctl.clone(),
-            counted: AtomicBool::new(false),
-            waiting: AtomicBool::new(false),
+            inner: Arc::new(SlotInner {
+                ctl: ctl.clone(),
+                state: AtomicU8::new(0),
+            }),
             #[cfg(test)]
             gated,
             #[cfg(test)]
@@ -81,12 +114,13 @@ impl Slot {
 
     /// The count holds the request from now (once).
     fn count(&self) {
-        if self.counted.swap(true, Ordering::Relaxed) {
+        let prev = self.inner.state.fetch_or(COUNTED, Ordering::Relaxed);
+        if prev & COUNTED != 0 {
             return;
         }
-        let judged = &self.ctl.inner.judged;
+        let judged = &self.inner.ctl.inner.judged;
         judged.counted.fetch_add(1, Ordering::Relaxed);
-        if self.waiting.load(Ordering::Relaxed) {
+        if prev == WAITING {
             judged.waiting.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -96,16 +130,17 @@ impl Slot {
     pub(super) fn meet_gate(&self, line: i64) -> bool {
         #[cfg(test)]
         self.note_met();
-        if self.counted.load(Ordering::Relaxed) {
-            return self.ctl.judged() <= line;
+        let state = self.inner.state.load(Ordering::Relaxed);
+        if state & COUNTED != 0 {
+            return self.inner.ctl.judged() <= line;
         }
-        let judged = &self.ctl.inner.judged;
+        let judged = &self.inner.ctl.inner.judged;
         // A request holding a waiting place is out of the judged count once counted, as today's
         // `active - waiting` counted it in and out: it adds nothing to its own check.
-        let own = i64::from(!self.waiting.load(Ordering::Relaxed));
+        let own = i64::from(state & WAITING == 0);
         let mut now = judged.counted.load(Ordering::Relaxed);
         loop {
-            if now + own - self.ctl.out_of_count() > line {
+            if now + own - self.inner.ctl.out_of_count() > line {
                 return false;
             }
             match judged.counted.compare_exchange_weak(
@@ -118,8 +153,7 @@ impl Slot {
                 Err(seen) => now = seen,
             }
         }
-        self.counted.store(true, Ordering::Relaxed);
-        if self.waiting.load(Ordering::Relaxed) {
+        if self.inner.state.fetch_or(COUNTED, Ordering::Relaxed) == WAITING {
             judged.waiting.fetch_add(1, Ordering::Relaxed);
         }
         true
@@ -137,26 +171,43 @@ impl Slot {
     #[cfg(test)]
     fn note_met(&self) {
         if !self.met.swap(true, Ordering::Relaxed) {
-            self.ctl.inner.judged.met[usize::from(!self.gated)].fetch_add(1, Ordering::Relaxed);
+            self.inner.ctl.inner.judged.met[usize::from(!self.gated)]
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// What the request adds to its own check: one, unless the count holds it already or it holds
     /// a waiting place.
     pub(super) fn uncounted(&self) -> bool {
-        !self.counted.load(Ordering::Relaxed) && !self.waiting.load(Ordering::Relaxed)
+        self.inner.state.load(Ordering::Relaxed) & WAITING_ONLY == 0
     }
 
     /// The request took a place among those waiting on a move or an open (once).
     pub(super) fn waits(&self) {
-        if !self.waiting.swap(true, Ordering::Relaxed) && self.counted.load(Ordering::Relaxed) {
-            self.ctl
+        if self.inner.state.fetch_or(WAITING, Ordering::Relaxed) == COUNTED {
+            self.inner
+                .ctl
                 .inner
                 .judged
                 .waiting
                 .fetch_add(1, Ordering::Relaxed);
-            self.ctl.lowered();
+            self.inner.ctl.lowered();
         }
+    }
+
+    /// The request is entering a parked wait (`park::park`): suspend its
+    /// `judged.waiting` exclusion while `ParkedTicket` excludes it via
+    /// `inner.parked`.
+    pub(super) fn enter_park(&self) -> SlotParked {
+        if self.inner.state.fetch_add(PARKED_ONE, Ordering::Relaxed) == WAITING_ONLY {
+            self.inner
+                .ctl
+                .inner
+                .judged
+                .waiting
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+        SlotParked(Arc::clone(&self.inner))
     }
 }
 
@@ -164,17 +215,23 @@ impl Drop for Slot {
     fn drop(&mut self) {
         #[cfg(test)]
         if self.gated && !*self.met.get_mut() {
-            self.ctl.inner.judged.unmet.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .ctl
+                .inner
+                .judged
+                .unmet
+                .fetch_add(1, Ordering::Relaxed);
         }
-        if !*self.counted.get_mut() {
+        let prev = self.inner.state.load(Ordering::Relaxed);
+        if prev & COUNTED == 0 {
             return;
         }
-        let judged = &self.ctl.inner.judged;
+        let judged = &self.inner.ctl.inner.judged;
         judged.counted.fetch_sub(1, Ordering::Relaxed);
-        if *self.waiting.get_mut() {
+        if prev == WAITING_ONLY {
             judged.waiting.fetch_sub(1, Ordering::Relaxed);
         }
-        self.ctl.lowered();
+        self.inner.ctl.lowered();
     }
 }
 
