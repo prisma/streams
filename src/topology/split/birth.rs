@@ -764,6 +764,17 @@ mod tests {
             Some("streams-2"),
             "boundary-healthy active peer accepted when shards_max == 0; self & unknown ignored"
         );
+        let unlisted = [peer_beat("streams-3", now, 0.1)];
+        let unlisted_ctx = PeerContext {
+            beats: &unlisted,
+            desired_count: Some(3),
+            ..ctx
+        };
+        assert_eq!(
+            pick_sibling_peer("streams-1", "11", &unlisted_ctx),
+            None,
+            "peer within desired_count but absent from active ring must be rejected"
+        );
         let empty = PeerContext { active: &[], ..ctx };
         assert_eq!(pick_sibling_peer("streams-1", "11", &empty), None);
     }
