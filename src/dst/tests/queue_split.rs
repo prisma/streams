@@ -719,3 +719,127 @@ async fn a_trim_batch_not_yet_durable_does_not_refuse_the_split() {
     );
     engine_shutdown(&cell.state).await;
 }
+
+/// Find a queue in `00` whose route lands in `target_prefix` (`"000"` or `"001"`).
+async fn queue_in_half(cell: &Cell, tag: &str, target_prefix: &str) -> (String, [u8; 16]) {
+    let range = crate::keyspace::range::Range::of(target_prefix);
+    for n in 0..800 {
+        let name = format!("qg-{tag}-{n}");
+        let (st, v) = q(cell.addr, "PUT", &format!("/v1/queues/{name}"), Value::Null).await;
+        assert_eq!(st, 201, "{v}");
+        let sref = crate::tenant::ProjectId::new("proj-test")
+            .unwrap()
+            .stream_ref(&name);
+        let desc = cell.state.registry.get(&sref).await.unwrap().unwrap();
+        let seg = desc.resolve_segment("");
+        if cell.state.shards.prefix_for(&seg.shard_route) == "00"
+            && range.holds_route(&seg.shard_route)
+        {
+            return (name, seg.identity);
+        }
+    }
+    panic!("no queue landed in {target_prefix}");
+}
+
+/// Regression test for `Q-2`: splitting and merging a shard holding native
+/// queues must recompute and seed `'N'` (`QUEUE_GAUGE`) rows from each child's
+/// live queues so `QueueGauges` keeps exact shard/container byte and queue
+/// counts across topology transitions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn queue_gauges_are_recomputed_and_seeded_across_split_and_merge() {
+    let cell = cell().await;
+    let (low_name, low_hash) = queue_in_half(&cell, "lo", "000").await;
+    let (high_name, high_hash) = queue_in_half(&cell, "hi", "001").await;
+    let post = |name: &str, dk: &str| {
+        let path = format!("/v1/queues/{name}/messages");
+        let body: Value =
+            serde_json::from_str(&format!(r#"{{"body":{{"k":"{dk}"}},"dedupKey":"{dk}"}}"#))
+                .unwrap();
+        let addr = cell.addr;
+        async move { q(addr, "POST", &path, body).await }
+    };
+    assert_eq!(post(&low_name, "k-lo-1").await.0, 201);
+    assert_eq!(post(&high_name, "k-hi-0").await.0, 201);
+    assert_eq!(post(&high_name, "k-hi-1").await.0, 201);
+    let parent_total = cell.parent.queue_gauges_for_tests().shard();
+    assert!(parent_total > 0 && parent_total.is_multiple_of(3));
+    let w_dedup = parent_total / 3;
+
+    let clock = cell.state.runtime.clock.clone();
+    let published = crate::topology::split::split(
+        &cell.state.shards,
+        &cell.parent,
+        "op-q2-s",
+        "inst-a",
+        &*clock,
+    )
+    .await
+    .expect("split publishes");
+    let child_of = |prefix: &str| {
+        published
+            .children
+            .iter()
+            .find(|(p, _, _)| p == prefix)
+            .map(|(_, _, e)| e.clone())
+            .expect(prefix)
+    };
+    let (low_child, high_child) = (child_of("000"), child_of("001"));
+    let pause = || crate::native_queue::NqOp::Pause { paused: false };
+    low_child
+        .submit_native_queue(low_hash, pause())
+        .await
+        .unwrap();
+    high_child
+        .submit_native_queue(high_hash, pause())
+        .await
+        .unwrap();
+    assert_eq!(
+        low_child.queue_gauges_for_tests().shard(),
+        w_dedup,
+        "000 child must inherit low queue's 'N' gauge"
+    );
+    assert_eq!(
+        high_child.queue_gauges_for_tests().shard(),
+        2 * w_dedup,
+        "001 child must inherit high queue's 'N' gauge"
+    );
+    let container = crate::native_queue::keys::container_key("proj-test");
+    low_child
+        .queue_gauges_for_tests()
+        .set_bound_for_tests(w_dedup);
+    assert!(
+        low_child
+            .queue_gauges_for_tests()
+            .limited(container, w_dedup)
+    );
+    low_child.queue_gauges_for_tests().set_bound_for_tests(0);
+
+    let merged = crate::topology::merge::merge(
+        &cell.state.shards,
+        [&low_child, &high_child],
+        "op-q2-m",
+        "inst-a",
+        &*clock,
+    )
+    .await
+    .expect("merge publishes")
+    .merged
+    .2
+    .expect("merged leaf opened");
+    merged.submit_native_queue(low_hash, pause()).await.unwrap();
+    assert_eq!(
+        merged.queue_gauges_for_tests().shard(),
+        3 * w_dedup,
+        "merged leaf must sum both halves' live queue gauges"
+    );
+    merged
+        .queue_gauges_for_tests()
+        .set_bound_for_tests(3 * w_dedup);
+    assert!(
+        merged
+            .queue_gauges_for_tests()
+            .limited(container, 2 * w_dedup)
+    );
+    assert!(!merged.queue_gauges_for_tests().limited(container, w_dedup));
+    engine_shutdown(&cell.state).await;
+}

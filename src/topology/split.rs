@@ -758,6 +758,7 @@ async fn copy(op: &Op<'_>, actor: &Actor<'_>, prepared: Prepared) -> Result<(), 
     // (S4-REVIEW-rev2 N1): ownership is checked right before and right after them.
     actor.still_owned("the clones").await?;
     super::usage::seed(&mut plan, rows, parent.home())?;
+    parent.seed_split_queue_gauges(&mut plan).await?;
     let clones = children.iter().zip(&plan).map(|(child, (routed, counts))| {
         let seed = seed_rows(routed, counts, child.home);
         clone_child(parent, &checkpoint, child, seed)

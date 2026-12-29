@@ -683,7 +683,7 @@ async fn copy(op: &Op<'_>, prepared: &Lists) -> Result<(), String> {
         checkpoints.push(checkpoint);
     }
     phases.joined(timed);
-    let merged = merged_rows(pair).await?;
+    let mut merged = merged_rows(pair).await?;
     let (first, more) = pause_lists_of(prepared, &merged)?;
     phases.mark("lists scan");
     phases.note(
@@ -697,6 +697,8 @@ async fn copy(op: &Op<'_>, prepared: &Lists) -> Result<(), String> {
     ];
     put_lists(dir, store, pair.home, &sets).await?;
     phases.mark("lists put");
+    let srcs = [&*pair.sources[0].0, &*pair.sources[1].0];
+    ShardEngine::seed_merge_queue_gauges(&srcs, &mut merged).await?;
     let cloned = clone_merged(pair, &checkpoints, merged).await;
     phases.mark("clones");
     cloned

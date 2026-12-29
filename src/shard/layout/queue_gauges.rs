@@ -283,12 +283,112 @@ impl QueueGauges {
     }
 }
 
-#[cfg(test)]
 impl crate::shard::ShardEngine {
+    /// Read `(container, queue_bytes)` for each live queue in `hashes` whose
+    /// state row exists in this shard and holds non-zero queue-state bytes
+    /// (for recomputing `'N'` rows on split and merge, `Q-2`).
+    pub(crate) async fn read_queue_gauge_entries(
+        &self,
+        hashes: &[[u8; 16]],
+    ) -> Result<Vec<([u8; 16], u64)>, String> {
+        let mut out = Vec::new();
+        for hash in hashes {
+            let Some(raw) = self
+                .db
+                .get(crate::native_queue::keys::state(hash))
+                .await
+                .map_err(|e| format!("queue state read: {e}"))?
+            else {
+                continue;
+            };
+            let state = crate::native_queue::rows::StateRow::decode(&raw)
+                .map_err(|e| format!("queue state decode: {e}"))?;
+            let bytes = queue_bytes(&state);
+            if bytes > 0 {
+                out.push((state.container(), bytes));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Encode persisted `'N'` (`QUEUE_GAUGE`) seed rows from `(container, bytes)`
+    /// entries of every live queue in a child or merged shard (`Q-2`).
+    pub(crate) fn encode_queue_gauge_seed(entries: &[([u8; 16], u64)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut shard = 0u64;
+        let mut containers: BTreeMap<[u8; 16], ContainerTotals> = BTreeMap::new();
+        for &(container, bytes) in entries {
+            if bytes == 0 {
+                continue;
+            }
+            shard = shard.saturating_add(bytes);
+            let p = containers.entry(container).or_default();
+            p.bytes = p.bytes.saturating_add(bytes);
+            p.queues += 1;
+        }
+        if containers.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = containers
+            .into_iter()
+            .map(|(container, p)| {
+                let value = [p.bytes.to_le_bytes(), p.queues.to_le_bytes()].concat();
+                (container_key(&container), value)
+            })
+            .collect();
+        out.push((shard_key(), shard.to_le_bytes().to_vec()));
+        out.push((generation_key(), 1u64.to_le_bytes().to_vec()));
+        out
+    }
+
+    /// Append each split child's recomputed `'N'` rows to its routed sentinel rows (`Q-2`).
+    pub(crate) async fn seed_split_queue_gauges<C>(
+        &self,
+        plan: &mut [(Vec<(Vec<u8>, Vec<u8>)>, C)],
+    ) -> Result<(), String> {
+        for (routed, _) in plan {
+            let hashes = roster_hashes(routed);
+            if hashes.is_empty() {
+                continue;
+            }
+            let entries = self.read_queue_gauge_entries(&hashes).await?;
+            routed.extend(Self::encode_queue_gauge_seed(&entries));
+        }
+        Ok(())
+    }
+
+    /// Append the merged shard's recomputed `'N'` rows from its sources' live queues (`Q-2`).
+    pub(crate) async fn seed_merge_queue_gauges(
+        sources: &[&Self],
+        merged: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<(), String> {
+        let hashes = roster_hashes(merged);
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let mut entries = Vec::new();
+        for source in sources {
+            entries.extend(source.read_queue_gauge_entries(&hashes).await?);
+        }
+        merged.extend(Self::encode_queue_gauge_seed(&entries));
+        Ok(())
+    }
+
     /// Tests: this engine's queue gauges.
+    #[cfg(test)]
     pub(crate) fn queue_gauges_for_tests(&self) -> &QueueGauges {
         &self.layout.queue_gauges
     }
+}
+
+/// Unique queue hashes named by `tag::ROSTER` rows in `rows`.
+fn roster_hashes(rows: &[(Vec<u8>, Vec<u8>)]) -> Vec<[u8; 16]> {
+    let mut hashes = std::collections::BTreeSet::new();
+    for (key, _) in rows {
+        if let Some((_, hash)) = crate::native_queue::keys::decode_roster(key) {
+            hashes.insert(hash);
+        }
+    }
+    hashes.into_iter().collect()
 }
 
 /// `0xFF×16 ‖ 'N' ‖ id`: a gauge row's key, or a container's before its key
@@ -550,5 +650,84 @@ mod tests {
         assert_eq!(read_generation(&twelve), None);
         g.load(&[(shard_key(), twelve)]);
         assert_eq!(g.shard(), 0, "a 12-byte value is left out");
+    }
+
+    #[test]
+    fn encode_queue_gauge_seed_round_trips_into_queue_gauges_load() {
+        assert!(crate::shard::ShardEngine::encode_queue_gauge_seed(&[]).is_empty());
+        assert!(crate::shard::ShardEngine::encode_queue_gauge_seed(&[(A, 0)]).is_empty());
+        let rows = crate::shard::ShardEngine::encode_queue_gauge_seed(&[
+            (A, 168),
+            (A, 0),
+            (A, 336),
+            (B, 224),
+        ]);
+        let g = gauge();
+        g.set_bound_for_tests(728);
+        g.load(&rows);
+        assert_eq!(g.shard(), 728);
+        // Container A has 504 >= 728 / 2 = 364 across 2 queues (share 252).
+        assert!(g.limited(A, 336));
+        assert!(!g.limited(A, 168));
+        // Container B has 224 < 364 -> not limited.
+        assert!(!g.limited(B, 224));
+        staged(&g, &[(B, 224, 225)]);
+        assert_eq!(g.staged_generation(), Some(2));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+    async fn read_queue_gauge_entries_returns_only_live_nonzero_queues() {
+        let store: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let db = crate::keyspace::db_builder("qgauge-read", store.clone())
+            .build()
+            .await
+            .unwrap();
+        let engine = crate::shard::ShardEngine::start(
+            "00".to_string(),
+            std::sync::Arc::new(db),
+            store,
+            crate::shard::ShardConfig::default(),
+            None,
+            Default::default(),
+        );
+        let mut empty = crate::native_queue::rows::StateRow::default();
+        empty.project_id = Some(crate::tenant::ProjectId::new("proj-a").unwrap());
+        let mut live = crate::native_queue::rows::StateRow::default();
+        live.leased = 2;
+        live.project_id = Some(crate::tenant::ProjectId::new("proj-a").unwrap());
+        engine
+            .db
+            .put(crate::native_queue::keys::state(&A), empty.encode())
+            .await
+            .unwrap();
+        engine
+            .db
+            .put(crate::native_queue::keys::state(&B), live.encode())
+            .await
+            .unwrap();
+        let got = engine.read_queue_gauge_entries(&[A, B, C]).await.unwrap();
+        assert_eq!(got, vec![(live.container(), 2 * W_ACTIVE)]);
+
+        // Also exercise split and merge seeding directly for `shard_queue_gauges`.
+        let roster_a = (crate::native_queue::keys::roster(10, &A), Vec::new());
+        let roster_b = (crate::native_queue::keys::roster(20, &B), Vec::new());
+        let mut plan = vec![(vec![roster_a.clone()], ()), (vec![roster_b.clone()], ())];
+        engine.seed_split_queue_gauges(&mut plan).await.unwrap();
+        let g0 = gauge();
+        g0.load(&plan[0].0);
+        assert_eq!(g0.shard(), 0);
+        let g1 = gauge();
+        g1.load(&plan[1].0);
+        assert_eq!(g1.shard(), 2 * W_ACTIVE);
+
+        let mut merged = vec![roster_a, roster_b];
+        crate::shard::ShardEngine::seed_merge_queue_gauges(&[&engine], &mut merged)
+            .await
+            .unwrap();
+        let gm = gauge();
+        gm.load(&merged);
+        assert_eq!(gm.shard(), 2 * W_ACTIVE);
+        engine.begin_close();
     }
 }

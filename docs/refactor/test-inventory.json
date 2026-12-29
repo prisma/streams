@@ -11322,6 +11322,17 @@
     "scenarios": []
   },
   {
+    "name": "queue_gauges_are_recomputed_and_seeded_across_split_and_merge",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "a0b241e449163cb74dfac6c1d76a5709ce6559267f0d26a6c538b66bafbdc297",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_split.rs",
+    "scenarios": []
+  },
+  {
     "name": "queue_reads_enforce_read_quota_failed_byte_cap_and_read_memory",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
