@@ -178,3 +178,93 @@ async fn a_lag_plan_holds_for_fleet_override_cooldown_and_waiting_splits() {
 
     engine_shutdown(state).await;
 }
+
+/// **A lag move waits one cooldown after this instance's own return-home handoff** (Round 6 P0
+/// double-dump guard): returning a shard deletes its override instead of writing a fresh stamp, so
+/// `youngest_override_ms` stays aged. Without recording the return handoff, a lagging giver dumps
+/// its remaining shard onto the same peer in the same tick (`2-0 -> 1-1 -> 0-2`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_lag_plan_holds_for_a_recent_return_home_handoff() {
+    let options = HttpRigOptions {
+        fleet_store: Some(mem()),
+        instance: Some("streams-1".to_string()),
+        prefixes: vec!["0".to_string(), "1".to_string()],
+        ..Default::default()
+    };
+    let rig = http_rig_build(mem(), RigRuntime::first(), options).await;
+    let state = &rig.state;
+    let now = crate::shard::now_ms();
+    let ring = vec!["streams-1".to_string(), "streams-2".to_string()];
+    let mut seeded = Overrides::default();
+    for leaf in ["0", "1"] {
+        seeded.entries.insert(
+            leaf.to_string(),
+            OverrideEntry {
+                to: "streams-1".to_string(),
+                ms: now - 120_000,
+            },
+        );
+    }
+    write(&rig, &seeded, None).await;
+    state.ownership.set_view(
+        ring,
+        seeded
+            .entries
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to.clone()))
+            .collect(),
+    );
+    state.fleet.standing().note_overrides(Some(now - 120_000));
+    for leaf in ["0", "1"] {
+        let opened = state
+            .shards
+            .open_or_wait(leaf, Duration::from_secs(5))
+            .await;
+        assert!(
+            matches!(opened, crate::sharddir::OpenOutcome::Ready(_)),
+            "{leaf} opens"
+        );
+    }
+    crate::fleet::handoff::start(state.clone(), &rig.tasks);
+
+    let peer_load = std::collections::HashMap::from([("streams-2".to_string(), (10.0, 0u64))]);
+    let mk_beat = |instance: &str| -> crate::fleet::Heartbeat {
+        serde_json::from_str(&format!(
+            r#"{{"instance":"{instance}","ts_ms":{now},"rps":0.0,"owned_shards":[],"draining":false}}"#
+        ))
+        .unwrap()
+    };
+    let calm = vec![mk_beat("streams-1"), mk_beat("streams-2")];
+
+    // Before the return handoff, the aged 120 s override does not hold lag_plan.
+    assert_eq!(
+        state.test_lag_plan(2, &peer_load, &calm, ("1", 65_000)),
+        Some(("1".to_string(), "streams-2".to_string())),
+        "before any return handoff, lag_plan is not held"
+    );
+
+    // Return "0" to its ring home streams-2 via giver-first handoff.
+    let (doc, version) = state.fleet.read_overrides().await.unwrap();
+    let _ = doc.return_home(&["0".to_string()], state, version).await;
+    assert!(!state.shards.is_open("0"), "0 handed off to streams-2");
+
+    // Immediately after returning "0", "1"'s override is still 120 s old, yet lag_plan must hold
+    // for one move cooldown so streams-1 does not dump its last shard onto streams-2.
+    assert_eq!(
+        state.test_lag_plan(2, &peer_load, &calm, ("1", 65_000)),
+        None,
+        "lag_plan must hold for one move cooldown after a return-home handoff"
+    );
+
+    // Once the return handoff ages past the move cooldown, lag_plan unblocks.
+    state.test_note_returned(now - 65_000);
+    assert_eq!(
+        state.test_lag_plan(2, &peer_load, &calm, ("1", 65_000)),
+        Some(("1".to_string(), "streams-2".to_string())),
+        "past the move cooldown after return-home, lag_plan unblocks"
+    );
+
+    let report = rig.tasks.shutdown(Duration::from_secs(3)).await;
+    assert!(report.aborted.is_empty(), "{report:?}");
+    engine_shutdown(state).await;
+}

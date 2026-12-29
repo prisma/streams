@@ -2152,6 +2152,17 @@
     "scenarios": []
   },
   {
+    "name": "a_lag_plan_holds_for_a_recent_return_home_handoff",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "179bb8bc1e01fbc2c56e2763d0302b38a6fdf1a47e84a2ac759c71d5f309bce2",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/fleet_moves.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_lag_plan_holds_for_fleet_override_cooldown_and_waiting_splits",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

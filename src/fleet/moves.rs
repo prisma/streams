@@ -86,9 +86,17 @@ pub(crate) struct Held(
     // mt-lint: allow(name-keyed-map): keys are shard prefixes (layout-4 leaves), never stream or tenant names.
     std::sync::Mutex<HashMap<String, &'static str>>,
     super::pending::Sighting,
+    std::sync::atomic::AtomicI64,
 );
 
 impl Held {
+    pub(crate) fn note_returned(&self, at_ms: i64) {
+        self.2.store(at_ms, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub(super) fn last_returned_ms(&self) -> Option<i64> {
+        let ms = self.2.load(std::sync::atomic::Ordering::Relaxed);
+        (ms > 0).then_some(ms)
+    }
     /// `prefix` held back from its ring home `home` for `why`, or no longer held (`None`): one
     /// INFO line when its reason changes, with the `inputs` return-home judged by (Addendum 124).
     pub(super) fn note(
@@ -369,13 +377,16 @@ impl Tick<'_> {
         wedge_max_ms: i64,
     ) -> Option<(String, String)> {
         let docs = self.state.fleet.standing().doc_times();
+        let last_move = docs
+            .youngest_override_ms
+            .max(self.state.fleet.standing().returns_held().last_returned_ms());
         let cooldown_ms = i64::try_from(self.state.config.fleet.rebalance_move_cooldown_secs)
             .unwrap_or(i64::MAX)
             .saturating_mul(1_000);
         let split_waiting = self.candidacies.values().any(Candidacy::split_waiting);
         if lag_move_cooldown_holds(
             now_ms(),
-            docs.youngest_override_ms,
+            last_move,
             docs.desired_computed_ms,
             cooldown_ms,
             split_waiting,
@@ -402,6 +413,10 @@ impl Tick<'_> {
 
 #[cfg(test)]
 impl AppState {
+    pub(crate) fn test_note_returned(&self, at_ms: i64) {
+        self.fleet.standing().returns_held().note_returned(at_ms);
+    }
+
     pub(crate) fn test_lag_plan(
         &self,
         count: u64,
@@ -457,6 +472,9 @@ impl Overrides {
         for key in &handed {
             let change = super::handoff::Change::Return;
             let outcome = super::handoff::hand_off_paced(&state.fleet, key, change, false).await;
+            if outcome == super::handoff::Outcome::Moved {
+                state.fleet.standing().returns_held().note_returned(now_ms());
+            }
             tracing::info!(shard = %key, ?outcome, "rebalancer: returned a shard to its rendezvous owner");
         }
         replaced
@@ -944,51 +962,15 @@ mod tests {
 
     #[test]
     fn lag_move_cooldown_holds_respects_fleet_cooldown_and_split_grace_boundaries() {
-        let now = 200_000;
-        let cd = 60_000;
-        assert!(!super::lag_move_cooldown_holds(now, None, None, cd, false));
-        assert!(super::lag_move_cooldown_holds(
-            now,
-            Some(now - 59_999),
-            None,
-            cd,
-            false
-        ));
-        assert!(!super::lag_move_cooldown_holds(
-            now,
-            Some(now - 60_000),
-            None,
-            cd,
-            false
-        ));
+        let (now, cd) = (200_000, 60_000);
+        let holds = |ov, des, split| super::lag_move_cooldown_holds(now, ov, des, cd, split);
+        assert!(!holds(None, None, false));
+        assert!(holds(Some(now - 59_999), None, false));
+        assert!(!holds(Some(now - 60_000), None, false));
         // Waiting split extends hold to cooldown + 30 s grace and also honors desired_computed_ms.
-        assert!(super::lag_move_cooldown_holds(
-            now,
-            Some(now - 89_999),
-            None,
-            cd,
-            true
-        ));
-        assert!(!super::lag_move_cooldown_holds(
-            now,
-            Some(now - 90_000),
-            None,
-            cd,
-            true
-        ));
-        assert!(super::lag_move_cooldown_holds(
-            now,
-            None,
-            Some(now - 89_999),
-            cd,
-            true
-        ));
-        assert!(!super::lag_move_cooldown_holds(
-            now,
-            None,
-            Some(now - 10_000),
-            cd,
-            false
-        ));
+        assert!(holds(Some(now - 89_999), None, true));
+        assert!(!holds(Some(now - 90_000), None, true));
+        assert!(holds(None, Some(now - 89_999), true));
+        assert!(!holds(None, Some(now - 10_000), false));
     }
 }
