@@ -187,11 +187,18 @@ async fn failed_and_pending_messages_page_with_a_cursor_only_when_more_follow() 
         let offsets: Vec<u64> = items.iter().map(|v| v.offset).collect();
         assert_eq!((offsets, at), (want, next), "after {after:?}, {limit}");
     }
+    // Failed messages are omitted from `pending()` (`Q-7A`); send 3 untaken
+    // messages (`offsets 3, 4, 5`) to verify pending pagination and cursor
+    // termination.
+    op(&e, send_op(vec![msg("d"), msg("e"), msg("f")]))
+        .await
+        .unwrap();
+    let view = e.queue_snapshot(HASH).await.unwrap();
     for (after, limit, want, next) in [
-        (None, 2, vec![0, 1], Some(1)),
-        (Some(1), 2, vec![2], None),
-        (None, 3, vec![0, 1, 2], None),
-        (Some(2), 1, vec![], None),
+        (None, 2, vec![3, 4], Some(4)),
+        (Some(4), 2, vec![5], None),
+        (None, 3, vec![3, 4, 5], None),
+        (Some(5), 1, vec![], None),
     ] {
         let (items, at) = view.pending(after, limit).await.unwrap();
         let offsets: Vec<u64> = items.iter().map(|v| v.offset).collect();

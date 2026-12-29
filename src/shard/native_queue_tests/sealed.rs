@@ -295,18 +295,29 @@ async fn a_sweep_that_reaches_the_sealed_boundary_asks_for_no_pages() {
 }
 
 /// A sweep asks for a sealed lane's pages only once the lane's expiry is
-/// due: never for sealed scheduled messages alone (they set no expiry),
-/// nor before the first untaken message expires.
+/// due: inline scheduled messages set no lane expiry, and stream-backed
+/// scheduled or immediate messages do not request sealed pages before their
+/// retention expiry (`c + RETENTION`, `Q-5B`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_sweep_asks_for_sealed_pages_only_once_the_lanes_expiry_is_due() {
     let (e, db, c) = clocked("nq-sealed-due", QueueConfig::default()).await;
+    let inline = SendMessage {
+        deliver_at: Some(c + DAY_MS),
+        ..msg("small")
+    };
+    op(&e, send_op(vec![inline])).await.unwrap();
+    assert_eq!(state(&db).await.lane_expire_at, 0, "inline sets no expiry");
     let later = SendMessage {
         deliver_at: Some(c + DAY_MS),
         ..msg(&super::reads::noise(4_096, 1))
     };
     op(&e, send_op(vec![later])).await.unwrap();
     seal(&e).await;
-    assert_eq!(state(&db).await.lane_expire_at, 0, "no expiry");
+    assert_eq!(
+        state(&db).await.lane_expire_at,
+        c + QueueConfig::default().retention_ms,
+        "stream-backed scheduled page arms lane_expire_at for retention cleanup"
+    );
     let sweep = || NqOp::Sweep {
         prepared: Vec::new(),
     };
