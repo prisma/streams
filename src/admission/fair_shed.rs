@@ -95,13 +95,13 @@ impl Window {
 pub(crate) struct ProjectLoad(Mutex<Window>);
 
 impl ProjectLoad {
-    /// Count one at `epoch`; the load afterwards. A poisoned window holds
-    /// only counts, every one of them whole: it is used as it stands.
-    fn count(&self, epoch: i64) -> u64 {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .count(epoch)
+    /// Count one at `epoch`; `(current_epoch, two_epoch_load)` afterwards. A
+    /// poisoned window holds only counts, every one of them whole: it is used
+    /// as it stands.
+    fn count(&self, epoch: i64) -> (u64, u64) {
+        let mut window = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let load = window.count(epoch);
+        (window.current, load)
     }
 
     /// The load as of `epoch`.
@@ -141,7 +141,13 @@ impl Weighted {
 #[derive(Debug, Default)]
 struct Totals {
     requests: Window,
-    heaviest: Weighted,
+    /// Heaviest two-epoch load observed in `requests.epoch`.
+    heaviest_window: Weighted,
+    /// Heaviest single-epoch load observed in `requests.epoch`, promoted to
+    /// `heaviest_before` on a one-epoch roll so an aged-out epoch cannot carry
+    /// into a third epoch.
+    heaviest_current: Weighted,
+    /// Heaviest single-epoch load from `requests.epoch - 1`.
     heaviest_before: Weighted,
 }
 
@@ -151,11 +157,12 @@ impl Totals {
         let before = self.requests.epoch;
         if self.requests.roll(epoch) {
             self.heaviest_before = if epoch == before + 1 {
-                self.heaviest
+                self.heaviest_current
             } else {
                 Weighted::default()
             };
-            self.heaviest = Weighted::default();
+            self.heaviest_current = Weighted::default();
+            self.heaviest_window = Weighted::default();
         }
     }
 }
@@ -194,11 +201,16 @@ impl InstanceLoad {
     /// the cell at `now_ms`.
     pub(crate) fn count(&self, project: &ProjectLoad, weight: u64, now_ms: i64) {
         let epoch = now_ms.div_euclid(EPOCH_MS);
-        let own = Weighted::new(project.count(epoch), weight);
+        let (cur, total) = project.count(epoch);
         let mut totals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         totals.roll(epoch);
         totals.requests.count(epoch);
-        totals.heaviest = totals.heaviest.heavier(own);
+        if epoch == totals.requests.epoch {
+            totals.heaviest_current = totals.heaviest_current.heavier(Weighted::new(cur, weight));
+            totals.heaviest_window = totals.heaviest_window.heavier(Weighted::new(total, weight));
+        } else if epoch + 1 == totals.requests.epoch {
+            totals.heaviest_before = totals.heaviest_before.heavier(Weighted::new(cur, weight));
+        }
     }
 
     /// Judge a request of `project`, of request weight `weight`, at
@@ -215,7 +227,7 @@ impl InstanceLoad {
         let mut totals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         totals.roll(epoch);
         let all = totals.requests.load();
-        let heaviest = totals.heaviest.heavier(totals.heaviest_before);
+        let heaviest = totals.heaviest_window.heavier(totals.heaviest_before);
         drop(totals);
         judge(own, heaviest, all, share_k)
     }

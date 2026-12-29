@@ -231,3 +231,96 @@ fn the_cell_counts_the_trackers_refusals() {
     }
     assert_eq!(cell.tracker_refusals(), 3);
 }
+
+/// A flooder's burst in epoch `E` followed by a single request in `E+1` must
+/// age out cleanly in `E+2`: `totals.heaviest_before` must carry only the
+/// single-epoch count from `E+1`, never the two-epoch sum that included `E`
+/// (`W-7A`), and a stale-epoch `count` arriving after a roll must not pollute
+/// the newer epoch's heaviest load.
+#[test]
+fn heaviest_does_not_carry_an_aged_out_epoch_into_a_third_epoch() {
+    let cell = InstanceLoad::default();
+    let (flooder, neighbour) = (ProjectLoad::default(), ProjectLoad::default());
+    let e0 = 10 * EPOCH_MS;
+    let e1 = e0 + EPOCH_MS;
+    let e2 = e1 + EPOCH_MS;
+
+    // Epoch E: flooder bursts 40 requests.
+    charge_n(&cell, &flooder, 40, 8, e0);
+
+    // Epoch E+1: flooder sends just 1 request (2-epoch sum = 41), beside
+    // 40 balanced single-request tenants.
+    charge_n(&cell, &flooder, 1, 8, e1);
+    for _ in 0..40 {
+        charge_n(&cell, &ProjectLoad::default(), 1, 8, e1);
+    }
+    assert_eq!(
+        charge_n(&cell, &neighbour, 1, 8, e1),
+        Verdict::Spared,
+        "in E+1 flooder still has 41 of 82 (> 1/8)"
+    );
+
+    // Epoch E+2: epoch E has aged out. Flooder has only 1 request in [E+1, E+2],
+    // so nobody is over 1/8 and the verdict must be Even, not Spared.
+    for _ in 0..40 {
+        charge_n(&cell, &ProjectLoad::default(), 1, 8, e2);
+    }
+    assert_eq!(
+        charge_n(&cell, &neighbour, 1, 8, e2),
+        Verdict::Even,
+        "in E+2 epoch E aged out; flooder's 1 request in E+1 must not carry E's 40"
+    );
+
+    // An already aged-out epoch (E0) arriving after totals rolled to E2 must
+    // not affect E2 at all.
+    let ancient = ProjectLoad::default();
+    for _ in 0..30 {
+        cell.count(&ancient, 1, e0);
+    }
+    assert_eq!(
+        cell.judge(&neighbour, 1, 8, e2),
+        Verdict::Even,
+        "stale E0 counts must not make E2 Spared"
+    );
+
+    // Stale-epoch count (E+1) arriving after totals rolled to E+2 still
+    // belongs to the [E+1, E+2] window in E+2, but must not pollute E+2's
+    // current heaviest so that E+3 sees it.
+    let stale = ProjectLoad::default();
+    for _ in 0..30 {
+        cell.count(&stale, 1, e1);
+    }
+    assert_eq!(
+        cell.judge(&neighbour, 1, 8, e2),
+        Verdict::Spared,
+        "late E+1 burst still counts in [E+1, E+2]"
+    );
+    let e3 = e2 + EPOCH_MS;
+    for _ in 0..40 {
+        charge_n(&cell, &ProjectLoad::default(), 1, 8, e3);
+    }
+    assert_eq!(
+        charge_n(&cell, &neighbour, 1, 8, e3),
+        Verdict::Even,
+        "stale E+1 counts must not bleed into E+3"
+    );
+
+    // Two-epoch split load: 10 in E+3 + 10 in E+4 (20 total > 1/8 of 100)
+    // still spares a calm neighbour in E+4 even though neither single epoch
+    // alone exceeded 1/8 of 100.
+    let split_cell = InstanceLoad::default();
+    let (splitter, calm) = (ProjectLoad::default(), ProjectLoad::default());
+    charge_n(&split_cell, &splitter, 10, 8, e0);
+    for _ in 0..40 {
+        charge_n(&split_cell, &ProjectLoad::default(), 1, 8, e0);
+    }
+    charge_n(&split_cell, &splitter, 10, 8, e1);
+    for _ in 0..40 {
+        charge_n(&split_cell, &ProjectLoad::default(), 1, 8, e1);
+    }
+    assert_eq!(
+        split_cell.judge(&calm, 1, 8, e1),
+        Verdict::Spared,
+        "two-epoch sum 20 of 100 (> 1/8) is tracked in heaviest_window"
+    );
+}
