@@ -376,3 +376,20 @@ async fn drain_usage_rounds_catch_up_past_one_full_round() {
     assert_eq!(rig.state.billing.usage_acks().through(engine.home()), 520);
     rig.shutdown().await;
 }
+
+/// Pins `internal_segment_close` inside the `http` mutation owner's test slice
+/// so replacing the handler with `Default::default()` (`200 OK`) is caught.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn internal_segment_close_refuses_missing_target_headers() {
+    let rig = http_rig_build(mem(), RigRuntime::first(), HttpRigOptions::default()).await;
+    let (status, _, _) = hreq(
+        rig.addr,
+        "POST",
+        "/v1/internal/segment-close/missing?seg_id=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 401);
+    rig.shutdown().await;
+}

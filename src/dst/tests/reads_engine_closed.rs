@@ -122,21 +122,26 @@ async fn stopped_under(
     }
     let point = identity_hex(state, name).await;
     crate::failpoints::park_read_after_resolve(&point);
-    let stopping = async {
-        tokio::time::timeout(
+    tokio::pin!(request);
+    let reply = tokio::select! {
+        reply = &mut request => {
+            crate::failpoints::release_read_after_resolve(&point);
+            panic!("read returned {reply:?} before parking at ReadAfterResolve");
+        }
+        parked = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             wait_parked(Fp::ReadAfterResolve, &point, 1),
-        )
-        .await
-        .expect("read parked at ReadAfterResolve");
-        let engine = state.shards.open(&prefix).expect("the read's engine");
-        match stop {
-            Stop::Retire => retire_under(state, &prefix, &engine),
-            Stop::SealerGone => abort_sealer(&engine).await,
+        ) => {
+            parked.expect("read parked at ReadAfterResolve");
+            let engine = state.shards.open(&prefix).expect("the read's engine");
+            match stop {
+                Stop::Retire => retire_under(state, &prefix, &engine),
+                Stop::SealerGone => abort_sealer(&engine).await,
+            }
+            crate::failpoints::release_read_after_resolve(&point);
+            request.await
         }
-        crate::failpoints::release_read_after_resolve(&point);
     };
-    let (reply, ()) = futures_util::future::join(request, stopping).await;
     crate::shard::inject_seal_open_faults(&prefix, 0);
     if state.shards.open(&prefix).is_some() {
         retire(state, &prefix).await;

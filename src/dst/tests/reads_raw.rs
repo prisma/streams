@@ -895,6 +895,17 @@ async fn raw_read_refreshes_stale_unsplit_cache_on_segmented_offset_once() {
     )
     .await;
     assert_eq!(st, 400);
+    // Segmented HEAD still parses `?offset=...` (`400` on garbage), while
+    // unsplit HEAD ignores it (`200`).
+    let (st_seg_head, _, _) = hreq(
+        rig.addr,
+        "HEAD",
+        "/v1/stream/rawsplit?offset=not-an-offset",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(st_seg_head, 400);
     assert_eq!(
         rig.state
             .registry
@@ -906,6 +917,16 @@ async fn raw_read_refreshes_stale_unsplit_cache_on_segmented_offset_once() {
     );
 
     // 3. `may_refresh = false` + stale unsplit cache + segmented offset -> 400 without refresh.
+    rig.state.registry.test_poison_cache(&sref, unsplit.clone());
+    let (st_unsplit_head, _, _) = hreq(
+        rig.addr,
+        "HEAD",
+        "/v1/stream/rawsplit?offset=not-an-offset",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(st_unsplit_head, 200);
     rig.state.registry.test_poison_cache(&sref, unsplit);
     let params = crate::http::ReadParams {
         offset: Some(seg_offset),

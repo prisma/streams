@@ -195,12 +195,7 @@ async fn resolve_raw_start(
     headers: &HeaderMap,
     (head_only, may_refresh): (bool, bool),
 ) -> Result<(StreamDesc, ReadStart), ReadFailure> {
-    if head_only
-        && desc
-            .segments
-            .as_ref()
-            .is_none_or(|map| map.segments.len() <= 1 && map.pending.is_none())
-    {
+    if head_only && !segmented(&desc) {
         return Ok((desc, ReadStart::Beginning));
     }
     match raw_start(&desc, params, headers) {

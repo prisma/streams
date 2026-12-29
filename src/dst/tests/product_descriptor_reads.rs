@@ -140,3 +140,14 @@ async fn product_routes_reject_tombstoned_descriptors_as_not_found() {
     }
     engine_shutdown(&state).await;
 }
+
+/// Pins `internal_segment_scan` inside the `product` mutation owner's test
+/// slice so replacing the handler with `Default::default()` (`200 OK`) is
+/// caught.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn internal_segment_scan_refuses_missing_headers() {
+    let (state, addr) = http_rig(mem()).await;
+    let (status, _, _) = preq(addr, "GET", "/v1/internal/segment-scan/missing", &[], b"").await;
+    assert_eq!(status, 401);
+    engine_shutdown(&state).await;
+}

@@ -9066,6 +9066,17 @@
     ]
   },
   {
+    "name": "internal_segment_close_refuses_missing_target_headers",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "67ac66965efcd169a9de8c54686f47be9adbc77d62a7f2648965127b493d7491",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_readiness.rs",
+    "scenarios": []
+  },
+  {
     "name": "internal_segment_read_refuses_live_semantics",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -9074,6 +9085,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_workload.rs",
+    "scenarios": []
+  },
+  {
+    "name": "internal_segment_scan_refuses_missing_headers",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "926f859e5dcba29a2a2924aabbccc8e7afec1681f1ca60dfc34fec3796fc7ed9",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/product_descriptor_reads.rs",
     "scenarios": []
   },
   {
@@ -11922,7 +11944,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "3b11b5fe494a6ed2978249c23f4979ec0b2ce4668e13b9620a509e7f07af823d",
+    "function_sha256": "527e3974ff0a250d3960f3320797db3018f716a0d443a95d79dbca7a869ad3bd",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/reads_raw.rs",
