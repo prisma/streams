@@ -18,7 +18,7 @@ pub(crate) struct QueueDeletion {
 }
 
 impl QueueDeletion {
-    pub(super) fn new(service: QueueService, desc: &crate::registry::StreamDesc) -> Self {
+    pub(crate) fn new(service: QueueService, desc: &crate::registry::StreamDesc) -> Self {
         Self {
             service,
             stream: desc.sref(),
@@ -48,9 +48,16 @@ impl QueueDeletion {
             Err(f) => return Err(WorkError::Storage(f.message)),
         };
         self.drain(&target).await?;
+        self.delete_stream().await
+    }
+
+    /// Tombstone the queue's underlying stream after draining its rows, fenced
+    /// to this cleanup's `epoch` so a stale failover job cannot tombstone a
+    /// recreated live incarnation (`Q-3`).
+    pub(crate) async fn delete_stream(&self) -> Result<(), WorkError> {
         self.service
             .creation
-            .delete(self.stream.clone())
+            .delete_incarnation(self.stream.clone(), &self.epoch)
             .await
             .map_err(|e| WorkError::Storage(e.message))
     }

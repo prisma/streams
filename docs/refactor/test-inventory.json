@@ -12992,6 +12992,17 @@
     "scenarios": []
   },
   {
+    "name": "stale_queue_deletion_does_not_tombstone_recreated_incarnation",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "0005d47b9ef558807e66f5af880c923542204d684311029b8245ee916b6fb870",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_product.rs",
+    "scenarios": []
+  },
+  {
     "name": "stale_scaler_and_ttl_decisions_decline_after_recreate",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

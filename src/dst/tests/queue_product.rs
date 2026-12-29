@@ -922,3 +922,70 @@ async fn raw_surface_refuses_queue_streams_under_enforce_mode_workload_jwt() {
     );
     engine_shutdown(&state).await;
 }
+
+/// Regression test for `Q-3`: a stale `QueueDeletion` that already drained
+/// incarnation `E1` before failover must fence its final stream tombstone to
+/// `E1` so it cannot destroy a recreated live queue `E2` of the same name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn stale_queue_deletion_does_not_tombstone_recreated_incarnation() {
+    let (state, addr) = http_rig(mem()).await;
+    let sref = crate::tenant::ProjectId::new("proj-test")
+        .unwrap()
+        .stream_ref("q3-fenced");
+    assert_eq!(
+        q(addr, "PUT", "/v1/queues/q3-fenced", Value::Null).await.0,
+        201
+    );
+    let desc_e1 = state.registry.get(&sref).await.unwrap().unwrap();
+    let stale = crate::application::queues::QueueDeletion::new(state.queue_service(), &desc_e1);
+
+    // E1 is deleted completely and the same name is recreated as live E2.
+    assert_eq!(
+        q(addr, "DELETE", "/v1/queues/q3-fenced", Value::Null)
+            .await
+            .0,
+        202
+    );
+    let mut gone = false;
+    for _ in 0..100 {
+        if q(addr, "GET", "/v1/queues/q3-fenced", Value::Null).await.0 == 404 {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(gone, "E1 deletion finishes");
+
+    assert_eq!(
+        q(addr, "PUT", "/v1/queues/q3-fenced", Value::Null).await.0,
+        201
+    );
+    let desc_e2 = state.registry.get(&sref).await.unwrap().unwrap();
+    assert_ne!(desc_e1.stream_epoch, desc_e2.stream_epoch);
+    let body: Value = serde_json::from_str(r#"{"body":{"alive":true}}"#).unwrap();
+    assert_eq!(
+        q(addr, "POST", "/v1/queues/q3-fenced/messages", body)
+            .await
+            .0,
+        201
+    );
+
+    // Delayed post-drain stream delete from E1 resumes after E2 is live.
+    stale.delete_stream().await.unwrap();
+
+    let after = state
+        .registry
+        .get(&sref)
+        .await
+        .unwrap()
+        .expect("E2 descriptor must remain present");
+    assert_eq!(after.stream_epoch, desc_e2.stream_epoch);
+    assert!(
+        !after.deleted,
+        "stale E1 deletion must not tombstone live E2"
+    );
+    let (st, v) = q(addr, "GET", "/v1/queues/q3-fenced", Value::Null).await;
+    assert_eq!(st, 200, "live E2 must remain readable: {v}");
+    assert_eq!(v["stats"]["queuedMessages"].as_u64(), Some(1));
+    engine_shutdown(&state).await;
+}

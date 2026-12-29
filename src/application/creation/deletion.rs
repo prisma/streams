@@ -15,16 +15,28 @@ impl CreationService {
         };
         if !desc_alive(&desc) {
             if desc.deleted {
-                delete_lifecycle(self, &sref)
+                delete_lifecycle(self, &sref, None)
                     .await
                     .map_err(|e| CreationError::new(CreationFailure::Storage, "internal", &e))?;
             }
             return Err(CreationError::gone(Some(&desc)));
         }
-        delete_lifecycle(self, &sref)
+        delete_lifecycle(self, &sref, None)
             .await
             .map_err(|e| CreationError::new(CreationFailure::Storage, "internal", &e))?;
         Ok(())
+    }
+
+    /// Delete `sref` only if it is still the incarnation `expect_epoch` (`Q-3`).
+    /// A missing descriptor or a recreated incarnation is already done (`Ok(())`).
+    pub(crate) async fn delete_incarnation(
+        self: &Arc<Self>,
+        sref: crate::tenant::TenantStreamRef,
+        expect_epoch: &str,
+    ) -> Result<(), CreationError> {
+        delete_lifecycle(self, &sref, Some(expect_epoch))
+            .await
+            .map_err(|e| CreationError::new(CreationFailure::Storage, "internal", &e))
     }
     #[cfg(test)]
     pub(crate) async fn release_fork_ref(
@@ -251,6 +263,7 @@ pub(super) fn release_fork_ref(
 fn delete_lifecycle(
     state: &Arc<CreationService>,
     sref: &crate::tenant::TenantStreamRef,
+    expect_epoch: Option<&str>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
     // Søren review blocker 1: this shared-core lifecycle routine is
     // keyed by the caller's PROJECT-QUALIFIED ref, never a bare name.
@@ -259,11 +272,17 @@ fn delete_lifecycle(
     // the deployment tenant's same-named stream while B's own survived.
     let state = state.clone();
     let sref = sref.clone();
+    let expect_epoch = expect_epoch.map(str::to_owned);
     Box::pin(async move {
         let d = match state.registry.get(&sref).await.map_err(|e| e.to_string())? {
             Some(d) => d,
             None => return Ok(()),
         };
+        if let Some(want) = expect_epoch.as_deref()
+            && d.stream_epoch != want
+        {
+            return Ok(());
+        }
         let parent = d
             .forked_from
             .as_ref()
