@@ -748,10 +748,9 @@ impl Registry {
         freed
     }
 
-    /// Async [`Self::trim_retained`]: detaches trimmed entries under the lock
-    /// and writes them to `DiskRetained` off-lock, yielding cooperatively
-    /// between bucket batches so neither the registry mutex nor HTTP workers
-    /// stall on disk I/O.
+    /// Detaches trimmed entries under the lock and writes them to `DiskRetained`
+    /// off-lock, yielding cooperatively between bucket batches so neither the
+    /// registry mutex nor HTTP workers stall on disk I/O.
     pub(crate) async fn trim_retained_async(&self, target_bytes: usize) -> usize {
         let (freed, spill) = self.cache.slots().retained.take_trim_spill(target_bytes);
         if let Some(spill) = spill {
