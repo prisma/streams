@@ -149,6 +149,111 @@ async fn the_purge_pass_stands_down_while_collection_is_off() {
     rig.engine.begin_close();
 }
 
+/// Regression test for `Q-4`: `gc_pass` must stand `trim_pass` down while
+/// `collection_off() == true` (split/merge Preparing -> park), so preparing's
+/// lineage reference lists cannot lose an object before park; once collection
+/// resumes, `gc_pass` trims the queue's chunks normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn the_trim_pass_stands_down_while_collection_is_off() {
+    use crate::native_queue::{
+        NqOp, NqOut, QueueConfig, SendMessage, SettleItem, SettleKind, Token,
+    };
+    let rig = gc_rig("gate-trim").await;
+    let hash = [0x3B; 16];
+    let project = crate::tenant::ProjectId::new("proj-gate-trim").unwrap();
+    rig.engine
+        .submit_native_queue(
+            hash,
+            NqOp::Create {
+                cfg: QueueConfig::default(),
+                project,
+            },
+        )
+        .await
+        .unwrap();
+    let msg = SendMessage {
+        envelope: Bytes::from_static(b"hello"),
+        deliver_at: None,
+        dedup_tag: None,
+    };
+    rig.engine
+        .submit_native_queue(
+            hash,
+            NqOp::Send {
+                messages: vec![msg],
+                subkey: [7u8; 32],
+                key_version: 1,
+            },
+        )
+        .await
+        .unwrap();
+    rig.engine
+        .seal_once(crate::shard::seal::Trigger::Requested)
+        .await
+        .unwrap();
+    let (prepared, _) = rig
+        .engine
+        .prepare_queue_pages(hash, usize::MAX)
+        .await
+        .unwrap();
+    let NqOut::Claimed { deliveries, .. } = rig
+        .engine
+        .submit_native_queue(
+            hash,
+            NqOp::Claim {
+                settle: Vec::new(),
+                max: 1,
+                max_bytes: 1 << 20,
+                lease_ms: Some(30_000),
+                prepared,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected claimed delivery");
+    };
+    let d = &deliveries[0];
+    let token = Token {
+        offset: d.offset,
+        lease_gen: d.lease_gen,
+        initial_deadline: d.lease_deadline,
+    };
+    rig.engine
+        .submit_native_queue(
+            hash,
+            NqOp::Settle {
+                items: vec![SettleItem {
+                    token,
+                    kind: SettleKind::Ack,
+                    code: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    let gc = rig.engine.gc_state();
+    gc.gate.set_collection_off(true);
+    rig.engine.gc_pass().await;
+    assert_eq!(
+        rig.engine.head_row(&hash).await.unwrap(),
+        None,
+        "collection off: gc_pass must not run trim_pass"
+    );
+    gc.gate.set_collection_off(false);
+    rig.engine.gc_pass().await;
+    let head = rig
+        .engine
+        .head_row(&hash)
+        .await
+        .unwrap()
+        .expect("trim runs once collection resumes");
+    assert_eq!(head.state, HeadState::Trimming);
+    assert!(head.reclaimed >= 1);
+    rig.engine.begin_close();
+}
+
 /// The gate holds `parked` from a split barrier's park until its resume, and only then: an
 /// engine it marks is retired by its split, never by an install that retires its prefix.
 #[test]

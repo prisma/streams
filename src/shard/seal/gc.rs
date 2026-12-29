@@ -696,8 +696,11 @@ impl ShardEngine {
                 tracing::warn!(shard = %self.prefix, "release pass stopped: {e}");
             }
         }
-        // A trim rewrites no object: it runs while collection is off too.
-        if let Err(e) = self.trim_pass().await {
+        // Trim decrements `'R'` rows; stand down while split/merge Preparing
+        // holds collection off so prepared reference lists stay intact (`Q-4`).
+        if !gc.gate.collection_off()
+            && let Err(e) = self.trim_pass().await
+        {
             tracing::warn!(shard = %self.prefix, "trim pass stopped: {e}");
         }
         if let Err(e) = self.clean_pass().await {
