@@ -295,3 +295,59 @@ async fn a_hold_with_no_waiter_to_forward_writes_no_line() {
         "no tally, so no line"
     );
 }
+
+/// Dropping a `waited_place` future AFTER a finished forward already handed
+/// its place into the oneshot channel (before the waiter is polled again)
+/// must pass that place to the next waiter or return it to `waiting`, never
+/// leaking the slot (`W-2`).
+#[tokio::test(crate = "crate::test_rt")]
+async fn cancelled_waiter_after_handoff_returns_its_place() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let ctl = controller(4); // cap 4 => 1 forward place
+    let held = ctl.enter_forward().expect("the one place");
+    let tally = ReleaseTally::new("03");
+
+    let mut w1 = Box::pin(ctl.waited_place(&tally));
+    let mut w2 = Box::pin(ctl.waited_place(&tally));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(w1.as_mut().poll(&mut cx).is_pending(), "w1 enqueues");
+    assert!(
+        w2.as_mut().poll(&mut cx).is_pending(),
+        "w2 enqueues behind w1"
+    );
+
+    // `held` hands its place into `w1`'s oneshot channel.
+    drop(held);
+    // `w1` is cancelled before being polled again.
+    drop(w1);
+
+    // `w2` must receive the rescued place immediately.
+    let ticket = match w2.as_mut().poll(&mut cx) {
+        Poll::Ready(Some(t)) => t,
+        Poll::Ready(None) => panic!("w2 was refused after w1 cancelled post-handoff"),
+        Poll::Pending => panic!("w2 remained pending — place leaked on w1 drop"),
+    };
+    assert_eq!(ctl.forwards_waiting(), 1);
+    drop(ticket);
+    assert_eq!(ctl.forwards_waiting(), 0, "place returned to pool");
+    assert!(
+        ctl.enter_forward().is_some(),
+        "new forward can take the returned place"
+    );
+
+    // Also verify the solo-waiter case (no second waiter to forward to):
+    // dropping the cancelled waiter decrements `forwards_waiting` back to 0.
+    let held = ctl.enter_forward().expect("the one place");
+    let mut solo = Box::pin(ctl.waited_place(&tally));
+    assert!(solo.as_mut().poll(&mut cx).is_pending(), "solo enqueues");
+    drop(held);
+    drop(solo);
+    assert_eq!(
+        ctl.forwards_waiting(),
+        0,
+        "solo cancelled post-handoff decrements waiting to 0"
+    );
+    assert!(ctl.enter_forward().is_some());
+}

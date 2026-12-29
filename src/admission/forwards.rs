@@ -44,7 +44,7 @@ type Tallies = HashMap<String, Weak<ReleaseTally>>;
 #[derive(Default)]
 pub(crate) struct Places {
     waiting: AtomicI64,
-    queue: Mutex<VecDeque<tokio::sync::oneshot::Sender<()>>>,
+    queue: Mutex<VecDeque<tokio::sync::oneshot::Sender<ForwardTicket>>>,
     // mt-lint: allow(name-keyed-map): shard prefix -> the tally of the planned move that held it
     tallies: Mutex<Tallies>,
 }
@@ -136,21 +136,30 @@ impl Drop for Waiting<'_> {
 
 /// RAII place of one forward waiting for its owner's answer.
 pub(crate) struct ForwardTicket {
-    ctl: AdmissionController,
+    ctl: Option<AdmissionController>,
 }
 
 impl Drop for ForwardTicket {
     /// The forward has its answer: its place goes to the oldest held waiter still waiting, and
-    /// back to the count only when none waits.
+    /// back to the count only when none waits. Passing the ticket itself through the oneshot means
+    /// a waiter cancelled after handoff still runs `Drop` on the buffered ticket instead of
+    /// leaking `places.waiting`.
     fn drop(&mut self) {
-        let places = &self.ctl.inner.forwards;
-        let mut queue = lock(&places.queue);
+        let Some(ctl) = self.ctl.take() else {
+            return;
+        };
+        let mut handoff = Self {
+            ctl: Some(ctl.clone()),
+        };
+        let mut queue = lock(&ctl.inner.forwards.queue);
         while let Some(next) = queue.pop_front() {
-            if next.send(()).is_ok() {
-                return;
+            match next.send(handoff) {
+                Ok(()) => return,
+                Err(returned) => handoff = returned,
             }
         }
-        places.waiting.fetch_sub(1, Ordering::Relaxed);
+        handoff.ctl = None;
+        ctl.inner.forwards.waiting.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -165,7 +174,9 @@ impl AdmissionController {
             waiting.fetch_sub(1, Ordering::Relaxed);
             return None;
         }
-        Some(ForwardTicket { ctl: self.clone() })
+        Some(ForwardTicket {
+            ctl: Some(self.clone()),
+        })
     }
 
     /// A place for the served request's forward: one free now; else, for a request that waited
@@ -229,14 +240,14 @@ impl AdmissionController {
             queue.push_back(sender);
             receiver
         };
-        let placed = match tokio::time::timeout(RELEASE_WAIT, &mut handed).await {
-            Ok(sent) => sent.is_ok(),
+        match tokio::time::timeout(RELEASE_WAIT, &mut handed).await {
+            Ok(Ok(ticket)) => Some(ticket),
+            Ok(Err(_)) => None,
             Err(_) => {
                 handed.close();
-                handed.try_recv().is_ok()
+                handed.try_recv().ok()
             }
-        };
-        placed.then(|| ForwardTicket { ctl: self.clone() })
+        }
     }
 
     /// The forwards waiting for their owners' answers now.
