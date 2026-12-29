@@ -6191,6 +6191,14 @@
       "path": "src/shard/seal/gc/clean/race_tests.rs",
       "reason": "The appender, the walkers, the folder and the cleaner run concurrently in one test task so copies race reads, seals, folds, merges and deletes; the compiler checks the join's expansion and every future borrows the test's rig.",
       "syntax": "tokio::join"
+    },
+    {
+      "category": "effect",
+      "count": 1,
+      "owner": "crate::concurrent_gap_reset_and_ring_release_preserve_batch_pin_invariant",
+      "path": "src/shard/tail_ring_tests.rs",
+      "reason": "Tail-ring concurrency regression spawns one scoped releaser thread joined before return so ring_release_idle races gap-reset ring_publish on two OS threads simultaneously.",
+      "syntax": "std::thread::scope"
     }
   ]
 }

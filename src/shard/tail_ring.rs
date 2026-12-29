@@ -43,10 +43,36 @@ impl RingFifo {
     }
 
     /// The first of the oldest batches whose handle only the ring and the
-    /// resident map hold.
-    fn pop_unheld(&mut self) -> Option<Arc<StreamHandle>> {
-        let mut oldest = self.0.iter().take(PROBES);
-        self.pop(oldest.position(|handle| !handle.held())?)
+    /// resident map hold, without popping it yet (caller re-locks in
+    /// `handle.ring -> ring_fifo` order before popping, `W-7B`).
+    fn peek_unheld(&self) -> Option<Arc<StreamHandle>> {
+        self.0
+            .iter()
+            .take(PROBES)
+            .find(|handle| !handle.held())
+            .cloned()
+    }
+
+    /// Pop the first entry of `target` in the oldest `PROBES` entries while
+    /// nothing beyond the resident map, the ring, and `target` itself holds it.
+    pub(super) fn pop_unheld_clone(&mut self, target: &Arc<StreamHandle>) -> bool {
+        let pins = target.ring_pins.load(Ordering::Relaxed) as usize;
+        if Arc::strong_count(target) > 2 + pins {
+            return false;
+        }
+        let Some(at) = self
+            .0
+            .iter()
+            .take(PROBES)
+            .position(|handle| Arc::ptr_eq(handle, target))
+        else {
+            return false;
+        };
+        self.pop(at).is_some()
+    }
+
+    fn count(&self, target: &Arc<StreamHandle>) -> usize {
+        self.0.iter().filter(|h| Arc::ptr_eq(h, target)).count()
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&Arc<StreamHandle>) -> bool) {
@@ -121,47 +147,66 @@ impl ShardEngine {
     /// map and the ring's FIFO holds (Addendum 20 (b)), so the sealer's idle eviction can evict it:
     /// the FIFO pins a handle per batch and only a later publish pops it, so on an engine with no
     /// writes the rings of its last streams pinned their handles forever. A handle a reader holds
-    /// keeps its ring. The FIFO's lock and a ring's are never held together, as in the publish's
-    /// eviction; a batch published meanwhile is newer than the ones released, so it stays. A
-    /// poisoned FIFO releases nothing.
+    /// keeps its ring. Each candidate is re-verified and removed under `handle.ring -> ring_fifo`
+    /// lock order (matching `ring_publish`'s gap reset, `W-7B`) so a concurrent gap reset cannot
+    /// desynchronize `ring.batches` from `ring_fifo`. A poisoned FIFO releases nothing.
     pub(super) fn ring_release_idle(&self, idle: std::time::Duration) {
         if idle.is_zero() {
             return;
         }
         let now = u64::try_from(super::now_ms()).unwrap_or(0);
         let cutoff = now.saturating_sub(u64::try_from(idle.as_millis()).unwrap_or(u64::MAX));
-        let released: Vec<(Arc<StreamHandle>, usize)> = {
+        let candidates: Vec<Arc<StreamHandle>> = {
+            let Ok(fifo) = self.ring_fifo.lock() else {
+                return;
+            };
+            let mut seen: std::collections::HashSet<*const StreamHandle> =
+                std::collections::HashSet::new();
+            fifo.iter()
+                .filter(|handle| seen.insert(Arc::as_ptr(handle)))
+                .cloned()
+                .collect()
+        };
+        for handle in &candidates {
+            self.ring_release_idle_one(handle, cutoff);
+        }
+    }
+
+    /// Re-verify and atomically drain one idle candidate under `handle.ring -> ring_fifo`.
+    pub(super) fn ring_release_idle_one(&self, handle: &Arc<StreamHandle>, cutoff: u64) {
+        let Ok(mut ring) = handle.ring.lock() else {
+            return;
+        };
+        let batches = {
             let Ok(mut fifo) = self.ring_fifo.lock() else {
                 return;
             };
-            let mut pinned: std::collections::HashMap<
-                *const StreamHandle,
-                (Arc<StreamHandle>, usize),
-            > = std::collections::HashMap::new();
-            for handle in fifo.iter() {
-                pinned
-                    .entry(Arc::as_ptr(handle))
-                    .or_insert_with(|| (handle.clone(), 0))
-                    .1 += 1;
+            let n = fifo.count(handle);
+            if handle.last_touch_ms.load(Ordering::Relaxed) > cutoff
+                || Arc::strong_count(handle) != n + 2
+            {
+                return;
             }
-            // Held by the resident map, by its `batches` FIFO entries and by the clone here.
-            pinned.retain(|_, (handle, batches)| {
-                handle.last_touch_ms.load(Ordering::Relaxed) <= cutoff
-                    && Arc::strong_count(handle) == *batches + 2
-            });
-            fifo.retain(|handle| !pinned.contains_key(&Arc::as_ptr(handle)));
-            pinned.into_values().collect()
+            fifo.retain(|h| !Arc::ptr_eq(h, handle));
+            n
         };
-        for (handle, batches) in &released {
-            self.ring_give_up(handle, *batches);
-        }
+        self.ring_drain_locked(&mut ring, batches);
     }
 
     /// Give up the oldest batch whose handle only the ring and the resident map hold, of the few
     /// oldest, for a load that found the map past its cap (`resident::evict`): its handle.
     pub(super) fn ring_release_one(&self) -> Option<Arc<StreamHandle>> {
-        let handle = self.ring_fifo.lock().ok()?.pop_unheld()?;
-        self.ring_give_up(&handle, 1);
+        let handle = self.ring_fifo.lock().ok()?.peek_unheld()?;
+        let mut ring = handle.ring.lock().ok()?;
+        let popped = {
+            let mut fifo = self.ring_fifo.lock().ok()?;
+            fifo.pop_unheld_clone(&handle)
+        };
+        if !popped {
+            return None;
+        }
+        self.ring_drain_locked(&mut ring, 1);
+        drop(ring);
         Some(handle)
     }
 
@@ -169,30 +214,32 @@ impl ShardEngine {
     /// (`forget_stream`, `W-5`), so evicting its handle from `ResidentMap`
     /// never leaves batches pinned in `ring_fifo` on write-idle shards.
     pub(super) fn ring_forget(&self, hash: &[u8; 16]) {
-        let mut released: Option<(Arc<StreamHandle>, usize)> = None;
-        {
-            let Ok(mut fifo) = self.ring_fifo.lock() else {
+        let handle = {
+            let Ok(fifo) = self.ring_fifo.lock() else {
                 return;
             };
-            fifo.retain(|handle| {
-                if &handle.hash != hash {
-                    return true;
-                }
-                let entry = released.get_or_insert_with(|| (handle.clone(), 0));
-                entry.1 += 1;
-                false
-            });
-        }
-        if let Some((handle, batches)) = released {
-            self.ring_give_up(&handle, batches);
-        }
-    }
-
-    /// Drop the `batches` oldest batches of `handle`'s ring, whose FIFO entries are gone.
-    fn ring_give_up(&self, handle: &StreamHandle, batches: usize) {
+            fifo.iter().find(|h| &h.hash == hash).cloned()
+        };
+        let Some(handle) = handle else {
+            return;
+        };
         let Ok(mut ring) = handle.ring.lock() else {
             return;
         };
+        let batches = {
+            let Ok(mut fifo) = self.ring_fifo.lock() else {
+                return;
+            };
+            let n = fifo.count(&handle);
+            fifo.retain(|h| !Arc::ptr_eq(h, &handle));
+            n
+        };
+        self.ring_drain_locked(&mut ring, batches);
+    }
+
+    /// Drop the `batches` oldest batches of an already-locked `TailRing`,
+    /// whose FIFO entries were just removed under the same `handle.ring` lock.
+    fn ring_drain_locked(&self, ring: &mut TailRing, batches: usize) {
         let oldest = batches.min(ring.batches.len());
         let bytes: usize = ring.batches.drain(..oldest).map(|batch| batch.bytes).sum();
         ring.bytes -= bytes;

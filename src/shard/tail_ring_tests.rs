@@ -269,3 +269,134 @@ async fn forget_stream_releases_tail_ring_batches_without_touching_neighbors() {
     assert_eq!(pins(&live), 1);
     assert_eq!(batch_starts(&live), vec![0]);
 }
+
+fn run_gap_release_round(
+    engine: &ShardEngine,
+    hashes: &[[u8; 16]],
+    start: &std::sync::Barrier,
+    end: &std::sync::Barrier,
+    r: usize,
+) {
+    use std::sync::atomic::Ordering;
+    for hash in hashes {
+        let h = engine.streams.lock().unwrap().get(hash).cloned().unwrap();
+        engine.ring_publish(&h, &frames(0, 1, 1024));
+        h.last_touch_ms.store(0, Ordering::Relaxed);
+    }
+    let evicted_before = engine.ring_evicted.load(Ordering::Relaxed);
+    start.wait();
+    while engine.ring_evicted.load(Ordering::Relaxed) == evicted_before {
+        std::hint::spin_loop();
+    }
+    let live: Vec<_> = {
+        let map = engine.streams.lock().unwrap();
+        hashes.iter().filter_map(|h| map.get(h).cloned()).collect()
+    };
+    for h in &live {
+        engine.ring_publish(h, &frames(5, 1, 1024));
+    }
+    drop(live);
+    end.wait();
+    for hash in hashes {
+        let h = engine.streams.lock().unwrap().get(hash).cloned().unwrap();
+        let batches = h.ring.lock().unwrap().batches.len();
+        let pin_count = usize::try_from(pins(&h)).unwrap();
+        assert_eq!(
+            batches, pin_count,
+            "round {r}: ring.batches.len() must equal ring_pins across gap reset and release"
+        );
+        drop(h);
+        engine.forget_stream(hash);
+    }
+}
+
+fn run_releaser(
+    engine: &ShardEngine,
+    start: &std::sync::Barrier,
+    end: &std::sync::Barrier,
+    rounds: u64,
+) {
+    for _ in 0..rounds {
+        start.wait();
+        engine.ring_release_idle(std::time::Duration::from_nanos(1));
+        end.wait();
+    }
+}
+
+/// Regression test for `W-7B`: concurrent gap-reset `ring_publish` and
+/// `ring_release_idle` / `ring_release_one` must never desynchronize
+/// `ring.batches.len()` from `ring_pins` or `ring_resident_bytes`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn concurrent_gap_reset_and_ring_release_preserve_batch_pin_invariant() {
+    use std::sync::Barrier;
+    let engine = engine(4 << 20).await;
+    let rounds = 64u64;
+    let batch_n = 64u64;
+    let mut all_hashes = Vec::with_capacity(usize::try_from(rounds).unwrap());
+    for r in 0..rounds {
+        let mut hashes = Vec::with_capacity(usize::try_from(batch_n).unwrap());
+        for i in 0..batch_n {
+            let mut hash = [0u8; 16];
+            hash[..8].copy_from_slice(&r.to_be_bytes());
+            hash[8..].copy_from_slice(&i.to_be_bytes());
+            let _ = engine.stream_handle(hash).await.unwrap();
+            hashes.push(hash);
+        }
+        all_hashes.push(hashes);
+    }
+    let start = Barrier::new(2);
+    let end = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| run_releaser(&engine, &start, &end, rounds));
+        for (r, hashes) in all_hashes.iter().enumerate() {
+            run_gap_release_round(&engine, hashes, &start, &end, r);
+        }
+    });
+}
+
+/// Pins the re-verification boundaries inside `ring_release_idle_one` and
+/// `RingFifo::pop_unheld_clone` when another reader or touch races the peek.
+#[tokio::test(crate = "crate::test_rt")]
+async fn ring_release_rechecks_touch_cutoff_and_strong_count_under_lock() {
+    use std::sync::atomic::Ordering;
+    let engine = engine(1 << 20).await;
+    let h = engine.stream_handle([0xB2; 16]).await.unwrap();
+    engine.ring_publish(&h, &frames(0, 1, 1024));
+    engine.ring_publish(&h, &frames(1, 1, 1024));
+    engine.ring_publish(&h, &frames(2, 1, 1024));
+    h.last_touch_ms.store(100, Ordering::Relaxed);
+
+    // Extra reader clone (`strong_count == 2 + pins + 1`): neither helper releases.
+    let extra = Arc::clone(&h);
+    engine.ring_release_idle_one(&h, 100);
+    assert_eq!(pins(&h), 3, "held handle must not be idle-released");
+    assert!(
+        !engine.ring_fifo.lock().unwrap().pop_unheld_clone(&h),
+        "held handle must not be popped"
+    );
+    drop(extra);
+
+    // Touched after cutoff (`100 > 99`): idle helper skips.
+    engine.ring_release_idle_one(&h, 99);
+    assert_eq!(pins(&h), 3, "handle touched past cutoff must stay");
+
+    // Exact cutoff (`100 == 100`) and unheld (`strong_count == 3 + 2`): drains all 3 batches.
+    engine.ring_release_idle_one(&h, 100);
+    assert_eq!(pins(&h), 0);
+    assert_eq!(ring_bytes(&h), (0, 0));
+
+    // Strictly before cutoff (`99 < 100`) and unheld (`n = 1`): also drains.
+    engine.ring_publish(&h, &frames(3, 1, 1024));
+    h.last_touch_ms.store(99, Ordering::Relaxed);
+    engine.ring_release_idle_one(&h, 100);
+    assert_eq!(pins(&h), 0);
+
+    // Empty FIFO (`n == 0`): no-op and returns false on pop.
+    engine.ring_release_idle_one(&h, 100);
+    assert!(!engine.ring_fifo.lock().unwrap().pop_unheld_clone(&h));
+
+    // Publish 1 batch (`pins = 1`, `2 + 1 != 2 * 1`) and verify `pop_unheld_clone` pops it.
+    engine.ring_publish(&h, &frames(4, 1, 1024));
+    assert!(engine.ring_fifo.lock().unwrap().pop_unheld_clone(&h));
+    assert_eq!(pins(&h), 0);
+}
