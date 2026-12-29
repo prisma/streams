@@ -886,47 +886,25 @@ async fn raw_read_refreshes_stale_unsplit_cache_on_segmented_offset_once() {
     stale_seg_p.stream_epoch = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string();
     let stale_seg = crate::registry::StreamDesc::try_from(stale_seg_p).unwrap();
     rig.state.registry.test_poison_cache(&sref, stale_seg);
-    let (st, _, _) = hreq(
-        rig.addr,
-        "GET",
-        "/v1/stream/rawsplit?offset=not-an-offset",
-        &[],
-        b"",
-    )
-    .await;
-    assert_eq!(st, 400);
-    // Segmented HEAD still parses `?offset=...` (`400` on garbage), while
-    // unsplit HEAD ignores it (`200`).
-    let (st_seg_head, _, _) = hreq(
-        rig.addr,
-        "HEAD",
-        "/v1/stream/rawsplit?offset=not-an-offset",
-        &[],
-        b"",
-    )
-    .await;
-    assert_eq!(st_seg_head, 400);
-    assert_eq!(
+    let bad = "/v1/stream/rawsplit?offset=not-an-offset";
+    assert_eq!(hreq(rig.addr, "GET", bad, &[], b"").await.0, 400);
+    assert_eq!(hreq(rig.addr, "HEAD", bad, &[], b"").await.0, 400);
+    let held_epoch = || {
         rig.state
             .registry
             .held_descriptor(&sref)
             .and_then(|(d, _)| d)
-            .map(|d| d.stream_epoch.clone()),
+            .map(|d| d.stream_epoch.clone())
+    };
+    assert_eq!(
+        held_epoch(),
         Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string()),
         "garbage offset on already-segmented cache must not invalidate/refresh"
     );
 
     // 3. `may_refresh = false` + stale unsplit cache + segmented offset -> 400 without refresh.
     rig.state.registry.test_poison_cache(&sref, unsplit.clone());
-    let (st_unsplit_head, _, _) = hreq(
-        rig.addr,
-        "HEAD",
-        "/v1/stream/rawsplit?offset=not-an-offset",
-        &[],
-        b"",
-    )
-    .await;
-    assert_eq!(st_unsplit_head, 200);
+    assert_eq!(hreq(rig.addr, "HEAD", bad, &[], b"").await.0, 200);
     rig.state.registry.test_poison_cache(&sref, unsplit);
     let params = crate::http::ReadParams {
         offset: Some(seg_offset),

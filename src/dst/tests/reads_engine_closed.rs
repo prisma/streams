@@ -122,16 +122,16 @@ async fn stopped_under(
     }
     let point = identity_hex(state, name).await;
     crate::failpoints::park_read_after_resolve(&point);
-    tokio::pin!(request);
-    let reply = tokio::select! {
-        reply = &mut request => {
+    let parked = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_parked(Fp::ReadAfterResolve, &point, 1),
+    );
+    let reply = match futures_util::future::select(Box::pin(request), Box::pin(parked)).await {
+        futures_util::future::Either::Left((reply, _)) => {
             crate::failpoints::release_read_after_resolve(&point);
             panic!("read returned {reply:?} before parking at ReadAfterResolve");
         }
-        parked = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            wait_parked(Fp::ReadAfterResolve, &point, 1),
-        ) => {
+        futures_util::future::Either::Right((parked, rest)) => {
             parked.expect("read parked at ReadAfterResolve");
             let engine = state.shards.open(&prefix).expect("the read's engine");
             match stop {
@@ -139,7 +139,7 @@ async fn stopped_under(
                 Stop::SealerGone => abort_sealer(&engine).await,
             }
             crate::failpoints::release_read_after_resolve(&point);
-            request.await
+            rest.await
         }
     };
     crate::shard::inject_seal_open_faults(&prefix, 0);

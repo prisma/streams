@@ -109,7 +109,7 @@ impl CommitTransaction<'_> {
             self.nq_flush_gauges(st);
         }
         let checkpoint = st.checkpoint();
-        let out = self.nq_dispatch_live(local, hash, st, op, t).await;
+        let out = self.nq_dispatch_live(local, hash, st, op).await;
         if out.is_ok() {
             self.nq_commit_op_writes(st);
         } else {
@@ -124,8 +124,8 @@ impl CommitTransaction<'_> {
         hash: [u8; 16],
         st: &mut NativeStage,
         op: NqOp,
-        t: i64,
     ) -> NqResult {
+        let t = st.now;
         match op {
             NqOp::Create { .. } => unreachable!("handled above"),
             NqOp::Update {

@@ -534,7 +534,7 @@ async fn retry_sweep_reaches_expired_retry_past_256_due_non_expired_retries() {
     };
     let settles = d
         .iter()
-        .map(|v| (v.offset, v.lease_gen, head_retry.clone()))
+        .map(|v| (v.offset, v.lease_gen, head_retry))
         .collect();
     op(&e, settle(settles)).await.unwrap();
 

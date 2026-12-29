@@ -283,6 +283,9 @@ impl QueueGauges {
     }
 }
 
+/// Encoded `(key, value)` gauge seed rows.
+pub(crate) type GaugeRows = Vec<(Vec<u8>, Vec<u8>)>;
+
 impl crate::shard::ShardEngine {
     /// Read `(container, queue_bytes)` for each live queue in `hashes` whose
     /// state row exists in this shard and holds non-zero queue-state bytes
@@ -343,7 +346,7 @@ impl crate::shard::ShardEngine {
     /// Append each split child's recomputed `'N'` rows to its routed sentinel rows (`Q-2`).
     pub(crate) async fn seed_split_queue_gauges<C>(
         &self,
-        plan: &mut [(Vec<(Vec<u8>, Vec<u8>)>, C)],
+        plan: &mut [(GaugeRows, C)],
     ) -> Result<(), String> {
         for (routed, _) in plan {
             let hashes = roster_hashes(routed);
@@ -691,11 +694,15 @@ mod tests {
             None,
             Default::default(),
         );
-        let mut empty = crate::native_queue::rows::StateRow::default();
-        empty.project_id = Some(crate::tenant::ProjectId::new("proj-a").unwrap());
-        let mut live = crate::native_queue::rows::StateRow::default();
-        live.leased = 2;
-        live.project_id = Some(crate::tenant::ProjectId::new("proj-a").unwrap());
+        let empty = crate::native_queue::rows::StateRow {
+            project_id: Some(crate::tenant::ProjectId::new("proj-a").unwrap()),
+            ..Default::default()
+        };
+        let live = crate::native_queue::rows::StateRow {
+            leased: 2,
+            project_id: Some(crate::tenant::ProjectId::new("proj-a").unwrap()),
+            ..Default::default()
+        };
         engine
             .db
             .put(crate::native_queue::keys::state(&A), empty.encode())

@@ -116,19 +116,23 @@ impl CommitTransaction<'_> {
         let mut seen = std::collections::BTreeMap::<[u8; 16], usize>::new();
         let mut fresh_tags = 0u64;
         for m in messages {
-            if let Some(tag) = &m.dedup_tag {
-                if let Some(dup) = self.nq_dedup_hit(hash, st, tag, t).await? {
-                    slots.push(SendSlot::StoredDup(dup));
-                    continue;
-                }
-                if let Some(&first) = seen.get(tag) {
-                    slots.push(SendSlot::IntraDup(first));
-                    continue;
-                }
-                seen.insert(*tag, new.len());
-                fresh_tags += 1;
+            let Some(tag) = &m.dedup_tag else {
+                let idx = new.len();
+                new.push(m);
+                slots.push(SendSlot::Fresh(idx));
+                continue;
+            };
+            if let Some(dup) = self.nq_dedup_hit(hash, st, tag, t).await? {
+                slots.push(SendSlot::StoredDup(dup));
+                continue;
+            }
+            if let Some(&first) = seen.get(tag) {
+                slots.push(SendSlot::IntraDup(first));
+                continue;
             }
             let idx = new.len();
+            seen.insert(*tag, idx);
+            fresh_tags += 1;
             new.push(m);
             slots.push(SendSlot::Fresh(idx));
         }

@@ -152,17 +152,18 @@ impl CommitTransaction<'_> {
                 floor = floor.min(row.cycle_deadline);
             }
         }
-        if full && !reached_future {
-            if let Some(after) = last_due {
-                self.engine.layout.set_retry_sweep_cursor(
-                    *hash,
-                    crate::shard::layout::RetrySweepCursor {
-                        after,
-                        min_floor: floor,
-                    },
-                );
-                return Ok((moved, true));
-            }
+        if full
+            && !reached_future
+            && let Some(after) = last_due
+        {
+            self.engine.layout.set_retry_sweep_cursor(
+                *hash,
+                crate::shard::layout::RetrySweepCursor {
+                    after,
+                    min_floor: floor,
+                },
+            );
+            return Ok((moved, true));
         }
         st.state.floors.retry_cycle = floor;
         Ok((moved, false))

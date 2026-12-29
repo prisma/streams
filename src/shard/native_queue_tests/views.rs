@@ -420,7 +420,7 @@ async fn pending_excludes_failed_deliveries_and_does_not_starve_retrying() {
             (0, d[0].lease_gen, SettleKind::Fail),
             (1, d[1].lease_gen, SettleKind::Fail),
             (2, d[2].lease_gen, SettleKind::Fail),
-            (3, d[3].lease_gen, retry.clone()),
+            (3, d[3].lease_gen, retry),
             (4, d[4].lease_gen, retry),
         ]),
     )
