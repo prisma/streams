@@ -654,23 +654,28 @@ impl Registry {
     }
 
     /// Whether the in-process descriptor cache already holds an alive,
-    /// non-queue, unsplit stream descriptor for `sref` (zero store I/O).
-    /// Used by a forward-eligible non-owner to avoid repeating 30 s S3 304
-    /// revalidations before forwarding to the owning instance, which always
-    /// validates against its own fresh descriptor.
+    /// non-queue, unsplit stream descriptor for `sref` within the bounded
+    /// skip window (`10 * ttl`, zero store I/O). Used by a forward-eligible
+    /// non-owner to avoid repeating 30 s S3 304 revalidations while still
+    /// bounding staleness if a stream splits and reads return 200 via fan-out.
     pub(crate) fn cached_unsplit_stream(&self, sref: &crate::tenant::TenantStreamRef) -> bool {
+        const UNSPLIT_SKIP_TTL_MULTIPLIER: u32 = 10;
         let slots = self.cache.slots();
-        let Some(desc) = slots
-            .by_ref
-            .get(sref)
-            .and_then(|s| s.entry.as_ref())
-            .and_then(|e| e.desc.as_ref())
-        else {
+        let Some(entry) = slots.by_ref.get(sref).and_then(|s| s.entry.as_ref()) else {
             return false;
         };
-        crate::application::creation::desc_alive(desc)
-            && !crate::native_queue::is_queue_kind(&desc.content_type)
-            && desc.segments.is_none()
+        if !within(
+            entry.at,
+            Instant::now(),
+            slots.ttl * UNSPLIT_SKIP_TTL_MULTIPLIER,
+        ) {
+            return false;
+        }
+        entry.desc.as_ref().is_some_and(|desc| {
+            crate::application::creation::desc_alive(desc)
+                && !crate::native_queue::is_queue_kind(&desc.content_type)
+                && desc.segments.is_none()
+        })
     }
 
     fn fresh_live_queue(&self, sref: &crate::tenant::TenantStreamRef) -> Option<bool> {

@@ -712,7 +712,7 @@ async fn a_non_owner_forwards_a_live_feed_connect_to_the_owner() {
 
 /// An enforce-mode instance named `instance` over `store` that serves the
 /// cell fixture's project 0 (its key, policy and credential).
-async fn enforce_rig(
+pub(super) async fn enforce_rig(
     store: Arc<dyn object_store::ObjectStore>,
     instance: &str,
     runtime: RigRuntime,

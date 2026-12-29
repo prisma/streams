@@ -8810,6 +8810,17 @@
     "scenarios": []
   },
   {
+    "name": "forward_skip_invalidates_on_reforward_and_not_found",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "cf9a96a889acc85da38350650a5979dfe5a88d5ac3bc35471805678737d10726",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/forward_hops.rs",
+    "scenarios": []
+  },
+  {
     "name": "forwarded_stream_and_queue_ops_track_projects_at_the_owner_only",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

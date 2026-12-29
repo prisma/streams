@@ -366,11 +366,17 @@ async fn serve(state: &AppState, request: Request, next: Next) -> Response {
         headers,
         body,
     };
-    let answer = forward(state, held, (&owner, &base), last, answer).await;
+    let (answer, reforwarded) = forward(state, held, (&owner, &base), last, answer).await;
+    if (reforwarded
+        || matches!(
+            answer.status(),
+            StatusCode::CONFLICT | StatusCode::NOT_FOUND | StatusCode::GONE
+        ))
+        && let Some(sref) = skipped_sref
+    {
+        state.registry.invalidate(&sref);
+    }
     if answer.status() == StatusCode::CONFLICT {
-        if let Some(sref) = skipped_sref {
-            state.registry.invalidate(&sref);
-        }
         let seen = answer.headers().get(TOPOLOGY_VERSION);
         if let Some(seen) = seen.and_then(|v| v.to_str().ok()?.parse().ok()) {
             catch_up(state, seen).await;
@@ -474,19 +480,21 @@ async fn buffer_small_stream(headers: &HeaderMap, body: ReplayBody) -> Option<Re
 }
 
 /// Send `held` to the owner `(name, base URL)`, once. `refused` is this
-/// instance's own `409`, answered when the owner cannot be reached.
+/// instance's own `409`, answered when the owner cannot be reached. The second
+/// return value is `true` when the contacted peer itself had to re-forward the
+/// request to another owner (`Streams-Forwarded-To` already present).
 async fn forward(
     state: &AppState,
     held: Held,
     (owner, base): (&str, &str),
     last: bool,
     refused: Response,
-) -> Response {
+) -> (Response, bool) {
     let Some(client) = state.peer.forward_client() else {
-        return refused;
+        return (refused, false);
     };
     let Some(body) = buffer_small_stream(&held.headers, held.body).await else {
-        return refused;
+        return (refused, false);
     };
     let open_wait = Duration::from_millis(state.config.shard.open_wait_ms);
     let bound = answer_bound(&held.uri, open_wait);
@@ -517,18 +525,21 @@ async fn forward(
         }
     };
     match tokio::time::timeout(bound, request.send()).await {
-        Ok(Ok(answer)) => relayed(answer, owner).await,
+        Ok(Ok(answer)) => {
+            let reforwarded = answer.headers().contains_key(FORWARDED_TO);
+            (relayed(answer, owner).await, reforwarded)
+        }
         Ok(Err(error)) if error.is_connect() => {
             tracing::warn!(%owner, "forward to the stream's owner could not connect: {error}");
-            refused
+            (refused, false)
         }
         Ok(Err(error)) => {
             tracing::warn!(%owner, "forward to the stream's owner failed: {error}");
-            unanswered(replayable, refused)
+            (unanswered(replayable, refused), false)
         }
         Err(_) => {
             tracing::warn!(%owner, "the stream's owner did not answer a forward within {bound:?}");
-            unanswered(replayable, refused)
+            (unanswered(replayable, refused), false)
         }
     }
 }

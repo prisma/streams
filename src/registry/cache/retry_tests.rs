@@ -393,3 +393,29 @@ async fn ambiguous_registry_write_invalidates_stale_cache() {
         "ambiguous mutate_incarnation must invalidate cache"
     );
 }
+
+/// Regression test for `S-8`: `cached_unsplit_stream` tolerates a single 30 s
+/// TTL expiry to avoid steady-state 304 churn, but must expire past its
+/// bounded staleness cap (`10 * ttl`) so a non-owner cannot forward reads
+/// indefinitely after a stream splits.
+#[tokio::test(crate = "crate::test_rt")]
+async fn cached_unsplit_stream_expires_past_staleness_cap() {
+    let store = FailingGets::over(Arc::new(object_store::memory::InMemory::new()));
+    let reg = Registry::new(store, &crate::tenant::CellId::new("test-cell").unwrap());
+    let sref = ts("s8-ttl");
+    reg.create(desc("s8-ttl", "00000000000000000000000000000031", false))
+        .await
+        .unwrap();
+    reg.expire_cache_for_tests(&sref);
+    assert!(
+        reg.cached_unsplit_stream(&sref),
+        "single TTL expiry still uses fast path"
+    );
+    for _ in 0..9 {
+        reg.expire_cache_for_tests(&sref);
+    }
+    assert!(
+        !reg.cached_unsplit_stream(&sref),
+        "past 10x TTL cap, cached_unsplit_stream must stop skipping revalidation"
+    );
+}

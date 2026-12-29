@@ -376,3 +376,64 @@ async fn a_queue_request_through_a_split_takes_two_hops_to_its_owner() {
     assert_eq!(claimed["messages"][0]["body"]["hop"].as_u64(), Some(2));
     shutdown(cell).await;
 }
+
+/// Regression test for `S-8`: when a non-owner uses the `cached_unsplit_stream`
+/// fast path to forward a product stream request, it must invalidate its cached
+/// descriptor if the peer re-forwarded the request (3-node split returning 200)
+/// or answered `404`/`410` (deleted/expired stream).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn forward_skip_invalidates_on_reforward_and_not_found() {
+    use super::fixture_cell::{CREATE, Token, project};
+    use super::fixture_requests::{PRISMA_KEY, preq};
+    use super::forward_to_owner::enforce_rig;
+
+    let store = mem();
+    let a = enforce_rig(store.clone(), "inst-a", RigRuntime::first()).await;
+    let b = enforce_rig(store.clone(), "inst-b", RigRuntime::incarnation(1)).await;
+    let c = enforce_rig(store, "inst-c", RigRuntime::incarnation(2)).await;
+    owned_by(&a.0, "inst-b");
+    owned_by(&b.0, "inst-c");
+    owned_by(&c.0, "inst-c");
+    a.0.peer.set_peer("inst-b", &format!("http://{}", b.1));
+    b.0.peer.set_peer("inst-c", &format!("http://{}", c.1));
+    for (state, version) in [(&a.0, 1), (&b.0, 2), (&c.0, 2)] {
+        at_version(state, version);
+    }
+    let bearer = Token::of(0).bearer();
+    let auth = [
+        ("authorization", bearer.as_str()),
+        ("prisma-encryption-key", PRISMA_KEY),
+    ];
+    let proj = crate::tenant::ProjectId::new(&project(0)).unwrap();
+
+    // 1. 3-node hop A -> B -> C returning 200 OK invalidates A's skipped_sref.
+    let (st, _, _) = preq(c.1, "PUT", "/v1/streams/s8hop", &auth, CREATE).await;
+    assert_eq!(st, 201);
+    let sref_hop = proj.stream_ref("s8hop");
+    assert!(a.0.registry.get(&sref_hop).await.unwrap().is_some());
+    let (st, _, _) = preq(a.1, "GET", "/v1/streams/s8hop/records", &auth, b"").await;
+    assert_eq!(st, 200);
+    assert!(
+        a.0.registry.held_descriptor(&sref_hop).is_none(),
+        "3-node re-forwarded 200 must invalidate A's skipped_sref"
+    );
+
+    // 2. Deleted stream returning 404 from owner invalidates A's skipped_sref.
+    let (st, _, _) = preq(c.1, "PUT", "/v1/streams/s8del", &auth, CREATE).await;
+    assert_eq!(st, 201);
+    let sref_del = proj.stream_ref("s8del");
+    owned_by(&b.0, "inst-b");
+    assert!(a.0.registry.get(&sref_del).await.unwrap().is_some());
+    let (st, _, _) = preq(b.1, "DELETE", "/v1/streams/s8del", &auth, b"").await;
+    assert!(matches!(st, 200 | 204), "delete on B: {st}");
+    let (st, _, _) = preq(a.1, "GET", "/v1/streams/s8del/records", &auth, b"").await;
+    assert_eq!(st, 404);
+    assert!(
+        a.0.registry.held_descriptor(&sref_del).is_none(),
+        "forwarded 404 must invalidate A's skipped_sref"
+    );
+
+    engine_shutdown(&a.0).await;
+    engine_shutdown(&b.0).await;
+    engine_shutdown(&c.0).await;
+}
