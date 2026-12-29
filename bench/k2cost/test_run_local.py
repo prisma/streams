@@ -167,7 +167,7 @@ class DryRun(unittest.TestCase):
             else:
                 self.assertEqual(env.get(k), feeds.get(k, v), k)
         self.assertEqual(env["INITIAL_SHARDS"], "1")
-        self.assertEqual(env["SHARED_CACHE_BYTES"], "33554432")
+        self.assertEqual(env["SHARED_CACHE_BYTES"], "67108864")
         # The shared-cell profile carries the tail ring (8 MiB, 4f048b12).
         self.assertEqual(env["TAIL_RING_BYTES"], layered["TAIL_RING_BYTES"])
         for k in FLEET_KEYS + ("INSTANCE_NAME",):
