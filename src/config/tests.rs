@@ -471,8 +471,8 @@ fn the_registry_retain_budget_is_an_eighth_of_the_shed_line_unless_set() {
 
 /// Every line under the shed line on a 1 GiB cell, with 100 MiB burst headroom:
 /// index/read 108, retained 62, clean handles 94 (16,384), tail ring 8,
-/// usage tracker 14, auth page cache 12 (6+6 MiB): 398. Plus fixed caches (48)
-/// and key cache (15): 461 <= 500 MiB shed line.
+/// usage tracker 14, auth page cache 12 (6+6 MiB): 398. Plus fixed caches (80:
+/// 64 MiB shared + 16 MiB telemetry) and key cache (15): 493 <= 500 MiB shed line.
 #[test]
 fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
     const MIB: u64 = 1 << 20;
@@ -496,7 +496,7 @@ fn the_1_gib_budget_lines_add_up_under_the_shed_line() {
     assert_eq!(lines, [108, 62, 94, 8, 14, 12, 100]);
     let sum: u64 = lines.iter().sum();
     let on_profile = shipped_fixed_memory_budget_bytes(&profile) / MIB;
-    assert_eq!(on_profile + sum + 15, 461);
+    assert_eq!(on_profile + sum + 15, 493);
     assert!(on_profile + sum + 15 <= profile.cli.admit_rss_shed_mb);
 }
 
@@ -951,7 +951,7 @@ fn the_shared_cells_load_working_set_leaves_room_under_the_shed_line() {
     let caches =
         c.cli.shared_cache_bytes + (c.billing.telemetry_cache_bytes + c.cli.tail_ring_bytes) as u64;
     let plateau = NOT_CACHE_MIB + caches * 21 / 10 / mib;
-    assert_eq!(plateau, 308);
+    assert_eq!(plateau, 375);
     assert!(
         plateau + HEADROOM_MIB <= c.cli.admit_rss_shed_mb,
         "caches and ring of {} MiB give a {plateau} MiB plateau, which leaves less than \
@@ -967,20 +967,21 @@ fn store_http2_selects_http2_to_the_object_store() {
     assert!(!load_with(&[("STORE_HTTP2", "0")]).storage.http2_only);
 }
 
-/// Edge change #294 (#248's 8,192 -> 16,384, ~94 MiB clean handles, 485 <= 500 MiB).
+/// Edge change #294 (16,384 clean handles across all 1 GiB profiles) & 64 MiB shared cache.
 #[test]
 fn the_1_gib_profiles_keep_a_shard_to_16_384_clean_handles() {
+    let parse = |p: &str, k: &str| p.lines().find_map(|l| l.strip_prefix(k)?.parse::<u64>().ok());
+    assert_eq!(
+        parse(include_str!("../../deploy/profiles/compute-1g.env"), "HANDLE_MAX_RESIDENT="),
+        Some(16_384)
+    );
     for p in [
         include_str!("../../deploy/profiles/shared-cell.env"),
         include_str!("../../deploy/profiles/dedicated-cell.env"),
     ] {
-        let get = |k: &str| {
-            p.lines()
-                .find_map(|l| l.strip_prefix(k)?.parse::<u64>().ok())
-        };
-        assert_eq!(get("HANDLE_MAX_RESIDENT="), Some(16_384));
-        assert_eq!(get("SHARED_CACHE_BYTES="), Some(33_554_432));
-        assert_eq!(get("TELEMETRY_CACHE_BYTES="), Some(16_777_216));
+        assert_eq!(parse(p, "HANDLE_MAX_RESIDENT="), Some(16_384));
+        assert_eq!(parse(p, "SHARED_CACHE_BYTES="), Some(67_108_864));
+        assert_eq!(parse(p, "TELEMETRY_CACHE_BYTES="), Some(16_777_216));
     }
     let c = shared_cell_profile(&[("SLATE_S3_ENDPOINT", "http://127.0.0.1:9500")]);
     assert_eq!(c.cli.handle_max_resident, 16_384);

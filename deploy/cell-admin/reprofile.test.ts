@@ -53,7 +53,7 @@ for (const kind of STORES) {
       expect(readState(c.state).cell.profile_digest).toBe(was);
       const bundle = readBundleText(c.state);
       const r = await run("reprofile", "--state", c.state, ...release("--recorded-profile", { shared: BEFORE_CACHES }), ...rc);
-      const keys = "SHARED_CACHE_BYTES 134217728 -> 33554432";
+      const keys = "SHARED_CACHE_BYTES 134217728 -> 67108864";
       expect([r.code, r.err]).toEqual([0, ""]);
       expect(r.out.split("\n")).toEqual([
         `cell cell_sc1: profile digest ${was.slice(0, 12)} -> ${now.slice(0, 12)} (${keys}); k and the ceilings are unchanged`,
