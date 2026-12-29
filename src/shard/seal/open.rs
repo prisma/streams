@@ -112,6 +112,7 @@ impl ShardEngine {
                 dir.insert(hash, entry);
             }
         }
+        dir.drop_covered();
         Ok(dir)
     }
 

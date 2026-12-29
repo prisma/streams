@@ -291,6 +291,33 @@ impl Directory {
         self.shrink(released);
     }
 
+    /// Drop entries superseded by a wider or newer chunk of the same stream
+    /// (cleaner copies rebuilt from `'K'` rows on shard open, `S-3`).
+    pub(crate) fn drop_covered(&mut self) {
+        let mut drop: Vec<([u8; 16], u64, ObjectId)> = Vec::new();
+        for (hash, entries) in &self.streams {
+            if entries.len() < 2 {
+                continue;
+            }
+            let Ok(live) = crate::spill::gc::live_entries(entries.clone()) else {
+                continue;
+            };
+            if live.len() == entries.len() {
+                continue;
+            }
+            let keep: std::collections::HashSet<(u64, ObjectId)> =
+                live.iter().map(|e| (e.last, e.object)).collect();
+            for e in entries {
+                if !keep.contains(&(e.last, e.object)) {
+                    drop.push((*hash, e.last, e.object));
+                }
+            }
+        }
+        for (hash, last, object) in drop {
+            self.remove(&hash, last, object);
+        }
+    }
+
     /// The chunks of `hash` ending at or after `from`, by last offset, at
     /// most `max` of them.
     pub(crate) fn from(&self, hash: &[u8; 16], from: u64, max: usize) -> Vec<DirEntry> {

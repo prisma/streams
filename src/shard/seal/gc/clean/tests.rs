@@ -868,3 +868,40 @@ fn only_chunks_that_continue_as_their_entries_say_join() {
         assert!(joined_input(h, &chunks).is_err(), "{what}");
     }
 }
+
+/// Regression test for `S-3`: committing a cleaner copy removes superseded
+/// originals from the in-memory `Directory`, and reopening the shard before a
+/// fold still drops covered `'K'` entries so `directory_window` cannot retain
+/// dead originals while truncating their live joined replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn clean_pass_and_reopen_drop_superseded_entries_from_directory() {
+    let oracle = Mutex::new(Oracle::new());
+    let (rig, old) = pinned("s3-clean-dir", 2, &oracle).await;
+    assert_eq!(rig.engine.clean_pass().await.unwrap().released, 2);
+    let in_dir = |r: &Rig| {
+        r.engine
+            .layout
+            .seal
+            .directory
+            .read()
+            .unwrap()
+            .from(&LEDGER, 0, usize::MAX)
+    };
+    let live = in_dir(&rig);
+    assert_eq!(
+        live.len(),
+        1,
+        "superseded originals must leave Directory after commit_copy: {live:?}"
+    );
+    assert!(!old.contains(&live[0].object));
+    let reopened = reopen(rig).await;
+    reopened.engine.seal_ready().await.unwrap();
+    let after_open = in_dir(&reopened);
+    assert_eq!(
+        after_open.len(),
+        1,
+        "rebuilt Directory must drop covered entries before fold: {after_open:?}"
+    );
+    assert!(!old.contains(&after_open[0].object));
+    reopened.engine.begin_close();
+}

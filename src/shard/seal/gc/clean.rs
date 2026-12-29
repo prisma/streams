@@ -622,6 +622,7 @@ impl ShardEngine {
             self.publish_copy(&entries, false);
             return Err(e);
         }
+        self.unpublish_superseded(&copy.old);
         self.layout.seal.fold.note_orphans(id, orphans);
         let c = &self.gc_state().counters;
         c.cleaned.fetch_add(zeroed.len() as u64, Ordering::Relaxed);
@@ -649,6 +650,23 @@ impl ShardEngine {
             if publish {
                 dir.insert(*hash, e.clone());
             } else {
+                dir.remove(hash, e.last, e.object);
+            }
+        }
+    }
+
+    /// Remove superseded originals from the in-memory directory once the
+    /// cleaner copy has committed (`S-3`), so `directory_window` never retains
+    /// dead originals past its cut while truncating their live joined copy.
+    fn unpublish_superseded(&self, old: &ByStream<DirEntry>) {
+        let mut dir = self
+            .layout
+            .seal
+            .directory
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (hash, entries) in old {
+            for e in entries {
                 dir.remove(hash, e.last, e.object);
             }
         }

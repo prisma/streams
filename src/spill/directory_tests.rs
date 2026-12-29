@@ -602,3 +602,47 @@ fn seed_checked_and_pages_reject_every_malformed_boundary() {
     assert!(Seed::checked(build(0, 10, &[]), &e).is_none(), "zero count");
     assert!(Seed::checked(build(1, 0, &[]), &e).is_none(), "zero len");
 }
+
+#[test]
+fn drop_covered_removes_superseded_entries_and_reconciles_memory() {
+    let entry = |seq: u64, first: u64, last: u64| DirEntry {
+        object: ObjectId {
+            home: 0,
+            epoch: 1,
+            seq,
+        },
+        chunk_off: 0,
+        chunk_len: 100,
+        first,
+        last,
+        page_count: 1,
+        max_ts_ms: 0,
+        keys: KeySummary::Keys(vec![1]),
+        anchors: Vec::new(),
+    };
+    let mut dir = Directory::default();
+    let (single, disjoint, two_covered, joined) = ([1; 16], [2; 16], [3; 16], [4; 16]);
+    dir.insert(single, entry(1, 0, 0));
+    dir.insert(disjoint, entry(2, 0, 0));
+    dir.insert(disjoint, entry(3, 1, 1));
+    // Exactly two entries where the newer covers the older (pins `< 2` vs `<= 2`).
+    dir.insert(two_covered, entry(4, 0, 0));
+    dir.insert(two_covered, entry(5, 0, 0));
+    // Joined replacement covering two earlier chunks.
+    dir.insert(joined, entry(6, 0, 0));
+    dir.insert(joined, entry(7, 1, 1));
+    dir.insert(joined, entry(8, 0, 1));
+
+    dir.drop_covered();
+
+    assert_eq!(dir.from(&single, 0, 10).len(), 1);
+    assert_eq!(dir.from(&disjoint, 0, 10).len(), 2);
+    let kept_two = dir.from(&two_covered, 0, 10);
+    assert_eq!(kept_two.len(), 1);
+    assert_eq!(kept_two[0].object.seq, 5);
+    let kept_joined = dir.from(&joined, 0, 10);
+    assert_eq!(kept_joined.len(), 1);
+    assert_eq!(kept_joined[0].object.seq, 8);
+    assert_eq!(dir.entries(), 5);
+    assert_eq!(dir.bytes(), dir.recounted_bytes());
+}
