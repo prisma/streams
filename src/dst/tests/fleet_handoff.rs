@@ -13,7 +13,7 @@ use super::fixture_http::{HttpRig, HttpRigOptions, RigShard, engine_shutdown, ht
 use super::fixture_requests::hreq;
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::mem;
-use super::fleet_birth::{Pair, age_the_children, overrides_of, split_with_a_held_append};
+use super::fleet_birth::{Pair, age_the_children, overrides_of};
 use super::fleet_handoff_cases::ErrorLines;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, path::Path};
 use std::collections::BTreeMap;
@@ -251,9 +251,7 @@ async fn stored_ns_reads_every_page_of_a_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_returned_child_moves_without_fencing_its_writer() {
     let errors = ErrorLines::install();
-    let pair = Pair::loaded_on(RigShard::production).await;
-    let (status, _) = split_with_a_held_append(&pair).await;
-    assert_eq!(status, 204, "the held append");
+    let pair = Pair::both_born_loaded_on(RigShard::production).await;
     let mut taken = 0;
     let streams = [
         stream_in(&pair.a.state, pair.a.addr, "0", &mut taken).await,
@@ -591,8 +589,6 @@ fn assert_handed(acks: &[Ack], giver: &crate::http::AppState) {
 /// for the next tick period it still names `streams-1` for the child `streams-1` handed it. The
 /// child's index and a stream in it.
 pub(super) async fn moved_with_a_stale_target(pair: &Pair) -> (usize, String) {
-    let (status, _) = split_with_a_held_append(pair).await;
-    assert_eq!(status, 204, "the held append");
     let mut taken = 0;
     let streams = [
         stream_in(&pair.a.state, pair.a.addr, "0", &mut taken).await,
@@ -640,7 +636,7 @@ pub(super) async fn moved_with_a_stale_target(pair: &Pair) -> (usize, String) {
 /// record once. Red without the relayed refresh: the replay is answered `409 not_ring_owner` again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_relayed_409_refreshes_the_targets_overrides_once() {
-    let pair = Pair::loaded().await;
+    let pair = Pair::both_born_loaded().await;
     let (_, stream) = moved_with_a_stale_target(&pair).await;
     let (b, b_addr) = (&pair.b.state, pair.b.addr);
     let reads = b.fleet.standing().tags().reads();
@@ -680,7 +676,7 @@ async fn a_relayed_409_refreshes_the_targets_overrides_once() {
 /// append's replay is acked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_burst_of_relayed_409s_makes_one_read() {
-    let pair = Pair::loaded().await;
+    let pair = Pair::both_born_loaded().await;
     let (_, stream) = moved_with_a_stale_target(&pair).await;
     let (b, b_addr) = (&pair.b.state, pair.b.addr);
     let reads = b.fleet.standing().tags().reads();
@@ -827,9 +823,7 @@ async fn reads_of_a_moved_shard_with_no_writer_are_served_by_its_new_owner() {
 /// Readers on both children's streams at both members, and an appender to the first when
 /// `with_writer`, while a child returns home.
 async fn reads_across_a_handoff(with_writer: bool) {
-    let pair = Pair::loaded().await;
-    let (status, _) = split_with_a_held_append(&pair).await;
-    assert_eq!(status, 204, "the held append");
+    let pair = Pair::both_born_loaded().await;
     let mut taken = 0;
     let streams = [
         stream_in(&pair.a.state, pair.a.addr, "0", &mut taken).await,
@@ -893,9 +887,7 @@ async fn reads_across_a_handoff(with_writer: bool) {
 /// in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_producer_keeps_its_sequence_across_a_handoff() {
-    let pair = Pair::loaded().await;
-    let (status, _) = split_with_a_held_append(&pair).await;
-    assert_eq!(status, 204, "the held append");
+    let pair = Pair::both_born_loaded().await;
     let mut taken = 0;
     let streams = [
         stream_in(&pair.a.state, pair.a.addr, "0", &mut taken).await,

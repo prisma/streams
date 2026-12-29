@@ -4,7 +4,7 @@
 //! planned moves to land. The wait gives up as soon as the move cannot land, rather than at
 //! [`BOUND`], and says why.
 
-use super::super::fleet_birth::{Pair, age_the_children, split_with_a_held_append};
+use super::super::fleet_birth::{Pair, age_the_children};
 use super::BOUND;
 use crate::fleet::Attempts;
 use crate::fleet::handoff::Outcome;
@@ -169,9 +169,7 @@ fn a_backstop_names_the_attempts_it_saw_backed_off_included() {
 /// (#181's CI red, run 45041068006).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_wait_names_the_moves_that_did_not_start() {
-    let pair = Pair::new().await;
-    let (status, _) = split_with_a_held_append(&pair).await;
-    assert_eq!(status, 204, "the held append");
+    let pair = Pair::both_born().await;
     let a = &pair.a.state;
     a.fleet.standing().miss_parked_flushes(u64::MAX);
     age_the_children(a).await;

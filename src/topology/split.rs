@@ -928,7 +928,10 @@ async fn publish(
         })
     });
     retire(reroute);
-    let opens = children.iter().map(|child| async move {
+    let opens = children
+        .iter()
+        .filter(|child| birth.is_none_or(|b| b.is_mine(&child.prefix)))
+        .map(|child| async move {
         let _reason = dir.open_reason(
             &child.prefix,
             crate::sharddir::open_reason::OpenReason::SplitChild,

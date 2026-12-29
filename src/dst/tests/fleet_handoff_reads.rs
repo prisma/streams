@@ -19,7 +19,7 @@ use crate::application::read_remote::{InternalTarget, RemoteSpanError, remote_sp
 /// now open on `streams-2`, and no `Streams-Overrides-Version` on the client's answer (A5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_read_at_a_stale_target_is_served_there_once_the_givers_409_names_it() {
-    let pair = Pair::loaded().await;
+    let pair = Pair::both_born_loaded().await;
     let (gone, stream) = moved_with_a_stale_target(&pair).await;
     let (b, b_addr) = (&pair.b.state, pair.b.addr);
     let reads = b.fleet.standing().tags().reads();
@@ -46,7 +46,7 @@ async fn a_read_at_a_stale_target_is_served_there_once_the_givers_409_names_it()
 /// served (`200`), and `streams-2` reads the overrides once for the burst.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_burst_of_reads_at_a_stale_target_makes_one_overrides_read() {
-    let pair = Pair::loaded().await;
+    let pair = Pair::both_born_loaded().await;
     let (_, stream) = moved_with_a_stale_target(&pair).await;
     let (b, b_addr) = (&pair.b.state, pair.b.addr);
     let reads = b.fleet.standing().tags().reads();
@@ -89,7 +89,7 @@ async fn span_page(
 /// answered `409` naming the giver before (a live session's `RedirectLoop` cutoff).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn the_givers_span_page_of_the_moved_child_is_served_by_the_stale_target() {
-    let pair = Pair::loaded().await;
+    let pair = Pair::both_born_loaded().await;
     let (_, stream) = moved_with_a_stale_target(&pair).await;
     let b = &pair.b.state;
     let reads = b.fleet.standing().tags().reads();
@@ -111,7 +111,7 @@ async fn the_givers_span_page_of_the_moved_child_is_served_by_the_stale_target()
 /// fatal cutoff); afterwards the target's view gives it the child.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_stale_targets_span_page_never_ends_in_a_redirect_loop() {
-    let pair = Pair::loaded().await;
+    let pair = Pair::both_born_loaded().await;
     let (gone, stream) = moved_with_a_stale_target(&pair).await;
     let b = &pair.b.state;
     let reads = b.fleet.standing().tags().reads();

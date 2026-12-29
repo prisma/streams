@@ -223,7 +223,8 @@ impl Parts {
             self.fleet.clone(),
             self.ownership.clone(),
             self.owner.clone(),
-        );
+        )
+        .with_shards_max(self.shards_max);
         let started = split::start(&self.dir, &parent, &op_id, &self.owner).await?;
         Ok(started.born_by(birth))
     }

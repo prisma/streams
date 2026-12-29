@@ -132,26 +132,54 @@ impl Pair {
 
     /// [`Self::loaded`] with both members' logs on the profile `shard`.
     pub(super) async fn loaded_on(shard: fn() -> RigShard) -> Self {
-        use crate::dst::fault_store::{FaultPlan, FaultStore};
-        let plan = FaultPlan {
-            latency_pct: 100,
-            latency_ms: (20, 20),
-            ..FaultPlan::CLEAN
-        };
-        let data: Arc<dyn ObjectStore> = FaultStore::uniform(mem(), 0xF6, plan);
+        let data = loaded_data();
         let pair = Self::over(Tick::Runs, (&data, loaded_members, shard)).await;
-        // Both members' URLs published, as a deploy publishes them, so a member forwards to the
-        // owner instead of answering its client `409` (the ticks replace the peers set by hand).
-        let urls = serde_json::json!({
-            "streams-1": format!("http://{}", pair.a.addr),
-            "streams-2": format!("http://{}", pair.b.addr),
-        });
-        let path = Path::from("fleet/urls.json");
-        pair.fleet
-            .put(&path, PutPayload::from(urls.to_string()))
-            .await
-            .unwrap();
+        publish_urls(&pair.fleet, &pair.a, &pair.b).await;
         pair
+    }
+
+    /// `streams-1` splits `""` alone (both `0` and `1` born on it, #265's fallback when no peer
+    /// is eligible), then `streams-2` boots and joins: starting state for return-home / handoff.
+    pub(super) async fn both_born() -> Self {
+        Self::split_then_join((&mem(), two_members, RigShard::default), false).await
+    }
+
+    pub(super) async fn both_born_loaded() -> Self {
+        Self::both_born_loaded_on(RigShard::default).await
+    }
+
+    pub(super) async fn both_born_loaded_on(shard: fn() -> RigShard) -> Self {
+        let data = loaded_data();
+        Self::split_then_join((&data, loaded_members, shard), true).await
+    }
+
+    async fn split_then_join(cell: CellOf<'_>, with_urls: bool) -> Self {
+        let fleet = mem();
+        put_desired(&fleet, 1, 1).await;
+        let (first, second) = (RigRuntime::first(), RigRuntime::incarnation(1));
+        super::fixture_members::seed_members(&fleet, &[("streams-1", &first)]).await;
+        let a = member(&fleet, cell, ("streams-1", &[""]), first, true).await;
+        store_topology(&a).await;
+        let t0 = tokio::time::Instant::now();
+        while a.state.ownership.ring_active().is_empty() {
+            assert!(t0.elapsed() < BOUND, "actor publishes its single-member view");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(split_with_a_held_append_on(&a).await.0, 204, "the held append");
+        put_desired(&fleet, 2, 2).await;
+        let b = member(&fleet, cell, ("streams-2", &[""]), second, true).await;
+        b.state.peer.set_peer("streams-1", &format!("http://{}", a.addr));
+        a.state.peer.set_peer("streams-2", &format!("http://{}", b.addr));
+        if with_urls {
+            publish_urls(&fleet, &a, &b).await;
+        }
+        super::fixture_members::joined(&fleet, &[&a, &b], Duration::from_secs(30)).await;
+        let t0 = tokio::time::Instant::now();
+        while b.state.shards.prefixes().shards.version < 2 {
+            assert!(t0.elapsed() < BOUND, "joiner installs the split");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Self { a, b, fleet }
     }
 
     async fn of(tick: Tick) -> Self {
@@ -265,34 +293,58 @@ async fn append(
     (status, headers)
 }
 
+fn loaded_data() -> Arc<dyn ObjectStore> {
+    use crate::dst::fault_store::{FaultPlan, FaultStore};
+    let plan = FaultPlan {
+        latency_pct: 100,
+        latency_ms: (20, 20),
+        ..FaultPlan::CLEAN
+    };
+    FaultStore::uniform(mem(), 0xF6, plan)
+}
+
+async fn put_desired(fleet: &Arc<dyn ObjectStore>, count: u64, epoch: u64) {
+    let raw = format!(r#"{{"count":{count},"epoch":{epoch},"reason":"seed","computed_at_ms":0}}"#);
+    fleet
+        .put(&Path::from("fleet/desired.json"), PutPayload::from(raw))
+        .await
+        .unwrap();
+}
+
+async fn publish_urls(fleet: &Arc<dyn ObjectStore>, a: &HttpRig, b: &HttpRig) {
+    let urls = format!(
+        r#"{{"streams-1":"http://{}","streams-2":"http://{}"}}"#,
+        a.addr, b.addr
+    );
+    fleet
+        .put(&Path::from("fleet/urls.json"), PutPayload::from(urls))
+        .await
+        .unwrap();
+}
+
 /// The split of `""` started on the actor `pair.a`, parked at its barrier with the append of record
 /// 2 held there, then released: the held append's status and headers, once the split published.
 pub(super) async fn split_with_a_held_append(
     pair: &Pair,
 ) -> (u16, std::collections::HashMap<String, String>) {
+    split_with_a_held_append_on(&pair.a).await
+}
+
+async fn split_with_a_held_append_on(
+    actor: &HttpRig,
+) -> (u16, std::collections::HashMap<String, String>) {
     let json = [("content-type", "application/json")];
-    let (status, _, _) = hreq(pair.a.addr, "PUT", STREAM, &json, b"").await;
+    let (status, _, _) = hreq(actor.addr, "PUT", STREAM, &json, b"").await;
     assert_eq!(status, 201, "the stream is created");
-    assert_eq!(append(pair.a.addr, 1).await.0, 204, "record 1");
-    let parent = pair
-        .a
-        .state
-        .shards
-        .open("")
-        .expect("the actor holds `\"\"`");
+    assert_eq!(append(actor.addr, 1).await.0, 204, "record 1");
+    let parent = actor.state.shards.open("").expect("the actor holds `\"\"`");
     let (reached, at_park) = tokio::sync::oneshot::channel();
     let (release, go) = tokio::sync::oneshot::channel();
     parent
         .gc_state()
         .gate
         .pause_at_park(PausePoint { reached, go });
-    let started = pair
-        .a
-        .state
-        .shards
-        .topology_ops()
-        .split(String::new())
-        .await;
+    let started = actor.state.shards.topology_ops().split(String::new()).await;
     assert!(started.is_ok(), "the split starts: {started:?}");
     tokio::time::timeout(BOUND, at_park)
         .await
@@ -307,7 +359,7 @@ pub(super) async fn split_with_a_held_append(
         release.send(()).unwrap();
     };
     let held = async {
-        futures_util::future::join(append(pair.a.addr, 2), released)
+        futures_util::future::join(append(actor.addr, 2), released)
             .await
             .0
     };
@@ -315,13 +367,11 @@ pub(super) async fn split_with_a_held_append(
         .await
         .expect("the held append is answered");
     let t0 = tokio::time::Instant::now();
-    while pair.a.state.shards.prefixes().shards.shards != ["0", "1"] {
+    while actor.state.shards.prefixes().shards.shards != ["0", "1"] {
         assert!(t0.elapsed() < BOUND, "the split publishes");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // The held append is answered once its own child opened; the publish opens both children
-    // and retires the parent before the split ends its intent.
-    intent_ended(&pair.a.state).await;
+    intent_ended(&actor.state).await;
     answer
 }
 
@@ -332,27 +382,31 @@ async fn records(addr: std::net::SocketAddr) -> serde_json::Value {
     serde_json::from_slice(&body).unwrap_or_default()
 }
 
-/// **A split's children are served by its actor at publish** (F2, T1). The run's case: the actor
-/// `streams-1` splits `""`, whose halves the ring gives to `streams-2`. An append held at the
-/// split's park is acked `204` by the actor's child, at the offset after record 1; the actor holds
-/// both children open, `streams-2` opens nothing, and the stream reads back both records at the
-/// actor. Red before F2: the actor's child opens are refused `NotOwner`, the held append is forwarded
-/// and `streams-2` opens a child cold.
+/// **A split places child 0 on its actor and sibling child 1 on an idle healthy peer** (#265 as
+/// amended). `streams-1` splits `""` while healthy idle `streams-2` is active: `0` stays on
+/// `streams-1` (opened locally) and `1` is placed directly on `streams-2` (never opened on
+/// `streams-1`). The held append on `STREAM` (in `1`) is forwarded to `streams-2`, which opens
+/// `1` and acks `204`; both records read back at either member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_splits_children_are_served_by_the_actor_at_publish() {
     let pair = Pair::new().await;
+    publish_urls(&pair.fleet, &pair.a, &pair.b).await;
+    pair.a
+        .state
+        .peer
+        .set_peer("streams-2", &format!("http://{}", pair.b.addr));
     let (status, headers) = split_with_a_held_append(&pair).await;
     let (a, b) = (&pair.a.state.shards, &pair.b.state.shards);
-    let opened = (a.is_open("0"), a.is_open("1"), b.open_count());
+    let owners = ["0", "1"].map(|p| pair.a.state.ownership.effective_owner(p).unwrap_or_default());
     assert_eq!(
-        (status, opened),
-        (204, (true, true, 0)),
-        "the held append's answer and who opened the children; headers {headers:?}"
+        (status, a.is_open("0"), a.is_open("1"), b.is_open("0"), b.is_open("1"), owners),
+        (204, true, false, false, true, ["streams-1", "streams-2"].map(str::to_string)),
+        "actor keeps 0, peer owns and serves 1; headers {headers:?}"
     );
     assert_eq!(
-        records(pair.a.addr).await,
+        records(pair.b.addr).await,
         serde_json::json!([{"n": 1}, {"n": 2}]),
-        "both records, at the actor"
+        "both records, at the sibling owner"
     );
     pair.shutdown().await;
 }
@@ -627,9 +681,7 @@ pub(super) async fn age_entries(
 /// actor, one child owned by each member, and the actor holding only its own child.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn exactly_one_child_returns_home_after_the_window() {
-    let pair = Pair::new().await;
-    let (status, _) = split_with_a_held_append(&pair).await;
-    assert_eq!(status, 204, "the held append");
+    let pair = Pair::both_born().await;
     let a = &pair.a.state;
     let t0 = tokio::time::Instant::now();
     while crate::topology::intent::read(&*a.data_store)
@@ -730,15 +782,35 @@ pub(super) async fn three_born_leaves_spread(
     first_due: bool,
 ) -> [String; 3] {
     let fleet = mem();
-    // The ring is the first `count` ordinal names that beat: a count of six over members 4-6.
-    let desired = r#"{"count":6,"epoch":1,"reason":"seed","computed_at_ms":0}"#;
-    fleet
-        .put(&Path::from("fleet/desired.json"), PutPayload::from(desired))
-        .await
-        .unwrap();
+    let data = mem();
+    let cell: CellOf<'_> = (&data, two_members, RigShard::default);
+    // Split twice on `streams-4` alone so `0`, `10` and `11` are all born on it (#265 fallback
+    // when no peer is yet eligible), then join `streams-5` and `streams-6`.
+    put_desired(&fleet, 4, 1).await;
+    let first = RigRuntime::incarnation(0);
+    super::fixture_members::seed_members(&fleet, &[("streams-4", &first)]).await;
+    let actor_rig = member(&fleet, cell, ("streams-4", &[""]), first, true).await;
+    store_topology(&actor_rig).await;
+    let t0 = tokio::time::Instant::now();
+    while actor_rig.state.ownership.ring_active().is_empty() {
+        assert!(t0.elapsed() < BOUND, "streams-4 publishes its view");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let move_ms =
+        i64::try_from(actor_rig.state.config.fleet.rebalance_move_cooldown_secs).unwrap() * 1000;
+    let window_ms =
+        i64::try_from(actor_rig.state.config.fleet.rebalance_return_secs).unwrap() * 1000;
+    split_on(&actor_rig, "", &["0", "1"]).await;
+    actor_rig.state.fleet.bearer().forget();
+    age_entries(&actor_rig.state, &["0", "1"], "streams-4", move_ms + 10_000).await;
+    split_on(&actor_rig, "1", &["0", "10", "11"]).await;
+    put_desired(&fleet, 6, 2).await;
     let names = ["streams-4", "streams-5", "streams-6"];
-    let rigs = booted_in_order(&fleet, &mem(), names).await;
-    store_topology(&rigs[0]).await;
+    let mut rigs = vec![actor_rig];
+    for (n, name) in names.iter().enumerate().skip(1) {
+        let rt = RigRuntime::incarnation(u64::try_from(n).unwrap());
+        rigs.push(member(&fleet, cell, (*name, &[""]), rt, true).await);
+    }
     for rig in &rigs {
         for (name, peer) in names.iter().zip(&rigs) {
             rig.state
@@ -746,29 +818,17 @@ pub(super) async fn three_born_leaves_spread(
                 .set_peer(name, &format!("http://{}", peer.addr));
         }
     }
+    let members: Vec<&HttpRig> = rigs.iter().collect();
+    super::fixture_members::joined(&fleet, &members, Duration::from_secs(60)).await;
     let t0 = tokio::time::Instant::now();
     while rigs
         .iter()
-        .any(|rig| rig.state.ownership.ring_active().len() < 3)
+        .any(|r| r.state.ownership.ring_active().len() < 3 || r.state.shards.prefixes().shards.version < 3)
     {
-        assert!(t0.elapsed() < BOUND, "every view names the three members");
+        assert!(t0.elapsed() < BOUND, "every member sees 3 peers and topology v3");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Setup only (the join ruling, Addendum 23 §2 (a)): every member is listed and no pin is
-    // pending before the actor splits `""`, which it holds as its ring home ([`booted_in_order`]).
-    let members: Vec<&HttpRig> = rigs.iter().collect();
-    super::fixture_members::joined(&fleet, &members, Duration::from_secs(60)).await;
     let actor = &rigs[0];
-    let move_ms =
-        i64::try_from(actor.state.config.fleet.rebalance_move_cooldown_secs).unwrap() * 1000;
-    let window_ms = i64::try_from(actor.state.config.fleet.rebalance_return_secs).unwrap() * 1000;
-    split_on(actor, "", &["0", "1"]).await;
-    // Past the move cooldown (the cell's next split may start), within the return window. Setup
-    // only: the actor forgets this split's births, as a restart would, so its stored window keeps
-    // `0` and `1` on it through the next split (a born child leaves its bearer after a cooldown).
-    actor.state.fleet.bearer().forget();
-    age_entries(&actor.state, &["0", "1"], "streams-4", move_ms + 10_000).await;
-    split_on(actor, "1", &["0", "10", "11"]).await;
     let split_at = actor.state.runtime.clock.monotonic();
     let owner = |p: &str| actor.state.ownership.effective_owner(p).unwrap_or_default();
     let ringed = ["0", "10", "11"].map(|p| {
@@ -819,29 +879,6 @@ pub(super) async fn three_born_leaves_spread(
         engine_shutdown(&rig.state).await;
     }
     holders
-}
-
-/// The members `names` over `fleet` and `data`, each with the one leaf `""`, booted in order, the
-/// first listed with its own boot id before the others boot. Setup only: `streams-4`, the ring's
-/// owner of `""` over any ring it is in, lists first, so no other member's cold boot pins `""` to
-/// itself. A sole leaf's pin stands under the tie rule (the lead's ruling L12 C, item 6), and the
-/// actor must hold `""` to split it: with `streams-5` listed first under load, the split was
-/// refused `NotOwner("streams-5")`.
-async fn booted_in_order(
-    fleet: &Arc<dyn ObjectStore>,
-    data: &Arc<dyn ObjectStore>,
-    names: [&str; 3],
-) -> Vec<HttpRig> {
-    let mut rigs = Vec::new();
-    for (n, name) in names.iter().enumerate() {
-        let runtime = RigRuntime::incarnation(u64::try_from(n).unwrap());
-        let cell: CellOf<'_> = (data, two_members, RigShard::default);
-        rigs.push(member(fleet, cell, (*name, &[""]), runtime, true).await);
-        if n == 0 {
-            super::fixture_members::listed_with_its_boot(&rigs[0], BOUND).await;
-        }
-    }
-    rigs
 }
 
 /// Step every rig's monotonic clock by `step` now and every 5 s of real time until the leaves
@@ -934,19 +971,20 @@ async fn a_tick_that_read_before_the_split_cannot_unpublish_its_children() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let t0 = tokio::time::Instant::now();
-    while children_of(&pair.a).iter().any(Option::is_none) {
-        assert!(t0.elapsed() < BOUND, "the actor opens both children");
+    while pair.a.state.shards.resident_incarnation("0").is_none() {
+        assert!(t0.elapsed() < BOUND, "the actor opens child 0");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let opened = children_of(&pair.a);
+    assert!(opened[0].is_some() && opened[1].is_none(), "actor holds only child 0: {opened:?}");
     tokio::time::sleep(Duration::from_secs(6)).await;
     let owners = |state: &crate::http::AppState| {
         ["0", "1"].map(|p| state.ownership.effective_owner(p).unwrap_or_default())
     };
     assert_eq!(
         (children_of(&pair.a), owners(a)),
-        (opened, ["streams-1", "streams-1"].map(str::to_string)),
-        "three ticks on, the actor serves both children as it opened them"
+        (opened, ["streams-1", "streams-2"].map(str::to_string)),
+        "three ticks on, the actor serves child 0 as it opened it and names streams-2 for child 1"
     );
     let t0 = tokio::time::Instant::now();
     while b.shards.prefixes().shards.version < 2 {
@@ -954,9 +992,9 @@ async fn a_tick_that_read_before_the_split_cannot_unpublish_its_children() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(
-        (b.shards.open_count(), owners(b)),
-        (0, ["streams-1", "streams-1"].map(str::to_string)),
-        "the member opens nothing and names the actor"
+        (b.shards.is_open("0"), owners(b)),
+        (false, ["streams-1", "streams-2"].map(str::to_string)),
+        "the member never opens child 0 and agrees on the split placement"
     );
     pair.shutdown().await;
 }

@@ -4,9 +4,7 @@
 //! `fleet::repository::bearer`). `fleet_birth`'s two members at the product's proportions: the actor bears both
 //! halves of the only leaf, whose ring home is the member that holds nothing.
 
-use super::fleet_birth::{
-    Pair, age_entries, intent_ended, split_with_a_held_append, three_born_leaves_spread,
-};
+use super::fleet_birth::{Pair, age_entries, intent_ended, three_born_leaves_spread};
 use std::time::Duration;
 
 /// Five fleet ticks: how long a planned return takes once its entry no longer holds its leaf.
@@ -16,9 +14,7 @@ const PASSES: Duration = Duration::from_secs(10);
 /// return window): `streams-1`, which held the only leaf, bore both children; `streams-2`, which
 /// holds nothing, is the ring's home of both.
 async fn born_on_the_bearer() -> Pair {
-    let pair = Pair::new().await;
-    let (status, _) = split_with_a_held_append(&pair).await;
-    assert_eq!(status, 204, "the held append");
+    let pair = Pair::both_born().await;
     intent_ended(&pair.a.state).await;
     let fleet = &pair.a.state.config.fleet;
     let windows = (
@@ -53,13 +49,13 @@ async fn children_within(a: &crate::http::AppState, within: Duration) -> [String
 async fn a_child_leaves_its_bearer_a_move_cooldown_after_its_birth() {
     let pair = born_on_the_bearer().await;
     let a = &pair.a.state;
-    age_entries(a, &["0", "1"], "streams-1", 50_000).await;
+    age_entries(a, &["0", "1"], "streams-1", 45_000).await;
     assert_eq!(
         children_within(a, PASSES).await,
         ["streams-1"; 2].map(str::to_string),
-        "10 s short of a move cooldown after their birth, five passes on, both children stay on their bearer"
+        "short of a move cooldown after their birth, five passes on, both children stay on their bearer"
     );
-    age_entries(a, &["0", "1"], "streams-1", 20_000).await;
+    age_entries(a, &["0", "1"], "streams-1", 25_000).await;
     assert_eq!(
         children_within(a, PASSES).await,
         ["streams-1", "streams-2"].map(str::to_string),
