@@ -307,11 +307,11 @@ impl Directory {
             }
             let keep: std::collections::HashSet<(u64, ObjectId)> =
                 live.iter().map(|e| (e.last, e.object)).collect();
-            for e in entries {
-                if !keep.contains(&(e.last, e.object)) {
-                    drop.push((*hash, e.last, e.object));
-                }
-            }
+            let covered = entries
+                .iter()
+                .filter(|e| !keep.contains(&(e.last, e.object)))
+                .map(|e| (*hash, e.last, e.object));
+            drop.extend(covered);
         }
         for (hash, last, object) in drop {
             self.remove(&hash, last, object);

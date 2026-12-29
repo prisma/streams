@@ -200,12 +200,7 @@ impl CommitTransaction<'_> {
                     crate::spill::gc::encode_head(&purged),
                 );
                 if !purged.owes() {
-                    let limit = self.engine.gc_state().settings().reclaim_batch.max(1);
-                    if let Ok(keys) = self.engine.all_stream_row_keys(hash, limit).await {
-                        for k in keys {
-                            self.batch.delete(k);
-                        }
-                    }
+                    self.stage_zero_owes_deletes(hash).await;
                 }
                 if let Some(usage) = usage {
                     self.rows
@@ -245,6 +240,16 @@ impl CommitTransaction<'_> {
             unsealed,
             usage: st.applied.usage.clone(),
         })
+    }
+
+    async fn stage_zero_owes_deletes(&mut self, hash: [u8; 16]) {
+        let limit = self.engine.gc_state().settings().reclaim_batch.max(1);
+        let Ok(keys) = self.engine.all_stream_row_keys(hash, limit).await else {
+            return;
+        };
+        for k in keys {
+            self.batch.delete(k);
+        }
     }
 }
 
