@@ -4582,7 +4582,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "c0a1bbbef4eb85da3801e99c157c4d810a9ce9757049d6995d86b9ef1d9ee584",
+    "function_sha256": "8fb36a9afded27d9938829defb98a8d637964226602306e1b756764bbc9aa59d",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/billing_queue_operations.rs",

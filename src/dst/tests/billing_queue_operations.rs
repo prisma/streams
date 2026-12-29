@@ -168,9 +168,10 @@ async fn a_request_counts_the_messages_it_moved_by_their_size() {
     // The views and one message: each message shown.
     let later = m.send(1, r#"{"body":"c","delayMs":3600000}"#).await;
     m.view(2, "/groups/default/failed").await;
-    // The retried, the failed and the scheduled message.
-    let page = m.view(1 + 2 + 1, "/groups/default/pending").await;
-    assert_eq!(page["messages"].as_array().unwrap().len(), 3, "{page}");
+    // The retried and the scheduled message (failed messages are omitted from
+    // /pending per Q-7A).
+    let page = m.view(1 + 1, "/groups/default/pending").await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2, "{page}");
     m.view(2, &format!("/messages/{big}")).await;
     let none = format!("{JOBS}/messages/none");
     m.refused("message_not_found", "GET", &none).await;

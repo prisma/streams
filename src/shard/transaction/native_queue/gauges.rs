@@ -14,7 +14,7 @@ impl CommitTransaction<'_> {
     /// Read the persisted gauges if this engine has not yet; settle the
     /// moves an earlier group staged: written if the shard log holds their
     /// generation, dropped if not (that group was rejected).
-    pub(super) async fn nq_load_gauges(&self, local: &StreamOverlay) -> Result<(), NqRefusal> {
+    pub(super) async fn nq_load_gauges(&mut self, local: &StreamOverlay) -> Result<(), NqRefusal> {
         let gauges = &self.engine.layout.queue_gauges;
         if gauges.loaded() {
             let Some(generation) = gauges.staged_generation() else {
@@ -47,6 +47,21 @@ impl CommitTransaction<'_> {
             .map_err(|e| NqRefusal::Internal(e.to_string()))?
         {
             rows.push((kv.key.to_vec(), kv.value.to_vec()));
+        }
+        let rebuild = queue_gauges::rebuild_key();
+        if rows.iter().any(|(k, _)| *k == rebuild) {
+            let rebuilt = self
+                .engine
+                .rebuild_queue_gauges()
+                .await
+                .map_err(NqRefusal::Internal)?;
+            self.batch.delete(&rebuild);
+            for (k, v) in &rebuilt {
+                self.batch.put(k, v);
+            }
+            self.extra_writes = true;
+            gauges.load(&rebuilt);
+            return Ok(());
         }
         gauges.load(&rows);
         Ok(())

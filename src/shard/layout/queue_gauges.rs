@@ -52,6 +52,7 @@ pub(crate) const W_MARKER: u64 = 58;
 const TAG: u8 = crate::keyspace::tag::QUEUE_GAUGE;
 const SHARD_ID: u8 = 16;
 const GENERATION_ID: u8 = 21;
+const REBUILD_ID: u8 = 22;
 const CONTAINER_ID: u8 = 32;
 /// The end of the ids gauges own.
 const CONTAINER_END: u8 = CONTAINER_ID + 1;
@@ -343,37 +344,59 @@ impl crate::shard::ShardEngine {
         out
     }
 
-    /// Append each split child's recomputed `'N'` rows to its routed sentinel rows (`Q-2`).
+    /// Mark each split child carrying rostered queues for lazy `'N'` gauge
+    /// rebuild on its first queue operation (zero store GETs during the
+    /// split pause, `Q-2`).
     pub(crate) async fn seed_split_queue_gauges<C>(
         &self,
         plan: &mut [(GaugeRows, C)],
     ) -> Result<(), String> {
         for (routed, _) in plan {
-            let hashes = roster_hashes(routed);
-            if hashes.is_empty() {
-                continue;
+            if !roster_hashes(routed).is_empty() {
+                routed.push((rebuild_key(), Vec::new()));
             }
-            let entries = self.read_queue_gauge_entries(&hashes).await?;
-            routed.extend(Self::encode_queue_gauge_seed(&entries));
         }
         Ok(())
     }
 
-    /// Append the merged shard's recomputed `'N'` rows from its sources' live queues (`Q-2`).
+    /// Mark a merged shard carrying rostered queues for lazy `'N'` gauge
+    /// rebuild on its first queue operation (`Q-2`).
     pub(crate) async fn seed_merge_queue_gauges(
-        sources: &[&Self],
+        _sources: &[&Self],
         merged: &mut Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<(), String> {
-        let hashes = roster_hashes(merged);
-        if hashes.is_empty() {
-            return Ok(());
+        if !roster_hashes(merged).is_empty() {
+            merged.push((rebuild_key(), Vec::new()));
         }
-        let mut entries = Vec::new();
-        for source in sources {
-            entries.extend(source.read_queue_gauge_entries(&hashes).await?);
-        }
-        merged.extend(Self::encode_queue_gauge_seed(&entries));
         Ok(())
+    }
+
+    /// Recompute persisted `'N'` (`QUEUE_GAUGE`) rows from this shard's own
+    /// `'Q'` roster and queue state rows (`Q-2`).
+    pub(crate) async fn rebuild_queue_gauges(&self) -> Result<GaugeRows, String> {
+        let from = crate::native_queue::keys::roster_prefix();
+        let mut to = from.clone();
+        if let Some(last) = to.last_mut() {
+            *last += 1;
+        }
+        let mut it = self
+            .db
+            .scan_with_options(from..to, &crate::native_queue::scan_options())
+            .await
+            .map_err(|e| format!("queue roster scan: {e}"))?;
+        let mut hashes = std::collections::BTreeSet::new();
+        while let Some(kv) = it
+            .next()
+            .await
+            .map_err(|e| format!("queue roster scan: {e}"))?
+        {
+            if let Some((_, hash)) = crate::native_queue::keys::decode_roster(&kv.key) {
+                hashes.insert(hash);
+            }
+        }
+        let hashes: Vec<[u8; 16]> = hashes.into_iter().collect();
+        let entries = self.read_queue_gauge_entries(&hashes).await?;
+        Ok(Self::encode_queue_gauge_seed(&entries))
     }
 
     /// Tests: this engine's queue gauges.
@@ -410,6 +433,12 @@ pub(crate) fn key_range() -> (Vec<u8>, Vec<u8>) {
 /// The row holding the generation of the gauge rows the shard log holds.
 pub(crate) fn generation_key() -> Vec<u8> {
     id_key(GENERATION_ID)
+}
+
+/// Marker written by split/merge into a child or merged shard carrying
+/// rostered queues so `nq_load_gauges` rebuilds `'N'` once on first queue op.
+pub(crate) fn rebuild_key() -> Vec<u8> {
+    id_key(REBUILD_ID)
 }
 
 /// The generation a generation row holds.
@@ -716,24 +745,35 @@ mod tests {
         let got = engine.read_queue_gauge_entries(&[A, B, C]).await.unwrap();
         assert_eq!(got, vec![(live.container(), 2 * W_ACTIVE)]);
 
-        // Also exercise split and merge seeding directly for `shard_queue_gauges`.
+        // Split/merge seeding marks children carrying rostered queues without
+        // reading queue state rows during the topology pause.
         let roster_a = (crate::native_queue::keys::roster(10, &A), Vec::new());
         let roster_b = (crate::native_queue::keys::roster(20, &B), Vec::new());
-        let mut plan = vec![(vec![roster_a.clone()], ()), (vec![roster_b.clone()], ())];
+        let mut plan = vec![(Vec::new(), ()), (vec![roster_b.clone()], ())];
         engine.seed_split_queue_gauges(&mut plan).await.unwrap();
-        let g0 = gauge();
-        g0.load(&plan[0].0);
-        assert_eq!(g0.shard(), 0);
-        let g1 = gauge();
-        g1.load(&plan[1].0);
-        assert_eq!(g1.shard(), 2 * W_ACTIVE);
+        assert!(plan[0].0.is_empty(), "child without roster gets no marker");
+        assert!(
+            plan[1].0.iter().any(|(k, _)| *k == rebuild_key()),
+            "child with roster gets rebuild marker"
+        );
 
-        let mut merged = vec![roster_a, roster_b];
+        let mut empty_merge = Vec::new();
+        crate::shard::ShardEngine::seed_merge_queue_gauges(&[&engine], &mut empty_merge)
+            .await
+            .unwrap();
+        assert!(empty_merge.is_empty());
+        let mut merged = vec![roster_a.clone(), roster_b.clone()];
         crate::shard::ShardEngine::seed_merge_queue_gauges(&[&engine], &mut merged)
             .await
             .unwrap();
+        assert!(merged.iter().any(|(k, _)| *k == rebuild_key()));
+
+        // `rebuild_queue_gauges` scans the shard's own roster and rebuilds `'N'`.
+        engine.db.put(&roster_a.0, &roster_a.1).await.unwrap();
+        engine.db.put(&roster_b.0, &roster_b.1).await.unwrap();
+        let rebuilt = engine.rebuild_queue_gauges().await.unwrap();
         let gm = gauge();
-        gm.load(&merged);
+        gm.load(&rebuilt);
         assert_eq!(gm.shard(), 2 * W_ACTIVE);
         engine.begin_close();
     }

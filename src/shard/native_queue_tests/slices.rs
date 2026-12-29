@@ -468,3 +468,50 @@ async fn a_queue_at_the_bound_still_claims_due_scheduled_and_retrying_messages_t
         (1, 0, 1, 0, 2)
     );
 }
+
+/// Regression test for `Q-2` lazy rebuild: when a shard carries the
+/// split/merge `'N'` rebuild marker and no `'N'` rows, `nq_load_gauges`
+/// rebuilds the exact sums from its `'Q'` roster, deletes the marker, and
+/// persists the rebuilt `'N'` rows on the first queue op.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn nq_load_gauges_rebuilds_and_persists_when_rebuild_marker_is_present() {
+    let (e, db, _c) = clocked("nq-slices-rebuild", QueueConfig::default()).await;
+    let keyed = |b: u8| SendMessage {
+        dedup_tag: Some([b; 16]),
+        ..msg("m")
+    };
+    op(&e, send_op(vec![keyed(1), keyed(2)])).await.unwrap();
+    let want = 2 * queue_gauges::W_DEDUP;
+    assert_eq!(e.layout.queue_gauges.shard(), want);
+
+    // Simulate a split/merge child: drop all `'N'` rows, plant the rebuild marker.
+    let (from, to) = queue_gauges::key_range();
+    let mut it = db.scan(from..to).await.unwrap();
+    let mut keys = Vec::new();
+    while let Some(kv) = it.next().await.unwrap() {
+        keys.push(kv.key.to_vec());
+    }
+    for k in keys {
+        db.delete(k).await.unwrap();
+    }
+    db.put(queue_gauges::rebuild_key(), Vec::new())
+        .await
+        .unwrap();
+    e.layout.queue_gauges.unload_for_tests();
+
+    op(&e, NqOp::Pause { paused: false }).await.unwrap();
+    assert_eq!(e.layout.queue_gauges.shard(), want);
+    assert!(
+        db.get(queue_gauges::rebuild_key()).await.unwrap().is_none(),
+        "rebuild marker must be removed once rebuilt"
+    );
+    assert_eq!(persisted(&db).await.shard(), want);
+
+    // Without the rebuild marker, `nq_load_gauges` trusts persisted `'N'` rows.
+    db.put(queue_gauges::key_range().0, 999u64.to_le_bytes())
+        .await
+        .unwrap();
+    e.layout.queue_gauges.unload_for_tests();
+    op(&e, NqOp::Pause { paused: false }).await.unwrap();
+    assert_eq!(e.layout.queue_gauges.shard(), 999);
+}
