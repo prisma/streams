@@ -218,6 +218,9 @@ impl ShardEngine {
             .flat_map(|i| i.footer.iter().map(|f| f.hash))
             .collect();
         let reclaimed = self.reclaimed_heads(hashes).await?;
+        for input in &mut read {
+            self.retain_located_footer(input, &reclaimed).await?;
+        }
         let mut built = merged(id, level, &read, &reclaimed)?;
         for input in &mut read {
             input.body = Bytes::new();
@@ -301,6 +304,35 @@ impl ShardEngine {
             footer,
         })
     }
+
+    /// Retain only footer entries that are either already covered by a
+    /// reclaimed head (so `kept_entries` drops and counts them) or still have
+    /// their `'J'` locator in this shard (`S-2`: excludes entries already
+    /// merged out of an inherited run on a sibling before a shard merge).
+    async fn retain_located_footer(
+        &self,
+        input: &mut Input,
+        reclaimed: &super::Reclaimed,
+    ) -> Result<(), FoldError> {
+        let mut live = Vec::with_capacity(input.footer.len());
+        for f in input.footer.drain(..) {
+            let covered = reclaimed.get(&f.hash).is_some_and(|&r| f.last < r);
+            if covered || self.has_locator(&f, input.pointer.id).await? {
+                live.push(f);
+            }
+        }
+        input.footer = live;
+        Ok(())
+    }
+
+    async fn has_locator(&self, f: &FooterEntry, id: ObjectId) -> Result<bool, FoldError> {
+        let key = crate::spill::postings::catalog::key(f, id);
+        self.db
+            .get(&key)
+            .await
+            .map(|v| v.is_some())
+            .map_err(|e| FoldError::Store(e.to_string()))
+    }
 }
 
 /// One input's run of `f`, decoded and checked against its footer entry.
@@ -372,14 +404,14 @@ pub(super) fn merged(
             if count == 0 {
                 continue;
             }
-            let ordinals: BTreeMap<_, _> = kept
+            let mut ordinals: BTreeMap<_, _> = kept
                 .iter()
                 .zip(0u32..)
                 .map(|(e, i)| ((e.object, e.chunk_off), i))
                 .collect();
             let mut cursors = Vec::new();
             for (input, f, ids) in sources {
-                let remap = ids.iter().map(|key| ordinals.get(key).copied()).collect();
+                let remap = ids.iter().map(|key| ordinals.remove(key)).collect();
                 let base = *input
                     .offsets
                     .get(&hash)

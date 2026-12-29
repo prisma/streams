@@ -343,9 +343,7 @@ async fn a_multipart_merge_streams_postings_larger_than_the_input_cap() {
             source: Source::Seeds(vec![(0, e, seed)]),
         });
         engine.put_verified(&mut built).await.unwrap();
-        fs.replace_set(|set| {
-            set.insert(claim.id, built.pointer);
-        });
+        publish_synthetic(engine, &built).await;
         first += u64::from(count);
     }
     let merged = engine.merge_once().await.unwrap().unwrap().unwrap();
@@ -486,9 +484,7 @@ async fn merge_excludes_oversized_bloom_suffix_and_packs_exact_suffix_within_bud
     engine.put_verified(&mut b1).await.unwrap();
     assert!(b1.pointer.len > 8 << 20);
     let obj1_id = c1.id;
-    fs.replace_set(|set| {
-        set.insert(obj1_id, b1.pointer);
-    });
+    publish_synthetic(engine, &b1).await;
 
     // Objects 2 & 3: small valid level-0 run-index objects; set `merge_bytes`
     // so their exact chronological suffix equals `item_cap` (`merge_bytes / 4`).
@@ -503,9 +499,7 @@ async fn merge_excludes_oversized_bloom_suffix_and_packs_exact_suffix_within_bud
             .unwrap();
         engine.put_verified(&mut b).await.unwrap();
         small_suffix = small_suffix.max(b.pointer.footer_off);
-        fs.replace_set(|set| {
-            set.insert(claim.id, b.pointer);
-        });
+        publish_synthetic(engine, &b).await;
     }
     fs.configure(|s| {
         s.merge_bytes = small_suffix * 4;
@@ -547,9 +541,7 @@ async fn select_merge_inputs_enforces_item_cap_and_half_budget() {
             .unwrap();
         engine.put_verified(&mut b).await.unwrap();
         small_off = small_off.max(b.pointer.footer_off);
-        fs.replace_set(|set| {
-            set.insert(claim.id, b.pointer);
-        });
+        publish_synthetic(engine, &b).await;
     }
     // item_cap = small_off, half_budget = 2 * small_off: 3 eligible objects with fan_in = 3 pack only 2.
     fs.configure(|s| s.merge_bytes = small_off * 4);
@@ -580,8 +572,8 @@ async fn select_merge_inputs_enforces_item_cap_and_half_budget() {
     );
     fs.replace_set(|set| {
         set.retain(|_, p| p.level == 0);
-        set.insert(claim_med.id, b_med.pointer);
     });
+    publish_synthetic(engine, &b_med).await;
     fs.configure(|s| {
         s.fan_in = [2, 2];
         s.merge_bytes = (med_off - 1) * 4;
@@ -591,4 +583,140 @@ async fn select_merge_inputs_enforces_item_cap_and_half_budget() {
         "item_cap (merge_bytes / 4) must exclude medium object even when sum <= half_budget"
     );
     engine.begin_close();
+}
+
+async fn publish_synthetic(engine: &Arc<crate::shard::ShardEngine>, built: &super::Built) {
+    let mut batch = slatedb::WriteBatch::new();
+    super::stage_locators(&mut batch, built).unwrap();
+    batch.put(
+        crate::spill::runindex::pointer_key(built.pointer.id),
+        crate::spill::runindex::encode_pointer(&built.pointer),
+    );
+    engine.db.write(batch).await.unwrap();
+    engine.fold_state().replace_set(|set| {
+        set.insert(built.pointer.id, built.pointer.clone());
+    });
+}
+
+/// Regression test for `S-2`: after a split (`CopyToBoth` on `'I'`), an
+/// asymmetric L0->L1 merge on one child, and a shard merge (`MergeRule::Union`
+/// on `'I'`), the merged shard holds an inherited L0 run `R0` whose `'J'`
+/// locator for stream `h0` was already deleted by the child's merge. Merging
+/// `R0` on the merged shard must NOT resurrect `h0` (nor duplicate `'J'`
+/// locators).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn merge_skips_unlocated_inherited_runs() {
+    use crate::shard::seal::tests::append_lane;
+    use crate::spill::gc::{Head, encode_head, head_key};
+    use crate::spill::postings::catalog;
+
+    let rig = rig_with("s2-merge-dup", manual(), 0, Duration::from_millis(2)).await;
+    let engine = &rig.engine;
+    engine.fold_state().configure(|s| {
+        s.auto = false;
+        s.fan_in = [2, 2];
+    });
+    let (h0, h1, h_trim) = ([0x51; 16], [0x52; 16], [0x53; 16]);
+    for round in 0..2u8 {
+        for h in [h0, h1, h_trim] {
+            append_lane(engine, h, "ka", vec![Bytes::from(vec![round, 1])]).await;
+            append_lane(engine, h, "kb", vec![Bytes::from(vec![round, 2])]).await;
+        }
+        engine.seal_once(Trigger::Requested).await.unwrap();
+        engine.fold_once().await.unwrap();
+    }
+    let l0: Vec<Pointer> = engine.fold_state().set().values().cloned().collect();
+    assert_eq!(l0.len(), 2);
+    let r0 = &l0[0];
+    let f0 = engine.fetch_footer(r0).await.unwrap();
+    let f_h0 = f0.iter().find(|f| f.hash == h0).unwrap();
+    let f_trim = f0.iter().find(|f| f.hash == h_trim).unwrap();
+    engine.db.delete(catalog::key(f_h0, r0.id)).await.unwrap();
+    engine.db.delete(catalog::key(f_trim, r0.id)).await.unwrap();
+    engine
+        .db
+        .put(
+            head_key(&h_trim),
+            encode_head(&Head::trimming(f_trim.last, f_trim.last)),
+        )
+        .await
+        .unwrap();
+
+    let l1 = engine.merge_once().await.unwrap().unwrap().unwrap();
+    let l1_footer = engine.fetch_footer(&l1).await.unwrap();
+    let h0_l1 = l1_footer.iter().find(|f| f.hash == h0).unwrap();
+    let trim_l1 = l1_footer.iter().find(|f| f.hash == h_trim).unwrap();
+    assert_eq!(
+        h0_l1.entries, 1,
+        "r0's already-merged h0 entry must not be resurrected into L1"
+    );
+    assert_eq!(
+        trim_l1.entries, 1,
+        "r0's already-merged h_trim entry with reclaimed == last must not be resurrected"
+    );
+    engine.begin_close();
+}
+
+/// Defense-in-depth for `S-2`: when two mixed-key inputs carry the exact same
+/// `(object, chunk_off)` chunk, `merged()` assigns its ordinal to at most one
+/// posting cursor so L1->L2 compaction never wedges with `invalid posting stream`.
+#[test]
+fn merged_assigns_duplicate_mixed_key_chunk_ordinal_once() {
+    let h0 = [0x51; 16];
+    let mut e = entry(77, 0, 1);
+    e.keys = KeySummary::Keys(vec![1, 2]);
+    e.page_count = 2;
+    let make_indexed = |seq: u64| {
+        let mut w = ObjectWriter::new();
+        w.push_indexed(h0, std::slice::from_ref(&e), 2).unwrap();
+        let b = finish(
+            ObjectId {
+                home: 0,
+                epoch: 1,
+                seq,
+            },
+            w,
+            1,
+            1,
+            Orphans::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let base = format::posting_len(2);
+        let body = Bytes::from(b.bytes);
+        let split = body.len() - TRAILER_LEN;
+        let (trailer, crc) = format::decode_trailer(&body[split..]).unwrap();
+        let start = usize::try_from(trailer.footer_off - base).unwrap();
+        let footer = format::checked_footer(&body[start..split], &trailer, crc).unwrap();
+        Input {
+            pointer: b.pointer,
+            path: String::new(),
+            base,
+            offsets: BTreeMap::from([(h0, 0)]),
+            body,
+            footer,
+        }
+    };
+    let dup_inputs = [make_indexed(80), make_indexed(81)];
+    let built = merged(
+        ObjectId {
+            home: 0,
+            epoch: 1,
+            seq: 82,
+        },
+        2,
+        &dup_inputs,
+        &Reclaimed::new(),
+    )
+    .unwrap()
+    .unwrap();
+    let super::postings::Source::Runs(cursors) = &built.segments[0].source else {
+        panic!("expected runs source");
+    };
+    assert_eq!(cursors[0].remap, vec![Some(0)]);
+    assert_eq!(
+        cursors[1].remap,
+        vec![None],
+        "duplicate mixed-key chunk must be claimed by at most one cursor"
+    );
 }
