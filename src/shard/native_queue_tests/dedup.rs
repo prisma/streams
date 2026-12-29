@@ -175,6 +175,7 @@ async fn intra_batch_duplicate_dedup_keys_enqueue_once_and_charge_one_slot() {
         Ok(vec![(0, true)]),
         "subsequent batch must also deduplicate to the first offset"
     );
+    assert_eq!(state(&db).await.counters.duplicates, 3);
 }
 
 /// Regression test for `Q-8B` (send path): (1) forgetting expired dedup keys

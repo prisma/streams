@@ -301,8 +301,8 @@ impl QueueSnapshot<'_> {
             return Ok((from, Vec::new()));
         }
         match self.sealed(from, sealed_end).await {
-            Ok(pages) if pages.first().is_some_and(|first| first.0 == from) => Ok((from, pages)),
-            Ok(_) | Err(RangeReadError::Corrupt(RecordCorruption::Missing { .. })) => {
+            Ok(pages) => Ok((from, pages)),
+            Err(RangeReadError::Corrupt(RecordCorruption::Missing { .. })) => {
                 let Some(reclaimed) = self.trimmed_reclaimed().await else {
                     return Err(NqRefusal::ReadFailed("a sealed page is missing".to_owned()));
                 };
@@ -313,9 +313,6 @@ impl QueueSnapshot<'_> {
                     return Ok((reclaimed, Vec::new()));
                 }
                 let pages = self.sealed(reclaimed, sealed_end).await.map_err(unread)?;
-                if pages.first().is_none_or(|first| first.0 != reclaimed) {
-                    return Err(NqRefusal::ReadFailed("a sealed page is missing".to_owned()));
-                }
                 Ok((reclaimed, pages))
             }
             Err(e) => Err(unread(e)),

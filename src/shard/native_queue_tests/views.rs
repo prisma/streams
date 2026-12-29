@@ -523,4 +523,24 @@ async fn concurrent_trim_and_fold_turns_stale_snapshot_reads_into_reclaimed() {
     assert_eq!((shown(&full_items), full_next), (Vec::new(), None));
     let (past_items, past_next) = stale_past.pending(None, 10).await.unwrap();
     assert_eq!((shown(&past_items), past_next), (Vec::new(), None));
+
+    // Genuine missing sealed page at `offset == 0 == reclaimed` must still
+    // surface `ReadFailed`, never `Reclaimed`.
+    let (e3, _db3, _c3) = clocked("nq-view-q7b-corrupt", QueueConfig::default()).await;
+    op(&e3, send_op(vec![msg("0")])).await.unwrap();
+    seal(&e3).await;
+    let corrupt_view = snapshot(&e3).await;
+    {
+        let mut dir = e3.layout.seal.directory.write().unwrap();
+        let entry = dir.from(&HASH, 0, 1)[0].clone();
+        dir.remove(&HASH, entry.last, entry.object);
+    }
+    assert!(matches!(
+        corrupt_view.message(0).await,
+        Err(NqRefusal::ReadFailed(_))
+    ));
+    assert!(matches!(
+        corrupt_view.pending(None, 10).await,
+        Err(NqRefusal::ReadFailed(_))
+    ));
 }
