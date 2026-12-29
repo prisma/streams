@@ -877,3 +877,46 @@ async fn slow_path_claim_until_keeps_backed_bytes_and_sole_reader_progress() {
         (0, 0)
     );
 }
+
+/// Releasing project read bytes (as `ReadHold::take_split` does when rolling
+/// back a project reservation after an instance refusal) must immediately wake
+/// a sibling waiter blocked on `ReadRefusal::Project` without waiting for an
+/// unrelated instance release (`W-4`), and must not spin an instance-blocked
+/// waiter.
+#[tokio::test(start_paused = true, crate = "crate::test_rt")]
+async fn project_release_wakes_project_blocked_waiter_immediately() {
+    let ctl = ctl(4); // 1 MiB instance read memory
+    let registry = QuotaRegistry::default();
+    let id = project(&registry);
+    let line = MIB;
+
+    // 900 KiB held in instance memory by another tenant; 124 KiB free.
+    let other = ReadHold::try_reserve(&ctl, None, 0, 900 * KIB).unwrap();
+    let proj = registry.read_bytes(&id).unwrap();
+    // Transient project reservation (mirrors A holding project bytes before
+    // failing instance try_take and rolling back via `project.release`).
+    assert!(proj.try_reserve(1000 * KIB, line));
+
+    let started = tokio::time::Instant::now();
+    let wait_b = ReadHold::reserve(&ctl, registry.read_bytes(&id), line, 64 * KIB);
+    let rollback_a = async {
+        tokio::task::yield_now().await;
+        proj.release(1000 * KIB);
+    };
+    let (res_b, ()) = futures_util::future::join(wait_b, rollback_a).await;
+    let hold_b = res_b.expect("B fits both ledgers once A rolls back project bytes");
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "B must wake on project release instead of timing out"
+    );
+    drop(hold_b);
+
+    // An instance-blocked waiter (A asking for 200 KiB while 900 KiB is held)
+    // must stay parked on instance memory and not spin on project releases.
+    let started_a = tokio::time::Instant::now();
+    let res_a = ReadHold::reserve(&ctl, registry.read_bytes(&id), line, 200 * KIB).await;
+    assert_eq!(res_a.err(), Some(ReadRefusal::Instance));
+    assert_eq!(started_a.elapsed(), READ_MEMORY_WAIT);
+    drop(other);
+}

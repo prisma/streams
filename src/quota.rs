@@ -124,6 +124,7 @@ pub(crate) struct ProjectAdmission {
     /// EXACT page bytes this project's reads reserve at admission and
     /// their response bodies hold until each body ends (`read_reservation`).
     read_held: AtomicU64,
+    read_released: tokio::sync::Notify,
     // Durable-write pressure:
     /// Encoded frame bytes committed but not yet absorbed —
     /// stream-incarnation-safe attribution via StreamPressureBinding,
@@ -590,6 +591,7 @@ impl QuotaRegistry {
             retained_sse_bytes: AtomicU64::new(0),
             buffered_body_bytes: AtomicU64::new(0),
             read_held: AtomicU64::new(0),
+            read_released: tokio::sync::Notify::new(),
             unabsorbed_frame_bytes: AtomicU64::new(0),
             dirty_streams: AtomicU64::new(0),
             memory_latch: std::sync::atomic::AtomicU8::new(0),

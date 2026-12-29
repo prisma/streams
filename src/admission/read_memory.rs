@@ -412,16 +412,32 @@ impl ReadHold {
             return Ok(first);
         }
         loop {
-            // Registered before the retry, so a release between the two is
-            // never missed; every release in either ledger notifies.
-            let mut released = Box::pin(memory.released.notified());
-            released.as_mut().enable();
+            // Registered before the retry so a release between the check and
+            // parking is never missed. Wait on the ledger that refused this
+            // attempt: rolling back a project reservation on instance refusal
+            // wakes sibling project-blocked waiters without spinning this
+            // instance-blocked attempt.
+            let mut inst_released = Box::pin(memory.released.notified());
+            inst_released.as_mut().enable();
+            let mut proj_released = project.map(|p| {
+                let mut n = Box::pin(p.released().notified());
+                n.as_mut().enable();
+                n
+            });
             let next = req();
             let refusal = match Self::take_split(memory, project, line, next) {
                 Ok(()) => return Ok(next),
                 Err(refusal) => refusal,
             };
-            if tokio::time::timeout_at(deadline, released).await.is_err() {
+            let timed_out = match (refusal, proj_released.as_mut()) {
+                (ReadRefusal::Project, Some(n)) => {
+                    tokio::time::timeout_at(deadline, n).await.is_err()
+                }
+                _ => tokio::time::timeout_at(deadline, inst_released)
+                    .await
+                    .is_err(),
+            };
+            if timed_out {
                 memory.refused.fetch_add(1, Ordering::Relaxed);
                 return Err(refusal.counted(project));
             }
@@ -465,9 +481,9 @@ impl ReadHold {
         if req.mem == 0 || memory.try_take(req.mem, req.strict_mem) {
             return Ok(());
         }
-        // Undone without a notification: one would wake this read's own
-        // wait at once. A read the transient reservation kept out of the
-        // project's line is woken by the next release, with this one.
+        // Roll back the project reservation: `project.release` notifies
+        // sibling project-blocked waiters without waking this attempt's own
+        // `ReadRefusal::Instance` wait on `memory.released`.
         if let Some(project) = project {
             project.release(req.proj);
         }
@@ -607,7 +623,6 @@ impl ReadHold {
         if let Some(project) = &self.project {
             project.release(state);
         }
-        self.ctl.inner.read_memory.released.notify_waiters();
     }
 
     /// The request waits for data: nothing is materialized while it waits,

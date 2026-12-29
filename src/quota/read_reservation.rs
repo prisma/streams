@@ -82,7 +82,8 @@ impl ProjectReadBytes {
         self.admission.read_held.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Release `bytes` this handle's holder reserved or charged.
+    /// Release `bytes` this handle's holder reserved or charged, waking
+    /// sibling reads parked on this project's read-memory line.
     pub(crate) fn release(&self, bytes: u64) {
         let held = &self.admission.read_held;
         let mut now = held.load(Ordering::Relaxed);
@@ -94,6 +95,12 @@ impl ProjectReadBytes {
         ) {
             now = moved;
         }
+        self.admission.read_released.notify_waiters();
+    }
+
+    /// Notified whenever this project releases reserved or charged read bytes.
+    pub(crate) fn released(&self) -> &tokio::sync::Notify {
+        &self.admission.read_released
     }
 
     /// The project's read bytes now.
