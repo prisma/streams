@@ -947,20 +947,12 @@ impl LiveFeed {
                 payload_len: r.payload.len() as u32,
             });
         }
-        let solo = self.subscribers.load(Ordering::Relaxed) <= 1;
         let mut st = self.st.lock().unwrap();
         // Head advances to the SCANNED boundary even with zero matches
         // (finding 2: filtered lanes always progress).
         st.head = st.head.max(scan_to);
-        if solo {
-            // Solo drives retain nothing. While retained batches from an
-            // earlier SHARED period are still draining to the survivor,
-            // the floor MUST NOT jump to head: that would strand the
-            // survivor's unread retained batch below the floor and
-            // disconnect it as lagged (follow-up review finding 4).
-            if st.batches.is_empty() {
-                st.floor = st.head;
-            }
+        if self.is_solo(&st) {
+            st.floor = st.head;
             return DriveOutcome::Solo {
                 records: prepared,
                 scan_to,

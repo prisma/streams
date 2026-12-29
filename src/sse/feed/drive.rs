@@ -237,4 +237,12 @@ impl LiveFeed {
             }
         }
     }
+
+    /// Whether this drive may return records straight to its caller without
+    /// retaining them: fewer than two subscribers and no earlier shared
+    /// batches still draining, checked under `st` so `subscribe_locked`'s
+    /// `SeqCst` attach cannot slip between the count check and `st.head`.
+    pub(super) fn is_solo(&self, st: &super::FeedState) -> bool {
+        self.subscribers.load(Ordering::SeqCst) < 2 && st.batches.is_empty()
+    }
 }

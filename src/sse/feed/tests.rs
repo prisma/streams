@@ -5,6 +5,7 @@ mod fixture;
 mod project_cap;
 mod read_error;
 mod retry;
+mod solo_hole;
 use super::*;
 use std::sync::atomic::AtomicBool;
 
@@ -399,17 +400,13 @@ async fn survivor_drains_retained_batches_after_drop_to_one() {
         ),
         "survivor must drain the intact retained batch"
     );
-    // The survivor drives solo for NEW appends: no new retention,
-    // and the floor must NOT jump past the still-unread ring.
+    // While the earlier shared batch is still draining, a new drive
+    // retains `[3, 5)` contiguously so `[floor, head)` never has a hole
+    // and the floor does NOT jump past the still-unread ring.
     src.frontier.store(5, Ordering::Relaxed);
     match feed.drive_once().await {
-        Some(DriveOutcome::Solo {
-            records, scan_to, ..
-        }) => {
-            assert_eq!(records.len(), 2, "solo drive reads offsets 3,4");
-            assert_eq!(scan_to, 5);
-        }
-        other => panic!("expected Solo, got {}", outcome_name(&other)),
+        Some(DriveOutcome::Published) => {}
+        other => panic!("expected Published, got {}", outcome_name(&other)),
     }
     assert_eq!(feed.head(), 5);
     assert_eq!(
@@ -417,17 +414,22 @@ async fn survivor_drains_retained_batches_after_drop_to_one() {
         0,
         "draining floor stays put — the survivor is not lagged"
     );
-    // The old retained batch is STILL consumable (not stranded
-    // below a jumped floor).
+    // Both the old retained batch and the new batch are consumable.
     assert!(
         matches!(
             feed.take_visible(0), Take::Batch { batch, .. } if batch.records.len() == 3
         ),
-        "retained batch survives the solo drive"
+        "retained batch survives the follow-up drive"
+    );
+    assert!(
+        matches!(
+            feed.take_visible(3), Take::Batch { batch, .. } if batch.records.len() == 2
+        ),
+        "new batch is contiguous with the draining ring"
     );
     // Once the survivor's cursor passes the ring, it is AT the
-    // head — and the drain-release popped the passed batch,
-    // returning its reservation to the process budget.
+    // head — and the drain-release popped both passed batches,
+    // returning their reservations to the process budget.
     assert!(matches!(feed.take_visible(5), Take::AtHead));
     assert_eq!(feed.retained(), 0, "the passed batch was released");
     assert_eq!(
