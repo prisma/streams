@@ -243,3 +243,29 @@ async fn a_ring_read_inspects_no_batch_that_ends_at_its_window_start() {
     assert_eq!(hit.last_offset, Some(2));
     assert!(engine.ring_read(&handle, scan(1), None).is_none());
 }
+
+/// Regression test for `W-5`: `forget_stream` on a purged stream must release
+/// its tail-ring batches and FIFO pins (leaving other live streams intact) so
+/// purged handles do not leak tail-ring memory on write-idle shards.
+#[tokio::test(crate = "crate::test_rt")]
+async fn forget_stream_releases_tail_ring_batches_without_touching_neighbors() {
+    let engine = engine(16 * 1024).await;
+    let purged = engine.stream_handle([0xA1; 16]).await.unwrap();
+    let live = engine.stream_handle([0xA2; 16]).await.unwrap();
+    engine.ring_publish(&purged, &frames(0, 1, 1024));
+    engine.ring_publish(&purged, &frames(1, 1, 1024));
+    engine.ring_publish(&live, &frames(0, 1, 1024));
+    assert_eq!(engine.ring_resident_bytes(), 3 * 1024);
+
+    engine.forget_stream(&purged.hash);
+
+    assert_eq!(pins(&purged), 0, "purged handle must drop all FIFO pins");
+    assert_eq!(ring_bytes(&purged), (0, 0), "purged ring must be drained");
+    assert_eq!(
+        engine.ring_resident_bytes(),
+        1024,
+        "only live neighbor's batch stays resident"
+    );
+    assert_eq!(pins(&live), 1);
+    assert_eq!(batch_starts(&live), vec![0]);
+}

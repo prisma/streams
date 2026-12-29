@@ -165,6 +165,29 @@ impl ShardEngine {
         Some(handle)
     }
 
+    /// Release every tail-ring batch held for `hash` when its stream is purged
+    /// (`forget_stream`, `W-5`), so evicting its handle from `ResidentMap`
+    /// never leaves batches pinned in `ring_fifo` on write-idle shards.
+    pub(super) fn ring_forget(&self, hash: &[u8; 16]) {
+        let mut released: Option<(Arc<StreamHandle>, usize)> = None;
+        {
+            let Ok(mut fifo) = self.ring_fifo.lock() else {
+                return;
+            };
+            fifo.retain(|handle| {
+                if &handle.hash != hash {
+                    return true;
+                }
+                let entry = released.get_or_insert_with(|| (handle.clone(), 0));
+                entry.1 += 1;
+                false
+            });
+        }
+        if let Some((handle, batches)) = released {
+            self.ring_give_up(&handle, batches);
+        }
+    }
+
     /// Drop the `batches` oldest batches of `handle`'s ring, whose FIFO entries are gone.
     fn ring_give_up(&self, handle: &StreamHandle, batches: usize) {
         let Ok(mut ring) = handle.ring.lock() else {

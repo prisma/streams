@@ -463,11 +463,12 @@ impl ShardEngine {
         ObjectClaim { gc, id }
     }
 
-    /// A purged stream leaves the engine: its handle and its hold.
+    /// A purged stream leaves the engine: its handle, its ring batches, and its hold.
     pub(crate) fn forget_stream(&self, hash: &[u8; 16]) {
         if let Ok(mut map) = self.streams.lock() {
             map.evict(hash);
         }
+        self.ring_forget(hash);
         self.layout.forget_unsealed(hash);
     }
 
