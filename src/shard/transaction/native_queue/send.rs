@@ -231,15 +231,17 @@ impl CommitTransaction<'_> {
                 available_at.to_le_bytes().to_vec(),
             );
             st.state.scheduled += 1;
-        } else if st.state.lane_expire_at == 0 {
-            // No untaken immediate message was due to expire: this one is
-            // the lane's first, and expires here.
-            st.state.lane_expire_at = t + st.state.cfg.retention_ms;
         }
         if inline {
             st.state.next_inline_id += 1;
             st.state.inline_bytes += u64::from(bytes);
         } else {
+            if st.state.lane_expire_at == 0 {
+                // No stream-backed lane page was due to expire: this one is
+                // the lane's first (immediate or large scheduled), and arms
+                // lane expiry so cancelled/skipped markers still drain (`Q-5B`).
+                st.state.lane_expire_at = t + st.state.cfg.retention_ms;
+            }
             if is_scheduled(m, t) {
                 self.nq_mark(&hash, st, keys::SKIP_SCHEDULED, id);
             }

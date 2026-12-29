@@ -16,6 +16,8 @@ type Pending = (&'static str, fn(&mut StateRow));
 
 fn clear_counts(s: &mut StateRow) {
     s.queued_messages = 0;
+    s.queued_bytes = 0;
+    s.cleanup_markers = 0;
     s.leased = 0;
     s.retrying = 0;
     s.failed = 0;
@@ -31,8 +33,10 @@ async fn the_roster_holds_a_queue_while_any_one_count_is_pending() {
         None,
         "a new empty queue is off the roster"
     );
-    let cases: [Pending; 5] = [
+    let cases: [Pending; 7] = [
         ("queued", |s| s.queued_messages = 1),
+        ("queued_bytes", |s| s.queued_bytes = 1),
+        ("cleanup_markers", |s| s.cleanup_markers = 1),
         ("leased", |s| s.leased = 1),
         ("retrying", |s| s.retrying = 1),
         ("failed", |s| s.failed = 1),
@@ -426,4 +430,67 @@ async fn a_sweep_raises_each_families_floor_to_its_next_live_entry() {
         c + 60_000,
         "lease floor raised to the next live lease"
     );
+}
+
+/// Regression test for `Q-5A` and `Q-5B`:
+/// - Cancelling an untaken immediate message leaves `queued_bytes > 0` and
+///   `cleanup_markers > 0`; the queue must stay rostered so `nq_sweep_lane`
+///   advances the frontier and reclaims `queued_bytes` and markers.
+/// - Sending a large (`> 2 KiB`) non-inline scheduled message must arm
+///   `lane_expire_at` so cancelling it still lets `nq_sweep_lane` clear its
+///   `SKIP_SCHEDULED` marker and advance the frontier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn cancelled_lane_and_large_scheduled_messages_stay_rostered_until_swept() {
+    // Q-5A: untaken immediate message cancelled with no other live messages.
+    let (e, db, c) = clocked("nq-q5a-cancel-roster", QueueConfig::default()).await;
+    op(&e, send_op(vec![msg("imm")])).await.unwrap();
+    assert_eq!(
+        op(&e, NqOp::Cancel { offsets: vec![0] })
+            .await
+            .unwrap()
+            .count(),
+        1
+    );
+    let s = state(&db).await;
+    assert_eq!(s.queued_messages, 0);
+    assert!(s.queued_bytes > 0 && s.cleanup_markers == 1);
+    assert_eq!(
+        roster(&db).await,
+        Some(c + RETENTION),
+        "Q-5A: cancelled untaken immediate message must keep queue rostered"
+    );
+    set_clock(&db, c + RETENTION).await;
+    assert_eq!(swept(&e).await.0, None);
+    let s = state(&db).await;
+    assert_eq!((s.frontier, s.queued_bytes, s.cleanup_markers), (1, 0, 0));
+    assert_eq!(roster(&db).await, None);
+
+    // Q-5B: large (> 2 KiB) non-inline scheduled message cancelled before due.
+    let (e2, db2, c2) = clocked("nq-q5b-large-sched", QueueConfig::default()).await;
+    let large = SendMessage {
+        deliver_at: Some(c2 + 60_000),
+        ..msg(&super::reads::noise(4_096, 7))
+    };
+    op(&e2, send_op(vec![large])).await.unwrap();
+    assert_eq!(
+        state(&db2).await.lane_expire_at,
+        c2 + RETENTION,
+        "Q-5B: stream-backed scheduled message must arm lane_expire_at"
+    );
+    assert_eq!(
+        op(&e2, NqOp::Cancel { offsets: vec![0] })
+            .await
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(roster(&db2).await, Some(c2 + RETENTION));
+    set_clock(&db2, c2 + RETENTION).await;
+    assert_eq!(swept(&e2).await.0, None);
+    let s2 = state(&db2).await;
+    assert_eq!(
+        (s2.frontier, s2.cleanup_markers, s2.lane_expire_at),
+        (1, 0, 0)
+    );
+    assert_eq!(roster(&db2).await, None);
 }

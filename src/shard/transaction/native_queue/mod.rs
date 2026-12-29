@@ -222,6 +222,8 @@ impl CommitTransaction<'_> {
     pub(super) fn nq_roster_target(st: &NativeStage, t: i64, sweep: Option<bool>) -> Option<i64> {
         let s = &st.state;
         let pending = s.queued_messages > 0
+            || s.queued_bytes > 0
+            || s.cleanup_markers > 0
             || s.leased > 0
             || s.retrying > 0
             || s.failed > 0
