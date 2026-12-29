@@ -846,6 +846,7 @@ impl Registry {
         let raw = serde_json::to_vec(&desc)
             .map_err(|_| invalid_descriptor(&desc.name, "unencodable descriptor"))?;
         let seen = self.cache_claim(&sref);
+        let guard = self.invalidate_on_drop(&sref);
         match self
             .store
             .put_opts(
@@ -856,11 +857,12 @@ impl Registry {
             .await
         {
             Ok(put) => {
+                guard.disarm();
                 self.cache_settle_created(&sref, seen, &desc, put.e_tag);
                 Ok((true, desc))
             }
             Err(object_store::Error::AlreadyExists { .. }) => {
-                self.invalidate(&sref);
+                guard.invalidate_now();
                 let existing =
                     self.get(&sref)
                         .await?
@@ -894,6 +896,7 @@ impl Registry {
         }
         let body = serde_json::to_vec(&fresh)
             .map_err(|_| invalid_descriptor(&fresh.name, "unencodable descriptor"))?;
+        let _inv = self.invalidate_on_drop(sref);
         for _ in 0..5 {
             let got = match self.store.get(&desc_path(&self.cell, sref)).await {
                 Ok(r) => r,
@@ -909,7 +912,6 @@ impl Registry {
             let raw = got.bytes().await?;
             let current: StreamDesc = decode_desc(&raw, Some(sref))?;
             if !still_dead(&current) {
-                self.invalidate(sref);
                 return Ok((false, current));
             }
             self.record_replaced(&current).await?;
@@ -924,7 +926,6 @@ impl Registry {
                 .await
             {
                 Ok(_) => {
-                    self.invalidate(sref);
                     return Ok((true, fresh));
                 }
                 Err(object_store::Error::Precondition { .. }) => continue,
@@ -1042,6 +1043,7 @@ impl Registry {
             let mode = ConditionalUpdateToken::from_etag(etag)
                 .map_err(MutationError::MissingConditionalToken)?
                 .mode();
+            let _inv = self.invalidate_on_drop(sref);
             let write = async {
                 #[cfg(test)]
                 if self.take_fail_next_put(sref) {
@@ -1064,7 +1066,6 @@ impl Registry {
             .await;
             match write {
                 Ok(_) => {
-                    self.invalidate(sref);
                     return Ok(MutationResult::Applied(result));
                 }
                 // Precondition conflict: another writer moved the

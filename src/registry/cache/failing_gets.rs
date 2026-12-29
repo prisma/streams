@@ -26,6 +26,7 @@ pub(crate) struct FailingGets {
     pub(crate) inner: Arc<dyn ObjectStore>,
     rule: Mutex<Rule>,
     pause_after_create: Mutex<Option<PauseHook>>,
+    fail_put_after_commit: Mutex<bool>,
 }
 
 impl FailingGets {
@@ -34,6 +35,7 @@ impl FailingGets {
             inner,
             rule: Mutex::default(),
             pause_after_create: Mutex::new(None),
+            fail_put_after_commit: Mutex::new(false),
         })
     }
 
@@ -44,6 +46,12 @@ impl FailingGets {
         let release = Arc::new(tokio::sync::Notify::new());
         *self.pause_after_create.lock().unwrap() = Some((committed.clone(), release.clone()));
         (committed, release)
+    }
+
+    /// Arm one ambiguous post-commit PUT failure: the underlying store commits
+    /// the write, then `put_opts` returns a generic transport error.
+    pub(crate) fn fail_next_put_after_commit(&self) {
+        *self.fail_put_after_commit.lock().unwrap() = true;
     }
 
     /// Fail the next `failing` GETs of the path ending in `suffix`
@@ -96,6 +104,12 @@ impl ObjectStore for FailingGets {
     ) -> object_store::Result<object_store::PutResult> {
         let is_create = matches!(opts.mode, object_store::PutMode::Create);
         let res = self.inner.put_opts(location, payload, opts).await;
+        if res.is_ok() && std::mem::take(&mut *self.fail_put_after_commit.lock().unwrap()) {
+            return Err(object_store::Error::Generic {
+                store: "FailingGets",
+                source: "ambiguous post-commit put failure".into(),
+            });
+        }
         if is_create && res.is_ok() {
             let hook = self.pause_after_create.lock().unwrap().take();
             if let Some((committed, release)) = hook {

@@ -300,3 +300,96 @@ async fn create_cannot_overwrite_concurrent_delete_in_cache() {
         "uncontended create settles the hot cache slot"
     );
 }
+
+/// Regression test for `S-6`: an ambiguous PUT error (store committed, caller
+/// received an error) or future cancellation during `recreate`, `create`, or
+/// `mutate_incarnation` must still invalidate any stale cached descriptor.
+#[tokio::test(crate = "crate::test_rt")]
+async fn ambiguous_registry_write_invalidates_stale_cache() {
+    let store = FailingGets::over(Arc::new(object_store::memory::InMemory::new()));
+    let reg = Registry::new(
+        store.clone(),
+        &crate::tenant::CellId::new("test-cell").unwrap(),
+    );
+    let e1 = "00000000000000000000000000000021";
+    let e2 = "00000000000000000000000000000022";
+    let sref = ts("ambig-recreate");
+
+    // Seed a deleted tombstone E1 and warm the cache with it.
+    reg.create(desc("ambig-recreate", e1, true)).await.unwrap();
+    let cached = reg.get(&sref).await.unwrap().unwrap();
+    assert!(cached.deleted);
+    assert_eq!(cached.stream_epoch, e1);
+
+    // Recreate commits E2 in the store, then fails ambiguously.
+    store.fail_next_put_after_commit();
+    let err = reg
+        .recreate(&sref, desc("ambig-recreate", e2, false), |d| d.deleted)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("ambiguous post-commit"));
+
+    // Next read must NOT return the cached E1 tombstone.
+    let after = reg.get(&sref).await.unwrap().unwrap();
+    assert_eq!(
+        after.stream_epoch, e2,
+        "ambiguous recreate must invalidate cached tombstone E1"
+    );
+    assert!(!after.deleted);
+
+    // Ambiguous create: negative-cache `None` first, then commit via create
+    // with an ambiguous post-commit error; subsequent get() must see the stream.
+    let sref_c = ts("ambig-create");
+    assert!(reg.get(&sref_c).await.unwrap().is_none());
+    store.fail_next_put_after_commit();
+    assert!(
+        reg.create(desc("ambig-create", e1, false)).await.is_err(),
+        "ambiguous create returns store error"
+    );
+    assert_eq!(
+        reg.get(&sref_c).await.unwrap().unwrap().stream_epoch,
+        e1,
+        "ambiguous create must invalidate negative cache entry"
+    );
+
+    // Cancelled create after store commit: pause after PUT, populate a stale
+    // absence in cache, drop the create future -> RAII guard invalidates it.
+    let sref_drop = ts("cancel-create");
+    let (committed, _release) = store.pause_next_create();
+    {
+        let mut fut = Box::pin(reg.create(desc("cancel-create", e1, false)));
+        let poll_until_commit = async {
+            futures_util::future::select(fut.as_mut(), Box::pin(committed.notified())).await;
+        };
+        poll_until_commit.await;
+        reg.test_poison_cache_absent(&sref_drop);
+        // Dropping `fut` here triggers `InvalidateOnDrop`.
+    }
+    assert_eq!(
+        reg.get(&sref_drop).await.unwrap().unwrap().stream_epoch,
+        e1,
+        "cancelled create must invalidate stale absence on drop"
+    );
+
+    // Ambiguous mutate_incarnation: commit `sealed = true` with post-commit
+    // transport error -> subsequent get() sees `sealed == true`.
+    let sref_m = ts("ambig-mutate");
+    reg.create(desc("ambig-mutate", e1, false)).await.unwrap();
+    store.fail_next_put_after_commit();
+    let err = reg
+        .mutate_incarnation(&sref_m, e1, |d| {
+            let mut next = d.to_persisted();
+            next.sealed = true;
+            crate::registry::Mutation::Write(next, ())
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::registry::MutationError::AmbiguousCompletion(_)
+    ));
+    assert!(
+        reg.get(&sref_m).await.unwrap().unwrap().sealed,
+        "ambiguous mutate_incarnation must invalidate cache"
+    );
+}

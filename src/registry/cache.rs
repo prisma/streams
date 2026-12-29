@@ -217,6 +217,31 @@ enum Lookup {
     },
 }
 
+/// RAII guard that invalidates a descriptor cache slot when dropped unless
+/// explicitly disarmed. Keeps ambiguous PUT failures, exhausted CAS retries,
+/// and cancelled write futures from leaving stale descriptors cached (`S-6`).
+pub(super) struct InvalidateOnDrop<'a> {
+    registry: &'a Registry,
+    sref: &'a crate::tenant::TenantStreamRef,
+    armed: bool,
+}
+
+impl InvalidateOnDrop<'_> {
+    pub(super) fn disarm(mut self) {
+        self.armed = false;
+    }
+
+    pub(super) fn invalidate_now(self) {}
+}
+
+impl Drop for InvalidateOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.invalidate(self.sref);
+        }
+    }
+}
+
 /// Removes an in-flight single-flight entry on completion, error, or cancel,
 /// waking any waiters so they re-check the cache slot.
 struct FetchGuard<'a> {
@@ -589,6 +614,17 @@ impl Registry {
     #[cfg(test)]
     pub(super) fn cache_insert(&self, sref: crate::tenant::TenantStreamRef, entry: CachedDesc) {
         self.cache.insert(sref, entry);
+    }
+
+    pub(super) fn invalidate_on_drop<'a>(
+        &'a self,
+        sref: &'a crate::tenant::TenantStreamRef,
+    ) -> InvalidateOnDrop<'a> {
+        InvalidateOnDrop {
+            registry: self,
+            sref,
+            armed: true,
+        }
     }
 
     pub(super) fn cache_claim(&self, sref: &crate::tenant::TenantStreamRef) -> u64 {
