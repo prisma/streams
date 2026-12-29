@@ -524,11 +524,18 @@ async fn concurrent_trim_and_fold_turns_stale_snapshot_reads_into_reclaimed() {
     let (past_items, past_next) = stale_past.pending(None, 10).await.unwrap();
     assert_eq!((shown(&past_items), past_next), (Vec::new(), None));
 
-    // Genuine missing sealed page at `offset == 0 == reclaimed` must still
-    // surface `ReadFailed`, never `Reclaimed`.
-    let (e3, _db3, _c3) = clocked("nq-view-q7b-corrupt", QueueConfig::default()).await;
+    // Genuine missing sealed page at `offset == 0 == reclaimed` (with a live
+    // `'H'` row holding `reclaimed == 0`) must still surface `ReadFailed`,
+    // never `Reclaimed` (kills `offset < r` -> `offset <= r`).
+    let (e3, db3, _c3) = clocked("nq-view-q7b-corrupt", QueueConfig::default()).await;
     op(&e3, send_op(vec![msg("0")])).await.unwrap();
     seal(&e3).await;
+    db3.put(
+        crate::spill::gc::head_key(&HASH),
+        crate::spill::gc::encode_head(&crate::spill::gc::Head::trimming(0, 0)),
+    )
+    .await
+    .unwrap();
     let corrupt_view = snapshot(&e3).await;
     {
         let mut dir = e3.layout.seal.directory.write().unwrap();

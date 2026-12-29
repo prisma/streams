@@ -276,7 +276,7 @@ fn run_gap_release_round(
     start: &std::sync::Barrier,
     end: &std::sync::Barrier,
     r: usize,
-) {
+) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     for hash in hashes {
         let h = engine.streams.lock().unwrap().get(hash).cloned().unwrap();
@@ -285,7 +285,10 @@ fn run_gap_release_round(
     }
     let evicted_before = engine.ring_evicted.load(Ordering::Relaxed);
     start.wait();
-    while engine.ring_evicted.load(Ordering::Relaxed) == evicted_before {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while engine.ring_evicted.load(Ordering::Relaxed) == evicted_before
+        && std::time::Instant::now() < deadline
+    {
         std::hint::spin_loop();
     }
     let live: Vec<_> = {
@@ -297,30 +300,59 @@ fn run_gap_release_round(
     }
     drop(live);
     end.wait();
+    let mut failure = None;
     for hash in hashes {
         let h = engine.streams.lock().unwrap().get(hash).cloned().unwrap();
         let batches = h.ring.lock().unwrap().batches.len();
         let pin_count = usize::try_from(pins(&h)).unwrap();
-        assert_eq!(
-            batches, pin_count,
-            "round {r}: ring.batches.len() must equal ring_pins across gap reset and release"
-        );
+        if batches != pin_count && failure.is_none() {
+            failure = Some(format!(
+                "round {r}: ring.batches.len() ({batches}) != ring_pins ({pin_count})"
+            ));
+        }
         drop(h);
         engine.forget_stream(hash);
     }
+    failure.map_or(Ok(()), Err)
 }
 
 fn run_releaser(
     engine: &ShardEngine,
     start: &std::sync::Barrier,
     end: &std::sync::Barrier,
+    stop: &std::sync::atomic::AtomicBool,
     rounds: u64,
 ) {
+    use std::sync::atomic::Ordering;
     for _ in 0..rounds {
         start.wait();
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         engine.ring_release_idle(std::time::Duration::from_nanos(1));
         end.wait();
     }
+}
+
+fn run_gap_rounds(
+    engine: &ShardEngine,
+    all_hashes: &[Vec<[u8; 16]>],
+    barriers: (&std::sync::Barrier, &std::sync::Barrier),
+    stop: &std::sync::atomic::AtomicBool,
+) -> Option<String> {
+    use std::sync::atomic::Ordering;
+    let (start, end) = barriers;
+    for (r, hashes) in all_hashes.iter().enumerate() {
+        let Err(err) = run_gap_release_round(engine, hashes, start, end, r) else {
+            continue;
+        };
+        if r + 1 < all_hashes.len() {
+            stop.store(true, Ordering::Release);
+            start.wait();
+        }
+        return Some(err);
+    }
+    None
 }
 
 /// Regression test for `W-7B`: concurrent gap-reset `ring_publish` and
@@ -329,6 +361,7 @@ fn run_releaser(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn concurrent_gap_reset_and_ring_release_preserve_batch_pin_invariant() {
     use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
     let engine = engine(4 << 20).await;
     let rounds = 64u64;
     let batch_n = 64u64;
@@ -346,12 +379,14 @@ async fn concurrent_gap_reset_and_ring_release_preserve_batch_pin_invariant() {
     }
     let start = Barrier::new(2);
     let end = Barrier::new(2);
-    std::thread::scope(|scope| {
-        scope.spawn(|| run_releaser(&engine, &start, &end, rounds));
-        for (r, hashes) in all_hashes.iter().enumerate() {
-            run_gap_release_round(&engine, hashes, &start, &end, r);
-        }
+    let stop = AtomicBool::new(false);
+    let failure = std::thread::scope(|scope| {
+        scope.spawn(|| run_releaser(&engine, &start, &end, &stop, rounds));
+        run_gap_rounds(&engine, &all_hashes, (&start, &end), &stop)
     });
+    if let Some(err) = failure {
+        panic!("{err}");
+    }
 }
 
 /// Pins the re-verification boundaries inside `ring_release_idle_one` and

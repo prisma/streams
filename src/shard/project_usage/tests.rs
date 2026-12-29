@@ -579,3 +579,20 @@ async fn first_group_seal_count_loads_stored_usage_rows() {
     );
     rig.stop().await;
 }
+
+/// Pins `LayoutState::{set_retry_sweep_cursor, take_retry_sweep_cursor}` inside
+/// the `shard_layout` mutation owner's test slice (`Q-8A`).
+#[test]
+fn retry_sweep_cursor_round_trips_and_clears_on_take() {
+    use crate::shard::layout::{LayoutState, RetrySweepCursor};
+    let layout = LayoutState::default();
+    let hash = [0x42u8; 16];
+    let cursor = RetrySweepCursor {
+        after: (123_456, 7),
+        min_floor: 999_000,
+    };
+    assert_eq!(layout.take_retry_sweep_cursor(&hash), None);
+    layout.set_retry_sweep_cursor(hash, cursor);
+    assert_eq!(layout.take_retry_sweep_cursor(&hash), Some(cursor));
+    assert_eq!(layout.take_retry_sweep_cursor(&hash), None);
+}
