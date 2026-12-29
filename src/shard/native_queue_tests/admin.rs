@@ -331,3 +331,58 @@ async fn discard_and_redrive_ignore_retrying_deliveries() {
     );
     assert_eq!(state(&db).await.retrying, 1, "retrying delivery stays");
 }
+
+/// Regression test for `Q-1`: when `keys::STATE` (the last family in
+/// `FAMILIES`) consumes the final slot of `max_rows`, `nq_delete_step` must
+/// still retire pending pages, drop the roster row, zero shard queue gauges,
+/// and answer `remaining: false` instead of returning early with `STATE` gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn delete_step_finishes_when_state_row_consumes_final_budget_slot() {
+    use crate::native_queue::SendMessage;
+    use crate::spill::pending::pending_key;
+
+    let (e, db, _c) = clocked("nq-delete-step-exact-budget", QueueConfig::default()).await;
+    let keyed = SendMessage {
+        dedup_tag: Some([0xAB; 16]),
+        ..msg("exact")
+    };
+    op(&e, send_op(vec![keyed])).await.unwrap();
+    assert!(e.layout.queue_gauges.shard() > 0);
+    assert!(super::roster(&db).await.is_some());
+    assert!(db.get(pending_key(&HASH)).await.unwrap().is_some());
+
+    // Queue holds exactly 2 rows across FAMILIES: 1 DEDUP row + 1 STATE row.
+    op(&e, NqOp::BeginDelete).await.unwrap();
+    let step = op(&e, NqOp::DeleteStep { max_rows: 2 }).await.unwrap();
+    assert!(
+        matches!(step, NqOut::DeleteStepped { remaining: false }),
+        "deleting STATE on the final budget slot must finish cleanup, got {step:?}"
+    );
+    assert!(db.get(keys::state(&HASH)).await.unwrap().is_none());
+    assert_eq!(super::roster(&db).await, None, "roster row must be removed");
+    assert_eq!(
+        e.layout.queue_gauges.shard(),
+        0,
+        "shard queue gauges must be decremented to zero"
+    );
+    assert!(
+        db.get(pending_key(&HASH)).await.unwrap().is_none(),
+        "unsealed pending row must be retired"
+    );
+
+    // Also verify a smaller budget (`max_rows: 1`) stops before STATE (`remaining: true`)
+    // and completes on the second step (`remaining: false`).
+    create(&e, QueueConfig::default()).await;
+    let keyed2 = SendMessage {
+        dedup_tag: Some([0xCD; 16]),
+        ..msg("two-step")
+    };
+    op(&e, send_op(vec![keyed2])).await.unwrap();
+    op(&e, NqOp::BeginDelete).await.unwrap();
+    let first = op(&e, NqOp::DeleteStep { max_rows: 1 }).await.unwrap();
+    assert!(matches!(first, NqOut::DeleteStepped { remaining: true }));
+    let second = op(&e, NqOp::DeleteStep { max_rows: 1 }).await.unwrap();
+    assert!(matches!(second, NqOut::DeleteStepped { remaining: false }));
+    assert_eq!(super::roster(&db).await, None);
+    assert_eq!(e.layout.queue_gauges.shard(), 0);
+}

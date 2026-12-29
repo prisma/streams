@@ -111,7 +111,7 @@ impl CommitTransaction<'_> {
                 self.nq_delete(st, k);
             }
             budget -= n;
-            if budget == 0 {
+            if budget == 0 && fam != keys::STATE {
                 return Ok(NqOut::DeleteStepped { remaining: true });
             }
         }
