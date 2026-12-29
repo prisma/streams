@@ -14,7 +14,7 @@
 //! handle committed to it. The map counts evictions, so such a load reads
 //! again instead of making the older tail resident.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -35,8 +35,11 @@ pub(in crate::shard) struct ResidentMap {
     map: HashMap<[u8; 16], Arc<StreamHandle>>,
     /// Every resident stream and when it was last touched as it was queued,
     /// longest untouched first but for those touched since. Holds nothing
-    /// without a cap, and may name streams that left.
+    /// without a cap, and may name streams that left at most once each.
     clock: VecDeque<([u8; 16], u64)>,
+    /// Exact set of stream hashes currently present in `clock`, preventing
+    /// duplicate entries across direct `evict()` + reload cycles.
+    queued: HashSet<[u8; 16]>,
     evictions: Vec<u32>,
 }
 
@@ -45,6 +48,7 @@ impl Default for ResidentMap {
         Self {
             map: HashMap::new(),
             clock: VecDeque::new(),
+            queued: HashSet::new(),
             evictions: vec![0; EVICTION_COUNTERS],
         }
     }
@@ -117,7 +121,9 @@ impl ResidentMap {
             if self.map.len() >= cap {
                 self.evict_next();
             }
-            self.clock.push_back((handle.hash, touched(&handle)));
+            if self.queued.insert(handle.hash) {
+                self.clock.push_back((handle.hash, touched(&handle)));
+            }
         }
         self.map.insert(handle.hash, handle.clone());
         Some(handle)
@@ -131,10 +137,12 @@ impl ResidentMap {
                 return;
             };
             let Some(handle) = self.map.get(&hash) else {
+                self.queued.remove(&hash);
                 continue;
             };
             let touched = touched(handle);
             if touched <= queued && unheld(handle) {
+                self.queued.remove(&hash);
                 return self.evict(&hash);
             }
             self.clock.push_back((hash, touched));
@@ -159,6 +167,7 @@ impl ResidentMap {
         }
         if self.clock.len() != self.map.len() {
             self.clock.retain(|(hash, _)| self.map.contains_key(hash));
+            self.queued.retain(|hash| self.map.contains_key(hash));
         }
         before - self.map.len()
     }

@@ -282,3 +282,66 @@ async fn an_eviction_counts_against_its_own_stream() {
     drop(map);
     engine.begin_close();
 }
+
+/// Repeated direct `evict()` + reload cycles must never accumulate duplicate
+/// entries for the same stream in `ResidentMap::clock`, which would survive
+/// `sweep()` and exhaust `PROBES = 16` without evicting unheld streams (`W-6`).
+#[tokio::test(crate = "crate::test_rt")]
+async fn evict_and_reload_never_duplicates_clock_entries() {
+    let engine = engine(4, 0).await;
+    for _ in 0..20 {
+        drop(load(&engine, 0).await);
+        engine.streams.lock().unwrap().evict(&stream(0));
+    }
+    let _pinned = load(&engine, 0).await;
+    let clock_len = engine.streams.lock().unwrap().clock.len();
+    assert_eq!(
+        clock_len, 1,
+        "clock must hold at most one entry per stream across evict+reload churn"
+    );
+    // Loading unheld streams 1..4 fills the cap of 4; loading 4 must evict 1
+    // rather than burning PROBES on duplicate entries of stream 0.
+    burst(&engine, 1..5).await;
+    assert_eq!(
+        engine.resident_streams(),
+        4,
+        "cap holds when stream 0 is pinned after churn"
+    );
+    assert_eq!(resident(&engine, 0..5), [0, 2, 3, 4]);
+
+    // Reloading stream 1 (which `evict_next()` evicted) re-queues it cleanly.
+    drop(load(&engine, 1).await);
+    {
+        let map = engine.streams.lock().unwrap();
+        assert_eq!(map.clock.len(), map.len());
+        assert_eq!(map.queued.len(), map.len());
+    }
+
+    // Directly evicting stream 2, then running `sweep`, clears `queued` so
+    // reloading stream 2 re-queues it cleanly.
+    engine.streams.lock().unwrap().evict(&stream(2));
+    engine.streams.lock().unwrap().sweep(None, 4);
+    drop(load(&engine, 2).await);
+    {
+        let map = engine.streams.lock().unwrap();
+        assert_eq!(map.clock.len(), map.len());
+        assert_eq!(map.queued.len(), map.len());
+    }
+
+    // Directly evicting the front stream, then letting `evict_next()` pop the
+    // stale entry, also clears `queued` so reloading it re-queues it.
+    let front = engine.streams.lock().unwrap().clock.front().unwrap().0;
+    let reload_byte = front[0];
+    engine.streams.lock().unwrap().evict(&front);
+    // Re-fill to cap (4) with stream 9, then trigger `evict_next()` with stream 10.
+    drop(load(&engine, 9).await);
+    drop(load(&engine, 10).await);
+    drop(load(&engine, reload_byte).await);
+    {
+        let map = engine.streams.lock().unwrap();
+        assert_eq!(map.clock.len(), map.len());
+        assert_eq!(map.queued.len(), map.len());
+    }
+
+    engine.begin_close();
+}
