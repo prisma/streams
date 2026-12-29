@@ -296,9 +296,6 @@ impl Directory {
     pub(crate) fn drop_covered(&mut self) {
         let mut drop: Vec<([u8; 16], u64, ObjectId)> = Vec::new();
         for (hash, entries) in &self.streams {
-            if entries.len() < 2 {
-                continue;
-            }
             let Ok(live) = crate::spill::gc::live_entries(entries.clone()) else {
                 continue;
             };
