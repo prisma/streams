@@ -621,8 +621,7 @@ pub(crate) async fn serve(
                                     // (round 11.8, see Take::Batch).
                                     let at_cursor = cursor;
                                     let after = cursor.max(scan_to);
-                                    let head_here =
-                                        after >= cur_src.frontier() && !cur_src.closed();
+                                    let head_here = is_at_open_head(&feed, after);
                                     let last_off = records
                                         .iter()
                                         .filter(|r| r.offset >= at_cursor)
@@ -881,6 +880,15 @@ fn response_from_stream(
         builder = builder.header("Stream-SSE-Data-Encoding", "base64");
     }
     builder.body(axum::body::Body::from_stream(stream)).unwrap()
+}
+
+/// Whether `after` sits at the feed's CURRENT source's open frontier.
+/// Used on `DriveOutcome::Solo` after a closed-source `drive_once()` may
+/// have swapped in a successor source, so the stale pre-swap `cur_src`
+/// never suppresses `upToDate`.
+fn is_at_open_head(feed: &super::feed::LiveFeed, after: u64) -> bool {
+    let src = feed.current_source();
+    after >= src.frontier() && !src.closed()
 }
 
 // ==================================================================

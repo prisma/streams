@@ -302,3 +302,20 @@ async fn a_failed_catch_up_read_logs_its_cause() {
         "the retried catch-up read names its cause"
     );
 }
+
+#[test]
+fn is_at_open_head_checks_current_source_frontier_and_open_state() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    let budget = Arc::new(crate::sse::feed::FeedMemoryBudget::new_for_test(1 << 20));
+    let (feed, src) = crate::sse::feed::tests::feed_with(5, 8, 1 << 16, &budget);
+    assert!(!is_at_open_head(&feed, 4), "below frontier is not at head");
+    assert!(is_at_open_head(&feed, 5), "at open frontier is at head");
+    assert!(is_at_open_head(&feed, 6), "past open frontier is at head");
+    src.closed.store(true, Ordering::SeqCst);
+    assert!(!is_at_open_head(&feed, 5), "closed source is not open head");
+    assert!(
+        !is_at_open_head(&feed, 6),
+        "closed source past frontier is not open head"
+    );
+}

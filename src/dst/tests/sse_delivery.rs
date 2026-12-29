@@ -784,3 +784,61 @@ async fn an_unsegmented_sse_request_rejects_a_cursor_from_another_segment() {
         "expected invalid_cursor error body, got:\n{resp}"
     );
 }
+
+/// After a closed-source `drive_once()` swaps in an open successor source and
+/// delivers the new record on the `Solo` path, the RAW session must check
+/// `upToDate` against the successor source — not the pre-swap closed `cur_src`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn solo_raw_swap_folds_up_to_date_against_successor_source() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (state, _addr) = http_rig(mem()).await;
+    let src1 = std::sync::Arc::new(crate::sse::feed::tests::FakeSource::new(0, 8));
+    *src1.sig_override.lock().unwrap() = Some(vec![(0, 0, Some(0))]);
+    let src2 = std::sync::Arc::new(crate::sse::feed::tests::FakeSource::new(1, 8));
+    *src2.sig_override.lock().unwrap() = Some(vec![(0, 0, Some(0)), (1, 0, None)]);
+    *src1.next_result.lock().unwrap() = Some(src2.clone());
+
+    let Ok(slot) = crate::http::sse_acquire(&state) else {
+        panic!("an SSE slot");
+    };
+    let response = crate::sse::session::serve(
+        state.clone(),
+        crate::sse::feed::tests::test_desc("solo-raw-swap"),
+        crate::crypto::StreamKey([7; 32]),
+        [3; 16],
+        src1.clone(),
+        crate::http::StartPos::At(0),
+        crate::http::ReadParams::default(),
+        Some("k".to_string()),
+        crate::http::SseSurface::Raw,
+        slot,
+    )
+    .await;
+    let mut body = response.into_body().into_data_stream();
+    let head = collect_session(&mut body, 10, |t| t.contains("\"upToDate\":true")).await;
+    assert!(
+        head.contains("\"upToDate\":true"),
+        "session must park at initial head:\n{head}"
+    );
+
+    src1.closed.store(true, SeqCst);
+    src1.notify.notify_waiters();
+
+    // Wait for record 0 and its immediately paired control frame.
+    let after_swap = collect_session(&mut body, 5, |t| {
+        t.contains("event: data\ndata:0\n\nevent: control\ndata:") && t.ends_with("\n\n")
+    })
+    .await;
+    drop(body);
+    engine_shutdown(&state).await;
+
+    let first_ctl = after_swap
+        .split("event: data\ndata:0\n\nevent: control\ndata:")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\n").next())
+        .unwrap_or_else(|| panic!("expected record 0 with paired control, got:\n{after_swap}"));
+    assert!(
+        first_ctl.contains("\"upToDate\":true"),
+        "paired control after solo swap must fold upToDate from the open successor, got: {first_ctl}"
+    );
+}

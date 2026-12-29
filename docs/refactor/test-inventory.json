@@ -12799,6 +12799,17 @@
     ]
   },
   {
+    "name": "solo_raw_swap_folds_up_to_date_against_successor_source",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "e1bcfc786cf3238dcb20cb1d21d1a37eba31f3545d1c799f5b489a432a8d1f3f",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/sse_delivery.rs",
+    "scenarios": []
+  },
+  {
     "name": "sparse_absorption_wave_bounds_append_latency",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
