@@ -291,7 +291,7 @@ async fn an_operators_reads_do_not_wait_for_the_committer() {
             )
         })
         .collect();
-    let want = ["1", "failed", "failed", "waiting"].map(|body| (200, body.to_owned()));
+    let want = ["1", "failed", "waiting", "waiting"].map(|body| (200, body.to_owned()));
     assert_eq!(read, want);
     engine_shutdown(&state).await;
 }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use super::{HASH, REPLY_WITHIN, claim, clocked, create, engine, failed, msg, op, send_op, settle};
 use crate::dst::{FaultProfile, FaultStore, ObjClass, StoreOp};
 use crate::native_queue::{
-    DeliveryState, DeliveryView, NqOp, NqRefusal, QueueConfig, SendMessage, SettleKind, keys,
+    DeliveryState, DeliveryView, NqOp, NqOut, NqRefusal, QueueConfig, SendMessage, SettleKind, keys,
 };
 use crate::shard::native_queue_submit::QueueSnapshot;
 use crate::shard::{ShardConfig, ShardEngine};
@@ -84,7 +84,14 @@ async fn a_view_shows_one_moment_whatever_the_queue_does_after_it() {
     op(&e, send_op(vec![msg("6")])).await.unwrap();
 
     let (items, next) = view.pending(None, 10).await.unwrap();
-    let was = [
+    let pending_was = [
+        (0, Leased),
+        (1, Retrying),
+        (3, Pending),
+        (4, Pending),
+        (5, Pending),
+    ];
+    let all_was = [
         (0, Leased),
         (1, Retrying),
         (2, Failed),
@@ -92,13 +99,13 @@ async fn a_view_shows_one_moment_whatever_the_queue_does_after_it() {
         (4, Pending),
         (5, Pending),
     ];
-    assert_eq!((shown(&items), next), (was.to_vec(), None));
+    assert_eq!((shown(&items), next), (pending_was.to_vec(), None));
     assert!(
-        items[3].page.is_none(),
+        items[2].page.is_none(),
         "oversized scheduled page not inline"
     );
     assert_eq!(
-        items[4].page.as_ref(),
+        items[3].page.as_ref(),
         Some(&pages[4]),
         "untaken page carried"
     );
@@ -107,12 +114,17 @@ async fn a_view_shows_one_moment_whatever_the_queue_does_after_it() {
         let page = view.page_of(item).await.unwrap();
         assert_eq!(page.as_ref(), Some(&pages[at]), "the page of {at}");
         let one = view.message(item.offset).await.unwrap();
-        assert_eq!((one.offset, one.state), was[at]);
+        assert_eq!((one.offset, one.state), all_was[at]);
         let bytes = u32::try_from(pages[at].len()).unwrap();
         assert_eq!((one.bytes, item.bytes), (bytes, bytes));
     }
     let (dead, _) = view.failed(None, 10).await.unwrap();
     assert_eq!(shown(&dead), [(2, Failed)]);
+    assert_eq!(
+        view.page_of(&dead[0]).await.unwrap().as_ref(),
+        Some(&pages[2])
+    );
+    assert_eq!(view.message(2).await.unwrap().state, Failed);
     assert_eq!(view.message(6).await.map(drop), Err(NqRefusal::Reclaimed));
     assert_eq!(
         sealed.message(6).await.map(drop),
@@ -377,4 +389,138 @@ async fn a_view_of_a_missing_a_deleting_or_a_closed_queue_is_refused() {
         held.release();
     };
     let (_, ()) = futures_util::future::join(parked, check).await;
+}
+
+/// Regression test for `Q-7A`: `pending()` must exclude `Failed` (dead-lettered)
+/// deliveries and must not let low-offset `Failed` rows starve higher-offset
+/// `Retrying` rows out of `limit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn pending_excludes_failed_deliveries_and_does_not_starve_retrying() {
+    let (e, _db, _c) = clocked("nq-view-q7a", QueueConfig::default()).await;
+    op(
+        &e,
+        send_op(vec![
+            msg("0"),
+            msg("1"),
+            msg("2"),
+            msg("3"),
+            msg("4"),
+            msg("5"),
+        ]),
+    )
+    .await
+    .unwrap();
+    let d = claim(&e, 5).await;
+    let retry = SettleKind::Retry {
+        delay_ms: Some(60_000),
+    };
+    op(
+        &e,
+        settle(vec![
+            (0, d[0].lease_gen, SettleKind::Fail),
+            (1, d[1].lease_gen, SettleKind::Fail),
+            (2, d[2].lease_gen, SettleKind::Fail),
+            (3, d[3].lease_gen, retry.clone()),
+            (4, d[4].lease_gen, retry),
+        ]),
+    )
+    .await
+    .unwrap();
+    let view = snapshot(&e).await;
+    let (items, next) = view.pending(None, 3).await.unwrap();
+    assert_eq!(
+        (shown(&items), next),
+        (vec![(3, Retrying), (4, Retrying), (5, Pending)], None),
+        "Q-7A: failed deliveries must be omitted and never starve retrying ones"
+    );
+    let (one, one_next) = view.pending(None, 1).await.unwrap();
+    assert_eq!((shown(&one), one_next), (vec![(3, Retrying)], Some(3)));
+    let capped = view.retrying_from(0, 1).await.unwrap();
+    assert_eq!(capped.len(), 1);
+    assert_eq!(capped[0].0, 3);
+    let (dead, _) = view.failed(None, 10).await.unwrap();
+    assert_eq!(shown(&dead), [(0, Failed), (1, Failed), (2, Failed)]);
+}
+
+/// Regression test for `Q-7B`: when a sealed message captured in a snapshot is
+/// concurrently ended, trimmed (`trim_pass`), and folded (`fold_once`) before
+/// `page_of` or `pending`/`message` reads its sealed page, the snapshot must
+/// treat the trimmed offset as reclaimed (`Ok(None)` / `NqRefusal::Reclaimed`)
+/// rather than surfacing `RangeReadError::Corrupt(Missing)` or `ReadFailed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn concurrent_trim_and_fold_turns_stale_snapshot_reads_into_reclaimed() {
+    async fn claim_one_sealed(e: &ShardEngine) -> u32 {
+        let (prepared, _) = e.prepare_queue_pages(HASH, usize::MAX).await.unwrap();
+        let NqOut::Claimed { deliveries, .. } = op(
+            e,
+            NqOp::Claim {
+                settle: Vec::new(),
+                max: 1,
+                max_bytes: 1 << 20,
+                lease_ms: Some(30_000),
+                prepared,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected delivery");
+        };
+        deliveries[0].lease_gen
+    }
+
+    // Partial trim (`reclaimed == 1 < sealed_end == 2`): chunk [0, 0] is
+    // trimmed and folded away while chunk [1, 1] stays live.
+    let (e, _db, _c) = clocked("nq-view-q7b-partial", QueueConfig::default()).await;
+    op(&e, send_op(vec![msg("0")])).await.unwrap();
+    seal(&e).await;
+    op(&e, send_op(vec![msg("1")])).await.unwrap();
+    seal(&e).await;
+    let stale_partial = snapshot(&e).await;
+    let g0 = claim_one_sealed(&e).await;
+    op(&e, settle(vec![(0, g0, SettleKind::Ack)]))
+        .await
+        .unwrap();
+    assert_eq!(e.trim_pass().await.unwrap().released, 1);
+    e.fold_once().await.unwrap();
+    assert_eq!(
+        stale_partial.message(0).await.map(drop),
+        Err(NqRefusal::Reclaimed)
+    );
+    let (partial_items, partial_next) = stale_partial.pending(None, 10).await.unwrap();
+    assert_eq!(
+        (shown(&partial_items), partial_next),
+        (vec![(1, Pending)], None)
+    );
+
+    // Full trim (`reclaimed == 2 >= sealed_end` for both `sealed_end == 1` and
+    // `sealed_end == 2`): chunks [0, 0] and [1, 1] are trimmed and folded away.
+    let (e2, _db2, _c2) = clocked("nq-view-q7b-full", QueueConfig::default()).await;
+    op(&e2, send_op(vec![msg("0")])).await.unwrap();
+    seal(&e2).await;
+    let stale_past = snapshot(&e2).await;
+    op(&e2, send_op(vec![msg("1")])).await.unwrap();
+    seal(&e2).await;
+    let stale_full = snapshot(&e2).await;
+    let g0 = claim_one_sealed(&e2).await;
+    op(&e2, settle(vec![(0, g0, SettleKind::Ack)]))
+        .await
+        .unwrap();
+    let g1 = claim_one_sealed(&e2).await;
+    op(&e2, settle(vec![(1, g1, SettleKind::Ack)]))
+        .await
+        .unwrap();
+    assert_eq!(e2.trim_pass().await.unwrap().released, 2);
+    e2.fold_once().await.unwrap();
+    assert_eq!(
+        stale_full.message(0).await.map(drop),
+        Err(NqRefusal::Reclaimed)
+    );
+    assert_eq!(
+        stale_full.message(1).await.map(drop),
+        Err(NqRefusal::Reclaimed)
+    );
+    let (full_items, full_next) = stale_full.pending(None, 10).await.unwrap();
+    assert_eq!((shown(&full_items), full_next), (Vec::new(), None));
+    let (past_items, past_next) = stale_past.pending(None, 10).await.unwrap();
+    assert_eq!((shown(&past_items), past_next), (Vec::new(), None));
 }

@@ -23,10 +23,10 @@ use tokio::sync::OnceCell;
 
 use super::moved;
 use crate::crypto_page::CheckedPage;
-use crate::native_queue::delivery::{Delivery, DeliveryRow};
+use crate::native_queue::delivery::{DState, Delivery, DeliveryRow};
 use crate::native_queue::rows::{MessageFacts, StateRow, decode_scheduled};
 use crate::native_queue::{DeliveryView, NqRefusal, keys};
-use crate::shard::record::RangeReadError;
+use crate::shard::record::{RangeReadError, RecordCorruption};
 use crate::shard::{Deliver, RingScan, ShardEngine, stored_tail, tail_key};
 use crate::spill::pending::{PendingPages, pending_key};
 
@@ -185,10 +185,8 @@ impl QueueSnapshot<'_> {
         let from = after.map_or(0, |a| a.saturating_add(1));
         let want = limit.saturating_add(1);
         let mut items = self.leased(from, want).await?;
-        for (id, raw) in self.rows_from(keys::DELIVERY, from, want).await? {
-            if let DeliveryRow::Unleased(d) = DeliveryRow::decode(&raw).map_err(internal)? {
-                items.insert(id, DeliveryView::of(id, &d));
-            }
+        for (id, view) in self.retrying_from(from, want).await? {
+            items.insert(id, view);
         }
         for (id, at) in self.rows_from(keys::SCHEDULED_AT, from, want).await? {
             items.insert(id, self.entry(id, &at).await?);
@@ -265,12 +263,63 @@ impl QueueSnapshot<'_> {
     async fn page(&self, offset: u64) -> Result<Option<Bytes>, RangeReadError> {
         let stream = self.stream().await?;
         let pages = if offset < stream.sealed {
-            self.sealed(offset, offset.saturating_add(1)).await?
+            match self.sealed(offset, offset.saturating_add(1)).await {
+                Ok(pages) => pages,
+                Err(RangeReadError::Corrupt(RecordCorruption::Missing { .. }))
+                    if self.trimmed_reclaimed().await.is_some_and(|r| offset < r) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             let unsealed = stream.unsealed.from(offset).take(1);
             unsealed.map(|(at, _, raw)| (*at, raw.clone())).collect()
         };
         Ok(pages.into_iter().find(|p| p.0 == offset).map(|p| p.1))
+    }
+
+    /// The live `'H'` row's `reclaimed` boundary when a missing sealed offset
+    /// was concurrently trimmed and folded after this snapshot was taken (`Q-7B`).
+    async fn trimmed_reclaimed(&self) -> Option<u64> {
+        self.engine
+            .head_row(&self.hash)
+            .await
+            .ok()
+            .flatten()
+            .map(|h| h.reclaimed)
+    }
+
+    /// Read sealed lane pages in `[from, sealed_end)`, advancing past any prefix
+    /// concurrently trimmed and folded since this snapshot was taken (`Q-7B`).
+    async fn sealed_untaken(
+        &self,
+        from: u64,
+        sealed_end: u64,
+    ) -> Result<(u64, Vec<(u64, Bytes)>), NqRefusal> {
+        if from >= sealed_end {
+            return Ok((from, Vec::new()));
+        }
+        match self.sealed(from, sealed_end).await {
+            Ok(pages) if pages.first().is_some_and(|first| first.0 == from) => Ok((from, pages)),
+            Ok(_) | Err(RangeReadError::Corrupt(RecordCorruption::Missing { .. })) => {
+                let Some(reclaimed) = self.trimmed_reclaimed().await else {
+                    return Err(NqRefusal::ReadFailed("a sealed page is missing".to_owned()));
+                };
+                let std::cmp::Ordering::Greater = reclaimed.cmp(&from) else {
+                    return Err(NqRefusal::ReadFailed("a sealed page is missing".to_owned()));
+                };
+                if reclaimed >= sealed_end {
+                    return Ok((reclaimed, Vec::new()));
+                }
+                let pages = self.sealed(reclaimed, sealed_end).await.map_err(unread)?;
+                if pages.first().is_none_or(|first| first.0 != reclaimed) {
+                    return Err(NqRefusal::ReadFailed("a sealed page is missing".to_owned()));
+                }
+                Ok((reclaimed, pages))
+            }
+            Err(e) => Err(unread(e)),
+        }
     }
 
     /// Add the lane's untaken messages from `from` on to `items`, at most
@@ -284,15 +333,7 @@ impl QueueSnapshot<'_> {
     ) -> Result<Option<u64>, NqRefusal> {
         let from = from.max(self.state.frontier);
         let stream = self.stream().await.map_err(internal)?;
-        let sealed = if from < stream.sealed {
-            let sealed = self.sealed(from, stream.sealed).await.map_err(unread)?;
-            if sealed.first().is_none_or(|first| first.0 != from) {
-                return Err(NqRefusal::ReadFailed("a sealed page is missing".to_owned()));
-            }
-            sealed
-        } else {
-            Vec::new()
-        };
+        let (from, sealed) = self.sealed_untaken(from, stream.sealed).await?;
         let unsealed = stream.unsealed.from(from);
         let unsealed = unsealed.map(|(offset, _, raw)| (*offset, raw.clone()));
         let pages: Vec<(u64, Bytes)> = sealed.into_iter().chain(unsealed).collect();
@@ -441,6 +482,42 @@ impl QueueSnapshot<'_> {
 
     async fn row(&self, key: Vec<u8>) -> Result<Option<Bytes>, NqRefusal> {
         self.log.get(key).await.map_err(internal)
+    }
+
+    /// Up to `limit` retrying (open) deliveries from `from` on, skipping
+    /// `Failed` and `Extended` rows in `keys::DELIVERY` without counting them
+    /// toward `limit` (`Q-7A`).
+    pub(in crate::shard) async fn retrying_from(
+        &self,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, DeliveryView)>, NqRefusal> {
+        if self.state.retrying == 0 {
+            return Ok(Vec::new());
+        }
+        let start = keys::by_offset(&self.hash, keys::DELIVERY, from);
+        let end = keys::family_end(&self.hash, keys::DELIVERY);
+        let prefix = keys::family(&self.hash, keys::DELIVERY).len();
+        let options = crate::native_queue::scan_options();
+        let mut scan = self
+            .log
+            .scan_with_options(start..end, &options)
+            .await
+            .map_err(internal)?;
+        let mut out = Vec::new();
+        while out.len() < limit
+            && let Some(row) = scan.next().await.map_err(internal)?
+        {
+            let Some(id) = keys::decode_offset_key(prefix, &row.key) else {
+                continue;
+            };
+            if let DeliveryRow::Unleased(d) = DeliveryRow::decode(&row.value).map_err(internal)?
+                && matches!(d.state, DState::Retrying { .. })
+            {
+                out.push((id, DeliveryView::of(id, &d)));
+            }
+        }
+        Ok(out)
     }
 
     /// Up to `limit` rows of a by-offset family from an offset on.
