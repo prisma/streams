@@ -155,30 +155,31 @@ impl Pair {
 
     async fn split_then_join(cell: CellOf<'_>, with_urls: bool) -> Self {
         let fleet = mem();
-        put_desired(&fleet, 1, 1).await;
-        let (first, second) = (RigRuntime::first(), RigRuntime::incarnation(1));
-        super::fixture_members::seed_members(&fleet, &[("streams-1", &first)]).await;
-        let a = member(&fleet, cell, ("streams-1", &[""]), first, true).await;
-        store_topology(&a).await;
-        let t0 = tokio::time::Instant::now();
-        while a.state.ownership.ring_active().is_empty() {
-            assert!(t0.elapsed() < BOUND, "actor publishes its single-member view");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert_eq!(split_with_a_held_append_on(&a).await.0, 204, "the held append");
+        let a = boot_lone_actor(&fleet, cell, "streams-1", 1, RigRuntime::first()).await;
+        assert_eq!(split_with_a_held_append_on(&a).await.0, 204, "held append");
         put_desired(&fleet, 2, 2).await;
-        let b = member(&fleet, cell, ("streams-2", &[""]), second, true).await;
-        b.state.peer.set_peer("streams-1", &format!("http://{}", a.addr));
-        a.state.peer.set_peer("streams-2", &format!("http://{}", b.addr));
+        let b = member(
+            &fleet,
+            cell,
+            ("streams-2", &[""]),
+            RigRuntime::incarnation(1),
+            true,
+        )
+        .await;
+        b.state
+            .peer
+            .set_peer("streams-1", &format!("http://{}", a.addr));
+        a.state
+            .peer
+            .set_peer("streams-2", &format!("http://{}", b.addr));
         if with_urls {
             publish_urls(&fleet, &a, &b).await;
         }
         super::fixture_members::joined(&fleet, &[&a, &b], Duration::from_secs(30)).await;
-        let t0 = tokio::time::Instant::now();
-        while b.state.shards.prefixes().shards.version < 2 {
-            assert!(t0.elapsed() < BOUND, "joiner installs the split");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        wait_until("joiner installs split", || {
+            b.state.shards.prefixes().shards.version >= 2
+        })
+        .await;
         Self { a, b, fleet }
     }
 
@@ -204,11 +205,7 @@ impl Pair {
     async fn over_leaves(tick: Tick, cell: CellOf<'_>, leaves: &[&str]) -> Self {
         let b_ticks = matches!(tick, Tick::Runs);
         let fleet = mem();
-        let desired = r#"{"count":2,"epoch":1,"reason":"seed","computed_at_ms":0}"#;
-        fleet
-            .put(&Path::from("fleet/desired.json"), PutPayload::from(desired))
-            .await
-            .unwrap();
+        put_desired(&fleet, 2, 1).await;
         let (first, second) = (RigRuntime::first(), RigRuntime::incarnation(1));
         if b_ticks {
             // Setup only (the join ruling, Addendum 23 §2 (b)): both listed with their boot ids
@@ -303,6 +300,32 @@ fn loaded_data() -> Arc<dyn ObjectStore> {
     FaultStore::uniform(mem(), 0xF6, plan)
 }
 
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let t0 = tokio::time::Instant::now();
+    while !done() {
+        assert!(t0.elapsed() < BOUND, "{what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn boot_lone_actor(
+    fleet: &Arc<dyn ObjectStore>,
+    cell: CellOf<'_>,
+    name: &str,
+    count: u64,
+    rt: RigRuntime,
+) -> HttpRig {
+    put_desired(fleet, count, 1).await;
+    super::fixture_members::seed_members(fleet, &[(name, &rt)]).await;
+    let rig = member(fleet, cell, (name, &[""]), rt, true).await;
+    store_topology(&rig).await;
+    wait_until("actor publishes single-member view", || {
+        !rig.state.ownership.ring_active().is_empty()
+    })
+    .await;
+    rig
+}
+
 async fn put_desired(fleet: &Arc<dyn ObjectStore>, count: u64, epoch: u64) {
     let raw = format!(r#"{{"count":{count},"epoch":{epoch},"reason":"seed","computed_at_ms":0}}"#);
     fleet
@@ -366,11 +389,10 @@ async fn split_with_a_held_append_on(
     let answer = tokio::time::timeout(BOUND, held)
         .await
         .expect("the held append is answered");
-    let t0 = tokio::time::Instant::now();
-    while actor.state.shards.prefixes().shards.shards != ["0", "1"] {
-        assert!(t0.elapsed() < BOUND, "the split publishes");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until("the split publishes", || {
+        actor.state.shards.prefixes().shards.shards == ["0", "1"]
+    })
+    .await;
     intent_ended(&actor.state).await;
     answer
 }
@@ -397,10 +419,30 @@ async fn a_splits_children_are_served_by_the_actor_at_publish() {
         .set_peer("streams-2", &format!("http://{}", pair.b.addr));
     let (status, headers) = split_with_a_held_append(&pair).await;
     let (a, b) = (&pair.a.state.shards, &pair.b.state.shards);
-    let owners = ["0", "1"].map(|p| pair.a.state.ownership.effective_owner(p).unwrap_or_default());
+    let owners = ["0", "1"].map(|p| {
+        pair.a
+            .state
+            .ownership
+            .effective_owner(p)
+            .unwrap_or_default()
+    });
     assert_eq!(
-        (status, a.is_open("0"), a.is_open("1"), b.is_open("0"), b.is_open("1"), owners),
-        (204, true, false, false, true, ["streams-1", "streams-2"].map(str::to_string)),
+        (
+            status,
+            a.is_open("0"),
+            a.is_open("1"),
+            b.is_open("0"),
+            b.is_open("1"),
+            owners
+        ),
+        (
+            204,
+            true,
+            false,
+            false,
+            true,
+            ["streams-1", "streams-2"].map(str::to_string)
+        ),
         "actor keeps 0, peer owns and serves 1; headers {headers:?}"
     );
     assert_eq!(
@@ -593,15 +635,10 @@ async fn a_member_installs(how: Install) {
     pair.shutdown().await;
 }
 
-/// **A member installing a split before its tick opens no child** (F2, T2; A1). `streams-2`'s fleet
-/// tick is held from before the actor's publish, so its view is the pre-split ring, which gives it
-/// both halves. It installs the split's version (a) by its revalidation and (b) by the forward
-/// path's catch-up on a request forwarded at that version. Either install first refreshes the
-/// overrides, which name the actor for both children: the member opens nothing, record 3 is
-/// forwarded to the actor (a) or answered `409` naming it (b, a forwarded request is not forwarded
-/// again at the same version), the actor's two engines keep their incarnations, and the stream
-/// reads back records 1-3 at the actor. Red with A2 alone: the member installs the ring's owners,
-/// opens a child and fences the actor's.
+/// **A member installing a split before its tick opens no child** (F2, T2; A1). With `streams-2`'s
+/// tick held from before publish, installing v2 via revalidation or forward catch-up refreshes
+/// overrides first (both children on actor) and opens nothing; the actor's engines keep their
+/// incarnations and records 1-3 read back at the actor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_member_installing_a_split_before_its_tick_opens_no_child() {
     a_member_installs(Install::Revalidation).await;
@@ -683,15 +720,7 @@ pub(super) async fn age_entries(
 async fn exactly_one_child_returns_home_after_the_window() {
     let pair = Pair::both_born().await;
     let a = &pair.a.state;
-    let t0 = tokio::time::Instant::now();
-    while crate::topology::intent::read(&*a.data_store)
-        .await
-        .unwrap()
-        .is_some_and(|held| !held.intent.is_terminal())
-    {
-        assert!(t0.elapsed() < BOUND, "the split's intent ends");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    intent_ended(a).await;
     age_the_children(a).await;
     let returned = |doc: &crate::fleet::Overrides| {
         doc.pending_events
@@ -750,23 +779,16 @@ async fn split_on(rig: &HttpRig, prefix: &str, leaves: &[&str]) {
         started.is_ok(),
         "the split of {prefix:?} starts: {started:?}"
     );
-    let t0 = tokio::time::Instant::now();
-    while rig.state.shards.prefixes().shards.shards != leaves {
-        assert!(t0.elapsed() < BOUND, "the split of {prefix:?} publishes");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until("split publishes", || {
+        rig.state.shards.prefixes().shards.shards == leaves
+    })
+    .await;
     intent_ended(&rig.state).await;
 }
 
-/// **A born override does not pin a child past the return window** (F2, T6; A5). Three members,
-/// `streams-4` (the ring's owner of `""`), `streams-5` and `streams-6`: the actor `streams-4` splits
-/// `""`, then its child `1`, so the leaves `0`, `10` and `11`, all three ringed to `streams-6`, are
-/// born on it. Past the return window (the entries' stamps moved back) return-home gives
-/// `streams-6` one of them, its fair share of three leaves over three members; the actor still holds
-/// two by their overrides. Count balance, once they have been on it a move cooldown by the rig's
-/// clock (A148 §3), moves one of those to `streams-5`: every member holds one, within a cooldown
-/// and one count-balance tick of the second split. Red with the addendum as written (a born
-/// override never movable): the actor holds two for ever.
+/// **A born override does not pin a child past the return window** (F2, T6; A5). `streams-4` splits
+/// `""` then `1` alone (`0`, `10`, `11` ringed to `streams-6`); after `streams-5`/`streams-6` join
+/// and entries age past the return window, return-home and count balance give each member one leaf.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_born_override_does_not_pin_a_child_past_the_return_window() {
     three_born_leaves_spread(|_, window_ms| window_ms + 60_000, true).await;
@@ -781,21 +803,9 @@ pub(super) async fn three_born_leaves_spread(
     back_ms: fn(i64, i64) -> i64,
     first_due: bool,
 ) -> [String; 3] {
-    let fleet = mem();
-    let data = mem();
+    let (fleet, data) = (mem(), mem());
     let cell: CellOf<'_> = (&data, two_members, RigShard::default);
-    // Split twice on `streams-4` alone so `0`, `10` and `11` are all born on it (#265 fallback
-    // when no peer is yet eligible), then join `streams-5` and `streams-6`.
-    put_desired(&fleet, 4, 1).await;
-    let first = RigRuntime::incarnation(0);
-    super::fixture_members::seed_members(&fleet, &[("streams-4", &first)]).await;
-    let actor_rig = member(&fleet, cell, ("streams-4", &[""]), first, true).await;
-    store_topology(&actor_rig).await;
-    let t0 = tokio::time::Instant::now();
-    while actor_rig.state.ownership.ring_active().is_empty() {
-        assert!(t0.elapsed() < BOUND, "streams-4 publishes its view");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let actor_rig = boot_lone_actor(&fleet, cell, "streams-4", 4, RigRuntime::incarnation(0)).await;
     let move_ms =
         i64::try_from(actor_rig.state.config.fleet.rebalance_move_cooldown_secs).unwrap() * 1000;
     let window_ms =
@@ -820,14 +830,13 @@ pub(super) async fn three_born_leaves_spread(
     }
     let members: Vec<&HttpRig> = rigs.iter().collect();
     super::fixture_members::joined(&fleet, &members, Duration::from_secs(60)).await;
-    let t0 = tokio::time::Instant::now();
-    while rigs
-        .iter()
-        .any(|r| r.state.ownership.ring_active().len() < 3 || r.state.shards.prefixes().shards.version < 3)
-    {
-        assert!(t0.elapsed() < BOUND, "every member sees 3 peers and topology v3");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_until("3 peers and v3", || {
+        rigs.iter().all(|r| {
+            r.state.ownership.ring_active().len() == 3
+                && r.state.shards.prefixes().shards.version >= 3
+        })
+    })
+    .await;
     let actor = &rigs[0];
     let split_at = actor.state.runtime.clock.monotonic();
     let owner = |p: &str| actor.state.ownership.effective_owner(p).unwrap_or_default();
@@ -845,30 +854,23 @@ pub(super) async fn three_born_leaves_spread(
         ["streams-4"; 3].map(str::to_string),
         "born"
     );
-    // `0`, forgotten: past its stored window it is first in the return order to `streams-6`, and
-    // inside it not in the order at all (Addenda 83 §1, 157). The second split's children by
-    // `back_ms`.
     if first_due {
         age_entries(&actor.state, &["0"], "streams-4", window_ms + 60_000).await;
     }
-    let back = back_ms(move_ms, window_ms);
-    age_entries(&actor.state, &["10", "11"], "streams-4", back).await;
-    // Count balance paces itself on each rig's manual clock: its boot hold, and a move cooldown
-    // after a leaf arrives on a member, a birth or a return alike (A148 §3). The clock holds through
-    // three of its 2 s ticks of real time, so every member's passes note what it holds at the second
-    // split (and return-home, unpaced by it, returns meanwhile); then one step of a cooldown settles
-    // them all. Every member's passes, not only the actor's: under load a member may miss a beat in
-    // another's view for a tick, so return-home there sees a share of two and gives a member both
-    // returns; that member's count balance then moves one on.
+    age_entries(
+        &actor.state,
+        &["10", "11"],
+        "streams-4",
+        back_ms(move_ms, window_ms),
+    )
+    .await;
     tokio::time::sleep(Duration::from_secs(6)).await;
     let past_cooldown = Duration::from_millis(u64::try_from(move_ms).unwrap() + 1_000);
     spread_by_steps(&rigs, names, past_cooldown).await;
-    // A birth's arrival waits no more than its born overrides' cooldown and one tick (A148 §3).
     let took = actor.state.runtime.clock.monotonic().since(split_at);
     assert!(
         took <= Duration::from_millis(u64::try_from(move_ms).unwrap() + 2_000),
-        "the leaves spread within a move cooldown and one count-balance tick of the second split by \
-         the rig's clock: {took:?}"
+        "spread took {took:?}"
     );
     let holders = ["0", "10", "11"].map(owner);
     for rig in &rigs {
@@ -923,15 +925,10 @@ async fn spread_by_steps(rigs: &[HttpRig], names: [&str; 3], step: Duration) {
     }
 }
 
-/// **A tick that read before the split cannot unpublish its children** (F2, T3; A1). The actor's
-/// fleet tick is held between its overrides read and its publication, the pre-split view in hand,
-/// and the split of `""` is started meanwhile. The tick holds the directory's revalidation lock,
-/// so the actor's birth waits for it: the split publishes only after the tick published its older
-/// view, and the birth's mirror follows it. Then the actor serves both children through three
-/// more ticks with the same incarnations (no `possession yields` retire), its view names it for
-/// both, and the member, once its revalidation installed the split, opens nothing and names the
-/// actor too. Red without the lock: the held tick publishes its pre-split view after the birth's
-/// mirror, and the actor retires the children it just opened.
+/// **A tick that read before the split cannot unpublish its children** (F2, T3; A1). Holding the
+/// actor's fleet tick between its overrides read and view publication blocks the split's birth on
+/// the revalidation lock; once released, the actor keeps child `0` at its initial incarnation
+/// across three ticks while `streams-2` agrees on `["streams-1", "streams-2"]` and never opens `0`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
 async fn a_tick_that_read_before_the_split_cannot_unpublish_its_children() {
     let pair = Pair::new().await;
@@ -960,23 +957,17 @@ async fn a_tick_that_read_before_the_split_cannot_unpublish_its_children() {
         progress()
     );
     release.send(()).unwrap();
-    let t0 = tokio::time::Instant::now();
-    while !published() {
-        assert!(t0.elapsed() < BOUND, "the split publishes");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let t0 = tokio::time::Instant::now();
-    while progress() >= 2_000 {
-        assert!(t0.elapsed() < BOUND, "the released tick marks its progress");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let t0 = tokio::time::Instant::now();
-    while pair.a.state.shards.resident_incarnation("0").is_none() {
-        assert!(t0.elapsed() < BOUND, "the actor opens child 0");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until("the split publishes", published).await;
+    wait_until("the released tick marks progress", || progress() < 2_000).await;
+    wait_until("the actor opens child 0", || {
+        pair.a.state.shards.resident_incarnation("0").is_some()
+    })
+    .await;
     let opened = children_of(&pair.a);
-    assert!(opened[0].is_some() && opened[1].is_none(), "actor holds only child 0: {opened:?}");
+    assert!(
+        opened[0].is_some() && opened[1].is_none(),
+        "actor holds only child 0: {opened:?}"
+    );
     tokio::time::sleep(Duration::from_secs(6)).await;
     let owners = |state: &crate::http::AppState| {
         ["0", "1"].map(|p| state.ownership.effective_owner(p).unwrap_or_default())
@@ -986,11 +977,10 @@ async fn a_tick_that_read_before_the_split_cannot_unpublish_its_children() {
         (opened, ["streams-1", "streams-2"].map(str::to_string)),
         "three ticks on, the actor serves child 0 as it opened it and names streams-2 for child 1"
     );
-    let t0 = tokio::time::Instant::now();
-    while b.shards.prefixes().shards.version < 2 {
-        assert!(t0.elapsed() < BOUND, "the member installs the split");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_until("the member installs the split", || {
+        b.shards.prefixes().shards.version >= 2
+    })
+    .await;
     assert_eq!(
         (b.shards.is_open("0"), owners(b)),
         (false, ["streams-1", "streams-2"].map(str::to_string)),

@@ -137,10 +137,14 @@ impl DiskRetained {
             if slot.has(VACANT) {
                 return false;
             }
-            if slot.has(HAS_EXTRA) && extras.get(&slot.route).is_some_and(|e| e.rare.is_some()) {
+            if extras.get(&slot.route).is_some_and(|e| e.rare.is_some()) {
                 return false;
             }
-            let Some(id) = ct_ids.get(usize::from(slot.content_type)).copied().flatten() else {
+            let Some(id) = ct_ids
+                .get(usize::from(slot.content_type))
+                .copied()
+                .flatten()
+            else {
                 return false;
             };
             slot.content_type = id;
@@ -155,7 +159,10 @@ impl DiskRetained {
             return;
         };
         for slot in group {
-            let extra = slot.has(HAS_EXTRA).then(|| extras.get(&slot.route)).flatten();
+            let extra = slot
+                .has(HAS_EXTRA)
+                .then(|| extras.get(&slot.route))
+                .flatten();
             bucket.put_slot(slot, extra, slot.content_type);
         }
         self.write(&bucket);
@@ -303,8 +310,11 @@ impl<'a> Bucket<'a> {
             at
         });
         self.held |= bit(at);
-        self.page[HEADER + at * RECORD..][..RECORD]
-            .copy_from_slice(&encode_slot(slot, extra, content_type));
+        self.page[HEADER + at * RECORD..][..RECORD].copy_from_slice(&encode_slot(
+            slot,
+            extra,
+            content_type,
+        ));
     }
 
     /// The first record from the hand on whose entry never came back; one that

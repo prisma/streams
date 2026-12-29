@@ -858,7 +858,11 @@ fn a_trim_spills_every_shed_entry_to_disk_including_zero() {
     assert!(freed_partial >= (count - 100) * one());
     assert_eq!(tier.len(), 100);
     let (_, first_desc) = tier.take(&ts(&names[0])).expect("oldest ttl entry spilled");
-    assert_eq!(first_desc.ttl_secs, Some(120), "partial spill preserves ttl");
+    assert_eq!(
+        first_desc.ttl_secs,
+        Some(120),
+        "partial spill preserves ttl"
+    );
     let kept: Vec<usize> = (1..count)
         .filter(|&i| tier.take(&ts(&names[i])).is_some())
         .collect();
@@ -886,7 +890,11 @@ fn a_trim_spills_every_shed_entry_to_disk_including_zero() {
     assert!(!fresh.disk_opened(), "empty trim(0) opens no disk file");
     fresh.keep(&ts("no-spill"), &held("no-spill"));
     assert_eq!(fresh.trim_and_shrink(one()), 0);
-    assert!(!fresh.disk_opened(), "no-op partial trim opens no disk file");
+    assert_eq!(fresh.trim_and_shrink(2 * one()), 0);
+    assert!(
+        !fresh.disk_opened(),
+        "no-op partial trim opens no disk file"
+    );
 }
 
 /// `trim_retained_async(0)` empties the RAM tier and spills non-rare entries to

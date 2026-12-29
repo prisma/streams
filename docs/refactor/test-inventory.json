@@ -5800,7 +5800,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "56194d7fa0378156e6a1f7e5fdc9fd4121cdcde256c688e335441a7b88cdc288",
+    "function_sha256": "5c625e14de7baa7699cb2ace9f394d6f3f291eb4c4adc675f1ea23e55ed51a63",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_birth.rs",
@@ -6298,7 +6298,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "5911dd421194f9a00b6cb6f092d31acf37a51d689dc9f87efd2fa3e2e1af8d41",
+    "function_sha256": "41b3e381b0892c4d2b1745a57b6b0dacfd0ea6aab9e05319491a32c8c0c6f92f",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_birth.rs",
@@ -8652,7 +8652,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "345455e910a97ecd963fa21de644e16c694e214b6dd380c24017be31c0479ab1",
+    "function_sha256": "b009b6961e0dda1a9e327533aa3f1a10fd181fde870b5720d431b4d2cde84897",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_birth.rs",
@@ -12334,7 +12334,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "f29d803585a522d8c5ccea1e6dc8d6c2e46fec7c4187a25cc72b0f4b1302fc30",
+    "function_sha256": "b9418ced2bbe4365f1821070bae67f05da324a66d4775e90fa49dbd0a0f027d9",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/fleet_handoff_cases.rs",

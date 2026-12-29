@@ -377,9 +377,13 @@ impl Tick<'_> {
         wedge_max_ms: i64,
     ) -> Option<(String, String)> {
         let docs = self.state.fleet.standing().doc_times();
-        let last_move = docs
-            .youngest_override_ms
-            .max(self.state.fleet.standing().returns_held().last_returned_ms());
+        let last_move = docs.youngest_override_ms.max(
+            self.state
+                .fleet
+                .standing()
+                .returns_held()
+                .last_returned_ms(),
+        );
         let cooldown_ms = i64::try_from(self.state.config.fleet.rebalance_move_cooldown_secs)
             .unwrap_or(i64::MAX)
             .saturating_mul(1_000);
@@ -415,6 +419,10 @@ impl Tick<'_> {
 impl AppState {
     pub(crate) fn test_note_returned(&self, at_ms: i64) {
         self.fleet.standing().returns_held().note_returned(at_ms);
+    }
+
+    pub(crate) fn test_last_returned_ms(&self) -> Option<i64> {
+        self.fleet.standing().returns_held().last_returned_ms()
     }
 
     pub(crate) fn test_lag_plan(
@@ -473,7 +481,11 @@ impl Overrides {
             let change = super::handoff::Change::Return;
             let outcome = super::handoff::hand_off_paced(&state.fleet, key, change, false).await;
             if outcome == super::handoff::Outcome::Moved {
-                state.fleet.standing().returns_held().note_returned(now_ms());
+                state
+                    .fleet
+                    .standing()
+                    .returns_held()
+                    .note_returned(now_ms());
             }
             tracing::info!(shard = %key, ?outcome, "rebalancer: returned a shard to its rendezvous owner");
         }
@@ -972,5 +984,9 @@ mod tests {
         assert!(!holds(Some(now - 90_000), None, true));
         assert!(holds(None, Some(now - 89_999), true));
         assert!(!holds(None, Some(now - 10_000), false));
+        let held = super::Held::default();
+        assert_eq!(held.last_returned_ms(), None);
+        held.note_returned(500);
+        assert_eq!(held.last_returned_ms(), Some(500));
     }
 }

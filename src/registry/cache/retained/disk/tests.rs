@@ -419,3 +419,21 @@ fn put_batch_groups_buckets_preserves_extras_and_skips_unspillable_slots() {
     assert!(disk.take(&s_rare.route).is_none(), "rare skipped");
     assert!(disk.take(&s_bad_ct.route).is_none(), "unmapped ct skipped");
 }
+
+#[tokio::test]
+async fn put_batch_async_groups_multiple_buckets_without_cross_contaminating() {
+    use std::collections::HashMap;
+    let disk = disk();
+    let cts: Vec<Option<Box<str>>> = vec![Some(JSON.into())];
+    let extras = HashMap::new();
+    let mk = |b: u16, n: u8| {
+        let mut s = entry(route(b, n)).slot;
+        s.content_type = 0;
+        s
+    };
+    let (a, b, c) = (mk(20, 0), mk(9, 1), mk(9, 2));
+    disk.put_batch_async(vec![a, b, c], &extras, &cts).await;
+    assert!(disk.take(&a.route).is_some(), "bucket 20 spilled");
+    assert!(disk.take(&b.route).is_some(), "bucket 9 first spilled");
+    assert!(disk.take(&c.route).is_some(), "bucket 9 second spilled");
+}

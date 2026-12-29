@@ -161,6 +161,7 @@ async fn return_home_hands_back_by_a_move_only_an_entry_away_from_its_home() {
         .read_overrides()
         .await
         .expect("the overrides");
+    assert_eq!(rig.state.test_last_returned_ms(), None);
     let keys = [away.to_string(), at_home.to_string()];
     let replaced = doc.return_home(&keys, &rig.state, version).await;
     let written = replaced.expect("the plain drop committed");
@@ -174,6 +175,10 @@ async fn return_home_hands_back_by_a_move_only_an_entry_away_from_its_home() {
         (entry(&rig, away).await, entry(&rig, at_home).await),
         (None, None),
         "the move handed the other back"
+    );
+    assert!(
+        rig.state.test_last_returned_ms().is_some(),
+        "successful return-home handoff records cooldown timestamp"
     );
     stop(rig).await;
 }

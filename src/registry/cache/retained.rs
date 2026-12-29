@@ -786,13 +786,13 @@ impl Retained {
     }
 
     fn take_all_spill(&mut self) -> Option<PendingSpill> {
-        let disk = (self.bytes > 0).then(|| self.disk_arc()).flatten();
+        let old = std::mem::replace(&mut self.arena, Arena::new(self.budget));
+        let extras = std::mem::take(&mut self.extras);
+        let disk = (self.bytes != 0).then(|| self.disk_arc()).flatten();
         let content_types = disk
             .as_ref()
             .map(|_| self.content_types.snapshot())
             .unwrap_or_default();
-        let old = std::mem::replace(&mut self.arena, Arena::new(self.budget));
-        let extras = std::mem::take(&mut self.extras);
         self.content_types.clear();
         self.bytes = 0;
         disk.map(|disk| PendingSpill {
@@ -804,9 +804,11 @@ impl Retained {
     }
 
     fn take_partial_spill(&mut self, target_bytes: usize) -> Option<PendingSpill> {
-        let disk = (self.bytes > target_bytes)
-            .then(|| self.disk_arc())
-            .flatten();
+        if self.bytes <= target_bytes {
+            self.arena.repack(self.budget);
+            return None;
+        }
+        let disk = self.disk_arc();
         let content_types = disk
             .as_ref()
             .map(|_| self.content_types.snapshot())

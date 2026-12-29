@@ -970,9 +970,15 @@ fn store_http2_selects_http2_to_the_object_store() {
 /// Edge change #294 (16,384 clean handles across all 1 GiB profiles) & 64 MiB shared cache.
 #[test]
 fn the_1_gib_profiles_keep_a_shard_to_16_384_clean_handles() {
-    let parse = |p: &str, k: &str| p.lines().find_map(|l| l.strip_prefix(k)?.parse::<u64>().ok());
+    let parse = |p: &str, k: &str| {
+        p.lines()
+            .find_map(|l| l.strip_prefix(k)?.parse::<u64>().ok())
+    };
     assert_eq!(
-        parse(include_str!("../../deploy/profiles/compute-1g.env"), "HANDLE_MAX_RESIDENT="),
+        parse(
+            include_str!("../../deploy/profiles/compute-1g.env"),
+            "HANDLE_MAX_RESIDENT="
+        ),
         Some(16_384)
     );
     for p in [

@@ -932,16 +932,16 @@ async fn publish(
         .iter()
         .filter(|child| birth.is_none_or(|b| b.is_mine(&child.prefix)))
         .map(|child| async move {
-        let _reason = dir.open_reason(
-            &child.prefix,
-            crate::sharddir::open_reason::OpenReason::SplitChild,
-        );
-        let opening = std::time::Instant::now();
-        let engine = dir.resolve_leaf(&child.prefix, Adoption::Internal).await;
-        phases.record(&format!("open {}", child.prefix), opening.elapsed());
-        let engine = engine.map_err(|e| format!("open {}: {e:?}", child.prefix))?;
-        Ok::<_, String>((child.prefix.clone(), child.home, engine))
-    });
+            let _reason = dir.open_reason(
+                &child.prefix,
+                crate::sharddir::open_reason::OpenReason::SplitChild,
+            );
+            let opening = std::time::Instant::now();
+            let engine = dir.resolve_leaf(&child.prefix, Adoption::Internal).await;
+            phases.record(&format!("open {}", child.prefix), opening.elapsed());
+            let engine = engine.map_err(|e| format!("open {}: {e:?}", child.prefix))?;
+            Ok::<_, String>((child.prefix.clone(), child.home, engine))
+        });
     // The split is published: a child that fails to open here opens on its next request, and the
     // split goes on to retire its parent.
     let mut opened = Vec::with_capacity(children.len());

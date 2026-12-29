@@ -213,7 +213,7 @@ fn owned_by(overrides: &Overrides, active: &[String], leaves: &[String], member:
 /// and lag below the receive line. Fewest leaves first, then ring home for `sibling`, then lowest
 /// CPU, then instance name.
 fn pick_sibling_peer(me: &str, sibling: &str, ctx: &PeerContext<'_>) -> Option<String> {
-    if ctx.active.len() < 2 {
+    if ctx.active.is_empty() {
         return None;
     }
     let my_leaves = owned_by(ctx.overrides, ctx.active, ctx.leaves, me);
@@ -255,7 +255,7 @@ fn peer_eligible(
     }
     let fresh = ctx.now_ms.saturating_sub(beat.ts_ms) < LOAD_FRESH_MS
         && beat.progress_age_ms.is_some_and(|p| p < PROGRESS_FRESH_MS);
-    if !fresh || beat.draining || beat.withdrawn.is_some() || beat.reserved_shards > 0 {
+    if !fresh || beat.draining || beat.withdrawn.is_some() || beat.reserved_shards != 0 {
         return false;
     }
     let wedge_secs = u64::try_from(beat.wedge_max_ms.max(0) / 1_000).unwrap_or(0);
@@ -269,7 +269,11 @@ fn peer_eligible(
 
 /// `overrides` with an entry naming each child's owner at `now_ms`, over any entry that names
 /// another instance, and no event.
-fn with_placements(mut overrides: Overrides, placements: &[(&str, &str)], now_ms: i64) -> Overrides {
+fn with_placements(
+    mut overrides: Overrides,
+    placements: &[(&str, &str)],
+    now_ms: i64,
+) -> Overrides {
     for &(child, owner) in placements {
         let entry = OverrideEntry {
             to: owner.to_owned(),
@@ -534,7 +538,9 @@ mod tests {
     fn pick_sibling_peer_prefers_fewest_leaves_ring_home_then_cpu() {
         use super::{PeerContext, pick_sibling_peer};
         let now = 500_000_i64;
-        let active = ["streams-1", "streams-2", "streams-3"].map(str::to_string).to_vec();
+        let active = ["streams-1", "streams-2", "streams-3"]
+            .map(str::to_string)
+            .to_vec();
         let leaves = ["0", "1"].map(str::to_string).to_vec();
         let mut overrides = Overrides::default();
         for l in &leaves {
@@ -587,13 +593,19 @@ mod tests {
             Some(other),
             "peer with strictly fewer leaves beats ring home at parity"
         );
-        let beats_home_only = vec![peer_beat("streams-1", now, 50.0), peer_beat(&home, now, 1.0)];
+        let beats_home_only = vec![
+            peer_beat("streams-1", now, 50.0),
+            peer_beat(&home, now, 1.0),
+        ];
         assert_eq!(
             pick("11", &beats_home_only, &ov_home_busy),
             None,
             "never place sibling on peer with >= actor's leaf count"
         );
-        let b_cpu = vec![peer_beat("streams-2", now, 40.0), peer_beat("streams-3", now, 5.0)];
+        let b_cpu = vec![
+            peer_beat("streams-2", now, 40.0),
+            peer_beat("streams-3", now, 5.0),
+        ];
         assert_eq!(
             pick("", &b_cpu, &overrides).as_deref(),
             Some("streams-3"),
@@ -606,7 +618,9 @@ mod tests {
         use super::{LOAD_FRESH_MS, PROGRESS_FRESH_MS, PeerContext, pick_sibling_peer};
         let now = 500_000_i64;
         let receive_line = crate::fleet::receive_line_secs();
-        let active = ["streams-1", "streams-2", "streams-3"].map(str::to_string).to_vec();
+        let active = ["streams-1", "streams-2", "streams-3"]
+            .map(str::to_string)
+            .to_vec();
         let leaves = ["0", "1"].map(str::to_string).to_vec();
         let mut overrides = Overrides::default();
         for l in &leaves {
@@ -631,7 +645,11 @@ mod tests {
             };
             pick_sibling_peer("streams-1", "11", &ctx)
         };
-        assert_eq!(check(peer_beat("streams-3", now, 1.0), 2, 7), None, "beyond desired_count");
+        assert_eq!(
+            check(peer_beat("streams-3", now, 1.0), 2, 7),
+            None,
+            "beyond desired_count"
+        );
         let mut b = peer_beat("streams-2", now, 1.0);
         b.ts_ms = now - LOAD_FRESH_MS;
         assert_eq!(check(b, 3, 7), None, "stale beat");
@@ -677,7 +695,11 @@ mod tests {
             shards_max: 1,
             now_ms: now,
         };
-        assert_eq!(pick_sibling_peer("streams-1", "11", &room_ctx), None, "at shards_max");
+        assert_eq!(
+            pick_sibling_peer("streams-1", "11", &room_ctx),
+            None,
+            "at shards_max"
+        );
         let room_ok = PeerContext {
             shards_max: 2,
             ..room_ctx
@@ -687,5 +709,62 @@ mod tests {
             Some("streams-2"),
             "with room under shards_max"
         );
+    }
+
+    #[test]
+    fn pick_sibling_peer_accepts_boundary_healthy_peers_and_ignores_stale_overrides() {
+        use super::{LOAD_FRESH_MS, PROGRESS_FRESH_MS, PeerContext, owned_by, pick_sibling_peer};
+        let now = 500_000_i64;
+        let receive_line = crate::fleet::receive_line_secs();
+        let active = ["streams-1", "streams-2"].map(str::to_string).to_vec();
+        let leaves = ["0", "1", "2"].map(str::to_string).to_vec();
+        let mut overrides = Overrides::default();
+        for l in ["0", "1"] {
+            overrides.entries.insert(
+                l.into(),
+                OverrideEntry {
+                    to: "streams-1".into(),
+                    ms: 1,
+                },
+            );
+        }
+        // An override naming an inactive instance falls back to the ring home.
+        overrides.entries.insert(
+            "2".into(),
+            OverrideEntry {
+                to: "streams-99".into(),
+                ms: 1,
+            },
+        );
+        let ring_2 = active[crate::ownership::ring_pick("2", &active)].as_str();
+        assert_eq!(
+            owned_by(&overrides, &active, &leaves, ring_2),
+            if ring_2 == "streams-1" { 3 } else { 1 }
+        );
+        let mut boundary = peer_beat("streams-2", now - LOAD_FRESH_MS + 1, 1.0);
+        boundary.progress_age_ms = Some(PROGRESS_FRESH_MS - 1);
+        boundary.absorb_lag_max_secs = receive_line - 1;
+        boundary.wedge_max_ms = 5_000;
+        let beats = [
+            peer_beat("streams-1", now, 1.0),
+            peer_beat("streams-99", now, 0.1),
+            boundary,
+        ];
+        let ctx = PeerContext {
+            active: &active,
+            leaves: &leaves,
+            overrides: &overrides,
+            beats: &beats,
+            desired_count: Some(2),
+            shards_max: 0,
+            now_ms: now,
+        };
+        assert_eq!(
+            pick_sibling_peer("streams-1", "11", &ctx).as_deref(),
+            Some("streams-2"),
+            "boundary-healthy active peer accepted when shards_max == 0; self & unknown ignored"
+        );
+        let empty = PeerContext { active: &[], ..ctx };
+        assert_eq!(pick_sibling_peer("streams-1", "11", &empty), None);
     }
 }
