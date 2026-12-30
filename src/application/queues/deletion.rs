@@ -70,6 +70,7 @@ impl QueueDeletion {
                     t.hash,
                     NqOp::DeleteStep {
                         max_rows: STEP_ROWS,
+                        seal_stream: true,
                     },
                 )
                 .await;

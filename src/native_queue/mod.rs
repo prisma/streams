@@ -338,6 +338,10 @@ pub(crate) enum NqOp {
     BeginDelete,
     DeleteStep {
         max_rows: usize,
+        /// Seal the underlying stream tail on the final step so no stale
+        /// in-flight create can write a fresh `StateRow` onto the deleting
+        /// incarnation before the registry descriptor is tombstoned.
+        seal_stream: bool,
     },
     Send {
         messages: Vec<SendMessage>,

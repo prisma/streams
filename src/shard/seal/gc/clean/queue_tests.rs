@@ -148,7 +148,15 @@ async fn rig(label: &str, cfg: QueueConfig) -> (super::super::super::tests::Rig,
 async fn delete_and_purge(e: &Arc<ShardEngine>, hash: [u8; 16]) {
     op(e, hash, NqOp::BeginDelete).await;
     while !matches!(
-        op(e, hash, NqOp::DeleteStep { max_rows: 64 }).await,
+        op(
+            e,
+            hash,
+            NqOp::DeleteStep {
+                max_rows: 64,
+                seal_stream: false,
+            },
+        )
+        .await,
         NqOut::DeleteStepped { remaining: false }
     ) {}
     e.request_purge(hash, 0).await.unwrap();
@@ -333,7 +341,15 @@ async fn a_queue_the_purge_owns_is_not_copied() {
     let (rig, e) = trimming("clean-q-purge-stateless").await;
     op(&e, QUEUE, NqOp::BeginDelete).await;
     while !matches!(
-        op(&e, QUEUE, NqOp::DeleteStep { max_rows: 64 }).await,
+        op(
+            &e,
+            QUEUE,
+            NqOp::DeleteStep {
+                max_rows: 64,
+                seal_stream: false,
+            },
+        )
+        .await,
         NqOut::DeleteStepped { remaining: false }
     ) {}
     let head = e.head_row(&QUEUE).await.unwrap().unwrap();

@@ -377,7 +377,7 @@ async fn a_queue_tail_holds_its_unsealed_pages_and_the_index_names_it_until_its_
     let mut done = false;
     for _ in 0..100 {
         if matches!(
-            op(&e, NqOp::DeleteStep { max_rows: 2 }).await.unwrap(),
+            op(&e, del_step(2)).await.unwrap(),
             NqOut::DeleteStepped { remaining: false }
         ) {
             done = true;
@@ -519,16 +519,19 @@ async fn an_expired_lease_is_moved_by_the_sweep_and_a_late_extend_is_refused() {
     );
 }
 
+fn del_step(max_rows: usize) -> NqOp {
+    NqOp::DeleteStep {
+        max_rows,
+        seal_stream: false,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn a_deleted_queue_leaves_no_row_and_no_page() {
     let (e, db) = engine("nq-delete").await;
     create(&e, QueueConfig::default()).await;
-    op(
-        &e,
-        send_op((0..20).map(|i| msg(&format!("m{i}"))).collect()),
-    )
-    .await
-    .unwrap();
+    let msgs = (0..20).map(|i| msg(&format!("m{i}"))).collect();
+    op(&e, send_op(msgs)).await.unwrap();
     claim(&e, 5).await;
     op(&e, NqOp::BeginDelete).await.unwrap();
     assert_eq!(
@@ -539,7 +542,7 @@ async fn a_deleted_queue_leaves_no_row_and_no_page() {
     // steps, and a step that never finishes fails instead of hanging.
     let mut done = false;
     for _ in 0..100 {
-        match op(&e, NqOp::DeleteStep { max_rows: 7 }).await.unwrap() {
+        match op(&e, del_step(7)).await.unwrap() {
             NqOut::DeleteStepped { remaining: true } => {}
             NqOut::DeleteStepped { remaining: false } => {
                 done = true;

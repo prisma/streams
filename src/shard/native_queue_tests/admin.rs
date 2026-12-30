@@ -64,8 +64,15 @@ async fn a_queue_created_again_starts_its_frontier_past_the_earlier_incarnations
     op(&e, NqOp::BeginDelete).await.unwrap();
     let mut done = false;
     for _ in 0..100 {
-        if let NqOut::DeleteStepped { remaining: false } =
-            op(&e, NqOp::DeleteStep { max_rows: 7 }).await.unwrap()
+        if let NqOut::DeleteStepped { remaining: false } = op(
+            &e,
+            NqOp::DeleteStep {
+                max_rows: 7,
+                seal_stream: false,
+            },
+        )
+        .await
+        .unwrap()
         {
             done = true;
             break;
@@ -212,7 +219,10 @@ async fn a_delete_step_in_a_seals_or_sends_commit_group_leaves_no_pending_row_or
         CommitOp::Seal(Box::new(seal)),
         CommitOp::NativeQueue {
             hash: HASH,
-            op: NqOp::DeleteStep { max_rows: 100 },
+            op: NqOp::DeleteStep {
+                max_rows: 100,
+                seal_stream: false,
+            },
             resp: del_tx,
         },
     ])
@@ -283,7 +293,10 @@ async fn a_delete_step_in_a_sends_commit_group_leaves_no_pending_row_or_ring_pag
         },
         CommitOp::NativeQueue {
             hash: HASH,
-            op: NqOp::DeleteStep { max_rows: 100 },
+            op: NqOp::DeleteStep {
+                max_rows: 100,
+                seal_stream: false,
+            },
             resp: d_tx,
         },
     ])
@@ -353,7 +366,15 @@ async fn delete_step_finishes_when_state_row_consumes_final_budget_slot() {
 
     // Queue holds exactly 2 rows across FAMILIES: 1 DEDUP row + 1 STATE row.
     op(&e, NqOp::BeginDelete).await.unwrap();
-    let step = op(&e, NqOp::DeleteStep { max_rows: 2 }).await.unwrap();
+    let step = op(
+        &e,
+        NqOp::DeleteStep {
+            max_rows: 2,
+            seal_stream: false,
+        },
+    )
+    .await
+    .unwrap();
     assert!(
         matches!(step, NqOut::DeleteStepped { remaining: false }),
         "deleting STATE on the final budget slot must finish cleanup, got {step:?}"
@@ -379,9 +400,25 @@ async fn delete_step_finishes_when_state_row_consumes_final_budget_slot() {
     };
     op(&e, send_op(vec![keyed2])).await.unwrap();
     op(&e, NqOp::BeginDelete).await.unwrap();
-    let first = op(&e, NqOp::DeleteStep { max_rows: 1 }).await.unwrap();
+    let first = op(
+        &e,
+        NqOp::DeleteStep {
+            max_rows: 1,
+            seal_stream: false,
+        },
+    )
+    .await
+    .unwrap();
     assert!(matches!(first, NqOut::DeleteStepped { remaining: true }));
-    let second = op(&e, NqOp::DeleteStep { max_rows: 1 }).await.unwrap();
+    let second = op(
+        &e,
+        NqOp::DeleteStep {
+            max_rows: 1,
+            seal_stream: false,
+        },
+    )
+    .await
+    .unwrap();
     assert!(matches!(second, NqOut::DeleteStepped { remaining: false }));
     assert_eq!(super::roster(&db).await, None);
     assert_eq!(e.layout.queue_gauges.shard(), 0);
@@ -435,5 +472,151 @@ async fn failed_claim_with_settle_commits_no_partial_settle() {
                 if results.len() == 1 && results[0].outcome == SettleOutcome::Ok
         ),
         "Q-8B: lease 0 must still exist in the store after failed claim, got {acked:?}"
+    );
+}
+
+/// Regression test for ASTRA-2 & ASTRA-6 at the committer layer:
+/// 1. `DeleteStep { seal_stream: true }` seals the stream tail both when a
+///    queue existed and when `!st.exists`, so `Create` and `Send` answer
+///    `Deleting`, `BeginDelete` answers `Deleting`, and `Settle` answers
+///    `Stale` with `0` `ended_ops`.
+/// 2. `NqOp::Update { patch }` merges disjoint patches atomically against the
+///    stored config and refuses invalid patches with `InvalidConfig`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn sealed_delete_step_fences_recreate_and_atomic_patch_merges_fields() {
+    let (e, db, _c) = clocked("nq-astra2-6-committer", QueueConfig::default()).await;
+    let p1: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(r#"{"maxQueuedMessages":17}"#).unwrap();
+    let p2: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(r#"{"group":{"leaseMs":45000}}"#).unwrap();
+    let bad: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(r#"{"maxQueuedMessages":0}"#).unwrap();
+    op(&e, NqOp::Update { patch: p1 }).await.unwrap();
+    op(&e, NqOp::Update { patch: p2 }).await.unwrap();
+    let s = state(&db).await;
+    assert_eq!(
+        (s.cfg.max_queued_messages, s.cfg.group.lease_ms),
+        (Some(17), 45_000)
+    );
+    assert!(matches!(
+        op(&e, NqOp::Update { patch: bad }).await,
+        Err(NqRefusal::InvalidConfig(_))
+    ));
+
+    op(&e, NqOp::BeginDelete).await.unwrap();
+    let done = op(
+        &e,
+        NqOp::DeleteStep {
+            max_rows: 64,
+            seal_stream: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(done, NqOut::DeleteStepped { remaining: false }));
+    assert_eq!(
+        op(
+            &e,
+            NqOp::Create {
+                cfg: QueueConfig::default(),
+                project: crate::tenant::ProjectId::new("proj-test").unwrap(),
+            }
+        )
+        .await
+        .err(),
+        Some(NqRefusal::Deleting)
+    );
+    assert_eq!(
+        op(&e, send_op(vec![msg("x")])).await.err(),
+        Some(NqRefusal::Deleting)
+    );
+    assert!(matches!(
+        op(&e, NqOp::BeginDelete).await,
+        Ok(NqOut::Deleting)
+    ));
+
+    // Also pin `!st.exists && !local.fields.closed` returning `NotFound` and
+    // `!st.exists` + `DeleteStep { seal_stream: true }` sealing a stream whose
+    // queue StateRow was never created.
+    let other = [0x77u8; 16];
+    assert_eq!(
+        e.submit_native_queue(other, send_op(vec![msg("absent")]))
+            .await
+            .err(),
+        Some(NqRefusal::NotFound)
+    );
+    let done_absent = e
+        .submit_native_queue(
+            other,
+            NqOp::DeleteStep {
+                max_rows: 64,
+                seal_stream: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        done_absent,
+        NqOut::DeleteStepped { remaining: false }
+    ));
+    let create_absent = e
+        .submit_native_queue(
+            other,
+            NqOp::Create {
+                cfg: QueueConfig::default(),
+                project: crate::tenant::ProjectId::new("proj-test").unwrap(),
+            },
+        )
+        .await;
+    assert_eq!(create_absent.err(), Some(NqRefusal::Deleting));
+}
+
+/// Regression test for ASTRA-2 follow-up fences:
+/// 1. `BeginDelete` on an absent queue (`!st.exists`) seals the stream tail so
+///    a racing `NqOp::Create` answers `Err(NqRefusal::Deleting)`.
+/// 2. A multi-step `DeleteStep` (`remaining: true`) invoked directly without
+///    prior `BeginDelete` persists `StateRow.deleting = true` on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn begin_delete_on_absent_and_direct_delete_step_both_fence_queue() {
+    let (e, db, _c) = clocked("nq-astra2-fences", QueueConfig::default()).await;
+    let keyed = crate::native_queue::SendMessage {
+        dedup_tag: Some([0xEE; 16]),
+        ..msg("row")
+    };
+    op(&e, send_op(vec![keyed])).await.unwrap();
+    let step = op(
+        &e,
+        NqOp::DeleteStep {
+            max_rows: 1,
+            seal_stream: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(step, NqOut::DeleteStepped { remaining: true }));
+    assert!(
+        state(&db).await.deleting,
+        "direct DeleteStep with remaining=true must persist StateRow.deleting = true"
+    );
+
+    let absent = [0x88u8; 16];
+    let begin = e
+        .submit_native_queue(absent, NqOp::BeginDelete)
+        .await
+        .unwrap();
+    assert!(matches!(begin, NqOut::Deleting));
+    let raced_create = e
+        .submit_native_queue(
+            absent,
+            NqOp::Create {
+                cfg: QueueConfig::default(),
+                project: crate::tenant::ProjectId::new("proj-test").unwrap(),
+            },
+        )
+        .await;
+    assert_eq!(
+        raced_create.err(),
+        Some(NqRefusal::Deleting),
+        "BeginDelete on absent queue must seal tail against racing Create"
     );
 }

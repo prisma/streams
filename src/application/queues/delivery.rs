@@ -356,7 +356,7 @@ impl QueueService {
             let snapshot = t.engine.queue_snapshot(t.hash).await?;
             snapshot.carried_pages(&carried).await
         };
-        self.read(read).await
+        self.read_for(t, read).await
     }
 
     /// Republish (§7.3): each named message's envelope, read with the

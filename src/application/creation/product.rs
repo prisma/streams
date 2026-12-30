@@ -138,6 +138,13 @@ impl CreationService {
                 .map_err(ProductCreateError::Quota)?;
         }
         let validate_live = |d: StreamDesc| -> Result<StreamDesc, CreationError> {
+            if crate::native_queue::is_queue_kind(&d.content_type) && d.sealed {
+                return Err(CreationError::new(
+                    CreationFailure::Conflict,
+                    "queue_deleting",
+                    "the queue is being deleted",
+                ));
+            }
             if crate::registry::media_type(&d.content_type)
                 != crate::registry::media_type(&cfg.content_type)
                 || d.ttl_secs != cfg.ttl_secs

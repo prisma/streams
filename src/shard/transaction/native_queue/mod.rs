@@ -93,7 +93,23 @@ impl CommitTransaction<'_> {
             return self.nq_create(local, hash, st, (cfg, project));
         }
         if !st.exists {
-            return Err(NqRefusal::NotFound);
+            match op {
+                NqOp::DeleteStep {
+                    seal_stream: true, ..
+                } => {
+                    local.fields.closed = true;
+                    return Ok(NqOut::DeleteStepped { remaining: false });
+                }
+                NqOp::BeginDelete => {
+                    local.fields.closed = true;
+                    return Ok(NqOut::Deleting);
+                }
+                _ => {}
+            }
+            if !local.fields.closed {
+                return Err(NqRefusal::NotFound);
+            }
+            return Err(NqRefusal::Deleting);
         }
         let t = now_ms().max(st.state.clock);
         st.now = t;
@@ -130,7 +146,13 @@ impl CommitTransaction<'_> {
             NqOp::Create { .. } => unreachable!("handled above"),
             NqOp::Update { patch } => self.nq_update(st, &patch),
             NqOp::BeginDelete => Ok(Self::nq_begin_delete(st, t)),
-            NqOp::DeleteStep { max_rows } => self.nq_delete_step(local, hash, st, max_rows).await,
+            NqOp::DeleteStep {
+                max_rows,
+                seal_stream,
+            } => {
+                self.nq_delete_step(local, hash, st, (max_rows, seal_stream))
+                    .await
+            }
             NqOp::Send {
                 messages,
                 subkey,

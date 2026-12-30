@@ -267,6 +267,105 @@ async fn the_ops_verb_is_gone() {
     engine_shutdown(&cell.state).await;
 }
 
+/// Guard that releases `DeleteBeforeDecision` on drop so an assertion failure
+/// cannot leave the global failpoint parked.
+struct ReleaseDelete(&'static str);
+impl Drop for ReleaseDelete {
+    fn drop(&mut self) {
+        crate::failpoints::release_delete_before_decision(self.0);
+    }
+}
+
+/// Regression test for ASTRA-2: after `QueueDeletion::drain` removes the
+/// queue's `StateRow` and before `delete_stream` tombstones `StreamDesc(E)`,
+/// `PUT /v1/queues/{name}` must be refused `409 queue_deleting` (never
+/// recreating on epoch `E` where `delete_stream` would tombstone acknowledged
+/// messages) and `GET /v1/queues/{name}` must keep answering `200 {deleting: true}`
+/// until the tombstone lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn deleting_queue_fences_recreation_and_resumes_cleanup_until_tombstoned() {
+    let name = "fenced-del";
+    let path = "/v1/queues/fenced-del";
+    let cell = open_cell(CellSpec::queues(1)).await;
+    let sref = crate::tenant::ProjectId::new(&super::fixture_cell::project(0))
+        .unwrap()
+        .stream_ref(name);
+    served(&cell, "PUT", path, "").await;
+    let desc1 = cell.state.registry.get(&sref).await.unwrap().unwrap();
+    let seg = desc1.resolve_segment("");
+    let engine = cell
+        .state
+        .shards
+        .resolve(&seg.shard_route, crate::shard_directory::Adoption::Internal)
+        .await
+        .unwrap();
+    served(
+        &cell,
+        "POST",
+        "/v1/queues/fenced-del/messages",
+        r#"{"body":1}"#,
+    )
+    .await;
+
+    crate::failpoints::park_delete_before_decision(name);
+    let release = ReleaseDelete(name);
+    let ((st, _, _), del) = ask(&cell, "DELETE", path, "").await;
+    assert_eq!(
+        (st, &del["deleting"]),
+        (202, &serde_json::Value::Bool(true))
+    );
+    let state_key = crate::native_queue::keys::state(&seg.identity);
+    let mut drained = false;
+    for _ in 0..100 {
+        if engine.db.get(&state_key).await.unwrap().is_none() {
+            drained = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(drained, "QueueDeletion::drain should remove StateRow");
+
+    let ((put_st, put_code, _), put_body) = ask(&cell, "PUT", path, "").await;
+    assert_eq!(
+        (put_st, put_code.as_deref()),
+        (409, Some("queue_deleting")),
+        "PUT during post-drain deletion window must be refused, got {put_body}"
+    );
+    let ((get_st, _, _), get_body) = ask(&cell, "GET", path, "").await;
+    assert_eq!(
+        (get_st, &get_body["deleting"]),
+        (200, &serde_json::Value::Bool(true)),
+        "GET during post-drain deletion window must report deleting: true, got {get_body}"
+    );
+    let ((send_st, send_code, _), _) = ask(
+        &cell,
+        "POST",
+        "/v1/queues/fenced-del/messages",
+        r#"{"body":2}"#,
+    )
+    .await;
+    assert_eq!(
+        (send_st, send_code.as_deref()),
+        (409, Some("queue_deleting"))
+    );
+
+    drop(release);
+    let mut gone = false;
+    for _ in 0..100 {
+        if ask(&cell, "GET", path, "").await.0.0 == 404 {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(gone, "tombstone must complete after release");
+    let ((recreate_st, _, _), _) = ask(&cell, "PUT", path, "").await;
+    assert_eq!(recreate_st, 201);
+    let desc2 = cell.state.registry.get(&sref).await.unwrap().unwrap();
+    assert_ne!(desc2.stream_epoch, desc1.stream_epoch, "new incarnation");
+    engine_shutdown(&cell.state).await;
+}
+
 /// Regression test for ASTRA-6: two concurrent `PATCH /v1/queues/{name}`
 /// requests updating disjoint mutable fields must both persist (no read-modify-
 /// write lost update), and patching `backoff.maxMs` below `Default.initialMs`

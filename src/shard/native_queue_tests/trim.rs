@@ -508,7 +508,15 @@ async fn a_purge_decrements_no_chunk_the_trim_released() {
     let mut done = false;
     for _ in 0..100 {
         if matches!(
-            op(&e, NqOp::DeleteStep { max_rows: 64 }).await.unwrap(),
+            op(
+                &e,
+                NqOp::DeleteStep {
+                    max_rows: 64,
+                    seal_stream: false,
+                },
+            )
+            .await
+            .unwrap(),
             NqOut::DeleteStepped { remaining: false }
         ) {
             done = true;
@@ -546,7 +554,12 @@ async fn delete_and_purge(
     let mut done = false;
     for _ in 0..100 {
         if matches!(
-            step(NqOp::DeleteStep { max_rows: 64 }).await.unwrap(),
+            step(NqOp::DeleteStep {
+                max_rows: 64,
+                seal_stream: false,
+            })
+            .await
+            .unwrap(),
             NqOut::DeleteStepped { remaining: false }
         ) {
             done = true;

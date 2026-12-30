@@ -266,7 +266,10 @@ async fn a_group_leaves_its_queues_frontier_on_the_handle() {
     native_group(&rig.engine, hash, NqOp::BeginDelete)
         .await
         .unwrap();
-    let step = NqOp::DeleteStep { max_rows: 1_000 };
+    let step = NqOp::DeleteStep {
+        max_rows: 1_000,
+        seal_stream: false,
+    };
     let last = native_group(&rig.engine, hash, step).await;
     assert!(matches!(
         last,

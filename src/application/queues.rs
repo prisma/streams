@@ -318,6 +318,9 @@ impl QueueService {
     /// (`NqRefusal::Busy`) when the committer's queue is full, and bounded
     /// by `QUEUE_OP_TIMEOUT` (10 s).
     pub(crate) async fn op(&self, t: &QueueTarget, op: NqOp) -> Result<NqOut, QueueFailure> {
+        if t.desc.sealed {
+            return Err(NqRefusal::Deleting.into());
+        }
         if matches!(op, NqOp::Send { .. }) {
             self.admit_send(t).await?;
         }
@@ -367,12 +370,40 @@ impl QueueService {
         }
     }
 
+    /// Read for a target whose descriptor may already be sealed for deletion:
+    /// a sealed queue answers `queue_deleting` immediately without taking a
+    /// snapshot, and any post-drain `NotFound` maps to `queue_deleting`.
+    async fn read_for<T>(
+        &self,
+        t: &QueueTarget,
+        read: impl Future<Output = Result<T, NqRefusal>>,
+    ) -> Result<T, QueueFailure> {
+        if t.desc.sealed {
+            return Err(NqRefusal::Deleting.into());
+        }
+        self.read(read).await
+    }
+
     /// The queue's state row: configuration, counts and counters.
     pub(crate) async fn state(
         &self,
         t: &QueueTarget,
     ) -> Result<crate::native_queue::rows::StateRow, QueueFailure> {
-        self.read(t.engine.queue_state(t.hash)).await
+        match self.read(t.engine.queue_state(t.hash)).await {
+            Ok(mut s) => {
+                if t.desc.sealed {
+                    s.deleting = true;
+                }
+                Ok(s)
+            }
+            Err(f) if f.code == "queue_not_found" && t.desc.sealed => {
+                Ok(crate::native_queue::rows::StateRow {
+                    deleting: true,
+                    ..crate::native_queue::rows::StateRow::default()
+                })
+            }
+            Err(f) => Err(f),
+        }
     }
 
     /// Create the queue's stream (the product creation path, the queue
@@ -392,20 +423,31 @@ impl QueueService {
             ttl_secs: None,
             expires_at_ms: None,
         };
-        match self
+        let created_desc = match self
             .creation
             .create_queue_stream(sref.clone(), key, stream, principal)
             .await
         {
-            Ok(_) => {}
+            Ok((_, desc)) => desc,
             Err(super::creation::ProductCreateError::Quota(r)) => {
                 return Err(CreateFailure::Quota(r));
             }
             Err(super::creation::ProductCreateError::Creation(e)) => {
+                if e.code == "queue_deleting"
+                    && let Ok(t) = self.target(sref).await
+                {
+                    self.resume_cleanup(&t);
+                }
                 return Err(creation_failure(e).into());
             }
-        }
+        };
         let t = self.target(sref).await?;
+        if t.desc.stream_epoch != created_desc.stream_epoch || t.desc.sealed {
+            if t.desc.sealed {
+                self.resume_cleanup(&t);
+            }
+            return Err(QueueFailure::from(NqRefusal::Deleting).into());
+        }
         let project = t.desc.project_id.clone();
         match self.op(&t, NqOp::Create { cfg, project }).await? {
             NqOut::Config { cfg, created } => Ok((created, cfg)),

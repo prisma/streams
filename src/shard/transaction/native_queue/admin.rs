@@ -36,6 +36,9 @@ impl CommitTransaction<'_> {
     ) -> NqResult {
         let (cfg, project) = create;
         cfg.validate().map_err(NqRefusal::InvalidConfig)?;
+        if local.fields.closed {
+            return Err(NqRefusal::Deleting);
+        }
         if st.exists {
             if st.state.deleting {
                 return Err(NqRefusal::Deleting);
@@ -96,8 +99,11 @@ impl CommitTransaction<'_> {
         local: &mut StreamOverlay,
         hash: [u8; 16],
         st: &mut NativeStage,
-        max_rows: usize,
+        step: (usize, bool),
     ) -> NqResult {
+        let (max_rows, seal_stream) = step;
+        st.state.deleting = true;
+        st.state_dirty = true;
         let mut budget = max_rows.max(1);
         for fam in FAMILIES {
             let rows = self
@@ -115,6 +121,9 @@ impl CommitTransaction<'_> {
         }
         st.exists = false;
         st.state_dirty = false;
+        if seal_stream {
+            local.fields.closed = true;
+        }
         // The stream's unsealed pages go with its pending row, retired from
         // the shard's unsealed ledger.
         let unsealed = local.fields.unabsorbed_bytes;

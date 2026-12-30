@@ -205,7 +205,7 @@ impl QueueService {
                     let page = snapshot.failed(after, limit).await?;
                     Ok((snapshot, page))
                 };
-                let (snapshot, (items, next)) = self.read(page).await?;
+                let (snapshot, (items, next)) = self.read_for(t, page).await?;
                 let (items, cut, bytes) = cap_page_bytes(items);
                 let last = items.last().filter(|_| cut);
                 let last = last.and_then(|v| Some((v.failure.as_ref()?.failed_at, v.offset)));
@@ -219,7 +219,7 @@ impl QueueService {
                     let page = snapshot.pending(after, limit).await?;
                     Ok((snapshot, page))
                 };
-                let (snapshot, (items, next)) = self.read(page).await?;
+                let (snapshot, (items, next)) = self.read_for(t, page).await?;
                 let (items, cut, bytes) = cap_page_bytes(items);
                 let last = items.last().map(|v| v.offset).filter(|_| cut);
                 let next = last.or(next).map(|offset| t.id(offset));
@@ -260,7 +260,7 @@ impl QueueService {
             let view = snapshot.message(offset).await?;
             Ok((snapshot, view))
         };
-        let (snapshot, view) = self.read(found).await?;
+        let (snapshot, view) = self.read_for(t, found).await?;
         reserve_read_bytes(u64::from(view.bytes)).await?;
         let page = snapshot.page_of(&view).await;
         let Some(env) = shown_envelope(t, key, &view, page)? else {
@@ -356,11 +356,43 @@ impl QueueService {
         })
     }
 
-    /// Begin deleting the queue (§8.2): sends, claims and redrives are
-    /// refused from here on, and the cleanup runs as request maintenance.
-    /// A queue stream whose queue was never created (a create that failed
-    /// after its stream) is cleaned up the same way.
+    /// Begin deleting the queue (§8.2): seal the incarnation's registry
+    /// descriptor first so recreation cannot reuse this epoch, fence sends,
+    /// claims and redrives in the committer, and run cleanup as request
+    /// maintenance. A queue stream whose queue was never created (a create
+    /// that failed after its stream) is cleaned up the same way.
     pub(crate) async fn delete(&self, t: &QueueTarget) -> Result<(), QueueFailure> {
+        use crate::registry::{Mutation, MutationResult};
+        let sref = t.desc.sref();
+        let mutated = self
+            .registry
+            .mutate_incarnation(&sref, &t.desc.stream_epoch, |current| {
+                if !crate::application::creation::desc_alive(current) {
+                    return Mutation::Decline(false);
+                }
+                if current.sealed {
+                    return Mutation::Decline(true);
+                }
+                let mut next = current.to_persisted();
+                next.sealed = true;
+                Mutation::Write(next, true)
+            })
+            .await
+            .map_err(|e| {
+                fail(
+                    FailureClass::Unavailable,
+                    "registry_unavailable",
+                    e.to_string(),
+                )
+            })?;
+        match mutated {
+            MutationResult::Applied(true) | MutationResult::Declined(true) => {}
+            MutationResult::Missing
+            | MutationResult::IncarnationChanged
+            | MutationResult::Declined(false) => return Err(super::not_found()),
+            MutationResult::Applied(false) => unreachable!(),
+        }
+        self.registry.invalidate(&sref);
         match t
             .engine
             .try_submit_native_queue(t.hash, NqOp::BeginDelete)

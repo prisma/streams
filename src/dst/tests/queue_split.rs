@@ -508,7 +508,10 @@ async fn a_cleaners_copy_of_a_queue_chunk_keeps_every_count_through_a_split_and_
     while !matches!(
         p.submit_native_queue(
             dhash,
-            crate::native_queue::NqOp::DeleteStep { max_rows: 64 }
+            crate::native_queue::NqOp::DeleteStep {
+                max_rows: 64,
+                seal_stream: false,
+            }
         )
         .await
         .unwrap(),
