@@ -570,7 +570,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "2a0c749c9d3f37c9eb94c2e352ccc6d97a7a7a032ac5c668515c50e29242cae8",
+    "function_sha256": "9298e5eadb136bd2b783ef04a0b860f29720a3ea51b1933341ae0d32949d5803",
     "mechanisms": [],
     "configuration": [
       "for seed in 0..3 {",
@@ -7934,6 +7934,17 @@
     "scenarios": []
   },
   {
+    "name": "compressed_queue_pages_respect_page_cap_and_read_memory",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "d951212ddb7ec9d63f4af737e9c273a13079aa85acb53413049c9aa29f9f49b2",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_views.rs",
+    "scenarios": []
+  },
+  {
     "name": "concurrent_begins_with_reverse_finishes_resolve_every_event_exactly_once",
     "attributes": [
       "#[test]"
@@ -7942,6 +7953,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/trace_store_tests/concurrency.rs",
+    "scenarios": []
+  },
+  {
+    "name": "concurrent_disjoint_patches_preserve_both_fields",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "5bc18d912609893c411a59f5b43c31b0e2919d5fc2fc73ab0a0ab388f1f81835",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_claims.rs",
     "scenarios": []
   },
   {
@@ -8371,6 +8393,19 @@
       "let s = FaultStore::uniform(inner.clone(), 3, FaultPlan::new(100, 0, 0));"
     ],
     "file": "src/dst/tests/fault_substrate.rs",
+    "scenarios": []
+  },
+  {
+    "name": "deleting_queue_fences_recreation_and_resumes_cleanup_until_tombstoned",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "a6b454b73f957f6c3a0991b2af392334b2f5d1ba59d3b4f5d214a249df1eddf9",
+    "mechanisms": [],
+    "configuration": [
+      "crate::failpoints::park_delete_before_decision(name);"
+    ],
+    "file": "src/dst/tests/queue_claims.rs",
     "scenarios": []
   },
   {

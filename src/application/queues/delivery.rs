@@ -287,25 +287,31 @@ impl QueueService {
         for view in deliveries {
             let read = match &view.page {
                 Some(raw) => envelope::open(t, key, view.offset, raw.clone())
-                    .map(|env| Some((env, queue_ops_for_bytes(u64::from(view.bytes)))))
+                    .map(|(env, plain)| {
+                        Some((env, plain, queue_ops_for_bytes(u64::from(view.bytes))))
+                    })
                     .map_err(envelope::ReadFailure::Unreadable),
                 None => envelope::read(t, key, view.offset).await,
             };
-            match read {
-                Ok(Some((env, read_ops))) => {
-                    ops += read_ops;
-                    messages.push(envelope::message(t, view, env, shown));
-                }
-                Ok(None) => {}
+            let (env, plain_len, read_ops) = match read {
+                Ok(Some(item)) => item,
+                Ok(None) => continue,
                 Err(envelope::ReadFailure::Unreadable(why)) => {
                     tracing::warn!(offset = view.offset, "queue message unreadable: {why}");
                     unreadable.push(view.offset);
+                    continue;
                 }
                 Err(envelope::ReadFailure::Store(error)) => {
                     give_back(t, unserved(deliveries, &unreadable)).await?;
                     return Err(fail(FailureClass::Unavailable, "claim_read_failed", error));
                 }
+            };
+            if let Err(err) = claim_decoded_or_refuse(plain_len).await {
+                give_back(t, unserved(deliveries, &unreadable)).await?;
+                return Err(err);
             }
+            ops += read_ops;
+            messages.push(envelope::message(t, view, env, shown));
         }
         if !unreadable.is_empty() {
             let items = deliveries
@@ -378,7 +384,7 @@ impl QueueService {
                 Some(raw) => {
                     let read_ops = queue_ops_for_bytes(raw.len() as u64);
                     envelope::open(t, key, offset, raw.clone())
-                        .map(|env| Some((env, read_ops)))
+                        .map(|(env, plain)| Some((env, plain, read_ops)))
                         .map_err(envelope::ReadFailure::Unreadable)
                 }
                 None => envelope::read(t, key, offset).await,
@@ -396,9 +402,10 @@ impl QueueService {
                     ));
                 }
             };
-            let Some((mut env, read_ops)) = env else {
+            let Some((mut env, plain_len, read_ops)) = env else {
                 continue;
             };
+            claim_decoded_or_refuse(plain_len).await?;
             ops += read_ops;
             let id = t.id(offset);
             env.lineage.origin_id =
@@ -584,7 +591,23 @@ async fn prepare_lane(
     }
 }
 
-/// A claim refused for read memory, as a page read is refused.
+/// Claim `plain_len` decoded envelope bytes against the request's read hold,
+/// refusing with the read-memory refusal when no room arrives in time.
+pub(super) async fn claim_decoded_or_refuse(plain_len: usize) -> Result<(), QueueFailure> {
+    if crate::admission::park::claim_read_until(
+        crate::admission::read_memory::Claim::Decoded,
+        plain_len as u64,
+    )
+    .await
+    {
+        return Ok(());
+    }
+    let refusal = crate::admission::park::read_refused()
+        .unwrap_or(crate::admission::read_memory::ReadRefusal::Instance);
+    Err(memory_refused(refusal))
+}
+
+/// A claim or admin read refused for read memory, as a page read is refused.
 fn memory_refused(refusal: crate::admission::read_memory::ReadRefusal) -> QueueFailure {
     use crate::admission::read_memory::ReadRefusal;
     let failure = match refusal {

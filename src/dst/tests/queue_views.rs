@@ -346,3 +346,123 @@ async fn a_scheduled_message_is_shown_and_republished_from_its_queue_row() {
     assert_eq!(again.len(), 2, "the two republished");
     engine_shutdown(&state).await;
 }
+
+/// Walk a paged queue view (`pending` or `failed`) with `?limit=100`, asserting
+/// page 1 is capped below `total` (because compressed pages expand past the
+/// 1 MiB page cap) and that continuing via `next` visits every message once.
+async fn walk_compressed_view(addr: Addr, path: &str, total: usize) {
+    let first = served(addr, 200, "GET", &format!("{path}?limit=100"), "").await;
+    let p1 = first["messages"].as_array().unwrap();
+    assert!(
+        p1.len() < total && !p1.is_empty(),
+        "{path}: page 1 must cap decompressed payloads at 1 MiB, got {} of {total}",
+        p1.len()
+    );
+    let mut seen: Vec<String> = p1
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_owned())
+        .collect();
+    let mut cursor = first["next"].as_str().map(str::to_owned);
+    assert!(
+        cursor.is_some(),
+        "{path}: capped page 1 must return next cursor"
+    );
+    while let Some(c) = cursor {
+        let page = served(
+            addr,
+            200,
+            "GET",
+            &format!("{path}?limit=100&cursor={c}"),
+            "",
+        )
+        .await;
+        let items = page["messages"].as_array().unwrap();
+        assert!(!items.is_empty(), "{path}: cursor page must make progress");
+        seen.extend(items.iter().map(|m| m["id"].as_str().unwrap().to_owned()));
+        cursor = page["next"].as_str().map(str::to_owned);
+    }
+    let unique: std::collections::BTreeSet<&String> = seen.iter().collect();
+    assert_eq!((seen.len(), unique.len()), (total, total), "{path} walk");
+}
+
+/// Regression test for ASTRA-7: highly compressible 120 KiB envelopes (~120 B
+/// sealed) must still enforce the 1 MiB `ADMIN_PAGE_BYTES` cap on `pending`
+/// and `failed` views, and enforce `ReadHold` decoded-byte limits across
+/// `:claim` (with lease give-back), `:republish`, and `GET /messages/{id}`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn compressed_queue_pages_respect_page_cap_and_read_memory() {
+    let (state, addr) = http_rig(mem()).await;
+    served(addr, 201, "PUT", "/v1/queues/z", "").await;
+    let payload = "a".repeat(120_000);
+    let send_body = format!(r#"{{"body":"{payload}"}}"#);
+    let mut ids = Vec::with_capacity(12);
+    for _ in 0..12 {
+        let sent = served(addr, 201, "POST", "/v1/queues/z/messages", &send_body).await;
+        ids.push(sent["id"].as_str().unwrap().to_owned());
+    }
+    walk_compressed_view(addr, "/v1/queues/z/groups/default/pending", 12).await;
+
+    // Tight read memory (200 KiB): >> 12 * ~120 B compressed, << 12 * 120 KiB decoded.
+    state.admission.set_read_memory_capacity(200 * 1024);
+    let (claim_st, claim_v) = ask(
+        addr,
+        "POST",
+        "/v1/queues/z/groups/default:claim",
+        r#"{"max":12,"leaseMs":60000,"waitMs":0}"#,
+    )
+    .await;
+    assert_eq!(
+        (claim_st, claim_v["error"]["code"].as_str()),
+        (503, Some("read_memory_busy")),
+        "claim of 12 compressed 120 KiB pages must not bypass 200 KiB read memory: {claim_v}"
+    );
+    assert_eq!(
+        stats(addr, "z").await["leased"].as_u64(),
+        Some(0),
+        "refused claim must give back every lease"
+    );
+    let all_ids = format!(r#"{{"ids":{}}}"#, serde_json::to_string(&ids).unwrap());
+    let (repub_st, repub_v) = ask(addr, "POST", "/v1/queues/z:republish", &all_ids).await;
+    assert_eq!(
+        (repub_st, repub_v["error"]["code"].as_str()),
+        (503, Some("read_memory_busy")),
+        "republish of 12 compressed 120 KiB pages must enforce read memory: {repub_v}"
+    );
+
+    // 64 KiB read memory: >> ~120 B compressed, < 120 KiB decoded single message.
+    state.admission.set_read_memory_capacity(64 * 1024);
+    let (msg_st, msg_v) = ask(
+        addr,
+        "GET",
+        &format!("/v1/queues/z/messages/{}", ids[0]),
+        "",
+    )
+    .await;
+    assert_eq!(
+        (msg_st, msg_v["error"]["code"].as_str()),
+        (503, Some("read_memory_busy")),
+        "GET /messages/id must enforce decoded read memory: {msg_v}"
+    );
+    let (pend_st, pend_v) = ask(
+        addr,
+        "GET",
+        "/v1/queues/z/groups/default/pending?limit=1",
+        "",
+    )
+    .await;
+    assert_eq!(
+        (pend_st, pend_v["error"]["code"].as_str()),
+        (503, Some("read_memory_busy")),
+        "GET /pending first item must enforce decoded read memory: {pend_v}"
+    );
+
+    // Restore roomy read memory, fail all 12, and verify `failed` view caps at 1 MiB.
+    state.admission.set_read_memory_capacity(16 * 1024 * 1024);
+    let taken = claimed(addr, "z", 12).await;
+    assert_eq!(taken.len(), 12);
+    for (_, token) in taken {
+        settle(addr, "z", &token, r#""op":"fail","code":"x""#).await;
+    }
+    walk_compressed_view(addr, "/v1/queues/z/groups/default/failed", 12).await;
+    engine_shutdown(&state).await;
+}

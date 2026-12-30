@@ -234,12 +234,38 @@ impl QueueService {
         };
         let mut messages = Vec::with_capacity(items.len());
         let mut ops = 0;
+        let mut materialized = 0u64;
+        let mut last_kept: Option<&DeliveryView> = None;
+        let mut cut_plain = false;
         for item in &items {
-            if let Some(env) = shown_envelope(t, key, item, snapshot.page_of(item).await)? {
-                ops += queue_ops_for_bytes(u64::from(item.bytes));
-                messages.push(envelope::message(t, item, env, shown));
+            let Some((env, plain_len)) =
+                shown_envelope(t, key, item, snapshot.page_of(item).await)?
+            else {
+                continue;
+            };
+            let plain = plain_len as u64;
+            if messages.is_empty() {
+                super::delivery::claim_decoded_or_refuse(plain_len).await?;
+            } else if materialized.saturating_add(plain) > ADMIN_PAGE_BYTES
+                || !crate::admission::park::claim_read(
+                    crate::admission::read_memory::Claim::Decoded,
+                    plain,
+                    false,
+                )
+            {
+                cut_plain = true;
+                break;
             }
+            materialized = materialized.saturating_add(plain);
+            ops += queue_ops_for_bytes(u64::from(item.bytes));
+            messages.push(envelope::message(t, item, env, shown));
+            last_kept = Some(item);
         }
+        let next = if cut_plain {
+            cursor_after(t, view, last_kept)
+        } else {
+            next
+        };
         self.meter(t, ops);
         Ok(MessagePage { messages, next })
     }
@@ -263,11 +289,12 @@ impl QueueService {
         let (snapshot, view) = self.read_for(t, found).await?;
         reserve_read_bytes(u64::from(view.bytes)).await?;
         let page = snapshot.page_of(&view).await;
-        let Some(env) = shown_envelope(t, key, &view, page)? else {
+        let Some((env, plain_len)) = shown_envelope(t, key, &view, page)? else {
             return Err(QueueFailure::from(
                 crate::native_queue::NqRefusal::Reclaimed,
             ));
         };
+        super::delivery::claim_decoded_or_refuse(plain_len).await?;
         let delivery = DeliveryOut {
             state: view.state,
             attempts: view.attempt,
@@ -497,6 +524,18 @@ async fn reserve_read_bytes(bytes: u64) -> Result<(), QueueFailure> {
     }
 }
 
+/// The continuation cursor for a view stopped early after `last_kept`.
+fn cursor_after(t: &QueueTarget, view: View, last_kept: Option<&DeliveryView>) -> Option<String> {
+    let last = last_kept?;
+    match view {
+        View::Failed => {
+            let at = (last.failure.as_ref()?.failed_at, last.offset);
+            Some(keys::failed_cursor(&t.hash, at))
+        }
+        View::Pending => Some(t.id(last.offset)),
+    }
+}
+
 /// The envelope a listing or a read by id shows of a message, from its page
 /// as its snapshot read it: `None` when the stream holds no page there. A
 /// message whose envelope will not open is shown without a body (S3b-DESIGN
@@ -506,7 +545,7 @@ fn shown_envelope(
     key: &QueueKey,
     view: &DeliveryView,
     page: Result<Option<bytes::Bytes>, RangeReadError>,
-) -> Result<Option<envelope::Envelope>, QueueFailure> {
+) -> Result<Option<(envelope::Envelope, usize)>, QueueFailure> {
     let opened = match page {
         Ok(page) => page.map(|raw| envelope::open(t, key, view.offset, raw)),
         Err(RangeReadError::Corrupt(why)) => Some(Err(format!("{why:?}"))),
@@ -515,9 +554,8 @@ fn shown_envelope(
             return Err(fail(FailureClass::Unavailable, "read_failed", why));
         }
     };
-    Ok(opened.map(|env| env.unwrap_or_else(|_| envelope::Envelope::unreadable())))
+    Ok(opened.map(|env| env.unwrap_or_else(|_| (envelope::Envelope::unreadable(), 0))))
 }
-
 
 /// A wake-up URL is `https` on the default port, at most 2 KiB. Address
 /// policy (public addresses only) is the notifier's, at connect time.

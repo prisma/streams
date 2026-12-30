@@ -302,7 +302,7 @@ pub(super) async fn read(
     t: &QueueTarget,
     key: &QueueKey,
     offset: u64,
-) -> Result<Option<(Envelope, u64)>, ReadFailure> {
+) -> Result<Option<(Envelope, usize, u64)>, ReadFailure> {
     use crate::shard::record::RangeReadError;
     let handle = t
         .engine
@@ -328,28 +328,31 @@ pub(super) async fn read(
         .map(|slice| {
             let raw = slice.page().raw().clone();
             let ops = queue_ops_for_bytes(raw.len() as u64);
-            open(t, key, offset, raw).map(|env| (env, ops))
+            open(t, key, offset, raw).map(|(env, plain)| (env, plain, ops))
         })
         .transpose()
         .map_err(ReadFailure::Unreadable)
 }
 
 /// The envelope in the sealed page of the message at `offset`, as stored
-/// under its page key or carried inline by its availability entry.
+/// under its page key or carried inline by its availability entry, together
+/// with its decompressed envelope plaintext byte length.
 pub(super) fn open(
     t: &QueueTarget,
     key: &QueueKey,
     offset: u64,
     raw: bytes::Bytes,
-) -> Result<Envelope, String> {
+) -> Result<(Envelope, usize), String> {
     use crate::crypto_page::{CheckedPage, PageDecoder};
     let page = CheckedPage::admit(raw, offset).map_err(|e| format!("queue page: {e:?}"))?;
     let cipher =
         crate::application::read_keys::cached_page_cipher(&key.key, &key.epoch, &t.hash, "", 0);
     let opened = cipher
-        .open_within(&page, &mut PageDecoder::default(), usize::MAX)
+        .open_within(&page, &mut PageDecoder::default(), MAX_ENVELOPE_BYTES)
         .map_err(|e| format!("queue page: {e:?}"))?
         .ok_or("queue page over its limit")?;
     let record = opened.records().next().ok_or("empty queue page")?;
-    serde_json::from_slice(record.payload).map_err(|e| format!("queue envelope: {e}"))
+    let plain_len = record.payload.len();
+    let env = serde_json::from_slice(record.payload).map_err(|e| format!("queue envelope: {e}"))?;
+    Ok((env, plain_len))
 }
