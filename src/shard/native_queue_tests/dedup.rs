@@ -236,3 +236,31 @@ async fn refused_send_flushes_forgotten_dedup_before_bound_check_and_does_not_co
         "Q-8B: refused batch must not persist counters.duplicates"
     );
 }
+
+/// Regression test for ASTRA-10: lowering `maxQueuedMessages` or
+/// `maxQueuedBytes` below current occupancy via `Update` must not break
+/// idempotent dedup replays (`duplicate: true`, `ops: 0`), while a batch
+/// carrying any fresh message must still be refused `QueueFull`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn lowering_queue_capacity_still_answers_duplicate_for_dedup_replay() {
+    let (e, _db, _c) = clocked("nq-astra10-dedup-cap", QueueConfig::default()).await;
+    assert_eq!(send(&e, &[1, 2]).await, Ok(vec![(0, false), (1, false)]));
+
+    let mut patch = serde_json::Map::new();
+    patch.insert("maxQueuedBytes".into(), serde_json::Value::from(1u64));
+    patch.insert("maxQueuedMessages".into(), serde_json::Value::from(1u64));
+    op(&e, crate::native_queue::NqOp::Update { patch })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        send(&e, &[1]).await,
+        Ok(vec![(0, true)]),
+        "ASTRA-10: duplicate-only replay must succeed even above lowered caps"
+    );
+    assert_eq!(
+        send(&e, &[1, 3]).await,
+        Err(NqRefusal::QueueFull),
+        "mixed batch with a fresh message must still be refused QueueFull"
+    );
+}

@@ -66,8 +66,9 @@ impl CommitTransaction<'_> {
         let pages = Self::nq_seal(local, (hash, st), &new, (&subkey, key_version, t))?;
         let bytes: u64 = pages.iter().map(|(_, p)| p.bytes.len() as u64).sum();
         let s = &st.state;
-        if s.queued_messages + new.len() as u64 > cfg.max_queued_messages.unwrap_or(u64::MAX)
-            || s.queued_bytes + bytes > cfg.max_queued_bytes.unwrap_or(u64::MAX)
+        if !new.is_empty()
+            && (s.queued_messages + new.len() as u64 > cfg.max_queued_messages.unwrap_or(u64::MAX)
+                || s.queued_bytes + bytes > cfg.max_queued_bytes.unwrap_or(u64::MAX))
         {
             return Err(NqRefusal::QueueFull);
         }
