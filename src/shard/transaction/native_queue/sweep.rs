@@ -106,9 +106,13 @@ impl CommitTransaction<'_> {
         st: &mut NativeStage,
         t: i64,
     ) -> Result<(usize, bool), NqRefusal> {
-        let cursor = self.engine.layout.take_retry_sweep_cursor(hash);
         if st.state.floors.retry_cycle > t {
+            st.retry_cursor = super::stage::RetryCursorUpdate::Clear;
             return Ok((0, false));
+        }
+        let cursor = self.engine.layout.take_retry_sweep_cursor(hash);
+        if let Some(c) = cursor {
+            self.engine.layout.set_retry_sweep_cursor(*hash, c);
         }
         let prefix = keys::family(hash, keys::RETRIES).len();
         let rows = match cursor {
@@ -156,15 +160,14 @@ impl CommitTransaction<'_> {
             && !reached_future
             && let Some(after) = last_due
         {
-            self.engine.layout.set_retry_sweep_cursor(
-                *hash,
-                crate::shard::layout::RetrySweepCursor {
+            st.retry_cursor =
+                super::stage::RetryCursorUpdate::Set(crate::shard::layout::RetrySweepCursor {
                     after,
                     min_floor: floor,
-                },
-            );
+                });
             return Ok((moved, true));
         }
+        st.retry_cursor = super::stage::RetryCursorUpdate::Clear;
         st.state.floors.retry_cycle = floor;
         Ok((moved, false))
     }

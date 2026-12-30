@@ -17,6 +17,14 @@ pub(in crate::shard::transaction) enum OpWrite {
     Delete(Vec<u8>),
 }
 
+/// Staged update to `LayoutState`'s retry-sweep cursor (`Q-8B` / ASTRA-5).
+#[derive(Clone, Copy)]
+pub(in crate::shard::transaction) enum RetryCursorUpdate {
+    Unchanged,
+    Clear,
+    Set(crate::shard::layout::RetrySweepCursor),
+}
+
 /// Snapshot of a `NativeStage` before one operation, restored if the
 /// operation returns `Err` (`Q-8B`).
 pub(in crate::shard::transaction) struct StageCheckpoint {
@@ -28,6 +36,7 @@ pub(in crate::shard::transaction) struct StageCheckpoint {
     hints: crate::native_queue::hints::HintRanges,
     became_due: u32,
     ended_ops: u64,
+    retry_cursor: RetryCursorUpdate,
 }
 
 pub(in crate::shard::transaction) struct NativeStage {
@@ -58,6 +67,9 @@ pub(in crate::shard::transaction) struct NativeStage {
     pub became_due: u32,
     /// The queue operations of the messages the operation being staged ended.
     pub ended_ops: u64,
+    /// Staged update to `LayoutState`'s retry sweep cursor, applied only when
+    /// the enclosing operation succeeds (`Q-8B` / ASTRA-5).
+    pub retry_cursor: RetryCursorUpdate,
     /// What a claim could find before the group's first operation, and the
     /// parked claims the group so far leaves something for (`wakes`).
     pub found: Option<super::wakes::Claimable>,
@@ -129,6 +141,7 @@ impl NativeStage {
             now: 0,
             became_due: 0,
             ended_ops: 0,
+            retry_cursor: RetryCursorUpdate::Unchanged,
             found: None,
             wake: Default::default(),
         }
@@ -169,6 +182,7 @@ impl NativeStage {
             hints: self.hints.clone(),
             became_due: self.became_due,
             ended_ops: self.ended_ops,
+            retry_cursor: self.retry_cursor,
         }
     }
 
@@ -181,6 +195,7 @@ impl NativeStage {
         self.hints = cp.hints;
         self.became_due = cp.became_due;
         self.ended_ops = cp.ended_ops;
+        self.retry_cursor = cp.retry_cursor;
         self.op_writes.clear();
     }
 }
@@ -213,9 +228,9 @@ impl super::super::CommitTransaction<'_> {
         st.op_writes.push(OpWrite::Delete(key));
     }
 
-    /// Flush buffered row writes of a succeeded queue operation into the
-    /// commit group's `WriteBatch` (`Q-8B`).
-    pub(super) fn nq_commit_op_writes(&mut self, st: &mut NativeStage) {
+    /// Flush buffered row writes and any staged retry-sweep cursor update of a
+    /// succeeded queue operation into the commit group (`Q-8B`).
+    pub(super) fn nq_commit_op_writes(&mut self, hash: [u8; 16], st: &mut NativeStage) {
         for write in st.op_writes.drain(..) {
             match write {
                 OpWrite::Put(key, value) => self.batch.put(&key, &value),
@@ -228,6 +243,13 @@ impl super::super::CommitTransaction<'_> {
                 OpWrite::Delete(key) => self.batch.delete(&key),
             }
             self.extra_writes = true;
+        }
+        match std::mem::replace(&mut st.retry_cursor, RetryCursorUpdate::Unchanged) {
+            RetryCursorUpdate::Unchanged => {}
+            RetryCursorUpdate::Set(c) => self.engine.layout.set_retry_sweep_cursor(hash, c),
+            RetryCursorUpdate::Clear => {
+                let _ = self.engine.layout.take_retry_sweep_cursor(&hash);
+            }
         }
     }
 

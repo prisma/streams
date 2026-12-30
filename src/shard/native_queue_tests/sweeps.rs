@@ -554,3 +554,154 @@ async fn retry_sweep_reaches_expired_retry_past_256_due_non_expired_retries() {
     );
     assert_eq!(failures(&e).await, vec![(0, "retention")]);
 }
+
+/// Regression test for ASTRA-5: when a sweep rolls back after `nq_sweep_retries`
+/// filled a 256-entry page (e.g. a later step returns `NqRefusal::Internal`),
+/// it must neither leak a new `RetrySweepCursor` into `LayoutState` (which would
+/// skip the first 256 expired retries and persist `floors.retry_cycle = i64::MAX`)
+/// nor discard an existing cursor saved by an earlier committed sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn rejected_sweep_does_not_leak_or_drop_retry_sweep_cursor() {
+    let mut cfg = QueueConfig::default();
+    cfg.group.max_batch = 1_000;
+    let (e, db, c) = clocked("nq-astra5-cursor-rollback", cfg).await;
+    let n = crate::native_queue::SWEEP_STEP + 1;
+    op(&e, send_op((0..n).map(|_| msg("r")).collect()))
+        .await
+        .unwrap();
+    let d = claim(&e, n).await;
+    assert_eq!(d.len(), n);
+    let settles = d
+        .iter()
+        .map(|v| {
+            (
+                v.offset,
+                v.lease_gen,
+                SettleKind::Retry {
+                    delay_ms: Some(1_000),
+                },
+            )
+        })
+        .collect();
+    op(&e, settle(settles)).await.unwrap();
+
+    // Keep one open lease so `nq_sweep_leases` scans `keys::LEASES` starting
+    // at its deadline, then inject a corrupt lease row at that deadline so
+    // `nq_sweep_retries` runs first (scanning 256 expired retries) and
+    // `nq_sweep_leases` fails with Internal.
+    op(&e, send_op(vec![msg("holder")])).await.unwrap();
+    let holder = claim(&e, 1).await;
+    let bad_lease = keys::by_time(&HASH, keys::LEASES, holder[0].lease_deadline, 999_999);
+    db.put(&bad_lease, b"corrupt").await.unwrap();
+
+    let t = c + RETENTION;
+    set_clock(&db, t).await;
+    let failed = op(&e, NqOp::Sweep { prepared: vec![] }).await;
+    assert!(
+        matches!(failed, Err(crate::native_queue::NqRefusal::Internal(_))),
+        "corrupt LEASES row must reject sweep, got {failed:?}"
+    );
+    assert_eq!(
+        e.layout.take_retry_sweep_cursor(&HASH),
+        None,
+        "ASTRA-5: rejected sweep must not leak retry cursor into LayoutState"
+    );
+
+    // Clear the fault, ack the holder lease, and verify all 257 expired retries fail.
+    db.delete(&bad_lease).await.unwrap();
+    op(
+        &e,
+        settle(vec![(
+            holder[0].offset,
+            holder[0].lease_gen,
+            SettleKind::Ack,
+        )]),
+    )
+    .await
+    .unwrap();
+    set_clock(&db, t + 1).await;
+    for _ in 0..4 {
+        let _ = swept(&e).await;
+    }
+    let s = state(&db).await;
+    assert_eq!(
+        (s.retrying, s.failed, s.floors.retry_cycle),
+        (0, n as u64, i64::MAX),
+        "all 257 expired retries must fail once the fault clears"
+    );
+
+    // Sibling: an existing cursor from a committed step must survive a failed
+    // follow-up sweep rather than being dropped on rollback.
+    let preserved = crate::shard::layout::RetrySweepCursor {
+        after: (c + 1_000, 10),
+        min_floor: c + RETENTION,
+    };
+    e.layout.set_retry_sweep_cursor(HASH, preserved);
+    op(&e, send_op(vec![msg("again"), msg("holder2")]))
+        .await
+        .unwrap();
+    let two = claim(&e, 2).await;
+    op(
+        &e,
+        settle(vec![(
+            two[0].offset,
+            two[0].lease_gen,
+            SettleKind::Retry {
+                delay_ms: Some(1_000),
+            },
+        )]),
+    )
+    .await
+    .unwrap();
+    let bad_lease2 = keys::by_time(&HASH, keys::LEASES, two[1].lease_deadline, 999_999);
+    db.put(&bad_lease2, b"corrupt").await.unwrap();
+    set_clock(&db, t + RETENTION).await;
+    assert!(matches!(
+        op(&e, NqOp::Sweep { prepared: vec![] }).await,
+        Err(crate::native_queue::NqRefusal::Internal(_))
+    ));
+    assert_eq!(
+        e.layout.take_retry_sweep_cursor(&HASH),
+        Some(preserved),
+        "ASTRA-5: rejected sweep must preserve an existing retry sweep cursor"
+    );
+}
+
+/// Regression test for ASTRA-5 follow-up: when `floors.retry_cycle > t`,
+/// a committed sweep must clear any stale `RetrySweepCursor` left in
+/// `LayoutState`, whereas a rejected sweep must roll back and preserve it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn sweep_past_retry_floor_clears_cursor_on_commit_and_preserves_on_rollback() {
+    let (e, db, c) = clocked("nq-astra5-floor-clear", QueueConfig::default()).await;
+    op(&e, send_op(vec![msg("holder")])).await.unwrap();
+    let holder = claim(&e, 1).await;
+    let stale = crate::shard::layout::RetrySweepCursor {
+        after: (c, 1),
+        min_floor: c + RETENTION,
+    };
+
+    // Rejected sweep when `floors.retry_cycle == i64::MAX > t` preserves cursor.
+    let bad_lease = keys::by_time(&HASH, keys::LEASES, holder[0].lease_deadline, 999_999);
+    db.put(&bad_lease, b"corrupt").await.unwrap();
+    e.layout.set_retry_sweep_cursor(HASH, stale);
+    set_clock(&db, holder[0].lease_deadline).await;
+    assert!(matches!(
+        op(&e, NqOp::Sweep { prepared: vec![] }).await,
+        Err(crate::native_queue::NqRefusal::Internal(_))
+    ));
+    assert_eq!(
+        e.layout.take_retry_sweep_cursor(&HASH),
+        Some(stale),
+        "rejected sweep with retry_cycle > t must preserve cursor"
+    );
+
+    // Committed sweep when `floors.retry_cycle == i64::MAX > t` clears stale cursor.
+    db.delete(&bad_lease).await.unwrap();
+    e.layout.set_retry_sweep_cursor(HASH, stale);
+    let _ = swept(&e).await;
+    assert_eq!(
+        e.layout.take_retry_sweep_cursor(&HASH),
+        None,
+        "committed sweep with retry_cycle > t must clear stale cursor"
+    );
+}

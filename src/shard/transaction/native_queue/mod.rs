@@ -111,7 +111,7 @@ impl CommitTransaction<'_> {
         let checkpoint = st.checkpoint();
         let out = self.nq_dispatch_live(local, hash, st, op).await;
         if out.is_ok() {
-            self.nq_commit_op_writes(st);
+            self.nq_commit_op_writes(hash, st);
         } else {
             st.restore(checkpoint);
         }
