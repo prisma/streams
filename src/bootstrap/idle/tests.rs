@@ -316,3 +316,26 @@ fn quota_sweep_runs_every_sixty_seconds() {
     assert!(!policy.quota_sweep_due(readings.at(2 * QUOTA_SWEEP_EVERY - TWO, 0).now));
     assert!(policy.quota_sweep_due(readings.at(2 * QUOTA_SWEEP_EVERY, 0).now));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn collect_allocator_pages_advances_round_on_service_and_storage_workers() {
+    let before = super::collect_round_for_tests();
+    super::collect_allocator_pages().await;
+    let after = super::collect_round_for_tests();
+    assert!(
+        after > before,
+        "collect_allocator_pages must advance the collect round: {after} <= {before}"
+    );
+    let service_rounds =
+        super::super::allocator::rounds_seen_on_every_worker(&tokio::runtime::Handle::current())
+            .await;
+    assert!(
+        !service_rounds.is_empty() && service_rounds.iter().all(|(_, r)| *r >= after),
+        "every service worker must observe round {after}: {service_rounds:?}"
+    );
+    let storage_rounds = super::storage_worker_rounds_for_tests().await;
+    assert!(
+        !storage_rounds.is_empty() && storage_rounds.iter().all(|&r| r >= after),
+        "every slatedb worker must observe round {after}: {storage_rounds:?}"
+    );
+}
