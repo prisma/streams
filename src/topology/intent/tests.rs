@@ -210,3 +210,62 @@ fn a_live_split_keeps_exactly_its_two_children() {
         [false, false, false, false, true, false, false]
     );
 }
+
+/// **`create_verified` keeps the intent only when the stored topology still matches `version_seen`
+/// and every source `(prefix, home)` leaf; otherwise it rolls the intent back and returns `Lost`**
+/// (`ASTRA-3`).
+#[tokio::test(crate = "crate::test_rt")]
+async fn create_verified_rolls_back_when_topology_or_sources_moved() {
+    use crate::config::validation::InitialShards;
+    use crate::topology::store;
+
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    crate::registry::load_or_init_topology(&store, InitialShards::new(2).unwrap(), 1 << 20)
+        .await
+        .unwrap();
+
+    // Matching version (1) and live leaf ("0", 0) succeeds.
+    let ok_intent = Intent {
+        sources: vec![("0".to_string(), 0)],
+        ..split("op-ok")
+    };
+    let held = super::create_verified(&*store, &ok_intent).await.unwrap();
+    let done = ended(held.intent.clone(), State::Reclaimed, "published");
+    super::replace(&*store, &held, done).await.unwrap();
+
+    // Wrong source home at same version (1) rolls back and returns Lost.
+    let bad_home = Intent {
+        sources: vec![("0".to_string(), 99)],
+        ..split("op-bad-home")
+    };
+    assert!(matches!(
+        super::create_verified(&*store, &bad_home).await,
+        Err(IntentError::Lost)
+    ));
+    let stored = super::read(&*store).await.unwrap().unwrap().intent;
+    assert_eq!(
+        (stored.op_id.as_str(), stored.state),
+        ("op-bad-home", State::RolledBack)
+    );
+    assert!(stored.outcome.is_some(), "rollback records outcome");
+
+    // Unrelated op advances version to 2 while "0" stays a leaf; stale version_seen=1 rolls back.
+    let (topo, etag) = store::read(&*store).await.unwrap();
+    let (reserved, homes) = topo.reserve_homes();
+    let next = reserved.split("1", homes, "op-other").unwrap();
+    store::replace(&*store, &etag, &next).await.unwrap();
+    let stale_ver = Intent {
+        sources: vec![("0".to_string(), 0)],
+        ..split("op-stale-ver")
+    };
+    assert!(matches!(
+        super::create_verified(&*store, &stale_ver).await,
+        Err(IntentError::Lost)
+    ));
+    let stored = super::read(&*store).await.unwrap().unwrap().intent;
+    assert_eq!(
+        (stored.op_id.as_str(), stored.state),
+        ("op-stale-ver", State::RolledBack)
+    );
+    assert!(stored.outcome.is_some(), "rollback records outcome");
+}

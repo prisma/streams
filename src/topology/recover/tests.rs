@@ -69,3 +69,51 @@ async fn the_roll_forward_publishes_once_and_again_changes_nothing() {
     let refused = publish(&*store, "1", &none).await.unwrap_err();
     assert!(refused.contains("no children"), "{refused}");
 }
+
+/// **An unrelated publication that advanced the topology version while `prefix` is still a leaf
+/// must never be treated as a published split of `prefix`** (`ASTRA-3`, P1).
+#[tokio::test(crate = "crate::test_rt")]
+async fn publish_refuses_when_unrelated_op_advanced_version_while_prefix_still_leaf() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    crate::registry::load_or_init_topology(&store, InitialShards::new(2).unwrap(), 1 << 20)
+        .await
+        .unwrap();
+    let (stored, etag) = store::read(&*store).await.unwrap();
+    let (reserved_a, homes_a) = stored.reserve_homes();
+    let (reserved_b, homes_b) = reserved_a.reserve_homes();
+    // Unrelated op B splits "1" and advances topology to version 2 while "0" remains a leaf.
+    let published_b = reserved_b.split("1", homes_b, "op-b").unwrap();
+    store::replace(&*store, &etag, &published_b).await.unwrap();
+    let stale_a = Retired {
+        version: 2,
+        op_id: "op-a".to_string(),
+        children: vec![
+            ("00".to_string(), homes_a[0]),
+            ("01".to_string(), homes_a[1]),
+        ],
+    };
+    let err = publish(&*store, "0", &stale_a).await.unwrap_err();
+    assert!(
+        err.contains("stuck"),
+        "still-leaf prefix at version >= retired.version must fail stuck: {err}"
+    );
+
+    // Conversely, if a split published and its children later merged back into "0" at version 3,
+    // [low, high] remain in append-only `shards.homes` so `publish` still returns Ok(()).
+    let (v2, etag) = store::read(&*store).await.unwrap();
+    let (r_split, split_homes) = v2.reserve_homes();
+    let v3 = r_split.split("0", split_homes, "op-split-0").unwrap();
+    let (r_merge, merged_home) = v3.reserve_home();
+    let v4 = r_merge.merged("0", merged_home, "op-merge-0").unwrap();
+    store::replace(&*store, &etag, &v4).await.unwrap();
+    assert!(v4.shards.leaves.contains_key("0"));
+    let published_split = Retired {
+        version: 3,
+        op_id: "op-split-0".to_string(),
+        children: vec![
+            ("00".to_string(), split_homes[0]),
+            ("01".to_string(), split_homes[1]),
+        ],
+    };
+    publish(&*store, "0", &published_split).await.unwrap();
+}

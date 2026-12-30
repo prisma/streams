@@ -569,7 +569,7 @@ async fn begin(
         started_ms: 0,
         outcome: None,
     };
-    let held = intent::create(store, &preparing)
+    let held = intent::create_verified(store, &preparing)
         .await
         .map_err(|e| match e {
             intent::IntentError::Busy(_) => Refused::Busy("intent"),

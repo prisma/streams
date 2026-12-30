@@ -198,6 +198,39 @@ pub(crate) async fn create(store: &dyn ObjectStore, intent: &Intent) -> Result<H
     })
 }
 
+/// Start an operation and verify under the held live intent that the stored topology is still at
+/// `intent.version_seen` and every `(prefix, home)` in `intent.sources` is still a live leaf at
+/// that home (`ASTRA-3`). If an unrelated operation advanced the topology between home reservation
+/// and intent creation, immediately roll the intent back and return `IntentError::Lost`.
+pub(crate) async fn create_verified(
+    store: &dyn ObjectStore,
+    intent: &Intent,
+) -> Result<Held, IntentError> {
+    let held = create(store, intent).await?;
+    let still_valid = matches!(
+        super::store::read(store).await,
+        Ok((stored, _))
+            if stored.version == intent.version_seen
+                && intent
+                    .sources
+                    .iter()
+                    .all(|(p, h)| stored.shards.leaves.get(p) == Some(h))
+    );
+    if still_valid {
+        return Ok(held);
+    }
+    let rolled = Intent {
+        state: State::RolledBack,
+        outcome: Some(Outcome {
+            result: "rolled_back".to_string(),
+            reason: "topology moved before intent".to_string(),
+        }),
+        ..held.intent.clone()
+    };
+    drop(replace(store, &held, rolled).await);
+    Err(IntentError::Lost)
+}
+
 /// Write `next` over `held` (a renewal, a claim or a terminal transition): the new ETag, or
 /// `Lost` when the intent changed since `held` was read.
 pub(crate) async fn replace(

@@ -143,6 +143,15 @@ async fn publish(store: &dyn ObjectStore, prefix: &str, retired: &Retired) -> Re
     for _ in 0..PUBLISH_TRIES {
         let (topology, etag) = store::read(store).await.map_err(|e| format!("{e:?}"))?;
         if topology.version >= retired.version {
+            if ![low, high]
+                .iter()
+                .all(|h| topology.shards.homes.contains_key(h))
+            {
+                return Err(format!(
+                    "stuck: the topology is at {} without children [{low}, {high}] and 'T' at {}",
+                    topology.version, retired.version
+                ));
+            }
             return Ok(());
         }
         if topology.version.saturating_add(1) != retired.version {
