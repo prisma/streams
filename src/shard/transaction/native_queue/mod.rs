@@ -128,11 +128,7 @@ impl CommitTransaction<'_> {
         let t = st.now;
         match op {
             NqOp::Create { .. } => unreachable!("handled above"),
-            NqOp::Update {
-                group,
-                max_queued_bytes,
-                max_queued_messages,
-            } => self.nq_update(st, group, max_queued_bytes, max_queued_messages),
+            NqOp::Update { patch } => self.nq_update(st, &patch),
             NqOp::BeginDelete => Ok(Self::nq_begin_delete(st, t)),
             NqOp::DeleteStep { max_rows } => self.nq_delete_step(local, hash, st, max_rows).await,
             NqOp::Send {

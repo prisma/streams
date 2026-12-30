@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 use super::stage::{NativeStage, family_range};
 use super::*;
+use crate::native_queue::QueueConfig;
 use crate::native_queue::delivery::{DState, Delivery, DeliveryRow};
 use crate::native_queue::rows::StateRow;
-use crate::native_queue::{GroupConfig, QueueConfig};
 use crate::tenant::ProjectId;
 
 /// Every row family a queue owns, deleted family by family (§8.2), its
@@ -67,15 +67,13 @@ impl CommitTransaction<'_> {
     pub(super) fn nq_update(
         &mut self,
         st: &mut NativeStage,
-        group: GroupConfig,
-        max_queued_bytes: Option<u64>,
-        max_queued_messages: Option<u64>,
+        patch: &serde_json::Map<String, serde_json::Value>,
     ) -> NqResult {
-        let mut cfg = st.state.cfg.clone();
-        cfg.group = group;
-        cfg.max_queued_bytes = max_queued_bytes;
-        cfg.max_queued_messages = max_queued_messages;
-        cfg.validate().map_err(NqRefusal::InvalidConfig)?;
+        let cfg = st
+            .state
+            .cfg
+            .apply_patch(patch)
+            .map_err(|(_, m)| NqRefusal::InvalidConfig(m))?;
         st.state.cfg = cfg.clone();
         st.state_dirty = true;
         Ok(NqOut::Config {

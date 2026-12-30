@@ -218,6 +218,61 @@ impl QueueConfig {
         self.retention_ms == other.retention_ms
             && self.failure_retention_ms == other.failure_retention_ms
     }
+
+    /// Merge `patch` into a JSON copy of `self` and deserialize into
+    /// `QueueConfig`, checking allowed mutable top-level fields and types
+    /// without running cross-field validation.
+    fn merge_patch(
+        &self,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, (&'static str, String)> {
+        let mut doc = serde_json::to_value(self).map_err(|e| ("internal", e.to_string()))?;
+        for (field, value) in patch {
+            if !matches!(
+                field.as_str(),
+                "group" | "maxQueuedBytes" | "maxQueuedMessages"
+            ) {
+                return Err((
+                    "immutable_field",
+                    format!("{field} is fixed at creation or unknown"),
+                ));
+            }
+            merge_json(&mut doc[field.as_str()], value.clone());
+        }
+        serde_json::from_value(doc).map_err(|e| ("invalid_config", format!("configuration: {e}")))
+    }
+
+    /// Pre-check a `PATCH` object's field names and JSON shape before
+    /// submitting to the committer (does not enforce cross-field bounds against
+    /// defaults, which must be checked against the stored configuration).
+    pub(crate) fn check_patch_shape(
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), (&'static str, String)> {
+        let _ = Self::default().merge_patch(patch)?;
+        Ok(())
+    }
+
+    /// Apply a `PATCH` object atomically onto `self` and validate the result.
+    pub(crate) fn apply_patch(
+        &self,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, (&'static str, String)> {
+        let cfg = self.merge_patch(patch)?;
+        cfg.validate().map_err(|m| ("invalid_config", m))?;
+        Ok(cfg)
+    }
+}
+
+/// Merge `patch` into `target`: objects field by field, anything else replaced.
+fn merge_json(target: &mut serde_json::Value, patch: serde_json::Value) {
+    match (target, patch) {
+        (serde_json::Value::Object(t), serde_json::Value::Object(p)) => {
+            for (k, v) in p {
+                merge_json(t.entry(k).or_insert(serde_json::Value::Null), v);
+            }
+        }
+        (t, p) => *t = p,
+    }
 }
 
 /// One message of a send: the sealed envelope plaintext and its plaintext
@@ -278,9 +333,7 @@ pub(crate) enum NqOp {
         project: ProjectId,
     },
     Update {
-        group: GroupConfig,
-        max_queued_bytes: Option<u64>,
-        max_queued_messages: Option<u64>,
+        patch: serde_json::Map<String, serde_json::Value>,
     },
     BeginDelete,
     DeleteStep {

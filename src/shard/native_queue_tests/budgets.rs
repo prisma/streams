@@ -26,12 +26,12 @@ async fn fail_claimed(e: &super::ShardEngine, n: usize) {
 
 /// Set the queue's byte budget, its other settings as they are.
 async fn set_max_bytes(e: &super::ShardEngine, max_queued_bytes: u64) {
-    let cfg = QueueConfig::default();
-    let update = NqOp::Update {
-        group: cfg.group,
-        max_queued_bytes: Some(max_queued_bytes),
-        max_queued_messages: cfg.max_queued_messages,
-    };
+    let mut patch = serde_json::Map::new();
+    patch.insert(
+        "maxQueuedBytes".into(),
+        serde_json::Value::from(max_queued_bytes),
+    );
+    let update = NqOp::Update { patch };
     op(e, update).await.unwrap();
 }
 

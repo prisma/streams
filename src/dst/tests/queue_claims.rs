@@ -266,3 +266,66 @@ async fn the_ops_verb_is_gone() {
     );
     engine_shutdown(&cell.state).await;
 }
+
+/// Regression test for ASTRA-6: two concurrent `PATCH /v1/queues/{name}`
+/// requests updating disjoint mutable fields must both persist (no read-modify-
+/// write lost update), and patching `backoff.maxMs` below `Default.initialMs`
+/// (1000 ms) must validate against stored `initialMs` (100 ms), not `Default`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn concurrent_disjoint_patches_preserve_both_fields() {
+    let cell = jobs(
+        r#"{"group":{"backoff":{"initialMs":100,"maxMs":800,"multiplier":2}}}"#,
+        0,
+    )
+    .await;
+    let p1 = ask(
+        &cell,
+        "PATCH",
+        "/v1/queues/jobs",
+        r#"{"maxQueuedMessages":42}"#,
+    );
+    let p2 = ask(
+        &cell,
+        "PATCH",
+        "/v1/queues/jobs",
+        r#"{"group":{"leaseMs":45000}}"#,
+    );
+    let ((a1, b1), (a2, b2)) = futures_util::future::join(p1, p2).await;
+    assert_eq!(a1.0, 200, "patch 1: {b1}");
+    assert_eq!(a2.0, 200, "patch 2: {b2}");
+
+    let stats = served(&cell, "GET", "/v1/queues/jobs", "").await;
+    assert_eq!(
+        (
+            stats["config"]["maxQueuedMessages"].as_u64(),
+            stats["config"]["group"]["leaseMs"].as_i64(),
+        ),
+        (Some(42), Some(45_000)),
+        "both concurrent PATCH fields must survive: {stats}"
+    );
+    let ((st, _, _), body) = ask(
+        &cell,
+        "PATCH",
+        "/v1/queues/jobs",
+        r#"{"group":{"backoff":{"maxMs":500}}}"#,
+    )
+    .await;
+    assert_eq!(
+        (st, body["config"]["group"]["backoff"]["maxMs"].as_i64()),
+        (200, Some(500)),
+        "patch must validate against stored initialMs (100), not default (1000): {body}"
+    );
+    let ((bad_st, bad_code, _), bad_body) = ask(
+        &cell,
+        "PATCH",
+        "/v1/queues/jobs",
+        r#"{"group":{"backoff":{"maxMs":50}}}"#,
+    )
+    .await;
+    assert_eq!(
+        (bad_st, bad_code.as_deref()),
+        (400, Some("invalid_config")),
+        "maxMs < stored initialMs (100) must be rejected: {bad_body}"
+    );
+    engine_shutdown(&cell.state).await;
+}

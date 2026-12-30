@@ -285,8 +285,8 @@ impl QueueService {
     }
 
     /// Update the default group's configuration and the admission budget
-    /// (§11): `patch` merges into the stored configuration; any other
-    /// field is fixed at creation (400 `immutable_field`).
+    /// (§11): `patch` merges into the stored configuration atomically inside
+    /// the committer; any other field is fixed at creation (400 `immutable_field`).
     pub(crate) async fn update(
         &self,
         t: &QueueTarget,
@@ -299,29 +299,8 @@ impl QueueService {
                 "the update is a JSON object".into(),
             ));
         };
-        let current = self.state(t).await?.cfg;
-        let mut doc = serde_json::to_value(&current)
-            .map_err(|e| fail(FailureClass::Internal, "internal", e.to_string()))?;
-        for (field, value) in patch {
-            if !matches!(
-                field.as_str(),
-                "group" | "maxQueuedBytes" | "maxQueuedMessages"
-            ) {
-                return Err(invalid(
-                    "immutable_field",
-                    format!("{field} is fixed at creation or unknown"),
-                ));
-            }
-            merge(&mut doc[field.as_str()], value);
-        }
-        let cfg: QueueConfig = serde_json::from_value(doc)
-            .map_err(|e| invalid("invalid_config", format!("configuration: {e}")))?;
-        let op = NqOp::Update {
-            group: cfg.group,
-            max_queued_bytes: cfg.max_queued_bytes,
-            max_queued_messages: cfg.max_queued_messages,
-        };
-        match self.op(t, op).await? {
+        QueueConfig::check_patch_shape(&patch).map_err(|(code, m)| invalid(code, m))?;
+        match self.op(t, NqOp::Update { patch }).await? {
             NqOut::Config { cfg, .. } => Ok(cfg),
             other => Err(unexpected(&other)),
         }
@@ -507,18 +486,6 @@ fn shown_envelope(
     Ok(opened.map(|env| env.unwrap_or_else(|_| envelope::Envelope::unreadable())))
 }
 
-/// Merge `patch` into `target`: objects field by field, anything else
-/// replaced.
-fn merge(target: &mut serde_json::Value, patch: serde_json::Value) {
-    match (target, patch) {
-        (serde_json::Value::Object(t), serde_json::Value::Object(p)) => {
-            for (k, v) in p {
-                merge(t.entry(k).or_insert(serde_json::Value::Null), v);
-            }
-        }
-        (t, p) => *t = p,
-    }
-}
 
 /// A wake-up URL is `https` on the default port, at most 2 KiB. Address
 /// policy (public addresses only) is the notifier's, at connect time.
