@@ -33,9 +33,12 @@ pub(crate) async fn paths(store: &dyn ObjectStore) -> Result<Vec<(u32, String)>,
         .await
         .map_err(|e| format!("LIST shards/: {e}"))?;
     let named_after = super::live_intent(store).await?.children;
+    let (stored_after, _) = crate::topology::store::read(store)
+        .await
+        .map_err(|e| format!("the stored topology: {e:?}"))?;
     let never = |h: u32| {
         h < stored.shards.next_home
-            && !stored.shards.homes.contains_key(&h)
+            && !stored_after.shards.homes.contains_key(&h)
             && !named_before.contains(&h)
             && !named_after.contains(&h)
     };

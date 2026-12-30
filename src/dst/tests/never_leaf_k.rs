@@ -272,3 +272,104 @@ async fn an_intent_is_published_only_past_its_version_and_as_the_last_operation(
         assert_eq!(view["intent"]["state"], want, "{what}");
     }
 }
+
+/// **A child published while `never_leaf::paths` is running is never reported as never-leaf**
+/// (`ASTRA-1`, P0): split reserves homes `[h0, h1]` before creating its intent, `never_leaf::paths`
+/// snapshots no live intent and the pre-publish topology, then pauses at `LIST shards/` while the
+/// split creates child files, publishes `[h0, h1]` into `topology.json`, and marks its intent
+/// `Reclaimed`. After the `LIST` returns, `never_leaf::paths` must re-read `topology.json` and
+/// exclude the published children.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_child_published_during_never_leaf_list_is_not_deleted() {
+    use crate::dst::{FaultPlan, FaultProfile, FaultStore, ObjClass, StoreOp};
+    use crate::topology::intent::{self, Intent, State};
+    use object_store::ObjectStoreExt;
+    use std::sync::atomic::Ordering;
+
+    let inner = Arc::new(object_store::memory::InMemory::new());
+    let topology = two_shards();
+    let (reserved, homes) = topology.reserve_homes();
+    let raw = serde_json::to_vec(&reserved).unwrap();
+    inner
+        .put(&"topology.json".into(), raw.into())
+        .await
+        .unwrap();
+
+    let store = FaultStore::new(
+        inner.clone(),
+        101,
+        FaultProfile::clean().with_op_class(
+            StoreOp::List,
+            ObjClass::Other,
+            FaultPlan {
+                latency_pct: 100,
+                latency_ms: (0, 0),
+                ..FaultPlan::CLEAN
+            },
+        ),
+    );
+    let list_entered = store.hold_class(StoreOp::List, ObjClass::Other, u64::MAX);
+
+    let sweep = crate::topology::lineage::never_leaf::paths(&*store);
+    let wait_entered = async {
+        while list_entered.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    let publish_during_list = async {
+        tokio::time::timeout(std::time::Duration::from_secs(3), wait_entered)
+            .await
+            .expect("never_leaf::paths enters LIST shards/");
+
+        // While LIST is held: split writes child files, publishes topology, and marks intent Reclaimed.
+        let child_path = crate::topology::model::born_home_path("00", homes[0]);
+        inner
+            .put(
+                &format!("{child_path}/manifest/00001").into(),
+                b"m".to_vec().into(),
+            )
+            .await
+            .unwrap();
+        // Also place a path at `h == reserved.shards.next_home` (reserved after the initial read
+        // and absent from `stored_after.homes`), verifying `< next_home` keeps it untouched.
+        let post_read_child =
+            crate::topology::model::born_home_path("01", reserved.shards.next_home);
+        inner
+            .put(
+                &format!("{post_read_child}/manifest/00001").into(),
+                b"m".to_vec().into(),
+            )
+            .await
+            .unwrap();
+        let published = reserved.split("0", homes, "op-pub").unwrap();
+        inner
+            .put(
+                &"topology.json".into(),
+                serde_json::to_vec(&published).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        let reclaimed = Intent {
+            kind: "split".to_string(),
+            op_id: "op-pub".to_string(),
+            sources: vec![("0".to_string(), 0)],
+            children: homes.to_vec(),
+            version_seen: reserved.version,
+            state: State::Reclaimed,
+            lease_owner: "inst-a".to_string(),
+            lease_epoch: 1,
+            lease_until_ms: 0,
+            started_ms: 0,
+            outcome: None,
+        };
+        intent::create(&*inner, &reclaimed).await.unwrap();
+        store.release_hold();
+    };
+
+    let (found, ()) = futures_util::future::join(sweep, publish_during_list).await;
+    assert_eq!(
+        found.unwrap(),
+        Vec::<(u32, String)>::new(),
+        "published child must never be returned as never-leaf"
+    );
+}
