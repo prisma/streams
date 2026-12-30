@@ -475,6 +475,72 @@ async fn failed_claim_with_settle_commits_no_partial_settle() {
     );
 }
 
+/// Regression test for ASTRA-9: once `BeginDelete` fences a queue, standalone
+/// `NqOp::Settle` must answer `Stale` (`ended_ops == 0`) without mutating
+/// undeleted lease rows, while `NqOp::Claim` (even carrying settles) must still
+/// answer `Err(NqRefusal::Deleting)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn settling_open_leases_on_deleting_queue_answers_stale_while_claim_answers_deleting() {
+    let (e, db, _c) = clocked("nq-astra9-deleting-settle", QueueConfig::default()).await;
+    op(&e, send_op(vec![msg("a"), msg("b")])).await.unwrap();
+    let d = claim(&e, 2).await;
+    assert_eq!(d.len(), 2);
+    op(&e, NqOp::BeginDelete).await.unwrap();
+
+    let settled = op(
+        &e,
+        settle(vec![
+            (d[0].offset, d[0].lease_gen, SettleKind::Ack),
+            (d[1].offset, d[1].lease_gen, SettleKind::Fail),
+        ]),
+    )
+    .await;
+    match settled {
+        Ok(NqOut::Settled { results, ended_ops }) => {
+            let outcomes: Vec<_> = results
+                .iter()
+                .map(|r| (r.outcome, r.accepted_late))
+                .collect();
+            assert_eq!(
+                (outcomes, ended_ops),
+                (
+                    vec![(SettleOutcome::Stale, false), (SettleOutcome::Stale, false)],
+                    0
+                ),
+                "standalone settle on deleting queue must answer Stale with 0 ended_ops"
+            );
+        }
+        other => panic!("expected Ok(Settled(Stale)), got {other:?}"),
+    }
+    let s = state(&db).await;
+    assert_eq!(
+        (s.leased, s.counters.acked, s.counters.failed),
+        (2, 0, 0),
+        "fenced settle must not mutate delivery rows or counters"
+    );
+
+    let NqOp::Settle { items } = settle(vec![(d[0].offset, d[0].lease_gen, SettleKind::Ack)])
+    else {
+        unreachable!();
+    };
+    let claim_res = op(
+        &e,
+        NqOp::Claim {
+            settle: items,
+            max: 1,
+            max_bytes: 1 << 20,
+            lease_ms: Some(30_000),
+            prepared: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        claim_res.err(),
+        Some(NqRefusal::Deleting),
+        "claim on deleting queue must still answer Deleting"
+    );
+}
+
 /// Regression test for ASTRA-2 & ASTRA-6 at the committer layer:
 /// 1. `DeleteStep { seal_stream: true }` seals the stream tail both when a
 ///    queue existed and when `!st.exists`, so `Create` and `Send` answer
@@ -533,6 +599,12 @@ async fn sealed_delete_step_fences_recreate_and_atomic_patch_merges_fields() {
     assert!(matches!(
         op(&e, NqOp::BeginDelete).await,
         Ok(NqOut::Deleting)
+    ));
+    let settled = op(&e, settle(vec![(0, 1, SettleKind::Ack)])).await.unwrap();
+    assert!(matches!(
+        settled,
+        NqOut::Settled { ref results, ended_ops: 0 }
+            if results.len() == 1 && results[0].outcome == SettleOutcome::Stale
     ));
 
     // Also pin `!st.exists && !local.fields.closed` returning `NotFound` and

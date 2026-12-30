@@ -319,7 +319,19 @@ impl QueueService {
     /// by `QUEUE_OP_TIMEOUT` (10 s).
     pub(crate) async fn op(&self, t: &QueueTarget, op: NqOp) -> Result<NqOut, QueueFailure> {
         if t.desc.sealed {
-            return Err(NqRefusal::Deleting.into());
+            return match op {
+                NqOp::Settle { items } => Ok(NqOut::Settled {
+                    results: vec![
+                        crate::native_queue::SettleResult {
+                            outcome: crate::native_queue::SettleOutcome::Stale,
+                            accepted_late: false,
+                        };
+                        items.len()
+                    ],
+                    ended_ops: 0,
+                }),
+                _ => Err(NqRefusal::Deleting.into()),
+            };
         }
         if matches!(op, NqOp::Send { .. }) {
             self.admit_send(t).await?;

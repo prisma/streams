@@ -30,6 +30,22 @@ enum RosterBy {
     Sweep(Option<i64>),
 }
 
+/// Answer for a standalone `NqOp::Settle` on a deleting or closed queue
+/// (docs/QUEUES-DESIGN.md §8.2): every open lease is fenced as `stale`
+/// without mutating rows or billing ended ops.
+fn fenced_settle(count: usize) -> NqOut {
+    NqOut::Settled {
+        results: vec![
+            crate::native_queue::SettleResult {
+                outcome: crate::native_queue::SettleOutcome::Stale,
+                accepted_late: false,
+            };
+            count
+        ],
+        ended_ops: 0,
+    }
+}
+
 impl CommitTransaction<'_> {
     pub(super) async fn native_queue(
         &mut self,
@@ -109,13 +125,20 @@ impl CommitTransaction<'_> {
             if !local.fields.closed {
                 return Err(NqRefusal::NotFound);
             }
-            return Err(NqRefusal::Deleting);
+            return match op {
+                NqOp::Settle { items } => Ok(fenced_settle(items.len())),
+                _ => Err(NqRefusal::Deleting),
+            };
         }
         let t = now_ms().max(st.state.clock);
         st.now = t;
         st.ended_ops = 0;
-        if st.state.deleting && !matches!(op, NqOp::DeleteStep { .. } | NqOp::BeginDelete) {
-            return Err(NqRefusal::Deleting);
+        if st.state.deleting {
+            match op {
+                NqOp::DeleteStep { .. } | NqOp::BeginDelete => {}
+                NqOp::Settle { items } => return Ok(fenced_settle(items.len())),
+                _ => return Err(NqRefusal::Deleting),
+            }
         }
         // Forgetting expired dedup keys precedes send refusal checks and
         // flushes `'N'` gauges immediately so `nq_limited` sees the freed
