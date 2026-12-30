@@ -11,7 +11,9 @@ pub(crate) struct ReadSpool {
     /// The spool database's metrics, its drain scans attributed
     /// (`spill::metrics::CallSite`).
     metrics: Arc<crate::spill::metrics::ShardLogMetrics>,
-    next: AtomicU64,
+    /// Serializes sequence allocation and durable flush across concurrent spool
+    /// writers (`telemetry-drain` and `telemetry-outbox-sweep`, `ASTRA-4`).
+    next: tokio::sync::Mutex<u64>,
     /// Corrupt rows moved to `quarantine/` since open (plus any found
     /// at open) — nonzero means reads may be under-billed and an
     /// operator must inspect; the rows themselves are preserved.
@@ -98,7 +100,7 @@ impl ReadSpool {
         .await?;
         let db = Arc::new(db);
         let mut opening = SpoolOpenGuard(Some(db.clone()));
-        let next = match db.get(&b"meta/next-seq"[..]).await? {
+        let mut next = match db.get(&b"meta/next-seq"[..]).await? {
             Some(v) => crate::shard::decode_cursor(&v)?,
             None => 0,
         };
@@ -117,6 +119,9 @@ impl ReadSpool {
         let mut sizes = BTreeMap::new();
         let mut it = db.scan_prefix_with_options(&b"rb/"[..], .., &scan).await?;
         while let Some(kv) = it.next().await? {
+            if let Some(seq) = Self::parse_key(&kv.key) {
+                next = next.max(seq.saturating_add(1));
+            }
             sizes.insert(kv.key.to_vec(), kv.value.len() as u64);
         }
         drop(open_site);
@@ -124,7 +129,7 @@ impl ReadSpool {
         let sp = ReadSpool {
             db,
             metrics,
-            next: AtomicU64::new(next),
+            next: tokio::sync::Mutex::new(next),
             quarantined: AtomicU64::new(prior),
             resident: Mutex::new(ResidentRows { sizes, bytes }),
             #[cfg(test)]
@@ -141,6 +146,37 @@ impl ReadSpool {
         let mut k = b"rb/".to_vec();
         k.extend_from_slice(&seq.to_be_bytes());
         k
+    }
+
+    fn parse_key(key: &[u8]) -> Option<u64> {
+        let raw: [u8; 8] = key.strip_prefix(b"rb/")?.try_into().ok()?;
+        Some(u64::from_be_bytes(raw))
+    }
+
+    /// Serialize sequence allocation through durable flush so concurrent spool
+    /// writers never regress `meta/next-seq` (`ASTRA-4`).
+    async fn write_batches(&self, batches: &[ReadBatch]) -> anyhow::Result<WrittenBatches> {
+        let mut next = self.next.lock().await;
+        let seq0 = *next;
+        let end = seq0.saturating_add(batches.len() as u64);
+        let mut wb = slatedb::WriteBatch::new();
+        let mut keys = Vec::with_capacity(batches.len());
+        let mut encoded = Vec::with_capacity(batches.len());
+        for (i, b) in batches.iter().enumerate() {
+            let key = Self::key(seq0 + i as u64);
+            let v = serde_json::to_vec(b)?;
+            encoded.push((key.clone(), v.len() as u64));
+            wb.put(key.clone(), v);
+            keys.push(key);
+        }
+        wb.put(&b"meta/next-seq"[..], &end.to_le_bytes()[..]);
+        *next = end;
+        self.db.write(wb).await?;
+        // The build runs with wal_disable (the engines own their WAL
+        // cadence), so an explicit flush is what makes "spooled" mean
+        // OBJECT-STORE durable — the entire point of this spool.
+        self.db.flush().await?;
+        Ok(WrittenBatches { keys, encoded })
     }
 
     /// Fixture convenience for one batch; production persists whole drain rounds.
@@ -176,30 +212,10 @@ impl ReadSpool {
         if batches.is_empty() {
             return Ok(Vec::new());
         }
-        let seq0 = self
-            .next
-            .fetch_add(batches.len() as u64, std::sync::atomic::Ordering::SeqCst);
-        let mut wb = slatedb::WriteBatch::new();
-        let mut keys = Vec::with_capacity(batches.len());
-        let mut encoded = Vec::with_capacity(batches.len());
-        for (i, b) in batches.iter().enumerate() {
-            let key = Self::key(seq0 + i as u64);
-            let v = serde_json::to_vec(b)?;
-            encoded.push((key.clone(), v.len() as u64));
-            wb.put(key.clone(), v);
-            keys.push(key);
-        }
-        wb.put(
-            &b"meta/next-seq"[..],
-            &(seq0 + batches.len() as u64).to_le_bytes()[..],
-        );
-        self.db.write(wb).await?;
-        // The build runs with wal_disable (the engines own their WAL
-        // cadence), so an explicit flush is what makes "spooled" mean
-        // OBJECT-STORE durable — the entire point of this spool.
-        self.db.flush().await?;
+        let batches = self.write_batches(batches).await?;
+        let keys = batches.keys;
         let mut resident = self.resident.lock().unwrap();
-        for (key, len) in encoded {
+        for (key, len) in batches.encoded {
             resident.insert(key, len);
         }
         Ok(keys)
@@ -363,6 +379,12 @@ impl ReadSpool {
         // or turn a failed scan into a reassuring zero-depth answer.
         self.resident().0.try_into().unwrap_or(usize::MAX)
     }
+}
+
+/// Keys and encoded sizes durably flushed by one serialized `write_batches` call.
+struct WrittenBatches {
+    keys: Vec<Vec<u8>>,
+    encoded: Vec<(Vec<u8>, u64)>,
 }
 
 /// Byte totals change under the same lock as their exact key inventory.

@@ -425,3 +425,92 @@ async fn a_spools_reads_are_attributed_by_call_site() {
     assert_eq!(m.call_site_counts("site-a"), (0, 0));
     assert_eq!(m.call_site_counts("site-b"), (0, 0));
 }
+
+/// **Opening a spool whose `meta/next-seq` regressed below an existing `rb/<seq>` key floors
+/// `next` past every resident key so subsequent persists never overwrite pending rows** (`ASTRA-4`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn reopen_floors_next_seq_above_existing_rb_keys_after_regressed_meta() {
+    let config = crate::config::ServerConfig::load(
+        crate::config::CliArgs::deterministic(),
+        &crate::config::MapEnvironment::empty(),
+    );
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let spool = ReadSpool::open(store.clone(), "", "regress", &config)
+        .await
+        .unwrap();
+    spool
+        .persist_all(&[batch(10), batch(20), batch(25)])
+        .await
+        .unwrap();
+    // Simulate a regressed meta/next-seq written by an out-of-order concurrent writer.
+    let mut wb = slatedb::WriteBatch::new();
+    wb.put(&b"meta/next-seq"[..], &1u64.to_le_bytes()[..]);
+    spool.db.write(wb).await.unwrap();
+    spool.db.flush().await.unwrap();
+    spool.close_for_tests().await;
+    drop(spool);
+
+    let reopened = ReadSpool::open(store, "", "regress", &config)
+        .await
+        .unwrap();
+    reopened.persist_all(&[batch(30)]).await.unwrap();
+    let seqs: Vec<u64> = reopened
+        .pending(16)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, b)| b.seq)
+        .collect();
+    assert_eq!(
+        seqs,
+        vec![10, 20, 25, 30],
+        "new persist must not overwrite rb/2 after regressed meta/next-seq"
+    );
+    reopened.close_for_tests().await;
+}
+
+/// **Concurrent `persist_all` calls serialize sequence allocation through flush so `meta/next-seq`
+/// never regresses and every batch survives reopen** (`ASTRA-4`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn concurrent_persist_all_never_regresses_meta_next_seq() {
+    let config = crate::config::ServerConfig::load(
+        crate::config::CliArgs::deterministic(),
+        &crate::config::MapEnvironment::empty(),
+    );
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let spool = Arc::new(
+        ReadSpool::open(store.clone(), "", "concurrent", &config)
+            .await
+            .unwrap(),
+    );
+    let batches_a = [batch(1), batch(2)];
+    let batches_b = [batch(3), batch(4), batch(5)];
+    let (ka, kb) =
+        futures_util::future::join(spool.persist_all(&batches_a), spool.persist_all(&batches_b))
+            .await;
+    assert_eq!(ka.unwrap().len(), 2);
+    assert_eq!(kb.unwrap().len(), 3);
+    let stored_next =
+        crate::shard::decode_cursor(&spool.db.get(&b"meta/next-seq"[..]).await.unwrap().unwrap())
+            .unwrap();
+    assert_eq!(
+        stored_next, 5,
+        "meta/next-seq matches total persisted batches"
+    );
+    spool.close_for_tests().await;
+    drop(spool);
+
+    let reopened = ReadSpool::open(store, "", "concurrent", &config)
+        .await
+        .unwrap();
+    let mut seqs: Vec<u64> = reopened
+        .pending(16)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, b)| b.seq)
+        .collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
+    reopened.close_for_tests().await;
+}
