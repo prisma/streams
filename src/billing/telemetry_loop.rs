@@ -272,14 +272,28 @@ impl MetricsEmission {
 /// and this stay inside the supervisor's 10 s grace.
 const HANDOFF_MAX: Duration = Duration::from_secs(2);
 
-async fn terminal_round(state: &Arc<crate::http::AppState>, bound: Duration) {
-    let round = async {
-        // First, so the round's own seal takes what the last sweeps did.
-        super::queue_ops::meter_swept(state);
+async fn terminal_drain(state: &Arc<crate::http::AppState>) -> Result<(), String> {
+    // First, so the round's own seal takes what the last sweeps did.
+    super::queue_ops::meter_swept(state);
+    if state.billing.read_spool_open() {
+        // Drain any full sealed backlog into durable custody first so
+        // `seal_aged_reads(0)` cannot defer the active window (`ASTRA-8`).
+        state.billing.spool_sealed_reads(usize::MAX).await?;
         state.billing.seal_aged_reads(0);
-        drain_once(state).await
-    };
-    match tokio::time::timeout(bound, round).await {
+        state.billing.spool_sealed_reads(usize::MAX).await?;
+        drain_once(state).await?;
+        return Ok(());
+    }
+    loop {
+        state.billing.seal_aged_reads(0);
+        if drain_once(state).await? == 0 {
+            return Ok(());
+        }
+    }
+}
+
+pub(crate) async fn terminal_round(state: &Arc<crate::http::AppState>, bound: Duration) {
+    match tokio::time::timeout(bound, terminal_drain(state)).await {
         Ok(Ok(_)) => state
             .runtime
             .telemetry

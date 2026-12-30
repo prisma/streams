@@ -870,3 +870,116 @@ async fn a_refused_metrics_point_is_sent_again_at_the_next_drain_round() {
     assert_eq!([shed, cached], [Some(points[0].ts_ms); 2], "cached");
     rig.shutdown().await;
 }
+
+fn test_read_batch(seq: u64, rows: Vec<crate::billing::ReadRow>) -> crate::billing::ReadBatch {
+    crate::billing::ReadBatch {
+        source: crate::billing::MeterSource {
+            cell: "c".into(),
+            instance: "i".into(),
+            boot: "b".into(),
+        },
+        seq,
+        from_ms: 1,
+        to_ms: 2,
+        rows,
+    }
+}
+
+fn meter_active(state: &crate::http::AppState, container_id: &str, bytes: u64) {
+    state.billing.meter_read(
+        &crate::billing::BillingIdentity {
+            container_id: container_id.into(),
+        },
+        crate::billing::RowDelta {
+            read_payload_bytes: bytes,
+            read_records: 1,
+            read_operations: 1,
+            ..Default::default()
+        },
+    );
+}
+
+/// **A graceful stop flushes the active read window even when all 64 sealed slots were full**
+/// (`ASTRA-8`, P1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn terminal_round_flushes_active_reads_when_sealed_queue_is_full() {
+    let rig = http_rig_build(mem(), RigRuntime::first(), HttpRigOptions::default()).await;
+    let state = rig.state.clone();
+    let spool = Arc::new(
+        crate::billing::ReadSpool::open(mem(), "", "full-sealed", &state.config)
+            .await
+            .unwrap(),
+    );
+    assert!(state.billing.install_read_spool(spool.clone()).is_ok());
+    state
+        .billing
+        .requeue_reads((0..64).map(|i| test_read_batch(i, vec![])).collect());
+    meter_active(&state, "proj-active", 42_000);
+    assert_eq!(state.billing.unflushed_reads().2, 64);
+    crate::billing::telemetry_loop::terminal_round(&state, Duration::from_secs(5)).await;
+    assert_eq!(state.billing.unflushed_reads(), (0, 0, 0));
+    let active_bytes = |rb: &crate::billing::ReadBatch| -> u64 {
+        rb.rows
+            .iter()
+            .filter(|r| r.identity.container_id == "proj-active")
+            .map(|r| r.read_payload_bytes)
+            .sum()
+    };
+    let spooled: u64 = spool
+        .pending(128)
+        .await
+        .unwrap()
+        .iter()
+        .map(|(_, rb)| active_bytes(rb))
+        .sum();
+    let key = state.billing.usage_key().unwrap();
+    let ledger: u64 = crate::billing::system_read(&state, crate::billing::USAGE_STREAM, &key, None)
+        .await
+        .unwrap()
+        .map_or(0, |(body, _)| {
+            serde_json::from_slice::<Vec<crate::billing::UsageEnvelope>>(&body)
+                .unwrap()
+                .iter()
+                .filter_map(|e| match &e.payload {
+                    crate::billing::UsagePayload::ReadBatch(rb) => Some(active_bytes(rb)),
+                    _ => None,
+                })
+                .sum()
+        });
+    assert_eq!(spooled + ledger, 42_000);
+    spool.close_for_tests().await;
+    rig.shutdown().await;
+}
+
+/// **Without a spool, graceful stop loops `drain_once` until both a >16-batch sealed backlog and
+/// the active read window drain cleanly** (`ASTRA-8` no-spool branch).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn terminal_round_without_spool_drains_multi_page_sealed_and_active_reads() {
+    let rig = http_rig_build(mem(), RigRuntime::first(), HttpRigOptions::default()).await;
+    let state = rig.state.clone();
+    let row = crate::billing::ReadRow {
+        identity: crate::billing::BillingIdentity {
+            container_id: "proj-sealed".into(),
+        },
+        read_payload_bytes: 1_000,
+        read_records: 1,
+        read_operations: 1,
+        queue_operations: 0,
+        append_requests: 0,
+    };
+    let batches = (0..20)
+        .map(|i| test_read_batch(i, vec![row.clone()]))
+        .collect();
+    state.billing.requeue_reads(batches);
+    meter_active(&state, "proj-active", 7_000);
+    crate::billing::telemetry_loop::terminal_round(&state, Duration::from_secs(5)).await;
+    assert!(!state.billing.read_spool_open());
+    assert_eq!(state.billing.unflushed_reads(), (0, 0, 0));
+    let total: u64 = usage_read_rows(&state)
+        .await
+        .into_iter()
+        .map(|(_, (b, _, _))| b)
+        .sum();
+    assert_eq!(total, 27_000);
+    rig.shutdown().await;
+}

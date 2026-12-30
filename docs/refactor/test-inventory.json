@@ -403,6 +403,19 @@
     "scenarios": []
   },
   {
+    "name": "a_child_published_during_never_leaf_list_is_not_deleted",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "6d7f61e9418ee2a088b5d9e4d5687766ad2d4972e9d09d6a7ebb290bdd744bae",
+    "mechanisms": [],
+    "configuration": [
+      "..FaultPlan::CLEAN"
+    ],
+    "file": "src/dst/tests/never_leaf_k.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_child_that_fails_to_open_after_the_publish_leaves_the_split_published",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -13480,6 +13493,28 @@
     "scenarios": [
       "RES-004"
     ]
+  },
+  {
+    "name": "terminal_round_flushes_active_reads_when_sealed_queue_is_full",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "ab91f784823504d1c100af95750f6038f8fc5278e6d563b066c4e465d466729e",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_controller.rs",
+    "scenarios": []
+  },
+  {
+    "name": "terminal_round_without_spool_drains_multi_page_sealed_and_active_reads",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "3a61cc2582969fc05b18dce3232011787394db8f9025c047c02c77cbd2df11ab",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_controller.rs",
+    "scenarios": []
   },
   {
     "name": "termination_reasons_count_exactly_once_per_subscription",
