@@ -100,8 +100,25 @@ pub(super) async fn leaf_cell(
     leaf: &str,
     open_wrap: super::fixture_http::OpenWrap,
 ) -> Cell {
+    leaf_cell_with_shard(
+        store,
+        leaf,
+        super::fixture_http::RigShard::default(),
+        open_wrap,
+    )
+    .await
+}
+
+/// [`leaf_cell`] with an explicit [`RigShard`] configuration (for example, a live tail ring).
+pub(super) async fn leaf_cell_with_shard(
+    store: Arc<dyn object_store::ObjectStore>,
+    leaf: &str,
+    shard: super::fixture_http::RigShard,
+    open_wrap: super::fixture_http::OpenWrap,
+) -> Cell {
     let options = super::fixture_http::HttpRigOptions {
         prefixes: super::fixture_http::two_bit(),
+        shard,
         seal: Some(super::fixture_http::cold_sealer),
         open_wrap,
         ..Default::default()

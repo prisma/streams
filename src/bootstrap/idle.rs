@@ -272,11 +272,17 @@ async fn run(targets: IdleTargets, cancel: Cancellation) -> TaskResult {
             tracing::debug!(evicted, "swept idle container quota trackers");
         }
         if policy.collect_due(reading.now) {
-            super::allocator::request_collect();
-            super::allocator::collect_on_every_worker(&tokio::runtime::Handle::current()).await;
-            super::allocator::collect_on_every_worker(super::slatedb_runtime().handle()).await;
+            collect_allocator_pages().await;
         }
     }
+}
+
+/// Request a mimalloc collection round and run it on every worker of both the
+/// service and SlateDB runtimes so freed pages return to the OS promptly.
+pub(crate) async fn collect_allocator_pages() {
+    super::allocator::request_collect();
+    super::allocator::collect_on_every_worker(&tokio::runtime::Handle::current()).await;
+    super::allocator::collect_on_every_worker(super::slatedb_runtime().handle()).await;
 }
 
 fn read(

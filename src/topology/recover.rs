@@ -188,9 +188,13 @@ pub(crate) async fn delete_child(store: &Arc<dyn ObjectStore>, path: &str) {
 /// Delete the pause's checkpoint of operation `op_id` from the parent, if it was taken: the children
 /// were cloned from it (or never will be). A failed delete is left to the checkpoint's lifetime.
 pub(crate) async fn drop_checkpoint(parent: &ShardEngine, op_id: &str) {
-    let path = parent.log_path();
-    let admin =
-        slatedb::admin::AdminBuilder::new(path.as_str(), parent.data_store().clone()).build();
+    drop_checkpoint_at(parent.data_store(), &parent.log_path(), op_id).await;
+}
+
+/// [`drop_checkpoint`] given only the parent's store and log path, so a published split can drop
+/// its parent [`ShardEngine`] before opening children and still delete its checkpoint afterwards.
+pub(crate) async fn drop_checkpoint_at(store: &Arc<dyn ObjectStore>, path: &str, op_id: &str) {
+    let admin = slatedb::admin::AdminBuilder::new(path, store.clone()).build();
     let name = format!("topo-{op_id}");
     let Ok(taken) = admin.list_checkpoints(Some(&name)).await else {
         return;

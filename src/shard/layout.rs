@@ -117,6 +117,34 @@ impl super::ShardEngine {
         let snapshot = (self.layout.place.topology.as_ref()?)()?;
         Some(snapshot.shards.homes.get(&home)?.path.clone())
     }
+
+    /// Release this engine's in-memory caches after a split wrote `'T'` so its
+    /// resident handles, tail ring and auxiliary maps do not overlap with the
+    /// opening child shards under 1 GiB RAM. Pass `clear_directory = true` only
+    /// after the store has closed so no live reader can observe an empty sealed
+    /// directory against an open log.
+    pub(crate) fn release_split_memory(&self, clear_directory: bool) {
+        self.clear_tail_ring();
+        self.layout.clear_split_caches(clear_directory);
+        *self
+            .seal_fences
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = std::collections::HashMap::new();
+        self.streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seal_directory_bytes_for_test(&self) -> u64 {
+        self.layout
+            .seal
+            .directory
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bytes()
+    }
 }
 
 impl LayoutState {
@@ -181,5 +209,28 @@ impl LayoutState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(hash, cursor);
+    }
+
+    /// Drop in-memory caches held by a split parent whose log is final (`'T'`
+    /// flushed): the unsealed set, retry sweep cursors, append-growth scratch
+    /// map, and (once the store is closed) the sealed chunk directory.
+    fn clear_split_caches(&self, clear_directory: bool) {
+        *self
+            .unsealed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = BTreeMap::new();
+        *self
+            .retry_sweep_cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = BTreeMap::new();
+        let _ = self.append_growth.take();
+        if clear_directory {
+            *self
+                .seal
+                .directory
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                crate::spill::directory::Directory::default();
+        }
     }
 }

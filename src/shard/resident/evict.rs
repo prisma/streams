@@ -102,6 +102,18 @@ impl ResidentMap {
         *evictions = evictions.wrapping_add(1);
     }
 
+    /// Drop every resident handle and its clock bookkeeping, returning their
+    /// backing tables to the allocator, and bump every eviction counter so any
+    /// concurrent cold load re-reads instead of installing a stale tail.
+    pub(in crate::shard) fn clear_all(&mut self) {
+        self.map = HashMap::new();
+        self.clock = VecDeque::new();
+        self.queued = HashSet::new();
+        for count in &mut self.evictions {
+            *count = count.wrapping_add(1);
+        }
+    }
+
     /// The handle resident for `handle`'s stream from now: the one there, or
     /// `handle`, loaded since `evictions` was read. `None` when an eviction was
     /// counted against the stream since: load it again.

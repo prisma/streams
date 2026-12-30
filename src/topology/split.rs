@@ -236,7 +236,7 @@ pub(crate) fn shown_phases(published: &Published) -> String {
 struct Op<'a> {
     dir: &'a ShardDirectory,
     store: &'a dyn ObjectStore,
-    parent: &'a Arc<ShardEngine>,
+    parent: Arc<ShardEngine>,
     children: &'a [Child],
     op_id: &'a str,
     /// The topology version the split started from.
@@ -334,12 +334,13 @@ impl Started {
     ) -> Result<Published, Refused> {
         self.preparing.mark("queued");
         let store = self.parent.data_store().clone();
+        let log_path = self.parent.log_path();
         let actor = Actor::new(&*store, clock, self.held);
         let phases = Phases::new();
         let op = Op {
             dir: &self.dir,
             store: &*store,
-            parent: &self.parent,
+            parent: self.parent,
             children: &self.children,
             op_id: &self.op_id,
             version: self.version,
@@ -347,7 +348,7 @@ impl Started {
             phases: &phases,
             preparing: &self.preparing,
         };
-        let steps = std::pin::pin!(run(&op, &actor));
+        let steps = std::pin::pin!(run(op, &actor));
         let renewals = std::pin::pin!(actor.renew());
         let ran = match futures_util::future::select(steps, renewals).await {
             futures_util::future::Either::Left((ran, _)) => ran,
@@ -361,7 +362,7 @@ impl Started {
         match &ran {
             Ok(_) => {
                 actor.end(intent::State::Reclaimed, "published").await;
-                recover::drop_checkpoint(&self.parent, &self.op_id).await;
+                recover::drop_checkpoint_at(&store, &log_path, &self.op_id).await;
             }
             Err(Refused::RolledBack(why)) => actor.end(intent::State::RolledBack, why).await,
             // Past an attempted 'T' (Unfinished) the split only rolls forward: its intent stays
@@ -374,22 +375,20 @@ impl Started {
 
 /// The split's steps from Preparing to its publish (S4-DESIGN §6.2), the actor's ownership checked
 /// at each step before `'T'` and around the clones; a failure before `'T'` is rolled back here.
-async fn run(op: &Op<'_>, actor: &Actor<'_>) -> Result<Published, Refused> {
-    let parent = op.parent;
-    let gate = &parent.gc_state().gate;
-    let prepared = prepare(op.store, parent, op.children, op.preparing).await;
+async fn run(op: Op<'_>, actor: &Actor<'_>) -> Result<Published, Refused> {
+    let prepared = prepare(op.store, &op.parent, op.children, op.preparing).await;
     let prepared = match prepared {
         Ok(put) => actor.still_owned("the pause").await.map(|()| put),
         Err(e) => Err(e),
     };
     op.preparing.mark("owned");
     let hold = match prepared {
-        Ok(_) => gate.exclusive(QUIESCE).await,
+        Ok(_) => op.parent.gc_state().gate.exclusive(QUIESCE).await,
         Err(_) => None,
     };
     op.preparing.mark("quiesce");
     let barrier = match hold {
-        Some(_) => parent.barrier().await.ok(),
+        Some(_) => op.parent.barrier().await.ok(),
         None => None,
     };
     op.preparing.mark("barrier");
@@ -397,7 +396,9 @@ async fn run(op: &Op<'_>, actor: &Actor<'_>) -> Result<Published, Refused> {
     // Tests only: the park is reached only once the barrier parked; a test that went away is no
     // reason to stop the split.
     #[cfg(test)]
-    if let Some(point) = barrier.as_ref().and_then(|_| gate.take_pause())
+    if let Some(point) = barrier
+        .as_ref()
+        .and_then(|_| op.parent.gc_state().gate.take_pause())
         && point.reached.send(()).is_ok()
     {
         drop(point.go.await);
@@ -405,19 +406,19 @@ async fn run(op: &Op<'_>, actor: &Actor<'_>) -> Result<Published, Refused> {
     let paused_at = std::time::Instant::now();
     op.phases.start();
     let copied = match (prepared, &barrier) {
-        (Ok(put), Some(_)) => copy(op, actor, put).await,
+        (Ok(put), Some(_)) => copy(&op, actor, put).await,
         (Err(e), _) => Err(e),
         (_, None) => Err("the quiesce did not complete within its deadline".to_string()),
     };
     let retired = match copied {
-        Ok(()) => write_retired(op, actor).await,
+        Ok(()) => write_retired(&op, actor).await,
         Err(e) => Err(Retiring::Before(e)),
     };
     op.phases.mark("'T'");
     if !matches!(retired, Err(Retiring::Before(_))) {
         // From an attempted `'T'` the parent's log is final; the hold is still exclusive (see
         // `gate`).
-        gate.set_final();
+        op.parent.gc_state().gate.set_final();
     }
     let barrier = match (retired, barrier) {
         (Ok(()), Some(barrier)) => barrier,
@@ -438,22 +439,25 @@ async fn run(op: &Op<'_>, actor: &Actor<'_>) -> Result<Published, Refused> {
                 Err(Retiring::Before(why) | Retiring::After(why)) => why,
                 Ok(()) => "the barrier was lost".to_string(),
             };
-            return Err(roll_back(op.dir, parent, &actor.held(), why).await);
+            return Err(roll_back(op.dir, &op.parent, &actor.held(), why).await);
         }
     };
+    // `gate.set_final()` is already set, so any writer waking on the gate refuses to write;
+    // release the exclusive guard now so `publish` can settle and drop `op.parent` before opening
+    // children.
+    drop(hold);
     let released = std::sync::OnceLock::new();
     let retire = |reroute| {
         released.get_or_init(|| paused_at.elapsed());
         barrier.retire(reroute);
     };
-    let published = publish(op, actor.clock().monotonic(), retire)
+    publish(op, actor.clock().monotonic(), retire)
         .await
         .map(|mut published| {
             published.pause = released.get().copied().unwrap_or_default();
             published
-        });
-    drop(hold);
-    published.map_err(Refused::Unfinished)
+        })
+        .map_err(Refused::Unfinished)
 }
 
 /// Why the parent's `'T'` was not written: before any write was attempted (the actor no longer
@@ -685,7 +689,7 @@ async fn drained(queued: impl Fn() -> usize, within: Duration) {
 /// plan made again from the quiesced sentinel (reading only the run-index objects Preparing did not)
 /// and its sums checked, then each child cloned from the checkpoint into its range and seeded.
 async fn copy(op: &Op<'_>, actor: &Actor<'_>, prepared: Prepared) -> Result<(), String> {
-    let (store, parent, children, op_id) = (op.store, op.parent, op.children, op.op_id);
+    let (store, parent, children, op_id) = (op.store, &op.parent, op.children, op.op_id);
     let Prepared {
         lists: prepared_lists,
         boundaries,
@@ -881,11 +885,10 @@ async fn clone_child(
 }
 
 /// Published (S4-DESIGN §6.2 step 4): the children born on this instance (`birth`, when the split
-/// carries one), the topology CAS and its install, then at once the barrier retired to the children
-/// (each held append waits for its child's open), the children opened here, and once the parent's
-/// held operations drained, the parent retired.
+/// carries one), the topology CAS and its install, parent teardown (`retire`), and the children
+/// opened here.
 async fn publish(
-    op: &Op<'_>,
+    op: Op<'_>,
     now: crate::runtime::MonotonicNow,
     retire: impl FnOnce(super::gate::Reroute),
 ) -> Result<Published, String> {
@@ -898,7 +901,7 @@ async fn publish(
         birth,
         phases,
         ..
-    } = *op;
+    } = op;
     if let Some(birth) = birth {
         let prefixes: Vec<&str> = children.iter().map(|c| c.prefix.as_str()).collect();
         birth.born(dir, &prefixes, op_id).await;
@@ -911,11 +914,42 @@ async fn publish(
     let etag = store::replace(store, &etag, &next).await.map_err(failed)?;
     let mut shards = next.shards.clone();
     shards.version = next.version;
-    dir.install(shards, Some(etag), now);
-    phases.mark("cas");
+    let opened = if retire::early_retire_eligible(&parent) {
+        phases.mark("cas");
+        retire::retire_before_open(dir, parent, op_id, retire).await;
+        dir.install(shards, Some(etag), now);
+        let opened = retire::open_children(dir, children, birth, op_id, phases).await;
+        phases.record("drain", Duration::ZERO);
+        opened
+    } else {
+        dir.install(shards, Some(etag), now);
+        phases.mark("cas");
+        parent.release_split_memory(false);
+        retire::collect_allocator_pages().await;
+        retire(child_reroute(dir, children));
+        let opened = retire::open_children(dir, children, birth, op_id, phases).await;
+        let draining = std::time::Instant::now();
+        drained(|| parent.queued_ops(), DRAIN).await;
+        phases.record("drain", draining.elapsed());
+        dir.retire(&parent.prefix, RetirementReason::Split, |_, _| true);
+        drop(parent);
+        opened
+    };
+    Ok(Published {
+        version: next.version,
+        children: opened,
+        pause: Duration::ZERO,
+        phases: phases.taken(),
+        notes: phases.noted(),
+    })
+}
+
+/// Reroute for held appends of a fast split: resolves each route covered by `children` to its
+/// child engine once open.
+fn child_reroute(dir: &ShardDirectory, children: &[Child]) -> super::gate::Reroute {
     let ranges: Vec<Range> = children.iter().map(|c| c.range).collect();
     let resolver = dir.clone();
-    let reroute: super::gate::Reroute = Arc::new(move |route: [u8; 16]| {
+    Arc::new(move |route: [u8; 16]| {
         let (dir, ours) = (
             resolver.clone(),
             ranges.iter().any(|r| r.holds_route(&route)),
@@ -926,41 +960,6 @@ async fn publish(
             }
             dir.resolve_routed(&route, Adoption::Internal).await.ok()
         })
-    });
-    retire(reroute);
-    let opens = children
-        .iter()
-        .filter(|child| birth.is_none_or(|b| b.is_mine(&child.prefix)))
-        .map(|child| async move {
-            let _reason = dir.open_reason(
-                &child.prefix,
-                crate::sharddir::open_reason::OpenReason::SplitChild,
-            );
-            let opening = std::time::Instant::now();
-            let engine = dir.resolve_leaf(&child.prefix, Adoption::Internal).await;
-            phases.record(&format!("open {}", child.prefix), opening.elapsed());
-            let engine = engine.map_err(|e| format!("open {}: {e:?}", child.prefix))?;
-            Ok::<_, String>((child.prefix.clone(), child.home, engine))
-        });
-    // The split is published: a child that fails to open here opens on its next request, and the
-    // split goes on to retire its parent.
-    let mut opened = Vec::with_capacity(children.len());
-    for open in futures_util::future::join_all(opens).await {
-        match open {
-            Ok(child) => opened.push(child),
-            Err(error) => tracing::warn!(op_id, "a published split's child did not open: {error}"),
-        }
-    }
-    let draining = std::time::Instant::now();
-    drained(|| parent.queued_ops(), DRAIN).await;
-    phases.record("drain", draining.elapsed());
-    dir.retire(&parent.prefix, RetirementReason::Split, |_, _| true);
-    Ok(Published {
-        version: next.version,
-        children: opened,
-        pause: Duration::ZERO,
-        phases: phases.taken(),
-        notes: phases.noted(),
     })
 }
 
@@ -989,6 +988,7 @@ pub(crate) use birth::Birth;
 mod phases;
 use phases::Phases;
 mod reads;
+mod retire;
 /// The streamed plan (Addenda 132 and 133).
 mod stream;
 mod warm;

@@ -924,3 +924,74 @@ async fn a_placed_engine_keeps_its_log_path_and_its_topologys_home_roots() {
     );
     rig.engine.begin_close();
 }
+
+/// `release_split_memory(false)` clears resident handles, tail ring, unsealed
+/// set, retry sweep cursors, append growth and seal fences while preserving the
+/// sealed directory; `release_split_memory(true)` clears the sealed directory
+/// too and returns its `process_bytes` charge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn release_split_memory_clears_caches_and_preserves_directory_until_closed() {
+    let cfg = crate::shard::ShardConfig {
+        tail_ring_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let db = Arc::new(
+        crate::keyspace::db_builder("shards/split-mem", store.clone())
+            .build()
+            .await
+            .unwrap(),
+    );
+    let m = crate::shard::load_or_rebuild_maintenance(&db)
+        .await
+        .unwrap();
+    let engine = ShardEngine::start("split-mem".to_string(), db, store, cfg, None, m);
+    let _ = engine.layout.append_growth.take();
+    let h = [0x42u8; 16];
+    let recs = vec![bytes::Bytes::from_static(b"hello")];
+    super::tests::append(&engine, h, recs.clone()).await;
+    engine.seal_requested().await.unwrap();
+    super::tests::append(&engine, h, recs).await;
+    let handle = engine.resident_handle(&h).expect("resident handle");
+    engine.layout.set_retry_sweep_cursor(
+        h,
+        crate::shard::layout::RetrySweepCursor {
+            after: (1, 1),
+            min_floor: 1,
+        },
+    );
+    engine.seal_fences.lock().unwrap().insert(h, 7);
+    assert!(engine.resident_streams() >= 1);
+    assert!(engine.ring_resident_bytes() > 0);
+    assert!(handle.ring_pins.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+    assert!(!engine.layout.unsealed().is_empty());
+    let dir_bytes = engine.layout.seal.directory.read().unwrap().bytes();
+    assert!(dir_bytes > 0, "sealed directory populated");
+
+    engine.release_split_memory(false);
+    assert_eq!(engine.resident_streams(), 0);
+    assert_eq!(engine.ring_resident_bytes(), 0);
+    assert_eq!(
+        handle.ring_pins.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert!(
+        engine
+            .ring_evicted
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 1
+    );
+    assert!(engine.layout.unsealed().is_empty());
+    assert_eq!(engine.layout.take_retry_sweep_cursor(&h), None);
+    assert!(engine.layout.append_growth.take().unwrap().is_empty());
+    assert!(engine.seal_fences.lock().unwrap().is_empty());
+    assert_eq!(
+        engine.layout.seal.directory.read().unwrap().bytes(),
+        dir_bytes
+    );
+
+    engine.release_split_memory(true);
+    assert_eq!(engine.layout.seal.directory.read().unwrap().bytes(), 0);
+    drop(handle);
+    engine.begin_close();
+}

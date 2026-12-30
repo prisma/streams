@@ -3,8 +3,11 @@
 //! the home its intent names, and the engines its publish hands back. `refuse` answers before
 //! `begin` reserves homes, so a refused start leaves the stored topology as it was.
 
-use super::fixture_http::engine_shutdown;
-use super::fixture_split::{Cell, cell};
+use super::fixture_http::{OpenWrap, RigShard, engine_shutdown};
+use super::fixture_split::{Cell, append, cell, leaf_cell_with_shard, records};
+use super::fixture_storage::mem;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 /// **A split of a split's child starts from the version the first published and names the child's
 /// own home, and each published child is the engine of its own prefix.** Leaf `00` splits into
@@ -237,5 +240,331 @@ async fn a_split_logs_its_preparing_by_stage() {
         ],
         "Preparing's stages in order: {lines:?}"
     );
+    engine_shutdown(&state).await;
+}
+
+/// Snapshot of the parent engine taken right before a split child begins opening.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChildOpenView {
+    prefix: String,
+    parent_in_dir: bool,
+    parent_alive: bool,
+    resident_streams: usize,
+    ring_bytes: u64,
+    closed: bool,
+}
+
+type OpenProbeTarget = Arc<
+    OnceLock<(
+        crate::shard_directory::ShardDirectory,
+        Weak<crate::shard::ShardEngine>,
+    )>,
+>;
+
+fn record_child_open(prefix: &str, target: &OpenProbeTarget, seen: &Mutex<Vec<ChildOpenView>>) {
+    if prefix != "000" && prefix != "001" {
+        return;
+    }
+    let (dir, weak) = target.get().expect("probe wired before split");
+    let parent = weak.upgrade();
+    let view = ChildOpenView {
+        prefix: prefix.to_string(),
+        parent_in_dir: dir.resident_incarnation("00").is_some(),
+        parent_alive: parent.is_some(),
+        resident_streams: parent.as_ref().map_or(0, |p| p.resident_streams()),
+        ring_bytes: parent.as_ref().map_or(0, |p| p.ring_resident_bytes()),
+        closed: parent.as_ref().is_none_or(|p| p.is_closed()),
+    };
+    seen.lock().unwrap().push(view);
+}
+
+async fn wait_for_queued_op(engine: &crate::shard::ShardEngine) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while engine.queued_ops() == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "append parks");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Wrap the directory opener so every open of a child of `"00"` records whether the parent is still
+/// resident in the directory, alive in memory, or holding resident handles / tail-ring bytes.
+fn observe_before_child_open(
+    target: OpenProbeTarget,
+    seen: Arc<Mutex<Vec<ChildOpenView>>>,
+) -> OpenWrap {
+    Box::new(move |open| {
+        let open = Arc::new(open);
+        Box::new(move |prefix: String, path: String, inc| {
+            let (open, target, seen) = (open.clone(), target.clone(), seen.clone());
+            Box::pin(async move {
+                record_child_open(&prefix, &target, &seen);
+                (*open)(prefix, path, inc).await
+            })
+        })
+    })
+}
+
+/// A `leaf_cell` around `"00"` with a 1 MiB tail ring enabled.
+async fn ring_cell(open_wrap: OpenWrap) -> Cell {
+    let shard = RigShard::from(crate::shard::ShardConfig {
+        tail_ring_bytes: 1024 * 1024,
+        ..Default::default()
+    });
+    leaf_cell_with_shard(mem(), "00", shard, open_wrap).await
+}
+
+/// **A quiet split retires, settles and drops its parent before opening children** (Round 7 P0:
+/// prevents overlapping the ~300 MiB frozen parent with the opening child under 1 GiB RAM).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_quiet_split_closes_and_drops_its_parent_before_opening_children() {
+    let target: OpenProbeTarget = Arc::new(OnceLock::new());
+    let seen: Arc<Mutex<Vec<ChildOpenView>>> = Arc::new(Mutex::new(Vec::new()));
+    let wrap = observe_before_child_open(target.clone(), seen.clone());
+    let Cell {
+        state,
+        addr,
+        low,
+        high,
+        parent,
+    } = ring_cell(wrap).await;
+    parent.seal_requested().await.expect("initial seal");
+    let (status, _) = append(addr, &low, 3).await;
+    assert_eq!(status, 204);
+    assert!(parent.resident_streams() >= 2, "parent holds handles");
+    assert!(parent.ring_resident_bytes() > 0, "parent holds ring bytes");
+    let round_before = crate::bootstrap::idle::collect_round_for_tests();
+    let want = (records(addr, &low).await, records(addr, &high).await);
+    let clock = state.runtime.clock.clone();
+    let started = crate::topology::split::start(&state.shards, &parent, "op-quiet-drop", "inst-a")
+        .await
+        .map_err(|r| r.to_string())
+        .expect("split starts");
+    target
+        .set((state.shards.clone(), Arc::downgrade(&parent)))
+        .ok()
+        .expect("wire probe");
+    // Production (`Parts::start`) drops its local Arc before `finish` runs.
+    drop(parent);
+    let published = started
+        .finish(&*clock)
+        .await
+        .map_err(|r| r.to_string())
+        .expect("split publishes");
+    assert_eq!(published.version, 2);
+    let views = seen.lock().unwrap().clone();
+    assert_eq!(views.len(), 2, "both children observed: {views:?}");
+    for view in &views {
+        assert!(
+            !view.parent_in_dir && !view.parent_alive,
+            "parent must be retired and dropped before opening {}: {view:?}",
+            view.prefix
+        );
+    }
+    let round_after = crate::bootstrap::idle::collect_round_for_tests();
+    assert!(
+        round_after > round_before,
+        "allocator collection round must advance before child open"
+    );
+    let slatedb_rounds = crate::bootstrap::idle::storage_worker_rounds_for_tests().await;
+    assert!(
+        slatedb_rounds.iter().all(|&r| r >= round_after),
+        "every slatedb worker must observe the collect round: {slatedb_rounds:?} < {round_after}"
+    );
+    assert_eq!(
+        (records(addr, &low).await, records(addr, &high).await),
+        want
+    );
+    engine_shutdown(&state).await;
+}
+
+/// **Even when an in-flight reader still holds an `Arc<ShardEngine>` of the parent during a quiet
+/// split, `retire_before_open` closes the parent and empties its caches including the sealed
+/// directory before children open.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_quiet_split_with_retained_parent_arc_still_clears_caches_and_directory() {
+    let target: OpenProbeTarget = Arc::new(OnceLock::new());
+    let seen: Arc<Mutex<Vec<ChildOpenView>>> = Arc::new(Mutex::new(Vec::new()));
+    let wrap = observe_before_child_open(target.clone(), seen.clone());
+    let Cell {
+        state,
+        addr,
+        low,
+        high: _,
+        parent,
+    } = ring_cell(wrap).await;
+    parent.seal_requested().await.expect("initial seal");
+    let (status, _) = append(addr, &low, 3).await;
+    assert_eq!(status, 204);
+    assert!(parent.resident_streams() >= 2);
+    assert!(parent.ring_resident_bytes() > 0);
+    assert!(parent.seal_directory_bytes_for_test() > 0);
+    target
+        .set((state.shards.clone(), Arc::downgrade(&parent)))
+        .ok()
+        .expect("wire probe");
+    let clock = state.runtime.clock.clone();
+    // Keep `parent` alive across `split`, simulating an in-flight reader holding an Arc.
+    let published =
+        crate::topology::split::split(&state.shards, &parent, "op-retained-arc", "inst-a", &*clock)
+            .await
+            .map_err(|r| r.to_string())
+            .expect("split publishes");
+    assert_eq!(published.version, 2);
+    let views = seen.lock().unwrap().clone();
+    assert_eq!(views.len(), 2, "both children observed: {views:?}");
+    for view in &views {
+        assert!(
+            !view.parent_in_dir && view.closed,
+            "parent must be retired and closed before opening {}: {view:?}",
+            view.prefix
+        );
+        assert_eq!(
+            (view.resident_streams, view.ring_bytes),
+            (0, 0),
+            "parent caches must be cleared even with retained Arc before opening {}: {view:?}",
+            view.prefix
+        );
+    }
+    assert_eq!(parent.seal_directory_bytes_for_test(), 0);
+    drop(parent);
+    engine_shutdown(&state).await;
+}
+
+/// **A split whose hold already expired (`splitting == true`) retires, settles and drops its
+/// parent before opening children** (Round 7 P0: matches long >2 s splits like `queue one 1M`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_split_past_hold_closes_and_drops_its_parent_before_opening_children() {
+    let target: OpenProbeTarget = Arc::new(OnceLock::new());
+    let seen: Arc<Mutex<Vec<ChildOpenView>>> = Arc::new(Mutex::new(Vec::new()));
+    let wrap = observe_before_child_open(target.clone(), seen.clone());
+    let Cell {
+        state,
+        addr,
+        low,
+        high,
+        parent,
+    } = ring_cell(wrap).await;
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go) = tokio::sync::oneshot::channel();
+    parent
+        .gc_state()
+        .gate
+        .pause_at_park(crate::topology::gate::PausePoint { reached, go });
+    let clock = state.runtime.clock.clone();
+    let started = crate::topology::split::start(&state.shards, &parent, "op-hold-drop", "inst-a")
+        .await
+        .map_err(|r| r.to_string())
+        .expect("split starts");
+    target
+        .set((state.shards.clone(), Arc::downgrade(&parent)))
+        .ok()
+        .expect("wire probe");
+    let weak = Arc::downgrade(&parent);
+    drop(parent);
+    let split = started.finish(&*clock);
+    let control = async {
+        reached_rx.await.expect("split parks");
+        let parked = weak.upgrade().expect("parent alive at park");
+        let send = append(addr, &low, 9);
+        let release = async {
+            wait_for_queued_op(&parked).await;
+            parked.gc_state().gate.set_splitting(true);
+            drop(parked);
+            assert!(go_tx.send(()).is_ok(), "split waits for go");
+        };
+        futures_util::future::join(send, release).await.0
+    };
+    let (published, (status, _)) = futures_util::future::join(split, control).await;
+    published
+        .map_err(|r| r.to_string())
+        .expect("split publishes");
+    assert_eq!(status, 503, "parked append fails with retryable 503");
+    let views = seen.lock().unwrap().clone();
+    assert_eq!(views.len(), 2, "both children observed: {views:?}");
+    for view in &views {
+        assert!(
+            !view.parent_in_dir && !view.parent_alive,
+            "parent must be retired and dropped before opening {}: {view:?}",
+            view.prefix
+        );
+    }
+    assert!(
+        records(addr, &high)
+            .await
+            .as_array()
+            .is_some_and(|a| a.len() == 2)
+    );
+    engine_shutdown(&state).await;
+}
+
+/// **A fast split with held appends clears the parent's resident handles and tail ring before
+/// opening children, while keeping the parent open to forward the held appends.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_split_with_held_appends_clears_parent_caches_before_opening_children() {
+    let target: OpenProbeTarget = Arc::new(OnceLock::new());
+    let seen: Arc<Mutex<Vec<ChildOpenView>>> = Arc::new(Mutex::new(Vec::new()));
+    let wrap = observe_before_child_open(target.clone(), seen.clone());
+    let Cell {
+        state,
+        addr,
+        low,
+        high: _,
+        parent,
+    } = ring_cell(wrap).await;
+    let (status, _) = append(addr, &low, 10).await;
+    assert_eq!(status, 204);
+    assert!(parent.resident_streams() >= 2, "parent holds handles");
+    assert!(parent.ring_resident_bytes() > 0, "parent holds ring bytes");
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go) = tokio::sync::oneshot::channel();
+    parent
+        .gc_state()
+        .gate
+        .pause_at_park(crate::topology::gate::PausePoint { reached, go });
+    target
+        .set((state.shards.clone(), Arc::downgrade(&parent)))
+        .ok()
+        .expect("wire probe");
+    let clock = state.runtime.clock.clone();
+    let split =
+        crate::topology::split::split(&state.shards, &parent, "op-held-clear", "inst-a", &*clock);
+    let control = async {
+        reached_rx.await.expect("split parks");
+        let send = append(addr, &low, 11);
+        let release = async {
+            wait_for_queued_op(&parent).await;
+            assert!(go_tx.send(()).is_ok(), "split waits for go");
+        };
+        futures_util::future::join(send, release).await.0
+    };
+    let (published, (status, _)) = futures_util::future::join(split, control).await;
+    published
+        .map_err(|r| r.to_string())
+        .expect("split publishes");
+    assert_eq!(status, 204, "held append still forwards to child");
+    let views = seen.lock().unwrap().clone();
+    assert_eq!(views.len(), 2, "both children observed: {views:?}");
+    for view in &views {
+        assert!(
+            view.parent_in_dir && view.parent_alive && !view.closed,
+            "parent stays open while forwarding held appends: {view:?}"
+        );
+        assert_eq!(
+            (view.resident_streams, view.ring_bytes),
+            (0, 0),
+            "parent caches must be cleared before opening {}: {view:?}",
+            view.prefix
+        );
+    }
+    assert!(parent.is_closed(), "parent retired after drain");
+    assert!(state.shards.resident_incarnation("00").is_none());
+    let recs = records(addr, &low).await;
+    let ns: Vec<u64> = recs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["n"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ns, [1, 3, 10, 11], "held append landed in child");
     engine_shutdown(&state).await;
 }

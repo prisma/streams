@@ -240,6 +240,8 @@ OWNERS = (
           'topology::split::warm:: dst_tests::split_compacting:: dst_tests::split_start::a_published_split_carries'),
     owner('topology_split_birth', 'src/topology/split/birth.rs',
           'topology::split::birth dst_tests::fleet_birth::'),
+    owner('topology_split_retire', 'src/topology/split/retire.rs',
+          'dst_tests::split_start:: dst_tests::split_release_hold:: dst_tests::split_k::'),
     owner('topology_ops', 'src/topology/ops.rs', 'topology::ops dst_tests::split_k:: dst_tests::split_override:: dst_tests::merge_k::the_merge_route dst_tests::merge_k::a_merge_on_an_instance_past_its_ceiling_starts dst_tests::merge_k::a_merge_waits dst_tests::merge_retired_open:: '
           # The route's rise exemption (L14 fix 2'): the speed-up and the pending-join guard.
           'dst_tests::topology_rise::'),

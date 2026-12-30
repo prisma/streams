@@ -84,6 +84,10 @@ impl RingFifo {
             kept
         });
     }
+
+    fn take_all(&mut self) -> VecDeque<Arc<StreamHandle>> {
+        std::mem::take(&mut self.0)
+    }
 }
 
 /// One durable scan window served from the ring: offsets `[from, to)` up to
@@ -235,6 +239,27 @@ impl ShardEngine {
             n
         };
         self.ring_drain_locked(&mut ring, batches);
+    }
+
+    /// Release every tail-ring batch and return the FIFO and per-stream deques
+    /// to the allocator (called after `'T'` is flushed on a retiring split
+    /// parent, so no commit can publish again). Never holds `ring_fifo` and
+    /// `handle.ring` together.
+    pub(super) fn clear_tail_ring(&self) {
+        let entries = {
+            let Ok(mut fifo) = self.ring_fifo.lock() else {
+                return;
+            };
+            fifo.take_all()
+        };
+        for handle in entries {
+            handle.ring_pins.fetch_sub(1, Ordering::Relaxed);
+            if let Ok(mut ring) = handle.ring.lock() {
+                let batches = ring.batches.len();
+                self.ring_drain_locked(&mut ring, batches);
+                ring.batches = VecDeque::new();
+            }
+        }
     }
 
     /// Drop the `batches` oldest batches of an already-locked `TailRing`,

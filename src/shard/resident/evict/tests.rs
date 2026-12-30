@@ -345,3 +345,31 @@ async fn evict_and_reload_never_duplicates_clock_entries() {
 
     engine.begin_close();
 }
+
+/// `ResidentMap::clear_all` drops every handle, releases the table capacities,
+/// and bumps every eviction counter so a racing cold load re-reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn clear_all_drops_handles_and_advances_eviction_counters() {
+    let engine = engine(4, 0).await;
+    burst(&engine, 0..4).await;
+    let hash = stream(0);
+    let handle = load(&engine, 0).await;
+    let before = engine.streams.lock().unwrap().evictions(&hash);
+    assert_eq!(engine.resident_streams(), 4);
+
+    engine.streams.lock().unwrap().clear_all();
+    {
+        let mut map = engine.streams.lock().unwrap();
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.map.capacity(), 0);
+        assert_eq!(map.clock.len(), 0);
+        assert_eq!(map.queued.len(), 0);
+        assert_eq!(map.evictions(&hash), before.wrapping_add(1));
+        assert!(
+            map.keep(handle.clone(), before, 4).is_none(),
+            "stale eviction count must force a reload"
+        );
+    }
+    drop(handle);
+    engine.begin_close();
+}
