@@ -420,17 +420,25 @@ impl QueueService {
             MutationResult::Applied(false) => unreachable!(),
         }
         self.registry.invalidate(&sref);
-        match t
-            .engine
-            .try_submit_native_queue(t.hash, NqOp::BeginDelete)
-            .await
-        {
-            Ok(NqOut::Deleting) | Err(crate::native_queue::NqRefusal::NotFound) => {}
-            Ok(other) => return Err(unexpected(&other)),
-            Err(refusal) => return Err(refusal.into()),
+        // Once `StreamDesc.sealed` is durable, schedule cleanup on every exit
+        // path (including `BeginDelete` refusal, timeout, or caller cancel)
+        // without racing `BeginDelete` while it is in flight.
+        let _cleanup = ResumeCleanup(self, t);
+        let begin = tokio::time::timeout(
+            super::QUEUE_OP_TIMEOUT,
+            t.engine.try_submit_native_queue(t.hash, NqOp::BeginDelete),
+        )
+        .await;
+        match begin {
+            Ok(Ok(NqOut::Deleting) | Err(crate::native_queue::NqRefusal::NotFound)) => Ok(()),
+            Ok(Ok(other)) => Err(unexpected(&other)),
+            Ok(Err(refusal)) => Err(refusal.into()),
+            Err(_) => Err(fail(
+                FailureClass::Unavailable,
+                "queue_timeout",
+                "queue operation timed out; outcome unknown",
+            )),
         }
-        self.resume_cleanup(t);
-        Ok(())
     }
 
     /// Submit (or join) the deleting queue's cleanup. A full maintenance
@@ -438,6 +446,15 @@ impl QueueService {
     pub(crate) fn resume_cleanup(&self, t: &QueueTarget) {
         let job = super::QueueDeletion::new(self.clone(), &t.desc);
         let _ticket = self.work.submit(job.key(), job.into_action());
+    }
+}
+
+/// Ensures `QueueService::resume_cleanup` runs once `BeginDelete` finishes,
+/// fails, times out, or is dropped on disconnect.
+struct ResumeCleanup<'a>(&'a QueueService, &'a QueueTarget);
+impl Drop for ResumeCleanup<'_> {
+    fn drop(&mut self) {
+        self.0.resume_cleanup(self.1);
     }
 }
 

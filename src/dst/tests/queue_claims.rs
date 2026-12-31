@@ -428,3 +428,79 @@ async fn concurrent_disjoint_patches_preserve_both_fields() {
     );
     engine_shutdown(&cell.state).await;
 }
+
+/// Regression test for CARBON-4: if `QueueService::delete` seals `StreamDesc`
+/// and then `BeginDelete` is refused (`503 shard_busy`), the `ResumeCleanup`
+/// drop guard must still queue `QueueDeletion` so the queue is drained and
+/// tombstoned automatically without requiring a follow-up `GET`/`DELETE`/`PUT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn delete_schedules_cleanup_even_when_begin_delete_hits_busy() {
+    let mut spec = CellSpec::queues(1);
+    spec.shard.queue_reqs = 2;
+    let cell = open_cell(spec).await;
+    served(&cell, "PUT", "/v1/queues/busy-del", "").await;
+    served(
+        &cell,
+        "POST",
+        "/v1/queues/busy-del/messages",
+        r#"{"body":1}"#,
+    )
+    .await;
+    let sref = crate::tenant::ProjectId::new(&super::fixture_cell::project(0))
+        .unwrap()
+        .stream_ref("busy-del");
+    let desc = cell.state.registry.get(&sref).await.unwrap().unwrap();
+    let seg = desc.resolve_segment("");
+    let engine = cell
+        .state
+        .shards
+        .resolve(&seg.shard_route, crate::shard_directory::Adoption::Internal)
+        .await
+        .unwrap();
+
+    let held = engine.test_hold_commit().await;
+    let fillers = (0..=2).map(|_| {
+        engine.submit_native_queue(
+            seg.identity,
+            crate::native_queue::NqOp::Pause { paused: false },
+        )
+    });
+    let pending = futures_util::future::join_all(fillers);
+    let probe = async {
+        while engine.committer_slots_free() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let ans = ask(&cell, "DELETE", "/v1/queues/busy-del", "").await;
+        drop(held);
+        ans
+    };
+    let (_, ((del_st, del_code, _), del_body)) = futures_util::future::join(pending, probe).await;
+    assert_eq!(
+        (del_st, del_code.as_deref()),
+        (503, Some("shard_busy")),
+        "DELETE on full committer must return shard_busy, got {del_body}"
+    );
+
+    // Without issuing any follow-up HTTP request, background QueueDeletion must
+    // still drain and tombstone the sealed descriptor automatically.
+    let mut tombstoned = false;
+    for _ in 0..100 {
+        if cell
+            .state
+            .registry
+            .get(&sref)
+            .await
+            .unwrap()
+            .is_some_and(|d| d.deleted)
+        {
+            tombstoned = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        tombstoned,
+        "CARBON-4: sealed queue must still be tombstoned by background cleanup after BeginDelete Busy"
+    );
+    engine_shutdown(&cell.state).await;
+}

@@ -8317,6 +8317,17 @@
     "scenarios": []
   },
   {
+    "name": "delete_schedules_cleanup_even_when_begin_delete_hits_busy",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "99be1daf49145193e28b1d45b83d02751bcefd3c2805f9506a909d97a80d5765",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/queue_claims.rs",
+    "scenarios": []
+  },
+  {
     "name": "delete_stays_inside_the_requesting_project",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
