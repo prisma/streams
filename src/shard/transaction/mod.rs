@@ -259,7 +259,10 @@ async fn held(
     let route = match (&op, reroute) {
         (CommitOp::Append(req), Some(reroute)) => Some(reroute(req.route)),
         (CommitOp::NativeQueue { hash, op, .. }, Some(reroute))
-            if !matches!(op, crate::native_queue::NqOp::Claim { .. }) =>
+            if !matches!(
+                op,
+                crate::native_queue::NqOp::Claim { .. } | crate::native_queue::NqOp::Sweep { .. }
+            ) =>
         {
             Some(reroute(*hash))
         }
@@ -412,6 +415,101 @@ mod tests {
         );
         let state = child.queue_state(hash).await.unwrap();
         assert!(state.paused, "child engine must hold the rerouted Pause");
+        source.begin_close();
+        child.begin_close();
+    }
+
+    /// Regression test for FABLE-2: a retired source engine's `NqOp::Sweep` must
+    /// not reroute to the successor (which would note `ended_ops` on the retiring
+    /// source and lose the billing); instead `held()` rejects `Sweep` with
+    /// `Splitting` so the child engine's own sweeper expires and bills the ops.
+    #[tokio::test(start_paused = true, crate = "crate::test_rt")]
+    async fn held_rejects_retired_source_sweep_so_child_sweeper_bills_ended_ops() {
+        use crate::native_queue::{SendMessage, keys, rows::StateRow};
+        use std::time::Duration;
+
+        let store: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let source = start_engine(store.clone(), "test-sweep-src").await;
+        let child = start_engine(store, "test-sweep-child").await;
+        let hash = [0x53u8; 16];
+        let proj = crate::tenant::ProjectId::new("proj-test").unwrap();
+
+        child
+            .submit_native_queue(
+                hash,
+                NqOp::Create {
+                    cfg: QueueConfig::default(),
+                    project: proj.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        child
+            .submit_native_queue(
+                hash,
+                NqOp::Send {
+                    messages: vec![SendMessage {
+                        envelope: bytes::Bytes::from_static(b"hello"),
+                        deliver_at: None,
+                        dedup_tag: None,
+                    }],
+                    subkey: [3u8; 32],
+                    key_version: 1,
+                },
+            )
+            .await
+            .unwrap();
+
+        let raw = child.db.get(keys::state(&hash)).await.unwrap().unwrap();
+        let mut st = StateRow::decode(&raw).unwrap();
+        let (now, days) = (crate::shard::now_ms(), 40 * 86_400_000);
+        let mut batch = slatedb::WriteBatch::new();
+        if let Some(at) = st.roster_at.replace(now) {
+            batch.delete(keys::roster(at, &hash));
+        }
+        st.clock = now + days;
+        st.lane_expire_at = now;
+        batch.put(keys::roster(now, &hash), []);
+        batch.put(keys::state(&hash), st.encode());
+        child.db.write(batch).await.unwrap();
+
+        source
+            .gc_state()
+            .gate
+            .set_retired(const_reroute(child.clone()));
+
+        let src_res = source.sweep_queue(hash).await;
+        assert!(
+            matches!(
+                src_res,
+                Err(NqRefusal::Internal(ref msg)) if msg == "shard splitting; retry"
+            ),
+            "FABLE-2: retired source sweep must be rejected with Splitting, got {src_res:?}"
+        );
+        assert_eq!(
+            child.queue_state(hash).await.unwrap().counters.expired,
+            0,
+            "FABLE-2: retired source sweep must not mutate child queue"
+        );
+
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        let mut tries = 0usize;
+        while tries < 50 && child.queue_state(hash).await.unwrap().counters.expired == 0 {
+            tries += 1;
+            tokio::time::advance(Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(child.queue_state(hash).await.unwrap().counters.expired, 1);
+        assert!(
+            source.swept_ops().take().is_empty(),
+            "retired source must not note swept ops"
+        );
+        assert_eq!(
+            child.swept_ops().take(),
+            std::collections::HashMap::from([(proj, 1)]),
+            "child sweeper must bill the ended sweep op"
+        );
         source.begin_close();
         child.begin_close();
     }
