@@ -58,6 +58,7 @@ pub(super) async fn retire_before_open(
     }
     parent.release_split_memory(settled.is_some());
     drop(parent);
+    dir.topology_ops().release_split_caches(op_id).await;
     collect_allocator_pages().await;
 }
 

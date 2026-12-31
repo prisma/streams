@@ -225,6 +225,10 @@ pub(crate) fn start(state: &AppState, tasks: &TaskSupervisor) {
     state
         .registry
         .set_retain_budget(state.config.registry_retain_bytes());
+    state
+        .shards
+        .topology_ops()
+        .attach_caches(state.runtime.shared_cache.clone(), state.registry.clone());
     let targets = IdleTargets {
         admission: state.admission.clone(),
         shards: state.shards.clone(),

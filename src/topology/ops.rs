@@ -45,16 +45,61 @@ enum Request {
     },
 }
 
+/// Caches released by `topology::split::retire::retire_before_open` before
+/// split children open so parent SST blocks and retained descriptors do not
+/// overlap child allocation under 1 GiB RAM (Round 8 `queue one 1M`).
+#[derive(Clone)]
+struct SplitCaches {
+    shared_cache: Arc<crate::runtime::block_cache::BlockCache>,
+    registry: Arc<crate::registry::Registry>,
+}
+
 /// The way to this instance's topology loop, once it started (`start`).
 #[derive(Clone, Default)]
-pub(crate) struct Handle(Arc<OnceLock<mpsc::Sender<Request>>>);
+pub(crate) struct Handle {
+    sender: Arc<OnceLock<mpsc::Sender<Request>>>,
+    caches: Arc<OnceLock<SplitCaches>>,
+}
 
 impl Handle {
+    /// Attach the instance's shared block cache and descriptor registry so
+    /// `retire_before_open` can drop parent SST blocks and retained
+    /// descriptors before opening split children.
+    pub(crate) fn attach_caches(
+        &self,
+        shared_cache: Arc<crate::runtime::block_cache::BlockCache>,
+        registry: Arc<crate::registry::Registry>,
+    ) {
+        self.caches.get_or_init(|| SplitCaches {
+            shared_cache,
+            registry,
+        });
+    }
+
+    /// Release the shared block cache, sweep expired hot descriptor slots, and
+    /// spill retained descriptors to disk before split children open.
+    pub(crate) async fn release_split_caches(&self, op_id: &str) {
+        let Some(caches) = self.caches.get() else {
+            return;
+        };
+        let shared = caches.shared_cache.release();
+        let descriptors = caches.registry.sweep_cache();
+        let retained_freed = caches.registry.trim_retained_async(0).await;
+        tracing::info!(
+            op_id,
+            release = caches.shared_cache.releases(),
+            shared_inserted_bytes = shared,
+            descriptor_slots = descriptors,
+            retained_freed,
+            "released caches before opening split children"
+        );
+    }
+
     /// Ask the loop to split the leaf `prefix`: `Accepted` once the split started (it then runs on),
     /// else why not. `Unavailable` when no loop runs here, or it stopped.
     pub(crate) async fn split(&self, prefix: String) -> Result<Accepted, Refused> {
         let stopped = || Refused::Unavailable("the topology loop is not running".to_string());
-        let sender = self.0.get().ok_or_else(stopped)?;
+        let sender = self.sender.get().ok_or_else(stopped)?;
         let (reply, answer) = oneshot::channel();
         sender
             .send(Request::Split { prefix, reply })
@@ -68,7 +113,7 @@ impl Handle {
     pub(crate) async fn merge(&self, prefix: String) -> Result<Accepted, super::merge::Refused> {
         use super::merge::Refused as M;
         let stopped = || M::Unavailable("the topology loop is not running".to_string());
-        let sender = self.0.get().ok_or_else(stopped)?;
+        let sender = self.sender.get().ok_or_else(stopped)?;
         let (reply, answer) = oneshot::channel();
         sender
             .send(Request::Merge { prefix, reply })
@@ -103,7 +148,7 @@ pub(crate) struct Parts {
 )]
 pub(crate) fn start(parts: Parts, tasks: &TaskSupervisor) {
     let (sender, requests) = mpsc::channel(QUEUED);
-    if parts.dir.topology_ops().0.set(sender).is_err() {
+    if parts.dir.topology_ops().sender.set(sender).is_err() {
         return;
     }
     let spawner = tasks.clone();

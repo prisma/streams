@@ -4137,6 +4137,17 @@
     "scenarios": []
   },
   {
+    "name": "a_quiet_split_releases_block_cache_and_retained_descriptors_before_opening_children",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "fcd9c8a9706684311825d22912265f9c029139b4f8f1f1a9642f17241760ffdf",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_start.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_quiet_split_with_retained_parent_arc_still_clears_caches_and_directory",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -14805,7 +14816,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "cb5aaeeb8bfeaad540e0b3018e001c4774718df892e4f193360df50209b558a9",
+    "function_sha256": "5546ddb98171e9862a7eaebdb0fee278b86fc6ca99452a86b918697d11d61cf0",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/idle_release.rs",

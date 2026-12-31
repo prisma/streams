@@ -541,5 +541,17 @@ async fn warm_trim_and_release_trim_retained_descriptors() {
         "pressure release must clear retained descriptors (still {})",
         state.registry.retained_bytes()
     );
+    // `idle::start` also wires split-time cache release onto `topology_ops`.
+    let before = state.runtime.shared_cache.releases();
+    state
+        .shards
+        .topology_ops()
+        .release_split_caches("idle-check")
+        .await;
+    assert_eq!(
+        state.runtime.shared_cache.releases(),
+        before + 1,
+        "idle::start must attach shared_cache to topology_ops"
+    );
     rig.shutdown().await;
 }

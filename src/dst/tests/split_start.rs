@@ -568,3 +568,125 @@ async fn a_split_with_held_appends_clears_parent_caches_before_opening_children(
     assert_eq!(ns, [1, 3, 10, 11], "held append landed in child");
     engine_shutdown(&state).await;
 }
+
+struct CacheProbe {
+    cache: Arc<crate::runtime::block_cache::BlockCache>,
+    registry: Arc<crate::registry::Registry>,
+    hot: crate::tenant::TenantStreamRef,
+}
+
+#[derive(Clone, Debug)]
+struct CacheOpenView {
+    prefix: String,
+    releases: u64,
+    retained: usize,
+    hot_present: bool,
+}
+
+fn record_cache_open(prefix: &str, probe: &OnceLock<CacheProbe>, seen: &Mutex<Vec<CacheOpenView>>) {
+    if prefix != "000" && prefix != "001" {
+        return;
+    }
+    let p = probe.get().expect("probe wired before split");
+    seen.lock().unwrap().push(CacheOpenView {
+        prefix: prefix.to_string(),
+        releases: p.cache.releases(),
+        retained: p.registry.retained_bytes(),
+        hot_present: p.registry.held_descriptor(&p.hot).is_some(),
+    });
+}
+
+fn observe_caches_before_child_open(
+    probe: Arc<OnceLock<CacheProbe>>,
+    seen: Arc<Mutex<Vec<CacheOpenView>>>,
+) -> OpenWrap {
+    Box::new(move |open| {
+        let open = Arc::new(open);
+        Box::new(move |prefix: String, path: String, inc| {
+            let (open, probe, seen) = (open.clone(), probe.clone(), seen.clone());
+            Box::pin(async move {
+                record_cache_open(&prefix, &probe, &seen);
+                (*open)(prefix, path, inc).await
+            })
+        })
+    })
+}
+
+/// **Round 8 (`queue one 1M`): `retire_before_open` releases the shared block
+/// cache, sweeps expired descriptor slots, and trims retained descriptors to
+/// zero *before* opening split children.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_quiet_split_releases_block_cache_and_retained_descriptors_before_opening_children() {
+    let probe: Arc<OnceLock<CacheProbe>> = Arc::new(OnceLock::new());
+    let seen: Arc<Mutex<Vec<CacheOpenView>>> = Arc::new(Mutex::new(Vec::new()));
+    let wrap = observe_caches_before_child_open(probe.clone(), seen.clone());
+    let Cell {
+        state,
+        addr,
+        low,
+        high,
+        parent,
+    } = ring_cell(wrap).await;
+    let tasks = crate::tasks::TaskSupervisor::new();
+    crate::bootstrap::idle::start(&state, &tasks);
+
+    let ct = [("content-type", "application/json")];
+    for i in 0..24 {
+        let name = format!("split-ret-{i}");
+        let (status, _, _) =
+            super::fixture_requests::hreq(addr, "PUT", &format!("/v1/stream/{name}"), &ct, b"")
+                .await;
+        assert!(status == 200 || status == 201, "create {name}: {status}");
+        let sref = state.deployment.raw_adapter_sref(&name);
+        state.registry.expire_cache_for_tests(&sref);
+    }
+    state.registry.sweep_cache();
+    assert!(state.registry.retained_bytes() > 0);
+    let (status, _, _) =
+        super::fixture_requests::hreq(addr, "PUT", "/v1/stream/split-hot-exp", &ct, b"").await;
+    assert!(status == 200 || status == 201);
+    let hot_exp = state.deployment.raw_adapter_sref("split-hot-exp");
+    state.registry.expire_cache_for_tests(&hot_exp);
+    assert!(state.registry.held_descriptor(&hot_exp).is_some());
+
+    let releases_before = state.runtime.shared_cache.releases();
+    probe
+        .set(CacheProbe {
+            cache: state.runtime.shared_cache.clone(),
+            registry: state.registry.clone(),
+            hot: hot_exp,
+        })
+        .ok()
+        .expect("wire probe");
+
+    let want = (records(addr, &low).await, records(addr, &high).await);
+    let clock = state.runtime.clock.clone();
+    let started = crate::topology::split::start(&state.shards, &parent, "op-cache-drop", "inst-a")
+        .await
+        .map_err(|r| r.to_string())
+        .expect("split starts");
+    drop(parent);
+    let published = started
+        .finish(&*clock)
+        .await
+        .map_err(|r| r.to_string())
+        .expect("split publishes");
+    assert_eq!(published.version, 2);
+
+    let views = seen.lock().unwrap().clone();
+    assert_eq!(views.len(), 2, "both children observed: {views:?}");
+    for view in &views {
+        assert_eq!(
+            (view.releases, view.retained, view.hot_present),
+            (releases_before + 1, 0, false),
+            "block cache and retained descriptors must be released before opening {}",
+            view.prefix
+        );
+    }
+    assert_eq!(
+        (records(addr, &low).await, records(addr, &high).await),
+        want
+    );
+    drop(tasks.shutdown(Duration::from_secs(2)).await);
+    engine_shutdown(&state).await;
+}
