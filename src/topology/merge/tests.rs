@@ -437,3 +437,48 @@ fn a_holding_preparing_listed_is_lost_only_when_the_park_lacks_it() {
     let gone = Lists::from([(1, vec![(Segment, 1, 2), (RunIndex, 1, 3)])]);
     assert_eq!(super::lost(&prepared, &gone), Some((4, (Segment, 2, 1))));
 }
+
+/// Regression test for CARBON-1: `merge::refuse` must answer `Busy("move")`
+/// whenever either merge source's `MaintenanceGate` has `moving == true`, and
+/// `merge::prepare` must check `gate.moving()` after `set_collection_off(true)`
+/// so a concurrent planned move cannot race a merge into `copy`/`retire_sources`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn refuse_and_prepare_respect_maintenance_gate_moving() {
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let dir = engines(&store);
+    let left = opened(&dir, "00").await;
+    let right = opened(&dir, "01").await;
+
+    // 1. `merge::refuse` rejects when `left` is moving.
+    assert!(left.gc_state().gate.claim_move(), "claim left move");
+    let res_l = super::refuse(&dir, &left, &right).await;
+    assert!(
+        matches!(res_l, Err(super::Refused::Busy("move"))),
+        "CARBON-1: merge::refuse must reject moving left source with Busy(\"move\"), got {res_l:?}"
+    );
+    left.gc_state().gate.release_move();
+
+    // 2. `merge::refuse` rejects when `right` is moving.
+    assert!(right.gc_state().gate.claim_move(), "claim right move");
+    let res_r = super::refuse(&dir, &left, &right).await;
+    assert!(
+        matches!(res_r, Err(super::Refused::Busy("move"))),
+        "CARBON-1: merge::refuse must reject moving right source with Busy(\"move\"), got {res_r:?}"
+    );
+
+    // 3. `merge::prepare` rejects after setting `collection_off` if a planned
+    //    move claimed either source during settle/fold.
+    let pair = super::Pair {
+        sources: [(left.clone(), 0), (right.clone(), 1)],
+        prefix: "0".to_string(),
+        home: 4,
+    };
+    let phases = super::Phases::new();
+    let prep = super::prepare(&dir, &store, &pair, &phases).await;
+    assert!(
+        matches!(prep, Err(ref why) if why.contains("planned move")),
+        "CARBON-1: merge::prepare must abort when a planned move holds a source, got {prep:?}"
+    );
+    right.gc_state().gate.release_move();
+    drop(dir.shutdown(std::time::Duration::from_secs(5)).await);
+}

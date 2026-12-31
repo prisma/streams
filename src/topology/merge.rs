@@ -446,6 +446,9 @@ async fn refuse(
         home_of(&right.prefix).ok_or_else(|| not("the right half is no leaf"))?,
     ];
     for source in [left, right] {
+        if source.gc_state().gate.moving() {
+            return Err(Refused::Busy("move"));
+        }
         match source.db.get(fence::retired_key()).await {
             Ok(None) => {}
             Ok(Some(_)) => return Err(not("a retired source")),
@@ -527,6 +530,9 @@ async fn prepare(
             };
         }
         source.gc_state().gate.set_collection_off(true);
+        if source.gc_state().gate.moving() {
+            return Err("a planned move holds a merge source".to_string());
+        }
     }
     let lists = lists_of(&merged_rows(pair).await?)?;
     let reference: super::lists::PathOf = lineage::reference_list_path;
