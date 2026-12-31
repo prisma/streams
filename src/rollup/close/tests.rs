@@ -330,7 +330,7 @@ async fn finalize_extends_only_open_shards_to_the_boundary_and_freezes_the_sums(
     let key = b"month/2026-07/proj";
     let mut batch = WriteBatch::new();
     let close = july_close(&rollup, now);
-    assert_eq!(close.finalize_row(&mut batch, key, row).unwrap(), 1);
+    assert_eq!(close.finalize_row(&mut batch, key, row).await.unwrap(), 1);
     rollup.db.write(batch).await.unwrap();
 
     // July is 2,678,400,000 ms. Segment 2: 10^12 + 3 B x (July less 1 s);
@@ -449,4 +449,99 @@ async fn carry_leaves_a_shard_accounted_through_the_boundary_alone() {
         ["meta/close-carry-cursor/2026-07", "shard-proj/proj/0"]
     );
     assert_eq!(rollup.db.get(&key).await.unwrap(), before);
+}
+
+/// Regression test for CARBON-2 (rollup side): when `MonthClose::finalize_row`
+/// extrapolates storage for an open shard to the month boundary, it must also
+/// add the same `added` byte-ms to `AggRow` (`container/{month}/{project}`) in
+/// the same batch so `GET /usage` matches the frozen invoice, and must write no
+/// `container/` row when `added == 0`.
+#[tokio::test(crate = "crate::test_rt")]
+async fn finalize_row_adds_extrapolated_storage_to_agg_row_when_nonzero() {
+    let rollup = quick_rollup("finalize-agg").await;
+    let (start, boundary) = (month_start_ms(2026, 7), month_start_ms(2026, 8));
+    let now = boundary + 10;
+
+    let open_row = MonthRow {
+        shards: [
+            (
+                2,
+                ShardMonth {
+                    storage_byte_ms: "100000".into(),
+                    gauge_bytes: 100,
+                    accounted_through_ms: start + 1_000,
+                    final_seen: false,
+                    ..Default::default()
+                },
+            ),
+            (
+                3,
+                ShardMonth {
+                    storage_byte_ms: "0".into(),
+                    gauge_bytes: 2,
+                    accounted_through_ms: start,
+                    final_seen: false,
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let mut seed = WriteBatch::new();
+    let mut agg_seed = AggRow::default();
+    agg_seed.add_storage(100_000);
+    let agg_key = crate::rollup::k_container("2026-07", "proj-open");
+    seed.put(&agg_key, serde_json::to_vec(&agg_seed).unwrap());
+    seed.put(
+        b"month/2026-07/proj-open",
+        serde_json::to_vec(&open_row).unwrap(),
+    );
+    let closed_row = MonthRow {
+        shards: [(
+            0,
+            ShardMonth {
+                storage_byte_ms: "500".into(),
+                gauge_bytes: 10,
+                accounted_through_ms: boundary,
+                final_seen: true,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    seed.put(
+        b"month/2026-07/proj-closed",
+        serde_json::to_vec(&closed_row).unwrap(),
+    );
+    rollup.db.write(seed).await.unwrap();
+
+    let close = july_close(&rollup, now);
+    assert_eq!(close.finalize(b"test-finalize-cursor-1").await.unwrap(), 2);
+    assert_eq!(close.finalize(b"test-finalize-cursor-2").await.unwrap(), 0);
+
+    let month_bytes = rollup
+        .db
+        .get(b"month/2026-07/proj-open")
+        .await
+        .unwrap()
+        .unwrap();
+    let month: MonthRow = serde_json::from_slice(&month_bytes).unwrap();
+    let frozen_storage = month.frozen.as_ref().unwrap().storage_byte_ms.clone();
+    let agg: AggRow =
+        serde_json::from_slice(&rollup.db.get(&agg_key).await.unwrap().unwrap()).unwrap();
+    assert_eq!(
+        agg.storage_byte_ms, frozen_storage,
+        "CARBON-2: AggRow storage_byte_ms must match MonthRow.frozen.storage_byte_ms"
+    );
+    assert!(
+        rollup
+            .db
+            .get(&crate::rollup::k_container("2026-07", "proj-closed"))
+            .await
+            .unwrap()
+            .is_none(),
+        "already-closed month with added == 0 must not write an empty container row"
+    );
 }

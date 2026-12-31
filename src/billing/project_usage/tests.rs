@@ -117,7 +117,7 @@ fn storage_is_the_owned_bytes_integrated_to_each_change() {
 
 /// A change that crosses month boundaries closes each month at its end, with
 /// what it owned then; the closed months keep the version that closed them,
-/// so each is sent once, and the next change that crosses one replaces them.
+/// so each is sent once, and subsequent crossings retain earlier closed months.
 #[test]
 fn a_change_past_a_months_end_closes_each_month_it_crosses() {
     let start = at(2026, 11, 29);
@@ -262,4 +262,65 @@ fn a_sources_rows_are_handed_over_closed() {
         handed(&[(key(3, "p"), vec![9])]).unwrap_err(),
         "a corrupt usage row"
     );
+}
+
+/// Regression test for CARBON-2 (shard side): crossing a second month boundary
+/// before an earlier `ClosedMonth` has been drained must retain the earlier
+/// closed month (both in `accrue` and `own_since`) rather than overwriting
+/// `self.closed`, while capping retained closed months at `MONTHS` (600).
+#[test]
+fn a_second_month_crossing_retains_prior_closed_months_and_caps_at_months() {
+    let nov = at(2026, 11, 29);
+    let dec = at(2026, 12, 1);
+    let jan = at(2027, 1, 1);
+    let mut usage = ProjectUsage::opened(nov);
+    usage.own(nov, 10);
+    usage.ingest(2, 77);
+    usage.stamp(1);
+
+    // Cross into December (closes November) without draining seq 1..2.
+    usage.own(dec + 5, 5);
+    usage.ingest(1, 33);
+    usage.stamp(2);
+    // Cross into January (closes December) before seq 2 was drained.
+    usage.own(jan + 5, 0);
+    usage.stamp(3);
+
+    let rows = sent(&usage, 1);
+    let months: Vec<(&str, bool, u64, u64)> =
+        rows.iter().map(|r| (r.0.as_str(), r.1, r.3, r.4)).collect();
+    assert_eq!(
+        months,
+        vec![
+            ("2026-11", true, 77, 2),
+            ("2026-12", true, 33, 1),
+            ("2027-01", false, 0, 0),
+        ],
+        "CARBON-2: second month crossing must retain undrained 2026-11 closed month"
+    );
+
+    // Round-trip through encode/decode preserves all retained closed months.
+    let decoded = ProjectUsage::decode(&usage.encode()).unwrap();
+    assert_eq!(sent(&decoded, 1), rows);
+
+    // Capped at MONTHS (600) across >600 crossings (keeping newest 600).
+    let mut long = ProjectUsage::opened(at(2026, 1, 1));
+    long.own(at(2026, 1, 1), 1);
+    let mut y = 2026;
+    let mut m = 1u32;
+    for seq in 1..=605u64 {
+        let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+        y = ny;
+        m = nm;
+        long.own(at(y, m, 1), 0);
+        long.stamp(seq);
+    }
+    let all = sent(&long, 0);
+    // 600 retained closed months + 1 live month = 601 snapshots.
+    assert_eq!(
+        all.len(),
+        601,
+        "closed months must be capped at MONTHS (600)"
+    );
+    assert_eq!(all[0].0, "2026-06", "oldest 5 closed months trimmed");
 }

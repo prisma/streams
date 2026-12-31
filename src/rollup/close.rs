@@ -197,7 +197,7 @@ impl MonthClose<'_> {
             let last_key = last_key.clone();
             let mut batch = WriteBatch::new();
             for (key, row) in rows {
-                closed += self.finalize_row(&mut batch, &key, row)?;
+                closed += self.finalize_row(&mut batch, &key, row).await?;
             }
             batch.put(cursor, last_key.clone());
             self.rollup.db.write(batch).await?;
@@ -206,7 +206,7 @@ impl MonthClose<'_> {
         Ok(closed)
     }
 
-    fn finalize_row(
+    async fn finalize_row(
         &self,
         batch: &mut WriteBatch,
         key: &[u8],
@@ -223,6 +223,7 @@ impl MonthClose<'_> {
         if row.finalized_at_ms.is_some() {
             return Ok(0);
         }
+        let mut added = 0u128;
         for shard in row.shards.values_mut() {
             if shard.final_seen || shard.accounted_through_ms >= self.boundary {
                 continue;
@@ -233,6 +234,7 @@ impl MonthClose<'_> {
             shard.storage_byte_ms = (current + add).to_string();
             shard.accounted_through_ms = self.boundary;
             shard.final_seen = true;
+            added += add;
         }
         row.finalized_at_ms = Some(self.now);
         row.frozen = Some(FrozenTotals {
@@ -245,6 +247,12 @@ impl MonthClose<'_> {
             queue_operations: row.queue_operations,
             append_requests: row.append_requests,
         });
+        if added > 0 {
+            let agg_key = k_container(&self.month, parts[2]);
+            let mut agg: AggRow = get_json(&self.rollup.db, &agg_key).await?;
+            agg.add_storage(added);
+            batch.put(agg_key, serde_json::to_vec(&agg)?);
+        }
         // The immutable invoice and its publication outbox use identical bytes
         // in this page's durable batch. Failed publication retries the outbox.
         let pending = format!("artifact-pending/{}/{}", self.month, parts[2]);

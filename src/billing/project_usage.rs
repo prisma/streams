@@ -62,8 +62,8 @@ pub(crate) struct ProjectUsage {
     owned_bytes: i64,
     /// Storage is accrued up to here.
     through_ms: i64,
-    /// The months the last change to cross a boundary closed, oldest first,
-    /// kept until the next one that does.
+    /// Closed months not yet superseded past the `MONTHS` retention cap,
+    /// oldest first.
     closed: Vec<ClosedMonth>,
 }
 
@@ -137,8 +137,16 @@ impl ProjectUsage {
             self.month = (year, month);
         }
         if !closed.is_empty() {
-            self.closed = closed;
+            self.closed.extend(closed);
+            self.trim_closed();
         }
+    }
+
+    /// Cap retained closed months to the newest `MONTHS` entries so row size
+    /// stays bounded even across decades without pruning.
+    fn trim_closed(&mut self) {
+        let excess = self.closed.len().saturating_sub(MONTHS);
+        self.closed.drain(..excess);
     }
 
     /// Own `bytes` as if since `since_ms`: the streams a split or a merge
@@ -161,6 +169,7 @@ impl ProjectUsage {
             }
         }
         self.closed.sort_by_key(|month| month.month);
+        self.trim_closed();
     }
 
     /// The row's value.
