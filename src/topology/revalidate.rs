@@ -129,12 +129,17 @@ pub(crate) async fn installed(
     let Some((topology, etag)) = registry.topology(held.etag.as_deref()).await? else {
         return Ok(false);
     };
+    let newer = topology.shards.version > held.shards.version;
     if let Some(refresh) = refresh
-        && topology.shards.version > held.shards.version
+        && newer
     {
         refresh.refreshed().await?;
     }
-    Ok(shards.install(topology.shards, etag, now))
+    let installed = shards.install(topology.shards, etag, now);
+    if installed && newer {
+        registry.expire_entries();
+    }
+    Ok(installed)
 }
 
 #[cfg(test)]
@@ -463,5 +468,70 @@ mod tests {
         let moved = vec![("10".to_string(), "streams-2".to_string())];
         let overrides: Vec<(String, String)> = ownership.overrides().into_iter().collect();
         assert_eq!((ownership.ring_active(), overrides), (listed, moved));
+    }
+
+    /// **Installing a newer topology version expires cached registry descriptors,
+    /// while re-reading the same version leaves them fresh** (Jepsen Incident 1).
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn installing_a_newer_topology_expires_cached_descriptors_only() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let shards = crate::config::validation::InitialShards::new(2).unwrap();
+        let v1 = crate::registry::load_or_init_topology(&store, shards, 1 << 20)
+            .await
+            .unwrap();
+        let cell = crate::tenant::CellId::new("test-cell").unwrap();
+        let registry = crate::registry::Registry::new(store.clone(), &cell);
+        let dir = directory(v1.shards.clone());
+        let clock = crate::runtime::ManualClock::at(0);
+        let now = || crate::runtime::Clock::monotonic(&clock);
+
+        let project_id = crate::tenant::ProjectId::new("proj-reval").unwrap();
+        let sref = project_id.stream_ref("topo-cache-s");
+        let desc = crate::registry::PersistedDescriptor {
+            seal_gen_counter: 0,
+            project_id,
+            name: "topo-cache-s".into(),
+            stream_epoch: "00000000000000000000000000000001".into(),
+            key_fingerprint: "fp-1".into(),
+            created_ms: 1,
+            expires_at_ms: None,
+            deleted: false,
+            content_type: "application/json".into(),
+            ttl_secs: None,
+            segments: None,
+            sealed: false,
+            watch_definitions: Vec::new(),
+            watch_sig_key: None,
+            parent_ref_pending: false,
+            soft_deleted: false,
+            logical_close_ms: None,
+            forked_from: None,
+            fork_children: Vec::new(),
+            init: None,
+            sealing: None,
+            seal_op: None,
+            layout_version: crate::registry::LAYOUT_VERSION,
+        };
+        let (created, _) = registry.create(desc).await.unwrap();
+        assert!(created);
+        assert_eq!(registry.held_descriptor(&sref).map(|(_, f)| f), Some(true));
+
+        // Initial read of v1 installs ETag without advancing version: cache stays fresh.
+        assert!(super::once(&registry, &dir, None, now()).await.unwrap());
+        assert_eq!(registry.held_descriptor(&sref).map(|(_, f)| f), Some(true));
+
+        // Re-read of v1 under a new ETag: same version, cache stays fresh.
+        put(&store, &v1).await;
+        assert!(super::once(&registry, &dir, None, now()).await.unwrap());
+        assert_eq!(registry.held_descriptor(&sref).map(|(_, f)| f), Some(true));
+
+        // Advancing to v2 expires cached descriptors while keeping ETags for 304.
+        put(&store, &split_of_one(&v1)).await;
+        assert!(super::once(&registry, &dir, None, now()).await.unwrap());
+        assert_eq!(
+            registry.held_descriptor(&sref).map(|(_, f)| f),
+            Some(false),
+            "newer topology version must expire cached descriptor entries"
+        );
     }
 }

@@ -124,8 +124,8 @@ impl CreationService {
         }
         // One fail-closed snapshot determines whether this attempt needs a
         // reservation. The reservation rolls back if an idempotent winner wins.
-        let existing =
-            (self.registry.get(&sref).await).map_err(|e| CreationError::registry_read(&e))?;
+        let existing = (self.registry.get_revalidated(&sref).await)
+            .map_err(|e| CreationError::registry_read(&e))?;
         let mut reservation = None;
         if let Some(quotas) = principal.map(|p| &p.quotas).filter(|q| q.max_streams > 0)
             && !existing.as_ref().is_some_and(|d| desc_alive(d))

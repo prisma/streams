@@ -76,6 +76,7 @@ fn shard_bound_stream(route: &super::ProductRoute, op: ProductOperation) -> Opti
             | Op::Read
             | Op::Subscribe
             | Op::Scan
+            | Op::Seal
             | Op::ConsumerPut
             | Op::ConsumerGet
             | Op::ConsumerDelete
@@ -159,29 +160,36 @@ async fn foreign_stream_op(
     Some(not_stream_owner(&owner))
 }
 
-/// The refusal of a product create (a create or a fork of the collection
-/// `path` names) whose shard the ring gives another instance, rendered as
-/// the create renders it; `None` for every other request, and without a
-/// verified project.
+/// The refusal of a product collection operation (`Create`, `Delete`, or
+/// `Metadata` on the collection `path` names) whose root shard the ring gives
+/// another instance, rendered as `creation_error` renders it; `None` for every
+/// other request (edge change #328). Resolves the deployment tenant when
+/// `principal` is `None` (`auth=off`/`shadow`) so product `DELETE` and `GET`
+/// metadata answer canonical product `409 not_stream_owner` in all auth modes.
 fn foreign_create(
     state: &Arc<AppState>,
     principal: Option<&RequestPrincipal>,
     method: &Method,
     path: &str,
 ) -> Option<Response> {
-    let p = principal?;
     let route = classify_route(path).ok()?;
-    let create = ProductOperation::resolve(&route, strip_verb(path).1, method);
-    let (Some(ProductOperation::Create), super::ProductRoute::Collection { name }) =
-        (create, route)
+    let op = ProductOperation::resolve(&route, strip_verb(path).1, method);
+    let (
+        Some(ProductOperation::Create | ProductOperation::Delete | ProductOperation::Metadata),
+        super::ProductRoute::Collection { name },
+    ) = (op, route)
     else {
         return None;
     };
+    let tenant = principal
+        .map(|p| &p.project_id)
+        // mt-lint: allow(state-tenant-read): Off/Shadow single-tenant posture (Stage 5d) — enforce-mode requests always carry a principal
+        .unwrap_or_else(|| state.deployment.deployment_tenant());
     let error = state
         .creation_service()
-        // mt-lint: allow(stream-ref-construction): ingress — the product create's collection name qualified with the verified principal's project, as the product entry resolves its path
-        .foreign_create(&p.project_id.stream_ref(&name))?;
-    Some(creation_error(error, Some(p)))
+        // mt-lint: allow(stream-ref-construction): ingress — the product collection's name qualified with the request's tenant, as the product entry resolves its path
+        .foreign_create(&tenant.stream_ref(&name))?;
+    Some(creation_error(error, principal))
 }
 
 impl AppState {
@@ -322,18 +330,14 @@ mod tests {
             (&recs, Op::Read),
             (&recs, Op::Subscribe),
             (&col, Op::Scan),
+            (&col, Op::Seal),
             (&cons, Op::ConsumerPut),
             (&cons, Op::ConsumerGet),
             (&cons, Op::ConsumerDelete),
         ] {
             assert_eq!(shard_bound_stream(route, op), Some("s"), "{op:?}");
         }
-        for (route, op) in [
-            (&col, Op::Create),
-            (&col, Op::Metadata),
-            (&col, Op::Delete),
-            (&col, Op::Seal),
-        ] {
+        for (route, op) in [(&col, Op::Create), (&col, Op::Metadata), (&col, Op::Delete)] {
             assert_eq!(shard_bound_stream(route, op), None, "{op:?}");
         }
     }

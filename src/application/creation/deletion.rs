@@ -7,9 +7,16 @@ impl CreationService {
         self: &Arc<Self>,
         sref: crate::tenant::TenantStreamRef,
     ) -> Result<(), CreationError> {
-        let existing = self.registry.get(&sref).await.map_err(|e| {
-            CreationError::new(CreationFailure::Storage, "internal", &e.to_string())
-        })?;
+        if let Some(refusal) = self.foreign_create(&sref) {
+            return Err(refusal);
+        }
+        let existing = self
+            .registry
+            .get_revalidated_all(&sref)
+            .await
+            .map_err(|e| {
+                CreationError::new(CreationFailure::Storage, "internal", &e.to_string())
+            })?;
         let Some(desc) = existing else {
             return Err(CreationError::gone(None));
         };

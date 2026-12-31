@@ -51,7 +51,9 @@ pub(super) async fn published(
     // Publish only a complete successful authority read, its ring and entries from the one
     // document. This synchronous replacement cannot expose a mixed ring/map.
     state.fleet.standing().set_candidates(candidates);
+    let prev = state.ownership.view();
     state.ownership.set_view(ring, map);
+    expire_if_view_changed(&state.ownership, &state.registry, &prev);
     state.fleet.standing().tags().set(tag_of(version.as_ref()));
     state.peer.set_peers(peers.clone());
     state.fleet.standing().mark_progress();
@@ -136,7 +138,9 @@ async fn published_here(state: &AppState) -> Option<String> {
         .collect();
     let ring = state.fleet.standing().ring_of(&overrides);
     let active = ring.unwrap_or_else(|| state.ownership.ring_active());
+    let prev = state.ownership.view();
     state.ownership.set_view(active.clone(), map);
+    expire_if_view_changed(&state.ownership, &state.registry, &prev);
     let tag = tag_of(version.as_ref());
     state.fleet.standing().tags().set(tag.clone());
     sync_missing_peer_urls(state, &active, &overrides).await;
@@ -210,6 +214,19 @@ pub(crate) fn watch(state: &Arc<AppState>) {
         .watch_overrides(Arc::new(PeerView(Arc::downgrade(state))));
 }
 
+/// Age cached registry descriptors when `ownership.view()` moved from `prev`,
+/// so shard handoffs revalidate pre-handoff descriptors with cheap
+/// `If-None-Match` (`304`) checks while steady-state ticks stay a no-op.
+fn expire_if_view_changed(
+    ownership: &crate::ownership::OwnershipService,
+    registry: &crate::registry::Registry,
+    prev: &crate::ownership::OwnershipView,
+) {
+    if ownership.view() != *prev {
+        registry.expire_entries();
+    }
+}
+
 /// The peer client's view of this instance's overrides; it holds the state weakly, since the
 /// state holds the peer client.
 struct PeerView(Weak<AppState>);
@@ -227,5 +244,76 @@ impl crate::peer::OverridesView for PeerView {
                 refresh_for(&state, &seen).await;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn expire_if_view_changed_expires_cached_descriptors_only_when_view_changes() {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let cell = crate::tenant::CellId::new("fv-cell").unwrap();
+        let registry = crate::registry::Registry::new(store, &cell);
+        let ownership = crate::ownership::OwnershipService::new("inst-a".to_string());
+
+        let initial_active = vec!["inst-a".to_string(), "inst-b".to_string()];
+        let initial_map = HashMap::from([("0".to_string(), "inst-a".to_string())]);
+        ownership.set_view(initial_active.clone(), initial_map.clone());
+
+        let proj = crate::tenant::ProjectId::new("proj-fv").unwrap();
+        let sref = proj.stream_ref("fv-stream");
+        let desc = crate::registry::PersistedDescriptor {
+            seal_gen_counter: 0,
+            project_id: proj,
+            name: "fv-stream".into(),
+            stream_epoch: "00000000000000000000000000000001".into(),
+            key_fingerprint: "fp-1".into(),
+            created_ms: 1,
+            expires_at_ms: None,
+            deleted: false,
+            content_type: "application/json".into(),
+            ttl_secs: None,
+            segments: None,
+            sealed: false,
+            watch_definitions: Vec::new(),
+            watch_sig_key: None,
+            parent_ref_pending: false,
+            soft_deleted: false,
+            logical_close_ms: None,
+            forked_from: None,
+            fork_children: Vec::new(),
+            init: None,
+            sealing: None,
+            seal_op: None,
+            layout_version: crate::registry::LAYOUT_VERSION,
+        };
+        let (created, _) = registry.create(desc).await.unwrap();
+        assert!(created);
+        assert_eq!(registry.held_descriptor(&sref).map(|(_, f)| f), Some(true));
+
+        // Identical view: steady-state fleet tick leaves cached descriptors fresh.
+        let prev = ownership.view();
+        ownership.set_view(initial_active.clone(), initial_map);
+        super::expire_if_view_changed(&ownership, &registry, &prev);
+        assert_eq!(
+            registry.held_descriptor(&sref).map(|(_, f)| f),
+            Some(true),
+            "unchanged view must not expire cached descriptors"
+        );
+
+        // Changed override (shard handoff): expires cached descriptors while keeping ETag.
+        let prev = ownership.view();
+        let moved = HashMap::from([("0".to_string(), "inst-b".to_string())]);
+        ownership.set_view(initial_active, moved);
+        super::expire_if_view_changed(&ownership, &registry, &prev);
+        assert_eq!(
+            registry.held_descriptor(&sref).map(|(_, f)| f),
+            Some(false),
+            "changed view must expire cached descriptors"
+        );
     }
 }

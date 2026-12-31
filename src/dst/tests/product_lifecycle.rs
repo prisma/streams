@@ -850,23 +850,36 @@ async fn opted_out_foreign_product_stream_create_answers_retryable_not_stream_ow
         ("prisma-encryption-key", PRISMA_KEY),
         ("streams-forwarded", "opt-out"),
     ];
-    let (status, h, body) = preq(
-        rig.addr,
-        "PUT",
-        "/v1/streams/orders",
-        &hdrs,
-        br#"{"format":{"kind":"json"}}"#,
-    )
-    .await;
-    assert_eq!(status, 409);
-    assert_eq!(
-        h.get("streams-replay-to").map(String::as_str),
-        Some("inst-b")
-    );
-    assert_eq!(h.get("retry-after").map(String::as_str), Some("1"));
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["error"]["code"].as_str(), Some("not_stream_owner"));
-    assert_eq!(json["error"]["retryable"].as_bool(), Some(true));
+    for (method, req_body) in [
+        ("PUT", &br#"{"format":{"kind":"json"}}"#[..]),
+        ("DELETE", &b""[..]),
+        ("GET", &b""[..]),
+    ] {
+        let (status, h, body) = preq(rig.addr, method, "/v1/streams/orders", &hdrs, req_body).await;
+        assert_eq!(status, 409, "{method} auth=off non-owner");
+        assert_eq!(
+            h.get("streams-replay-to").map(String::as_str),
+            Some("inst-b"),
+            "{method}"
+        );
+        assert_eq!(
+            h.get("retry-after").map(String::as_str),
+            Some("1"),
+            "{method}"
+        );
+        assert_eq!(
+            h.get("cache-control").map(String::as_str),
+            Some("no-store"),
+            "{method}"
+        );
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json["error"]["code"].as_str(),
+            Some("not_stream_owner"),
+            "{method}"
+        );
+        assert_eq!(json["error"]["retryable"].as_bool(), Some(true), "{method}");
+    }
     engine_shutdown(&rig.state).await;
 }
 

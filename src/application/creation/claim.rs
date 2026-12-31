@@ -10,8 +10,8 @@ pub(super) async fn resolve(
     let content_type = plan.content_type.clone();
     let ttl_secs = plan.ttl_secs;
     let create_hash = &plan.create_hash;
-    // Resolve existing.
-    let existing = match state.registry.get(&plan.sref).await {
+    // Resolve existing (conditionally revalidating present cached entries).
+    let existing = match state.registry.get_revalidated(&plan.sref).await {
         Ok(v) => v,
         Err(e) => return Err(CreationError::registry_read(&e)),
     };

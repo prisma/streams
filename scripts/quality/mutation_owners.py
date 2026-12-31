@@ -213,7 +213,7 @@ OWNERS = (
     # The fleet tick's view publication under the revalidation lock (GATE-DECISION-f2-fleet-start-
     # rows C2): fleet_birth's tick-held DST kills a skipped lock or a skipped mark_progress, its held-
     # member cells a skipped set_peers, and every cell a skipped set_view or an empty body.
-    owner('fleet_view', 'src/fleet/view.rs', 'dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'dst_tests::fleet_birth:: dst_tests::fleet_handoff_reads::'),
+    owner('fleet_view', 'src/fleet/view.rs', 'fleet::view:: dst_tests::fleet_handoff:: dst_tests::fleet_handoff_cases:: ' 'dst_tests::fleet_birth:: dst_tests::fleet_handoff_reads::'),
     # A split's timings by phase (GATE-DECISION-meas149-rerun-10000 M): its unit tests and the
     # split_start DST that pins the published phases in order.
     owner('topology_split_phases', 'src/topology/split/phases.rs',
@@ -427,6 +427,8 @@ OWNERS = (
     owner('quota_tracker', 'src/quota/tracker.rs',
           'quota:: dst_tests::quota_tracker::'),
     owner('registry_cache', 'src/registry/cache.rs', 'registry::'),
+    owner('registry_cache_revalidate', 'src/registry/cache/revalidate.rs',
+          'registry::cache::revalidate:: dst_tests::quota_tracker::'),
     owner('registry_cache_retained', 'src/registry/cache/retained.rs', 'registry::cache::'),
     owner('registry_cache_disk', 'src/registry/cache/retained/disk.rs',
           'registry::cache::retained:: registry::cache::retained_tests::'),

@@ -181,6 +181,7 @@ async fn forwarded_stream_and_queue_ops_track_projects_at_the_owner_only() {
         s.ownership.set_override("", "inst-b");
     }
     a.peer.set_peer("inst-b", &format!("http://{addr_b}"));
+    b.peer.set_peer("inst-a", &format!("http://{addr_a}"));
 
     let s_bearer = Token::of(0).bearer();
     let s_hdr = [
@@ -284,6 +285,7 @@ async fn non_owner_skips_deleted_queue_and_locally_owned_split_streams() {
         s.ownership.set_override("1", "inst-b");
     }
     a.peer.set_peer("inst-b", &format!("http://{addr_b}"));
+    b.peer.set_peer("inst-a", &format!("http://{addr_a}"));
 
     let p0 = crate::tenant::ProjectId::new(&super::fixture_cell::project(0)).unwrap();
     let p1 = crate::tenant::ProjectId::new(&super::fixture_cell::project(1)).unwrap();
@@ -365,6 +367,7 @@ async fn non_owner_skips_deleted_queue_and_locally_owned_split_streams() {
         String::from_utf8_lossy(&body)
     );
     assert_consumer_routes_refused_early(addr_a, &spl_url, &s_hdr).await;
+    assert_split_final_seal_completes_on_child_owner(addr_b, &spl_url, &s_hdr, &rk_high).await;
     super::fixture_http::engine_shutdown(&a).await;
     super::fixture_http::engine_shutdown(&b).await;
 }
@@ -400,4 +403,378 @@ async fn assert_consumer_routes_refused_early(
             "{method} consumer on child-segment owner must be refused early: {err}"
         );
     }
+}
+
+/// Final-bearing `:seal` targeting a non-root child segment on `inst-a` must
+/// complete (`200 OK`) when submitted to root owner `inst-b` instead of
+/// ping-ponging `409 not_stream_owner` between root and child owners.
+async fn assert_split_final_seal_completes_on_child_owner(
+    root_addr: std::net::SocketAddr,
+    stream_url: &str,
+    headers: &[(&str, &str)],
+    rk_high: &str,
+) {
+    let body = format!(r#"{{"final":{{"done":true}},"routingKey":"{rk_high}"}}"#);
+    let (st, _, resp) = super::fixture_requests::preq(
+        root_addr,
+        "POST",
+        &format!("{stream_url}:seal"),
+        headers,
+        body.as_bytes(),
+    )
+    .await;
+    let sealed: serde_json::Value = serde_json::from_slice(&resp).expect("json");
+    assert_eq!(
+        (st, sealed["sealed"].as_bool()),
+        (200, Some(true)),
+        "split-stream final-bearing :seal must complete on child owner: {sealed}"
+    );
+}
+
+const KEY_2_B64: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI";
+
+async fn two_shard_enforce_pair(
+    store: std::sync::Arc<dyn object_store::ObjectStore>,
+) -> (
+    std::sync::Arc<crate::http::AppState>,
+    std::net::SocketAddr,
+    std::sync::Arc<crate::http::AppState>,
+    std::net::SocketAddr,
+) {
+    let (a, addr_a) = enforce_pair_node(store.clone(), "inst-a", RigRuntime::first()).await;
+    let (b, addr_b) = enforce_pair_node(store, "inst-b", RigRuntime::incarnation(1)).await;
+    let two = crate::config::validation::InitialShards::new(2)
+        .unwrap()
+        .topology(1 << 20);
+    for s in [&a, &b] {
+        let now = s.runtime.clock.monotonic();
+        assert!(s.shards.install(two.shards.clone(), None, now));
+        s.ownership
+            .set_ring_active(vec!["inst-a".into(), "inst-b".into()]);
+        s.ownership.set_override("0", "inst-a");
+        s.ownership.set_override("1", "inst-b");
+    }
+    a.peer.set_peer("inst-b", &format!("http://{addr_b}"));
+    b.peer.set_peer("inst-a", &format!("http://{addr_a}"));
+    (a, addr_a, b, addr_b)
+}
+
+fn stream_for_shard_1(
+    b: &crate::http::AppState,
+    proj: &crate::tenant::ProjectId,
+    stem: &str,
+) -> String {
+    (0..128)
+        .map(|i| format!("{stem}-{i}"))
+        .find(|n| {
+            let sref = proj.stream_ref(n);
+            b.shards
+                .prefix_for(&crate::crypto::RouteHash::for_stream(&sref).0)
+                == "1"
+        })
+        .expect("a stream name hashing to shard 1")
+}
+
+/// Regression test for Jepsen Incident 1 (Part 1 + Part 2): deleting a stream
+/// through a non-owning peer must route to the owner (invalidating the owner's
+/// cache and tracking zero project entries on the non-owner) so an immediate
+/// recreate with either a different key (was `403 wrong_key`) or the same key
+/// (was zombie `200 OK` + G1 data loss after 30 s) creates a fresh durable
+/// incarnation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn cross_node_delete_then_recreate_with_new_and_same_key_creates_fresh_durable_incarnation() {
+    use super::fixture_cell::{CREATE, Token};
+    use super::fixture_requests::{PRISMA_KEY, preq};
+    let store = mem();
+    let (a, addr_a, b, addr_b) = two_shard_enforce_pair(store).await;
+    let p0 = crate::tenant::ProjectId::new(&super::fixture_cell::project(0)).unwrap();
+    let name = stream_for_shard_1(&b, &p0, "del-recreate");
+    let sref = p0.stream_ref(&name);
+    let url = format!("/v1/streams/{name}");
+    let bearer = Token::of(0).bearer();
+    let hdr_k1 = [
+        ("authorization", bearer.as_str()),
+        ("prisma-encryption-key", PRISMA_KEY),
+    ];
+    let hdr_k2 = [
+        ("authorization", bearer.as_str()),
+        ("prisma-encryption-key", KEY_2_B64),
+    ];
+
+    // Incarnation 1 (KEY_1) cached hot on owner inst-b.
+    assert_eq!(preq(addr_b, "PUT", &url, &hdr_k1, CREATE).await.0, 201);
+    let e1 = b.registry.get(&sref).await.unwrap().unwrap().epoch();
+    assert_eq!(
+        preq(
+            addr_b,
+            "POST",
+            &format!("{url}/records"),
+            &hdr_k1,
+            br#"{"gen":1}"#
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        preq(addr_b, "GET", &format!("{url}/records"), &hdr_k1, b"")
+            .await
+            .0,
+        200
+    );
+
+    // Delete via non-owner inst-a -> must forward to inst-b and not track project on inst-a.
+    let (st, h, body) = preq(addr_a, "DELETE", &url, &hdr_k1, b"").await;
+    assert_eq!(
+        (st, h.get("streams-forwarded-to").map(String::as_str)),
+        (204, Some("inst-b")),
+        "DELETE on non-owner must forward to inst-b: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(a.quotas.stats().0, 0, "non-owner must not track project");
+
+    // Sub-case A: Immediate recreate with KEY_2 on inst-b (was 403 wrong_key!).
+    let (st, _, body) = preq(addr_b, "PUT", &url, &hdr_k2, CREATE).await;
+    assert_eq!(
+        st,
+        201,
+        "recreate with new key after cross-node delete must return 201: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let e2 = b.registry.get(&sref).await.unwrap().unwrap().epoch();
+    assert_ne!(e2, e1, "recreate must mint a fresh epoch");
+    assert_eq!(
+        preq(
+            addr_b,
+            "POST",
+            &format!("{url}/records"),
+            &hdr_k2,
+            br#"{"gen":2}"#
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Sub-case B: Delete via non-owner inst-a, then immediate recreate with SAME KEY_2.
+    assert_eq!(preq(addr_a, "DELETE", &url, &hdr_k2, b"").await.0, 204);
+    let (st, _, body) = preq(addr_b, "PUT", &url, &hdr_k2, CREATE).await;
+    assert_eq!(
+        st,
+        201,
+        "recreate with same key after cross-node delete must return 201 (not zombie 200): {}",
+        String::from_utf8_lossy(&body)
+    );
+    let e3 = b.registry.get(&sref).await.unwrap().unwrap().epoch();
+    assert_ne!(e3, e2, "same-key recreate must mint a fresh epoch");
+    assert_eq!(
+        preq(
+            addr_b,
+            "POST",
+            &format!("{url}/records"),
+            &hdr_k2,
+            br#"{"gen":3}"#
+        )
+        .await
+        .0,
+        200
+    );
+    b.registry.expire_cache_for_tests(&sref);
+    let (st, _, body) = preq(addr_b, "GET", &format!("{url}/records"), &hdr_k2, b"").await;
+    assert_eq!(st, 200, "post-recreate append must survive cache expiry");
+    let got: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let want: serde_json::Value = serde_json::from_str(r#"[{"gen":3}]"#).unwrap();
+    assert_eq!(got, want, "must read only gen 3 with zero gen 2 leakage");
+
+    super::fixture_http::engine_shutdown(&a).await;
+    super::fixture_http::engine_shutdown(&b).await;
+}
+
+/// Edge change #328: opted-out non-owner `DELETE`, `:seal`, and `GET` metadata
+/// answer `409 not_stream_owner` (`retryable: true`, `Retry-After: 1`,
+/// `Streams-Replay-To`) before project admission without mutating S3, and raw
+/// opted-out `DELETE` answers `409 not_ring_owner` + `Streams-Replay-To`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn opted_out_non_owner_lifecycle_ops_answer_409_replay_to_without_mutating_store() {
+    use super::fixture_cell::{CREATE, Token};
+    use super::fixture_http::http_rig_named;
+    use super::fixture_requests::{PRISMA_KEY, hreq, preq};
+    let store = mem();
+    let (a, addr_a, b, addr_b) = two_shard_enforce_pair(store.clone()).await;
+    let p0 = crate::tenant::ProjectId::new(&super::fixture_cell::project(0)).unwrap();
+    let name = stream_for_shard_1(&b, &p0, "optout-life");
+    let sref = p0.stream_ref(&name);
+    let url = format!("/v1/streams/{name}");
+    let bearer = Token::of(0).bearer();
+    let hdr = [
+        ("authorization", bearer.as_str()),
+        ("prisma-encryption-key", PRISMA_KEY),
+    ];
+    let opt = [hdr[0], ("streams-forwarded", "opt-out")];
+
+    assert_eq!(preq(addr_b, "PUT", &url, &hdr, CREATE).await.0, 201);
+    for (method, path) in [
+        ("GET", url.clone()),
+        ("POST", format!("{url}:seal")),
+        ("DELETE", url.clone()),
+    ] {
+        let (st, h, body) = preq(addr_a, method, &path, &opt, b"").await;
+        let err: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(
+            (
+                st,
+                err["error"]["code"].as_str(),
+                err["error"]["retryable"].as_bool(),
+                h.get("streams-replay-to").map(String::as_str),
+                h.get("retry-after").map(String::as_str),
+            ),
+            (
+                409,
+                Some("not_stream_owner"),
+                Some(true),
+                Some("inst-b"),
+                Some("1"),
+            ),
+            "{method} {path} on opted-out non-owner must answer 409 not_stream_owner: {err}"
+        );
+    }
+    assert_eq!(a.quotas.stats().0, 0, "non-owner must not track project");
+    b.registry.invalidate(&sref);
+    let stored = b.registry.get(&sref).await.unwrap().unwrap();
+    assert!(
+        !stored.deleted && !stored.sealed,
+        "store must stay untouched"
+    );
+
+    // Forwarded :seal and GET metadata on non-owner inst-a reach owner inst-b cleanly.
+    let (st, h, body) = preq(addr_a, "POST", &format!("{url}:seal"), &hdr, b"").await;
+    assert_eq!(
+        (st, h.get("streams-forwarded-to").map(String::as_str)),
+        (200, Some("inst-b")),
+        "forwarded seal: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let (st, h, body) = preq(addr_a, "GET", &url, &hdr, b"").await;
+    let meta: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        (
+            st,
+            h.get("streams-forwarded-to").map(String::as_str),
+            meta["sealed"].as_bool()
+        ),
+        (200, Some("inst-b"), Some(true))
+    );
+
+    // Raw DELETE on opted-out non-owner answers 409 not_ring_owner + Streams-Replay-To.
+    let raw_store = mem();
+    let (ra, raddr_a) = http_rig_named(raw_store.clone(), "inst-a").await;
+    let (rb, raddr_b) = http_rig_named(raw_store, "inst-b").await;
+    for s in [&ra, &rb] {
+        s.ownership
+            .set_ring_active(vec!["inst-a".into(), "inst-b".into()]);
+        s.ownership.set_override("", "inst-b");
+    }
+    let ct = ("content-type", "application/json");
+    assert_eq!(
+        hreq(raddr_b, "PUT", "/v1/stream/raw-del", &[ct], b"")
+            .await
+            .0,
+        201
+    );
+    let (st, h, body) = hreq(
+        raddr_a,
+        "DELETE",
+        "/v1/stream/raw-del",
+        &[("streams-forwarded", "opt-out")],
+        b"",
+    )
+    .await;
+    assert_eq!(
+        (st, h.get("streams-replay-to").map(String::as_str)),
+        (409, Some("inst-b")),
+        "raw DELETE on non-owner must answer 409: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    super::fixture_http::engine_shutdown(&a).await;
+    super::fixture_http::engine_shutdown(&b).await;
+    super::fixture_http::engine_shutdown(&ra).await;
+    super::fixture_http::engine_shutdown(&rb).await;
+}
+
+/// Regression test for Part 1 (`Registry::get_revalidated`): even when a node's
+/// `DescriptorCache` holds a fresh (<30 s) live descriptor from before a shard
+/// handoff or external tombstone in S3, `PUT /v1/streams/{name}` and raw
+/// `PUT /v1/stream/{name}` revalidate via `If-None-Match` and recreate cleanly
+/// instead of returning stale `403 wrong_key` or zombie `200 OK`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn put_create_revalidates_cached_live_descriptor_after_remote_tombstone() {
+    use super::fixture_cell::{CREATE, Token};
+    use super::fixture_requests::{PRISMA_KEY, preq};
+    let store = mem();
+    let (a, _addr_a, b, addr_b) = two_shard_enforce_pair(store.clone()).await;
+    let p0 = crate::tenant::ProjectId::new(&super::fixture_cell::project(0)).unwrap();
+    let name = stream_for_shard_1(&b, &p0, "reval-create");
+    let sref = p0.stream_ref(&name);
+    let url = format!("/v1/streams/{name}");
+    let bearer = Token::of(0).bearer();
+    let hdr_k1 = [
+        ("authorization", bearer.as_str()),
+        ("prisma-encryption-key", PRISMA_KEY),
+    ];
+    let hdr_k2 = [
+        ("authorization", bearer.as_str()),
+        ("prisma-encryption-key", KEY_2_B64),
+    ];
+
+    assert_eq!(preq(addr_b, "PUT", &url, &hdr_k1, CREATE).await.0, 201);
+    let e1 = b.registry.get(&sref).await.unwrap().unwrap().epoch();
+    // Unchanged live stream idempotent PUT returns 200 OK.
+    assert_eq!(preq(addr_b, "PUT", &url, &hdr_k1, CREATE).await.0, 200);
+
+    // Tombstone directly in S3 via peer `a.registry` (simulating pre-handoff owner delete),
+    // leaving inst-b's DescriptorCache hot with live E_1!
+    assert!(
+        a.registry
+            .cas_update(&sref, |d| {
+                d.deleted = true;
+                true
+            })
+            .await
+            .unwrap()
+    );
+
+    // Different-key recreate must revalidate and return 201 Created (was 403 wrong_key).
+    let (st, _, body) = preq(addr_b, "PUT", &url, &hdr_k2, CREATE).await;
+    assert_eq!(
+        st,
+        201,
+        "different-key PUT must revalidate stale cache and return 201: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let e2 = b.registry.get(&sref).await.unwrap().unwrap().epoch();
+    assert_ne!(e2, e1);
+
+    // External tombstone again + same-key recreate must return 201 Created (was zombie 200).
+    assert!(
+        a.registry
+            .cas_update(&sref, |d| {
+                d.deleted = true;
+                true
+            })
+            .await
+            .unwrap()
+    );
+    let (st, _, body) = preq(addr_b, "PUT", &url, &hdr_k2, CREATE).await;
+    assert_eq!(
+        st,
+        201,
+        "same-key PUT must revalidate stale cache and return 201: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let e3 = b.registry.get(&sref).await.unwrap().unwrap().epoch();
+    assert_ne!(e3, e2);
+
+    super::fixture_http::engine_shutdown(&a).await;
+    super::fixture_http::engine_shutdown(&b).await;
 }

@@ -31,6 +31,8 @@ use super::CachedDesc;
 use super::{Registry, StreamDesc, decode_desc, desc_path};
 
 mod retained;
+mod revalidate;
+use revalidate::LookupPolicy;
 
 /// The descriptor cache previously grew with every distinct name ever
 /// touched (static-audit memory finding: creates alone put 100k entries
@@ -105,7 +107,7 @@ struct Slots {
 /// only a reference count instead of deep-cloning descriptor strings/vectors.
 struct SlotEntry {
     desc: Option<Arc<StreamDesc>>,
-    at: Instant,
+    at: Option<Instant>,
     etag: Option<String>,
 }
 
@@ -114,7 +116,7 @@ impl From<CachedDesc> for SlotEntry {
     fn from(entry: CachedDesc) -> Self {
         Self {
             desc: entry.desc.map(Arc::new),
-            at: entry.at,
+            at: Some(entry.at),
             etag: entry.etag,
         }
     }
@@ -466,11 +468,15 @@ impl DescriptorCache {
         }
     }
 
-    fn lookup(&self, sref: &crate::tenant::TenantStreamRef) -> Lookup {
+    fn lookup(&self, sref: &crate::tenant::TenantStreamRef, policy: LookupPolicy) -> Lookup {
         let mut slots = self.slots();
         let (ttl, now) = (slots.ttl, Instant::now());
         if let Some(slot) = slots.by_ref.get_mut(sref) {
-            if let Some(e) = slot.entry.as_ref().filter(|e| within(e.at, now, ttl)) {
+            if let Some(e) = slot
+                .entry
+                .as_ref()
+                .filter(|e| policy.accepts(e) && e.fresh(now, ttl))
+            {
                 return Lookup::Fresh(e.desc.clone());
             }
             // Captured by a read going to the store: the slot stays out
@@ -513,7 +519,7 @@ impl DescriptorCache {
         let entry = slots.by_ref.get(sref)?.entry.as_ref()?;
         Some((
             entry.desc.as_deref().cloned(),
-            within(entry.at, Instant::now(), slots.ttl),
+            entry.fresh(Instant::now(), slots.ttl),
         ))
     }
 
@@ -543,13 +549,14 @@ impl DescriptorCache {
     /// Serve `sref` from the cache as a shared `Arc<StreamDesc>`, or `fetch` it
     /// (handing over the ETag to revalidate against, if any) and publish the
     /// answer under the contract above.
-    async fn fill_arc<E>(
+    async fn fill_arc_with<E>(
         &self,
         sref: &crate::tenant::TenantStreamRef,
+        policy: LookupPolicy,
         fetch: impl AsyncFnOnce(Option<String>) -> Result<Option<Fetched>, E>,
     ) -> Result<Option<Arc<StreamDesc>>, E> {
         let (seen, held) = loop {
-            match self.lookup(sref) {
+            match self.lookup(sref, policy) {
                 Lookup::Fresh(desc) => return Ok(desc),
                 Lookup::Wait(mut rx) => {
                     drop(rx.changed().await);
@@ -573,7 +580,7 @@ impl DescriptorCache {
             seen,
             SlotEntry {
                 desc: desc.clone(),
-                at: Instant::now(),
+                at: Some(Instant::now()),
                 etag,
             },
         );
@@ -589,7 +596,7 @@ impl DescriptorCache {
         sref: &crate::tenant::TenantStreamRef,
         fetch: impl AsyncFnOnce(Option<String>) -> Result<Option<Fetched>, E>,
     ) -> Result<Option<StreamDesc>, E> {
-        self.fill_arc(sref, fetch)
+        self.fill_arc_with(sref, LookupPolicy::Cached, fetch)
             .await
             .map(|o| o.map(|d| (*d).clone()))
     }
@@ -615,7 +622,7 @@ impl DescriptorCache {
         if let Some(slot) = slots.by_ref.get_mut(sref) {
             slot.touched -= age;
             if let Some(e) = slot.entry.as_mut() {
-                e.at -= age;
+                e.at = e.at.map(|t| t - age);
             }
         }
     }
@@ -656,7 +663,7 @@ impl Registry {
             seen,
             SlotEntry {
                 desc: Some(Arc::new(desc.clone())),
-                at: Instant::now(),
+                at: Some(Instant::now()),
                 etag,
             },
         );
@@ -677,11 +684,7 @@ impl Registry {
         let Some(entry) = slots.by_ref.get(sref).and_then(|s| s.entry.as_ref()) else {
             return false;
         };
-        if !within(
-            entry.at,
-            Instant::now(),
-            slots.ttl * UNSPLIT_SKIP_TTL_MULTIPLIER,
-        ) {
+        if !entry.fresh(Instant::now(), slots.ttl * UNSPLIT_SKIP_TTL_MULTIPLIER) {
             return false;
         }
         entry.desc.as_ref().is_some_and(|desc| {
@@ -694,7 +697,7 @@ impl Registry {
     fn fresh_live_queue(&self, sref: &crate::tenant::TenantStreamRef) -> Option<bool> {
         let slots = self.cache.slots();
         let entry = slots.by_ref.get(sref)?.entry.as_ref()?;
-        if !within(entry.at, Instant::now(), slots.ttl) {
+        if !entry.fresh(Instant::now(), slots.ttl) {
             return None;
         }
         Some(entry.desc.as_ref().is_some_and(|d| {
@@ -867,7 +870,7 @@ impl Registry {
             });
         }
         self.cache
-            .fill_arc(sref, async |if_none_match| {
+            .fill_arc_with(sref, LookupPolicy::Cached, async |if_none_match| {
                 let path = desc_path(&self.cell, sref);
                 self.fetch_descriptor(&path, sref, if_none_match).await
             })

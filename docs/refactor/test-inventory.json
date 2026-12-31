@@ -8154,6 +8154,17 @@
     ]
   },
   {
+    "name": "cross_node_delete_then_recreate_with_new_and_same_key_creates_fresh_durable_incarnation",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "a8f79419576198df1d4536b5957544f6cbf3151979f69b09c894fdc00375a134",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/quota_tracker.rs",
+    "scenarios": []
+  },
+  {
     "name": "custody_declines_on_prior_external_use",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -8950,7 +8961,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "29ec7a9b9fc40c9f27d9b19d48443e8967fa9180725bf337186f2bb9eb4de016",
+    "function_sha256": "62aa9ca1e16ba88a1df49e313a0e255ad03fa7947c10fe9056e205c5584d0e9e",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/quota_tracker.rs",
@@ -10355,7 +10366,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "e1a9c6aab5a1cc957af8b4352b82cd309b5b80adc1fca8f1bae333af1f486107",
+    "function_sha256": "6fef0b408bbfd1f8031433779a4f5693f11195b29864727334d9938e6aa13cc5",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/quota_tracker.rs",
@@ -10592,10 +10603,21 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "dee9025f1fd4ef44bde3774c150a27f9a35ad89cb4c71098da292756c4ff4fd9",
+    "function_sha256": "982116fb04d05f73f57086783d58addb0bebecdd1604ebda69d4fef564791822",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/product_lifecycle.rs",
+    "scenarios": []
+  },
+  {
+    "name": "opted_out_non_owner_lifecycle_ops_answer_409_replay_to_without_mutating_store",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "f9bd04c890a1e5e136840a76d5bb6c5733efb8d2f0f4e57f2a3e0b0e73273ad7",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/quota_tracker.rs",
     "scenarios": []
   },
   {
@@ -11455,6 +11477,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/topology_lifecycle.rs",
+    "scenarios": []
+  },
+  {
+    "name": "put_create_revalidates_cached_live_descriptor_after_remote_tombstone",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "da52eb9fa423626eae34fd42794395b65292688f44cd919edbff779cfec641c0",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/quota_tracker.rs",
     "scenarios": []
   },
   {
