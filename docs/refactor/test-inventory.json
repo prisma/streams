@@ -66,6 +66,17 @@
     "scenarios": []
   },
   {
+    "name": "a_barrier_resumed_at_its_hold_expiry_clears_splitting",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "2fc0eb6dba5a59fd63e3b0f00be376b0c8477aa84e07363806677df34d2e34bd",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/split_barrier.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_batch_reaches_every_claim_that_can_take_part_of_it",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"

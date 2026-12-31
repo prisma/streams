@@ -324,3 +324,38 @@ async fn unsplit_producer_append_to_closed_engine_does_not_load_handle_before_en
     );
     engine_shutdown(&state).await;
 }
+
+/// Regression test for FABLE-1: `Barrier::resume` racing `park`'s 2 s `HOLD`
+/// timeout must never leave `gate.splitting()` latched `true` after `resume()`
+/// returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_barrier_resumed_at_its_hold_expiry_clears_splitting() {
+    let (state, addr, engine) = serving().await;
+    let barrier = tokio::time::timeout(BOUND, engine.barrier_for_hold_race())
+        .await
+        .expect("parked")
+        .expect("the barrier parks");
+    barrier.resume();
+    let gate = &engine.gc_state().gate;
+    assert!(
+        !gate.splitting(),
+        "FABLE-1: gate.splitting() stayed latched true after resume() raced HOLD expiry"
+    );
+    assert!(
+        !gate.parked(),
+        "FABLE-1: gate.parked() stayed true after resume()"
+    );
+    assert!(
+        gate.claim_move(),
+        "FABLE-1: gate.claim_move() must succeed after resume()"
+    );
+    gate.release_move();
+    assert_eq!(
+        append_answer(addr, 2).await.0,
+        204,
+        "FABLE-1: post-resume append must succeed instead of returning 503 shard_splitting"
+    );
+    let expected: serde_json::Value = serde_json::from_str(r#"[{"n":1},{"n":2}]"#).unwrap();
+    assert_eq!(records(addr).await, expected);
+    engine_shutdown(&state).await;
+}

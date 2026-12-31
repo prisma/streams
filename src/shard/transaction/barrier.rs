@@ -19,7 +19,7 @@
 //!   runs the open-path fence (S4 step 9), which decides from the stored intent and `'T'`
 //!   whether the parent serves again. A parked parent never resumes on its own.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::future;
@@ -31,25 +31,75 @@ use crate::shard::{CommitOp, ShardEngine};
 /// How long a parked committer holds its queue before it answers it `Splitting`.
 pub(crate) const HOLD: Duration = Duration::from_secs(2);
 
+/// Signal sent across the barrier's release channel.
+struct Released;
+
 /// The barrier as the committer receives it.
 pub(crate) struct BarrierReq {
     /// Answered once the barrier's group is durable and answered: the committer is parked.
     parked: oneshot::Sender<()>,
-    release: oneshot::Receiver<Release>,
+    release: oneshot::Receiver<Released>,
+    resumed: Arc<Mutex<bool>>,
+    #[cfg(test)]
+    hold_race: Option<Arc<HoldRace>>,
 }
 
-/// How a split releases a parked committer.
-pub(crate) enum Release {
-    /// The split rolled back: the held operations proceed in order.
-    Resume,
-    /// The split published: the parent is retired (its gate holds the reroute).
-    Retired,
+#[cfg(test)]
+struct HoldRace {
+    state: std::sync::Mutex<u8>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl HoldRace {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn before_send(&self) {
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *s = 1;
+        self.cv.notify_all();
+        drop(
+            self.cv
+                .wait_timeout_while(s, Duration::from_secs(3), |s| *s < 2),
+        );
+    }
+
+    fn after_timeout(&self) {
+        let s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(
+            self.cv
+                .wait_timeout_while(s, Duration::from_millis(200), |s| *s < 1),
+        );
+    }
+
+    fn finish_timeout(&self) {
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *s = 2;
+        self.cv.notify_all();
+    }
 }
 
 /// A parked committer, held by its split. Dropped without a release, it closes the engine.
 pub(crate) struct Barrier {
     engine: Arc<ShardEngine>,
-    release: Option<oneshot::Sender<Release>>,
+    release: Option<oneshot::Sender<Released>>,
+    resumed: Arc<Mutex<bool>>,
+    #[cfg(test)]
+    hold_race: Option<Arc<HoldRace>>,
 }
 
 /// Why a barrier did not park its committer.
@@ -65,12 +115,18 @@ impl Barrier {
         let Some(release) = self.release.take() else {
             return;
         };
-        // Cleared first: a park past its hold sees the release after it set the flag.
+        let mut resumed = self.resumed.lock().unwrap_or_else(PoisonError::into_inner);
+        *resumed = true;
         let gate = &self.engine.gc_state().gate;
         gate.set_splitting(false);
         gate.set_parked(false);
+        drop(resumed);
+        #[cfg(test)]
+        if let Some(race) = self.hold_race.take() {
+            race.before_send();
+        }
         // A committer past its hold, or one that exited (its engine closed), receives none.
-        drop(release.send(Release::Resume));
+        drop(release.send(Released));
     }
 }
 
@@ -82,7 +138,7 @@ impl Barrier {
             return;
         };
         self.engine.gc_state().gate.set_retired(reroute);
-        drop(release.send(Release::Retired));
+        drop(release.send(Released));
     }
 }
 
@@ -101,13 +157,13 @@ impl Barrier {
         let nowhere: crate::topology::gate::Reroute =
             Arc::new(|_| Box::pin(futures_util::future::ready(None)));
         gate.set_retired(nowhere);
-        drop(release.send(Release::Retired));
+        drop(release.send(Released));
     }
 }
 
 impl Drop for Barrier {
     fn drop(&mut self) {
-        if self.release.take().is_some() {
+        if let Some(_release) = self.release.take() {
             tracing::error!(shard = %self.engine.prefix, "a split dropped its barrier unreleased; closing");
             self.engine.begin_close();
         }
@@ -117,9 +173,32 @@ impl Drop for Barrier {
 impl ShardEngine {
     /// Park this engine's committer after the group its barrier joins (see the module).
     pub(crate) async fn barrier(self: &Arc<Self>) -> Result<Barrier, BarrierError> {
+        self.park_barrier(
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn barrier_for_hold_race(self: &Arc<Self>) -> Result<Barrier, BarrierError> {
+        self.park_barrier(Some(HoldRace::new())).await
+    }
+
+    async fn park_barrier(
+        self: &Arc<Self>,
+        #[cfg(test)] hold_race: Option<Arc<HoldRace>>,
+    ) -> Result<Barrier, BarrierError> {
         let (parked, parked_rx) = oneshot::channel();
         let (release_tx, release) = oneshot::channel();
-        let commit = SealCommit::Barrier(BarrierReq { parked, release });
+        let resumed = Arc::new(Mutex::new(false));
+        let commit = SealCommit::Barrier(BarrierReq {
+            parked,
+            release,
+            resumed: resumed.clone(),
+            #[cfg(test)]
+            hold_race: hold_race.clone(),
+        });
         self.tx
             .send(CommitOp::Seal(Box::new(commit)))
             .await
@@ -128,6 +207,9 @@ impl ShardEngine {
         Ok(Barrier {
             engine: self.clone(),
             release: Some(release_tx),
+            resumed,
+            #[cfg(test)]
+            hold_race,
         })
     }
 }
@@ -161,6 +243,9 @@ async fn park(engine: &ShardEngine, req: BarrierReq) {
     let BarrierReq {
         parked,
         mut release,
+        resumed,
+        #[cfg(test)]
+        hold_race,
     } = req;
     engine.gc_state().gate.set_parked(true);
     if engine.is_closed() || parked.send(()).is_err() {
@@ -173,10 +258,17 @@ async fn park(engine: &ShardEngine, req: BarrierReq) {
     let Err(_) = tokio::time::timeout(HOLD, future::select(closed, &mut release)).await else {
         return;
     };
-    let gate = &engine.gc_state().gate;
-    gate.set_splitting(true);
-    if let Ok(Release::Resume) = release.try_recv() {
-        // Released as the hold ended: `resume` cleared the flag before this set it.
-        gate.set_splitting(false);
+    #[cfg(test)]
+    if let Some(race) = &hold_race {
+        race.after_timeout();
+    }
+    let resumed = resumed.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*resumed {
+        engine.gc_state().gate.set_splitting(true);
+    }
+    drop(resumed);
+    #[cfg(test)]
+    if let Some(race) = hold_race {
+        race.finish_timeout();
     }
 }
