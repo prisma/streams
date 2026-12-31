@@ -102,24 +102,14 @@ impl<'a> CommitTransaction<'a> {
         }
         transaction.finish().await;
     }
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "CommitTransaction::reject_op; a reply is a oneshot whose send fails only when the requester already went away; a handled result would only restate that nobody waits"
-    )]
     pub(super) fn reject_op(op: CommitOp, error: AppendErr) {
         match op {
-            CommitOp::Append(req) => {
-                let _ = req.resp.send(Err(error));
-            }
+            CommitOp::Append(req) => drop(req.resp.send(Err(error))),
             CommitOp::Close(CloseReq { resp, .. })
-            | CommitOp::SealFence(SealFenceReq { resp, .. }) => {
-                let _ = resp.send(Err(error));
-            }
-            CommitOp::Cursor(CursorReq { resp, .. }) => {
-                let _ = resp.send(Err(error));
-            }
-            // The other ops carry no reply.
-            _ => {}
+            | CommitOp::SealFence(SealFenceReq { resp, .. }) => drop(resp.send(Err(error))),
+            CommitOp::Cursor(CursorReq { resp, .. }) => drop(resp.send(Err(error))),
+            CommitOp::NativeQueue { resp, .. } => drop(resp.send(Err(nq_rejected(error)))),
+            CommitOp::Seal(_) => {}
         }
     }
     /// Stage one operation, and count it among the group's requests if it
@@ -245,10 +235,22 @@ pub(in crate::shard) fn drain_closed(
     }
 }
 
-/// An operation a split holds past its pause: an append of a retired parent goes to the child
-/// engine its route names, unchanged (it was never offered to a group, so its child acks it with
-/// the child's offset), through the child's paced release while one runs (`pace`); every other
-/// one is answered `Splitting`.
+/// Translate a pre-staging `AppendErr` into a `NativeQueue` refusal matching
+/// `DurableEffects::reject`.
+fn nq_rejected(error: AppendErr) -> crate::native_queue::NqRefusal {
+    let msg = match error {
+        AppendErr::Moved => "shard fenced/moved; retry".to_owned(),
+        AppendErr::Splitting => "shard splitting; retry".to_owned(),
+        AppendErr::Internal(msg) => msg,
+        other => format!("{other:?}"),
+    };
+    crate::native_queue::NqRefusal::Internal(msg)
+}
+
+/// An operation a split holds past its pause: an append (or single-step native
+/// queue op) of a retired parent goes to the child engine its route names,
+/// unchanged, through the child's paced release while one runs (`pace`); every
+/// other one is answered `Splitting`.
 async fn held(
     source: &ShardEngine,
     op: CommitOp,
@@ -256,6 +258,11 @@ async fn held(
 ) {
     let route = match (&op, reroute) {
         (CommitOp::Append(req), Some(reroute)) => Some(reroute(req.route)),
+        (CommitOp::NativeQueue { hash, op, .. }, Some(reroute))
+            if !matches!(op, crate::native_queue::NqOp::Claim { .. }) =>
+        {
+            Some(reroute(*hash))
+        }
         _ => None,
     };
     let child = match route {
@@ -270,5 +277,142 @@ async fn held(
     };
     if let Err(mpsc::error::SendError(op)) = child.tx.send(op).await {
         CommitTransaction::reject_op(op, AppendErr::Splitting);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppendErr, CommitOp, CommitTransaction, ShardEngine, oneshot};
+    use crate::native_queue::{NqOp, NqOut, NqRefusal, QueueConfig};
+    use crate::shard::ShardConfig;
+
+    /// Regression test for CARBON-3 (reject_op): `CommitTransaction::reject_op`
+    /// must deliver explicit `NqRefusal::Internal` replies for
+    /// `CommitOp::NativeQueue` instead of dropping the oneshot channel.
+    #[test]
+    fn reject_op_delivers_native_queue_errors_instead_of_dropping_reply() {
+        let cases = [
+            (AppendErr::Moved, "shard fenced/moved; retry"),
+            (AppendErr::Splitting, "shard splitting; retry"),
+            (
+                AppendErr::Internal("corrupt tail row".into()),
+                "corrupt tail row",
+            ),
+            (AppendErr::CtMismatch, "CtMismatch"),
+        ];
+        for (err, want) in cases {
+            let (tx, mut rx) = oneshot::channel();
+            CommitTransaction::reject_op(
+                CommitOp::NativeQueue {
+                    hash: [1u8; 16],
+                    op: NqOp::Pause { paused: true },
+                    resp: tx,
+                },
+                err,
+            );
+            let got = rx.try_recv();
+            assert!(
+                matches!(got, Ok(Err(NqRefusal::Internal(ref msg))) if msg == want),
+                "CARBON-3: reject_op must reply {want:?} instead of dropping resp, got {got:?}"
+            );
+        }
+    }
+
+    async fn start_engine(
+        store: std::sync::Arc<dyn object_store::ObjectStore>,
+        name: &str,
+    ) -> std::sync::Arc<ShardEngine> {
+        let db = std::sync::Arc::new(
+            crate::keyspace::db_builder(name, store.clone())
+                .build()
+                .await
+                .unwrap(),
+        );
+        ShardEngine::start(
+            name.to_owned(),
+            db,
+            store,
+            ShardConfig::default(),
+            None,
+            Default::default(),
+        )
+    }
+
+    fn const_reroute(target: std::sync::Arc<ShardEngine>) -> crate::topology::gate::Reroute {
+        std::sync::Arc::new(move |_| {
+            let target = target.clone();
+            Box::pin(async move { Some(target) })
+        })
+    }
+
+    /// Regression test for CARBON-3 (held reroute): when a split/merge source
+    /// holds operations with a local `reroute` target, single-step
+    /// `CommitOp::NativeQueue` ops (`!Claim`) must reroute to the local child
+    /// engine, whereas `NqOp::Claim` must be rejected with `Splitting` so
+    /// post-claim reads and unleases do not run against the retired source.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+    async fn held_reroutes_non_claim_native_queue_ops_and_rejects_claim() {
+        let store: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let source = start_engine(store.clone(), "test-held-src").await;
+        let child = start_engine(store, "test-held-child").await;
+        let hash = [0x42u8; 16];
+        child
+            .submit_native_queue(
+                hash,
+                NqOp::Create {
+                    cfg: QueueConfig::default(),
+                    project: crate::tenant::ProjectId::new("proj-test").unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+
+        source
+            .gc_state()
+            .gate
+            .set_retired(const_reroute(child.clone()));
+        source.gc_state().gate.set_splitting(true);
+
+        let (pause_tx, pause_rx) = oneshot::channel();
+        let (claim_tx, claim_rx) = oneshot::channel();
+        source
+            .commit_and_park(vec![
+                CommitOp::NativeQueue {
+                    hash,
+                    op: NqOp::Pause { paused: true },
+                    resp: pause_tx,
+                },
+                CommitOp::NativeQueue {
+                    hash,
+                    op: NqOp::Claim {
+                        settle: vec![],
+                        max: 1,
+                        max_bytes: 1 << 20,
+                        lease_ms: None,
+                        prepared: vec![],
+                    },
+                    resp: claim_tx,
+                },
+            ])
+            .await;
+
+        let pause_res = pause_rx.await;
+        assert!(
+            matches!(pause_res, Ok(Ok(NqOut::Paused(true)))),
+            "CARBON-3: non-Claim NativeQueue op must reroute to local child, got {pause_res:?}"
+        );
+        let claim_res = claim_rx.await;
+        assert!(
+            matches!(
+                claim_res,
+                Ok(Err(NqRefusal::Internal(ref msg))) if msg == "shard splitting; retry"
+            ),
+            "CARBON-3: Claim must not reroute inside held(), got {claim_res:?}"
+        );
+        let state = child.queue_state(hash).await.unwrap();
+        assert!(state.paused, "child engine must hold the rerouted Pause");
+        source.begin_close();
+        child.begin_close();
     }
 }
