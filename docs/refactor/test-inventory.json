@@ -1370,7 +1370,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "22748cdc9786adc7f4058989bc7a1efe920bca03860f0bc21ccc38cfc826a70b",
+    "function_sha256": "80d66666237c0a8beea3d41b6feb062963cc51dda5d294f346d69d725471c647",
     "mechanisms": [],
     "configuration": [
       "\"the failpoint never fired\""
@@ -1386,7 +1386,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "36b1634ab9f1f9d07709f4803d6c0c0060f060786aedd0ea120196d7046c8ad3",
+    "function_sha256": "4d14804d500c729a12a63489f2b9517ff8fab57a1453b4446c139da0c89afd64",
     "mechanisms": [],
     "configuration": [
       "\"the failpoint never fired\""
@@ -1446,7 +1446,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "6b25e4af2d125231de37740502152753f08a3f9fa3c7ddebc6804d823da83ebc",
+    "function_sha256": "ffe8b3c8510f828f40a7a136691764be447bcc6a9a46596286b62732f0c4ddce",
     "mechanisms": [],
     "configuration": [
       "let before = crate::failpoints::parked(crate::failpoints::Fp::CloseBeforeEnqueue, \"sel021\");",
@@ -4934,7 +4934,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "5ebe32a6bf7be89c7686212dc13f315cd3bf226e66bdb2c1d7076940e349352d",
+    "function_sha256": "8b46314be50b3ebdbf0bfe4b848fa2dad541eae8425e5aa90e08756672f07a42",
     "mechanisms": [],
     "configuration": [
       "\"the failpoint never fired\""

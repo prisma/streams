@@ -325,7 +325,7 @@ mod tests {
 
     /// Edge change #331: `OpenGate::unavailable_verdict` returns `None` when
     /// cold or healthy resident, `("shard_moving", secs)` during active holdoff,
-    /// and `("shard_closing", 1)` when stopping or closing.
+    /// and `("shard_closing", 1)` when stopping, reaping, or closing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
     async fn unavailable_verdict_covers_cold_healthy_holdoff_closing_and_stopping() {
         let dir = directory();
@@ -340,25 +340,64 @@ mod tests {
             None,
             "healthy resident is available"
         );
-        retired(&dir, RetirementReason::OwnershipMoved);
-        // Wait for the close to finish so only the holdoff remains active.
-        let mut tries = 0;
-        while dir.unavailable_here(PREFIX) == Some(("shard_closing", 1)) && tries < 40 {
-            tries += 1;
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        // Active unterminated closing handle with reaping=false reports shard_closing.
+        let live_shutdown = dir.open(PREFIX).expect("resident engine").shutdown_handle();
+        assert!(!live_shutdown.terminated());
+        {
+            let gate = dir.gate_for_tests();
+            let mut st = gate.inner.st.lock().unwrap();
+            let entry = st.entry(PREFIX.into()).or_default();
+            entry.reaping = false;
+            entry.closing = Some(live_shutdown);
         }
+        assert_eq!(dir.unavailable_here(PREFIX), Some(("shard_closing", 1)));
+        {
+            let gate = dir.gate_for_tests();
+            gate.inner
+                .st
+                .lock()
+                .unwrap()
+                .get_mut(PREFIX)
+                .unwrap()
+                .closing = None;
+        }
+        assert_eq!(dir.unavailable_here(PREFIX), None);
+        retired(&dir, RetirementReason::OwnershipMoved);
+        // Wait deterministically for the retired engine to terminate so only the
+        // holdoff remains active (with g.closing still holding the terminated handle).
+        let closing = dir
+            .gate_for_tests()
+            .inner
+            .st
+            .lock()
+            .unwrap()
+            .get(PREFIX)
+            .and_then(|g| g.closing.clone())
+            .expect("retired prefix records closing handle");
+        let mut tries = 0;
+        while !closing.terminated() && tries < 200 {
+            tries += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(closing.terminated(), "retired engine terminated");
         let verdict = dir.unavailable_here(PREFIX);
         assert!(
             matches!(verdict, Some(("shard_moving", s)) if s >= 1),
             "holdoff prefix must report shard_moving after close settles: {verdict:?}"
         );
         forget_holdoff(&dir);
-        assert_eq!(dir.unavailable_here(PREFIX), None);
-        // Reaping without an active closing engine still reports shard_closing.
+        assert_eq!(
+            dir.unavailable_here(PREFIX),
+            None,
+            "terminated closing handle without holdoff or reaping is available"
+        );
+        // Reaping without any closing handle still reports shard_closing.
         {
             let gate = dir.gate_for_tests();
             let mut st = gate.inner.st.lock().unwrap();
-            st.entry(PREFIX.into()).or_default().reaping = true;
+            let entry = st.entry(PREFIX.into()).or_default();
+            entry.closing = None;
+            entry.reaping = true;
         }
         assert_eq!(dir.unavailable_here(PREFIX), Some(("shard_closing", 1)));
         {

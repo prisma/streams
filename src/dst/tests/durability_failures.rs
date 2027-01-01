@@ -48,9 +48,7 @@ async fn a_failed_group_write_fails_its_duplicate_too() {
         tokio::spawn(
             async move { hreq(addr, "POST", "/v1/stream/dur002", &ph, br#"[{"a":1}]"#).await },
         );
-    while engine.appends_enqueued() < base + 1 {
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
+    wait_enqueued(&engine, base + 1, &r1).await;
     let r2 = tokio::spawn(async move {
         hreq(
             addr,
@@ -66,9 +64,7 @@ async fn a_failed_group_write_fails_its_duplicate_too() {
         )
         .await
     });
-    while engine.appends_enqueued() < base + 2 {
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
+    wait_enqueued(&engine, base + 2, &r2).await;
     engine.fail_next_group_for(identity);
     drop(hold);
 
@@ -142,9 +138,7 @@ async fn a_reuse_verdict_dies_with_its_failed_group() {
         )
         .await
     });
-    while engine.appends_enqueued() < base + 1 {
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
+    wait_enqueued(&engine, base + 1, &a).await;
     let b = tokio::spawn(async move {
         preq(
             addr,
@@ -155,9 +149,7 @@ async fn a_reuse_verdict_dies_with_its_failed_group() {
         )
         .await
     });
-    while engine.appends_enqueued() < base + 2 {
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
+    wait_enqueued(&engine, base + 2, &b).await;
     engine.fail_next_group_for(identity);
     drop(hold);
     let (s1, _, _) = a.await.unwrap();
@@ -229,9 +221,7 @@ async fn a_failed_group_fails_the_close_and_its_retry_together() {
         )
         .await
     });
-    while engine.appends_enqueued() < base + 1 {
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
+    wait_enqueued(&engine, base + 1, &c1).await;
     let c2 = tokio::spawn(async move {
         hreq(
             addr,
@@ -245,9 +235,7 @@ async fn a_failed_group_fails_the_close_and_its_retry_together() {
         )
         .await
     });
-    while engine.appends_enqueued() < base + 2 {
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
+    wait_enqueued(&engine, base + 2, &c2).await;
     engine.fail_next_group_for(identity);
     drop(hold);
     // WATCHDOG, not a wait: this test wedged twice in full-suite runs
@@ -376,9 +364,7 @@ async fn a_fence_in_a_failed_group_reports_failure_not_closed() {
     let hold = engine.test_hold_commit().await;
     let base = engine.appends_enqueued();
     crate::failpoints::release_close_before_enqueue("sel021");
-    while engine.appends_enqueued() < base + 1 {
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
+    wait_enqueued(&engine, base + 1, &close).await;
     let st_f = state.clone();
     let ep_f = epoch.clone();
     let g_f = claim.claim_generation;
@@ -392,9 +378,7 @@ async fn a_fence_in_a_failed_group_reports_failure_not_closed() {
         )
         .await
     });
-    while engine.appends_enqueued() < base + 2 {
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
+    wait_enqueued(&engine, base + 2, &fence).await;
     engine.fail_next_group_for(identity);
     drop(hold);
     let fence = fence.await.unwrap();
@@ -523,4 +507,27 @@ async fn descriptor(state: &crate::http::AppState, name: &str) -> crate::registr
     let sref = state.deployment.raw_adapter_sref(name);
     state.registry.invalidate(&sref);
     state.registry.get(&sref).await.unwrap().unwrap()
+}
+
+/// Wait until `engine.appends_enqueued() >= target`, failing immediately if the
+/// spawned request already exited (e.g. rejected before enqueue) or the bound expires.
+async fn wait_enqueued<T>(
+    engine: &crate::shard::ShardEngine,
+    target: u64,
+    task: &tokio::task::JoinHandle<T>,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while engine.appends_enqueued() < target {
+        assert!(
+            !task.is_finished(),
+            "request exited before reaching engine enqueue (enqueued={}, target={target})",
+            engine.appends_enqueued()
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for enqueue (enqueued={}, target={target})",
+            engine.appends_enqueued()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
 }
