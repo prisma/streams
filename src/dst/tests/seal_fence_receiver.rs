@@ -449,3 +449,43 @@ async fn seal_fence_receiver_never_answers_closed_for_a_failed_group() {
     assert_eq!(fence_row(&reopened, bound.identity).await, Some(RESERVED));
     engine_shutdown(&state).await;
 }
+
+/// Edge change #330: `/v1/internal/{seal-fence,segment-read,segment-scan,segment-close}`
+/// answer `503 no_ring_view` + `Retry-After: 1` while a fleet node awaits its view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn internal_segment_routes_refuse_503_no_ring_view_while_awaiting_fleet_view() {
+    let opts = super::fixture_http::HttpRigOptions {
+        instance: Some("inst-viewless".into()),
+        fleet_store: Some(mem()),
+        ..Default::default()
+    };
+    let rig = super::fixture_http::http_rig_build(
+        mem(),
+        super::fixture_runtime::RigRuntime::first(),
+        opts,
+    )
+    .await;
+    let auth = [("authorization", FLEET)];
+    for (method, path) in [
+        ("POST", "/v1/internal/seal-fence/any?fence_to=1"),
+        ("GET", "/v1/internal/segment-read/any"),
+        ("GET", "/v1/internal/segment-scan/any"),
+        ("POST", "/v1/internal/segment-close/any?seg_id=0"),
+    ] {
+        let (unauth_st, _, _) =
+            super::fixture_requests::hreq(rig.addr, method, path, &[], b"").await;
+        assert_eq!(unauth_st, 401, "{method} {path} must still require auth");
+        let (st, h, body) = super::fixture_requests::hreq(rig.addr, method, path, &auth, b"").await;
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(
+            (
+                st,
+                h.get("retry-after").map(String::as_str),
+                v["error"]["code"].as_str()
+            ),
+            (503, Some("1"), Some(crate::ownership::NO_VIEW)),
+            "{method} {path} while viewless: {v}"
+        );
+    }
+    engine_shutdown(&rig.state).await;
+}

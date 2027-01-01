@@ -88,6 +88,7 @@ async fn held_while_open(state: &AppState, map: &HashMap<String, String>) {
 pub(crate) fn installed(
     fleet: &super::FleetRepository,
     ownership: &crate::ownership::OwnershipService,
+    registry: Option<&crate::registry::Registry>,
     document: &Overrides,
 ) {
     let map: HashMap<String, String> = document
@@ -96,7 +97,11 @@ pub(crate) fn installed(
         .map(|(prefix, entry)| (prefix.clone(), entry.to.clone()))
         .collect();
     let ring = fleet.standing().ring_of(document);
+    let prev = ownership.view();
     ownership.set_view(ring.unwrap_or_else(|| ownership.ring_active()), map);
+    if let Some(reg) = registry {
+        expire_if_view_changed(ownership, reg, &prev);
+    }
 }
 
 /// Read `fleet/overrides.json` and publish its entries with its own ring (§22 C2), under the
@@ -217,7 +222,7 @@ pub(crate) fn watch(state: &Arc<AppState>) {
 /// Age cached registry descriptors when `ownership.view()` moved from `prev`,
 /// so shard handoffs revalidate pre-handoff descriptors with cheap
 /// `If-None-Match` (`304`) checks while steady-state ticks stay a no-op.
-fn expire_if_view_changed(
+pub(crate) fn expire_if_view_changed(
     ownership: &crate::ownership::OwnershipService,
     registry: &crate::registry::Registry,
     prev: &crate::ownership::OwnershipView,

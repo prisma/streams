@@ -400,3 +400,201 @@ async fn a_fleet_instance_is_unready_until_its_first_view() {
     );
     engine_shutdown(&rig.state).await;
 }
+
+async fn assert_viewless_product(addr: Addr, state: &crate::http::AppState, s: &str, q: &str) {
+    let key = [("prisma-encryption-key", PRISMA_KEY)];
+    let jh = [
+        ("content-type", "application/json"),
+        ("prisma-encryption-key", PRISMA_KEY),
+    ];
+    let create = br#"{"format":{"kind":"json"}}"#;
+    let project = state.deployment.deployment_tenant().to_string();
+    let live = format!(
+        r#"{{"waitMs":50,"subs":[{{"id":"t1","kind":"tail","stream":"{s}","key":"{PRISMA_KEY}"}}]}}"#
+    );
+    let cases = [
+        ("GET", format!("/v1/streams/{s}"), &key[..], &b""[..]),
+        ("PUT", format!("/v1/streams/{s}-new"), &jh[..], &create[..]),
+        ("DELETE", format!("/v1/streams/{s}"), &key[..], &b""[..]),
+        ("POST", format!("/v1/streams/{s}:seal"), &jh[..], &b"{}"[..]),
+        (
+            "POST",
+            format!("/v1/streams/{s}/records"),
+            &jh[..],
+            &br#"{"n":1}"#[..],
+        ),
+        (
+            "PUT",
+            format!("/v1/streams/{s}/consumers/c1"),
+            &jh[..],
+            &b"{}"[..],
+        ),
+        (
+            "GET",
+            format!("/v1/streams/{s}/consumers/c1"),
+            &key[..],
+            &b""[..],
+        ),
+        (
+            "DELETE",
+            format!("/v1/streams/{s}/consumers/c1"),
+            &key[..],
+            &b""[..],
+        ),
+        ("PUT", format!("/v1/queues/{q}-new"), &jh[..], &b"{}"[..]),
+        (
+            "POST",
+            format!("/v1/queues/{q}/messages"),
+            &jh[..],
+            &br#"{"body":{}}"#[..],
+        ),
+        (
+            "POST",
+            format!("/v1/containers/{project}/live:wait"),
+            &jh[..],
+            live.as_bytes(),
+        ),
+    ];
+    for (method, path, hdrs, body) in cases {
+        let (st, h, raw) = preq(addr, method, &path, hdrs, body).await;
+        let v: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        assert_eq!(
+            (
+                st,
+                h.get("retry-after").map(String::as_str),
+                v["error"]["code"].as_str(),
+                v["error"]["retryable"].as_bool()
+            ),
+            (503, Some("1"), Some("temporarily_unavailable"), Some(true)),
+            "viewless product {method} {path}: {v}"
+        );
+    }
+}
+
+async fn assert_viewless_raw(addr: Addr, s: &str) {
+    let ct = [("content-type", "application/json")];
+    for (method, path, hdrs, body) in [
+        ("GET", format!("/v1/stream/{s}"), &[][..], &b""[..]),
+        ("PUT", format!("/v1/stream/{s}-raw"), &ct[..], &b""[..]),
+        (
+            "POST",
+            format!("/v1/stream/{s}"),
+            &ct[..],
+            &br#"[{"n":2}]"#[..],
+        ),
+        ("DELETE", format!("/v1/stream/{s}"), &[][..], &b""[..]),
+    ] {
+        let (st, h, raw) = hreq(addr, method, &path, hdrs, body).await;
+        let v: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        assert_eq!(
+            (
+                st,
+                h.get("retry-after").map(String::as_str),
+                v["error"]["code"].as_str()
+            ),
+            (503, Some("1"), Some(crate::ownership::NO_VIEW)),
+            "viewless raw {method} {path}: {v}"
+        );
+    }
+}
+
+/// Edge change #330 (Jepsen Incident 3): while a fleet node awaits its first
+/// ring view (`awaits_view() == true`), every stream/queue/live-wait/raw route
+/// refuses upfront with `503` + `Retry-After: 1` without touching S3, admitting
+/// projects, or poisoning `DescriptorCache`, so a stream sealed on another node
+/// never answers `sealed: false` on metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn a_viewless_fleet_node_refuses_all_data_plane_routes_without_caching_or_mutating() {
+    let (store, fleet) = (mem(), mem());
+    let a = http_rig_build(store.clone(), RigRuntime::first(), member(RING[0], &fleet)).await;
+    let b = http_rig_build(store, RigRuntime::incarnation(1), member(RING[1], &fleet)).await;
+    let both = vec![RING[0].to_string(), RING[1].to_string()];
+    a.state
+        .ownership
+        .set_view(both.clone(), std::collections::HashMap::new());
+    let key = [("prisma-encryption-key", PRISMA_KEY)];
+    let jh = [
+        ("content-type", "application/json"),
+        ("prisma-encryption-key", PRISMA_KEY),
+    ];
+    let create = br#"{"format":{"kind":"json"}}"#;
+    assert_eq!(
+        preq(a.addr, "PUT", "/v1/streams/inc3-s", &jh, create)
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        preq(a.addr, "PUT", "/v1/queues/inc3-q", &jh, b"{}").await.0,
+        201
+    );
+    assert_eq!(
+        preq(
+            a.addr,
+            "POST",
+            "/v1/streams/inc3-s/records",
+            &jh,
+            br#"{"n":0}"#
+        )
+        .await
+        .0,
+        200
+    );
+    // Incident 3 exact sequence: viewless B sees an append before A seals, then A seals, then B sees metadata & every other route.
+    assert_eq!(
+        preq(
+            b.addr,
+            "POST",
+            "/v1/streams/inc3-s/records",
+            &jh,
+            br#"{"n":1}"#
+        )
+        .await
+        .0,
+        503
+    );
+    assert_eq!(
+        preq(a.addr, "POST", "/v1/streams/inc3-s:seal", &jh, b"{}")
+            .await
+            .0,
+        200
+    );
+
+    assert_viewless_product(b.addr, &b.state, "inc3-s", "inc3-q").await;
+    assert_viewless_raw(b.addr, "inc3-s").await;
+
+    let sref = b.state.deployment.raw_adapter_sref("inc3-s");
+    assert!(b.state.registry.held_descriptor(&sref).is_none());
+    assert_eq!(b.state.quotas.stats().0, 0);
+    let live = a
+        .state
+        .registry
+        .get_revalidated(&sref)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(live.sealed && !live.deleted);
+    let new_sref = b.state.deployment.raw_adapter_sref("inc3-s-new");
+    assert!(
+        a.state
+            .registry
+            .get_revalidated(&new_sref)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Once B publishes the fleet view, B sees `sealed: true` (or forwards to A).
+    b.state
+        .ownership
+        .set_view(both, std::collections::HashMap::new());
+    b.state
+        .peer
+        .set_peer(RING[0], &format!("http://{}", a.addr));
+    let (st, _, raw) = preq(b.addr, "GET", "/v1/streams/inc3-s", &key, b"").await;
+    let meta: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!((st, meta["sealed"].as_bool()), (200, Some(true)));
+
+    engine_shutdown(&a.state).await;
+    engine_shutdown(&b.state).await;
+}

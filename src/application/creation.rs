@@ -136,6 +136,16 @@ impl CreationService {
         &self,
         sref: &crate::tenant::TenantStreamRef,
     ) -> Option<CreationError> {
+        if self.ownership.awaits_view() {
+            return Some(CreationError {
+                retry_after: Some(1),
+                ..CreationError::new(
+                    CreationFailure::Opening,
+                    crate::ownership::NO_VIEW,
+                    "shard not currently serving here; retry",
+                )
+            });
+        }
         let prefix = self
             .shards
             .prefix_for(&crate::crypto::RouteHash::for_stream(sref).0);

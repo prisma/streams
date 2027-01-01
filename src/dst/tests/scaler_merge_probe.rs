@@ -318,3 +318,40 @@ async fn split_supersedes_queued_merge_resumes_pending_and_merge_skips_hung_pair
     pair.a.shutdown().await;
     pair.b.shutdown().await;
 }
+
+/// Edge change #330: `POST /v1/internal/segment-heat` on a viewless fleet node
+/// answers `503 no_ring_view` + `Retry-After: 1` instead of false `200` cold heat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn segment_heat_refuses_503_no_ring_view_while_awaiting_fleet_view() {
+    let opts = super::fixture_http::HttpRigOptions {
+        instance: Some("inst-viewless".into()),
+        fleet_store: Some(super::fixture_storage::mem()),
+        ..Default::default()
+    };
+    let rig = super::fixture_http::http_rig_build(
+        super::fixture_storage::mem(),
+        super::fixture_runtime::RigRuntime::first(),
+        opts,
+    )
+    .await;
+    let auth = [("authorization", "Bearer dst-internal-token")];
+    let (st, h, body) = super::fixture_requests::hreq(
+        rig.addr,
+        "POST",
+        "/v1/internal/segment-heat/any-stream",
+        &auth,
+        b"",
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    assert_eq!(
+        (
+            st,
+            h.get("retry-after").map(String::as_str),
+            v["error"]["code"].as_str()
+        ),
+        (503, Some("1"), Some(crate::ownership::NO_VIEW)),
+        "segment-heat while viewless: {v}"
+    );
+    super::fixture_http::engine_shutdown(&rig.state).await;
+}

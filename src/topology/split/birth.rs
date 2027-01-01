@@ -90,7 +90,12 @@ impl Birth {
         // Its window on this member is a move cooldown, not the return window (Addendum 154 (a)).
         let local_refs: Vec<&str> = local.iter().map(String::as_str).collect();
         self.fleet.bearer().bore(&written, &local_refs);
-        crate::fleet::view::installed(&self.fleet, &self.ownership, &written);
+        crate::fleet::view::installed(
+            &self.fleet,
+            &self.ownership,
+            dir.topology_ops().registry(),
+            &written,
+        );
         true
     }
 

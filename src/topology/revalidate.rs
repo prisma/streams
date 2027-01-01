@@ -42,7 +42,7 @@ impl Refresh {
     /// Read the overrides and publish them with the document's own ring over the fleet tick's last
     /// candidates (§22 C2); before the tick's first pass, with the view's current active members,
     /// which it keeps exactly (so it never creates a view an instance awaiting its first one lacks).
-    async fn refreshed(&self) -> anyhow::Result<()> {
+    async fn refreshed(&self, registry: &Registry) -> anyhow::Result<()> {
         let (overrides, _) = self.fleet.read_overrides().await?;
         let ring = self.fleet.standing().ring_of(&overrides);
         let map = overrides
@@ -51,7 +51,9 @@ impl Refresh {
             .map(|(prefix, entry)| (prefix, entry.to))
             .collect();
         let active = ring.unwrap_or_else(|| self.ownership.ring_active());
+        let prev = self.ownership.view();
         self.ownership.set_view(active, map);
+        crate::fleet::view::expire_if_view_changed(&self.ownership, registry, &prev);
         Ok(())
     }
 }
@@ -133,7 +135,7 @@ pub(crate) async fn installed(
     if let Some(refresh) = refresh
         && newer
     {
-        refresh.refreshed().await?;
+        refresh.refreshed(registry).await?;
     }
     let installed = shards.install(topology.shards, etag, now);
     if installed && newer {
@@ -463,7 +465,19 @@ mod tests {
         let path = object_store::path::Path::from("fleet/overrides.json");
         fleet_store.put(&path, newer.to_vec().into()).await.unwrap();
         let refresh = super::Refresh::of(&fleet, &ownership).unwrap();
-        refresh.refreshed().await.unwrap();
+        let cell = crate::tenant::CellId::new("test-cell").unwrap();
+        let reg = crate::registry::Registry::new(fleet_store, &cell);
+        let sref = crate::tenant::ProjectId::new("proj-a")
+            .unwrap()
+            .stream_ref("cached");
+        assert!(reg.get(&sref).await.unwrap().is_none());
+        assert_eq!(reg.held_descriptor(&sref).map(|(_, f)| f), Some(true));
+        refresh.refreshed(&reg).await.unwrap();
+        assert_eq!(
+            reg.held_descriptor(&sref).map(|(_, f)| f),
+            Some(false),
+            "refreshed must expire cached descriptors when the ownership view changes"
+        );
         let listed = vec!["streams-2".to_string()];
         let moved = vec![("10".to_string(), "streams-2".to_string())];
         let overrides: Vec<(String, String)> = ownership.overrides().into_iter().collect();

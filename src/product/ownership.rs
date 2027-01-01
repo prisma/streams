@@ -23,6 +23,25 @@ use crate::application::creation::CreationError;
 use crate::auth::RequestPrincipal;
 use crate::quota::{QuotaGuard, QuotaRefusal};
 
+/// Product `503 temporarily_unavailable` (`Retry-After: 1`) while a fleet node
+/// awaits its first published ring view (edge change #330).
+pub(super) fn unavailable_no_view(principal: Option<&RequestPrincipal>) -> Response {
+    let mut response = super::answers::retry_unavailable(
+        "temporarily_unavailable",
+        perr(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "shard not currently serving here; retry",
+            None,
+            true,
+        ),
+    );
+    if let Some(p) = principal {
+        response = crate::audit::tag_project(response, &p.project_id);
+    }
+    response
+}
+
 /// Project admission for a product request on `path`, after a create or a
 /// shard-bound operation for another instance's shard is refused without
 /// admitting or tracking the project here.
@@ -32,6 +51,13 @@ pub(crate) async fn admit(
     method: &Method,
     path: &str,
 ) -> Result<Option<QuotaGuard>, Box<Response>> {
+    if state.ownership.awaits_view()
+        && let Ok(route) = classify_route(path)
+        && ProductOperation::resolve(&route, strip_verb(path).1, method).is_some()
+        && !crate::billing::is_reserved_stream(super::route_stream_name(&route))
+    {
+        return Err(Box::new(unavailable_no_view(principal)));
+    }
     if let Some(refusal) = foreign_create(state, principal, method, path) {
         return Err(Box::new(refusal));
     }
@@ -42,16 +68,16 @@ pub(crate) async fn admit(
 }
 
 /// The `409 not_stream_owner` for a non-create queue request whose shard the
-/// ring gives another instance, answered before project admission (edge #285).
+/// ring gives another instance, answered before project admission (edge #285, #330).
 /// Queues never split, so the ring alone decides ownership with no store read.
-// mt-lint: allow(name-param-shared-core): queue ingress name, qualified with the verified principal's project immediately below
-pub(crate) fn foreign_queue(
+// mt-lint: allow(name-param-shared-core): queue ingress name, qualified with the caller's tenant immediately below
+pub(crate) fn foreign_queue_tenant(
     state: &AppState,
-    principal: &RequestPrincipal,
+    tenant: &crate::tenant::ProjectId,
     name: &str,
 ) -> Option<Response> {
-    // mt-lint: allow(stream-ref-construction): ingress — the queue's name qualified with the verified principal's project, as product::queues does
-    let sref = principal.project_id.stream_ref(name);
+    // mt-lint: allow(stream-ref-construction): ingress — the queue's name qualified with the resolved tenant, as product::queues does
+    let sref = tenant.stream_ref(name);
     let owner = foreign_shard(state, &sref)?;
     Some(not_stream_owner(&owner))
 }
@@ -181,6 +207,9 @@ fn foreign_create(
     else {
         return None;
     };
+    if crate::billing::is_reserved_stream(&name) {
+        return None;
+    }
     let tenant = principal
         .map(|p| &p.project_id)
         // mt-lint: allow(state-tenant-read): Off/Shadow single-tenant posture (Stage 5d) — enforce-mode requests always carry a principal
@@ -226,6 +255,9 @@ pub(super) fn creation_error(
     };
     let (code, is_foreign) = match error.code {
         "not_ring_owner" => ("not_stream_owner", true),
+        other if error.kind == F::Opening && other != "catalog_unavailable" => {
+            ("temporarily_unavailable", false)
+        }
         other => (other, false),
     };
     let retryable = is_foreign
@@ -431,5 +463,55 @@ mod tests {
         let mjson: serde_json::Value = serde_json::from_slice(&mbody).unwrap();
         assert_eq!(mjson["error"]["code"].as_str(), Some("config_mismatch"));
         assert_eq!(mjson["error"]["retryable"].as_bool(), Some(false));
+    }
+
+    /// Edge change #330: `unavailable_no_view` answers `503 temporarily_unavailable`
+    /// with `Retry-After: 1`, and `creation_error` normalizes shard-opening codes
+    /// (`no_ring_view`, `shard_opening`) to `503 temporarily_unavailable` while
+    /// preserving `catalog_unavailable` (also with `Retry-After: 1`).
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn viewless_and_opening_creation_errors_render_503_with_retry_after() {
+        let resp = super::unavailable_no_view(None);
+        assert_eq!(resp.status().as_u16(), 503);
+        assert_eq!(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json["error"]["code"].as_str(),
+            Some("temporarily_unavailable")
+        );
+        assert_eq!(json["error"]["retryable"].as_bool(), Some(true));
+
+        for (in_code, want_code) in [
+            (crate::ownership::NO_VIEW, "temporarily_unavailable"),
+            ("catalog_unavailable", "catalog_unavailable"),
+        ] {
+            let r = creation_error(
+                CreationError {
+                    kind: CreationFailure::Opening,
+                    code: in_code,
+                    message: "retry".into(),
+                    owner: None,
+                    retry_after: Some(1),
+                },
+                None,
+            );
+            assert_eq!(r.status().as_u16(), 503);
+            assert_eq!(
+                r.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+                Some("1")
+            );
+            let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(v["error"]["code"].as_str(), Some(want_code));
+            assert_eq!(v["error"]["retryable"].as_bool(), Some(true));
+        }
     }
 }

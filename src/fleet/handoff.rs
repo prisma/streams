@@ -559,7 +559,9 @@ async fn mirror(
         // The document's own ring over the tick's last candidates (§22 C2).
         let ring = state.fleet.standing().ring_of(doc);
         let active = ring.unwrap_or_else(|| state.ownership.ring_active());
+        let prev = state.ownership.view();
         state.ownership.set_view(active, entries.collect());
+        super::view::expire_if_view_changed(&state.ownership, &state.registry, &prev);
         let tag = super::view::tag_of(version);
         state.fleet.standing().tags().set(tag);
     }

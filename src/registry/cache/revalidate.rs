@@ -50,15 +50,23 @@ impl DescriptorCache {
     }
 
     /// Age every currently cached entry past the TTL while preserving its ETag,
-    /// so the next read revalidates with `If-None-Match` (`304` if unchanged)
-    /// instead of trusting a pre-transition cache entry across a topology
-    /// transition.
+    /// and advance each slot's generation so any pre-transition fetch in flight
+    /// cannot settle a stale descriptor as `Fresh` after the transition.
     pub(super) fn expire_entries(&self) {
         let mut slots = self.slots();
+        let mut next_gen = slots.last_generation;
+        let mut old_gens = Vec::with_capacity(slots.by_ref.len());
         for slot in slots.by_ref.values_mut() {
             if let Some(entry) = slot.entry.as_mut() {
                 entry.at = None;
             }
+            old_gens.push(slot.generation);
+            next_gen = next_gen.wrapping_add(1);
+            slot.generation = next_gen;
+        }
+        slots.last_generation = next_gen;
+        for old in old_gens {
+            slots.in_flight.remove(&old);
         }
     }
 }
@@ -315,5 +323,36 @@ mod tests {
             "expired present slot must send If-None-Match and renew on 304"
         );
         assert_eq!(reg.held_descriptor(&present).map(|(_, f)| f), Some(true));
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn in_flight_fetch_before_expire_entries_cannot_settle_fresh() {
+        let cache = super::DescriptorCache::new(std::time::Duration::from_secs(30));
+        let sref = ts("race-expire");
+        let started = tokio::sync::Notify::new();
+        let release = tokio::sync::Notify::new();
+        let fetched = super::Fetched {
+            desc: Some(super::StreamDesc::try_from(desc("race-expire", EPOCH, false)).unwrap()),
+            etag: Some("e1".into()),
+        };
+        let fetch = cache.fill_arc(&sref, async |_| {
+            started.notify_one();
+            release.notified().await;
+            Ok::<_, ()>(Some(fetched))
+        });
+        let expire = async {
+            started.notified().await;
+            // View change expires entries while the pre-transition fetch is in flight.
+            cache.expire_entries();
+            release.notify_one();
+        };
+        let (res, ()) = futures_util::future::join(fetch, expire).await;
+        let returned = res.unwrap().unwrap();
+        assert!(!returned.sealed);
+        // The pre-transition fetch must NOT have settled as Fresh in the cache.
+        assert!(
+            cache.peek(&sref).is_none_or(|(_, fresh)| !fresh),
+            "in-flight fetch started before expire_entries must not settle as Fresh"
+        );
     }
 }

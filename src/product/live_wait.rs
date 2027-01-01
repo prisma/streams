@@ -140,6 +140,9 @@ async fn admitted(state: &Arc<AppState>, project: String, req: axum::extract::Re
             &tenant,
         );
     }
+    if state.ownership.awaits_view() {
+        return super::ownership::unavailable_no_view(principal.as_ref());
+    }
     let _slot = match project_admission(state, principal.as_ref()) {
         Ok(slot) => slot,
         Err(refusal) => return refusal,

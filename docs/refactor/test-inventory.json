@@ -6458,6 +6458,17 @@
     "scenarios": []
   },
   {
+    "name": "a_viewless_fleet_node_refuses_all_data_plane_routes_without_caching_or_mutating",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "f8c042c5a49f88d67edc8c9163203357e041c9faa37389622f0d966a5ded7a94",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/shard_ownership.rs",
+    "scenarios": []
+  },
+  {
     "name": "a_wait_names_the_moves_that_did_not_start",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -8046,7 +8057,7 @@
     "attributes": [
       "#[test]"
     ],
-    "function_sha256": "15a5ef92566be4df0b4ed4fc70342b136b4d6b02c91158eb5b23e32801caf867",
+    "function_sha256": "8a488efa9456613df4890fdfb4d78249073286657aae4a4b86c84015173ac91b",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_product.rs",
@@ -9254,6 +9265,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_workload.rs",
+    "scenarios": []
+  },
+  {
+    "name": "internal_segment_routes_refuse_503_no_ring_view_while_awaiting_fleet_view",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "5124959b3d66962d7dbd897222c7d54444655d386be411fa590ee3323fef5b2c",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/seal_fence_receiver.rs",
     "scenarios": []
   },
   {
@@ -10774,6 +10796,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/parked_waits.rs",
+    "scenarios": []
+  },
+  {
+    "name": "outbox_sweep_skips_while_awaiting_fleet_view",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "67dc6e088168ef8c9bef01ee62077815102846d64b0e0baf0d8ce764c28d0c40",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/billing_readiness.rs",
     "scenarios": []
   },
   {
@@ -12933,11 +12966,33 @@
     "scenarios": []
   },
   {
+    "name": "segment_heat_refuses_503_no_ring_view_while_awaiting_fleet_view",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "d02e78b6bc8429d909ff1d0a65f998a32a6f491ae99ecdbdea5bf5a9b499b45b",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/scaler_merge_probe.rs",
+    "scenarios": []
+  },
+  {
     "name": "segment_lanes_endpoint_guards_key_liveness_staleness_and_cache_refresh",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
     "function_sha256": "33ae4dbff98c131ad1e72b45efdcba8df860facb611a84a5db55363111260fb2",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/segment_lanes.rs",
+    "scenarios": []
+  },
+  {
+    "name": "segment_lanes_refuses_503_no_ring_view_while_awaiting_fleet_view",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "dc2b81bf310cf88d1e78fcaa65964766e1496bf44a0d9ee5c2b27750afb32379",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/segment_lanes.rs",
@@ -14809,6 +14864,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_subscription.rs",
+    "scenarios": []
+  },
+  {
+    "name": "viewless_product_admit_guards_valid_routes_only_and_foreign_queue_routes_in_off_mode",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "09bfa5c1dcc364b10d584217b27d7d9bf3cfbf922a8081ba7912fb5874129b56",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/quota_tracker.rs",
     "scenarios": []
   },
   {

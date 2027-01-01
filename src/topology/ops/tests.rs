@@ -125,7 +125,13 @@ async fn handle_release_split_caches_drops_block_cache_and_retained_descriptors(
     registry.expire_cache_for_tests(&hot_exp);
     assert!(registry.held_descriptor(&hot_exp).is_some());
 
+    assert!(handle.registry().is_none());
     handle.attach_caches(cache.clone(), registry.clone());
+    assert!(
+        handle
+            .registry()
+            .is_some_and(|r| std::ptr::eq(r, registry.as_ref()))
+    );
     handle.release_split_caches("op-1").await;
     assert_eq!(cache.releases(), 1);
     assert_eq!(registry.retained_bytes(), 0);

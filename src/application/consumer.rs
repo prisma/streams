@@ -90,9 +90,9 @@ impl From<crate::shard_directory::ResolveError> for ConsumerFailure {
                     "another instance owns the stream's root shard; retry through the router",
                 )
             },
-            ResolveError::Opening { code, .. } => unavailable(
+            ResolveError::Opening { .. } => unavailable(
                 FailureClass::Unavailable,
-                code,
+                "temporarily_unavailable",
                 "shard not currently serving here; retry",
             ),
             ResolveError::OpenFailed { prefix, error } => unavailable(

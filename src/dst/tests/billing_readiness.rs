@@ -393,3 +393,32 @@ async fn internal_segment_close_refuses_missing_target_headers() {
     assert_eq!(status, 401);
     rig.shutdown().await;
 }
+
+/// Edge change #330: `telemetry_loop::sweep_if_ready` skips outbox/debt sweeps
+/// while a fleet node awaits its first published ring view, and resumes
+/// sweeping once a view is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn outbox_sweep_skips_while_awaiting_fleet_view() {
+    let options = HttpRigOptions {
+        instance: Some("solo".into()),
+        fleet_store: Some(mem()),
+        ..Default::default()
+    };
+    let rig = http_rig_build(mem(), RigRuntime::first(), options).await;
+    assert!(rig.state.ownership.awaits_view());
+    crate::billing::telemetry_loop::sweep_if_ready(&rig.state).await;
+    assert_eq!(
+        rig.state.billing.next_sweep_cycle(),
+        0,
+        "sweep_if_ready must not invoke sweep_owned_outboxes while viewless"
+    );
+    rig.state.ownership.set_ring_active(vec!["solo".into()]);
+    assert!(!rig.state.ownership.awaits_view());
+    crate::billing::telemetry_loop::sweep_if_ready(&rig.state).await;
+    assert_eq!(
+        rig.state.billing.next_sweep_cycle(),
+        2,
+        "sweep_if_ready must run sweep_owned_outboxes once a ring view is published"
+    );
+    rig.shutdown().await;
+}

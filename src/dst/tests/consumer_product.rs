@@ -342,6 +342,15 @@ fn consumer_error_mappings_separate_transient_503_from_corrupt_500() {
     use crate::shard::AppendErr;
     use crate::shard_directory::ResolveError;
 
+    let opening = ConsumerFailure::from(ResolveError::Opening {
+        prefix: "0".into(),
+        code: crate::ownership::NO_VIEW,
+        retry_after_secs: 1,
+    });
+    assert_eq!(
+        (opening.class, opening.code, opening.retryable),
+        (FailureClass::Unavailable, "temporarily_unavailable", true)
+    );
     let open = ConsumerFailure::from(ResolveError::OpenFailed {
         prefix: "0".into(),
         error: "s3 down".into(),

@@ -91,10 +91,7 @@ pub(super) fn table() -> Router<Arc<AppState>> {
         // Peers relay here when a lineage crosses instances; the public
         // raw route keeps rejecting ?key= (audit P0 standards isolation).
         .route("/v1/internal/segment-read/{*name}", get(segment_read))
-        .route(
-            "/v1/internal/segment-close/{*name}",
-            post(super::internal_segment_close),
-        )
+        .route("/v1/internal/segment-close/{*name}", post(segment_close))
         .route("/v1/internal/seal-fence/{*name}", post(internal_seal_fence))
         .route("/v1/internal/segment-scan/{*name}", get(segment_scan))
         .route(
@@ -127,12 +124,30 @@ struct SealFenceReply {
     closed: bool,
 }
 
+/// Raw `503 no_ring_view` (`Retry-After: 1`) while a fleet node awaits its first
+/// published ring view (edge change #330).
+pub(super) fn no_ring_view() -> Response {
+    let mut resp = super::err_resp(
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::ownership::NO_VIEW,
+        "shard not currently serving here; retry",
+    );
+    resp.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static("1"),
+    );
+    resp
+}
+
 /// A peer read page, through the peer read hop ([`super::forward::peer_hop`]). The request goes
 /// to the route's own handler whole, so this wrapper reads no part of it but its headers.
 async fn segment_read(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let headers = request.headers().clone();
     let operation = InternalOperation::SegmentRead;
     let authorized = super::fleet_operation_authorized(&state, &headers, operation);
+    if authorized && state.ownership.awaits_view() {
+        return no_ring_view();
+    }
     let route = Handler::call(super::internal_segment_read, request, state.clone());
     super::forward::peer_hop(&state, &headers, authorized, route).await
 }
@@ -143,8 +158,22 @@ async fn segment_scan(State(state): State<Arc<AppState>>, request: Request) -> R
     let headers = request.headers().clone();
     let operation = InternalOperation::SegmentScan;
     let authorized = super::fleet_operation_authorized(&state, &headers, operation);
+    if authorized && state.ownership.awaits_view() {
+        return no_ring_view();
+    }
     let route = Handler::call(super::internal_segment_scan, request, state.clone());
     super::forward::peer_hop(&state, &headers, authorized, route).await
+}
+
+/// A relayed segment close, guarded against viewless cold-boot reads (edge change #330).
+async fn segment_close(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let operation = InternalOperation::SegmentClose;
+    if super::fleet_operation_authorized(&state, request.headers(), operation)
+        && state.ownership.awaits_view()
+    {
+        return no_ring_view();
+    }
+    Handler::call(super::internal_segment_close, request, state).await
 }
 
 /// NEXT-WORK §5 F1-a: the RECEIVER of a relayed seal fence. A takeover
@@ -167,6 +196,9 @@ async fn internal_seal_fence(
 ) -> Response {
     if !super::fleet_operation_authorized(&state, &headers, InternalOperation::SealFence) {
         return super::internal_unauthorized();
+    }
+    if state.ownership.awaits_view() {
+        return no_ring_view();
     }
     let sref = match super::internal_sref(&headers, &name) {
         Ok(sref) => sref,

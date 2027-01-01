@@ -120,6 +120,23 @@ fn raw_authorized(state: &AppState, method: &Method, presented: Option<&str>) ->
     })
 }
 
+const RAW_NO_VIEW_BODY: &[u8] =
+    br#"{"error":{"code":"no_ring_view","message":"shard not currently serving here; retry"}}"#;
+
+fn raw_no_ring_view() -> Response {
+    use axum::http::HeaderValue;
+    let mut resp = Response::new(axum::body::Body::from(RAW_NO_VIEW_BODY));
+    *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 async fn raw_guard(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
@@ -134,6 +151,15 @@ async fn raw_guard(
     let authorized = raw_authorized(&state, req.method(), presented);
     let canonical = crate::tenant::CanonicalStreamName::new(&name).is_ok();
     if authorized && canonical && req.method() != Method::OPTIONS {
+        if !crate::billing::is_reserved_stream(&name)
+            && matches!(
+                *req.method(),
+                Method::GET | Method::HEAD | Method::PUT | Method::POST | Method::DELETE
+            )
+            && state.ownership.awaits_view()
+        {
+            return raw_no_ring_view();
+        }
         // mt-lint: allow(raw-adapter-sref): the raw surface's own route layer, deriving the identity stream_entry_inner derives for the same path
         let sref = state.deployment.raw_adapter_sref(&name);
         // An unreadable registry decides nothing here: the raw handler

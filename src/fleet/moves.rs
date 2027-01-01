@@ -543,7 +543,7 @@ impl Overrides {
         }
         let (_, _, my_lag) = state.fleet_pressure();
         tracing::info!("rebalancer: moving shard {prefix} -> {to} (absorb lag {my_lag}s)");
-        super::view::installed(&state.fleet, &state.ownership, &next);
+        super::view::installed(&state.fleet, &state.ownership, Some(&state.registry), &next);
         // A wedged shard stops serving at once: the new owner fences the log on its first routed
         // request.
         state.shards.retire(

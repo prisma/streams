@@ -76,6 +76,10 @@ impl Handle {
         });
     }
 
+    pub(crate) fn registry(&self) -> Option<&crate::registry::Registry> {
+        self.caches.get().map(|c| c.registry.as_ref())
+    }
+
     /// Release the shared block cache, sweep expired hot descriptor slots, and
     /// spill retained descriptors to disk before split children open.
     pub(crate) async fn release_split_caches(&self, op_id: &str) {

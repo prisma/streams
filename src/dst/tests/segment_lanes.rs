@@ -603,3 +603,40 @@ async fn segment_lanes_skips_archive_on_bad_headers_and_resolves_archived_predec
     assert_eq!(v["duplicate"], true, "archived producer must dedupe: {v}");
     engine_shutdown(&state).await;
 }
+
+/// Edge change #330: `GET /v1/internal/segment-lanes` on a viewless fleet node
+/// answers `503 no_ring_view` + `Retry-After: 1` before touching `DescriptorCache`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn segment_lanes_refuses_503_no_ring_view_while_awaiting_fleet_view() {
+    let opts = super::fixture_http::HttpRigOptions {
+        instance: Some("inst-viewless".into()),
+        fleet_store: Some(mem()),
+        ..Default::default()
+    };
+    let rig = super::fixture_http::http_rig_build(
+        mem(),
+        super::fixture_runtime::RigRuntime::first(),
+        opts,
+    )
+    .await;
+    let auth = [("authorization", "Bearer dst-internal-token")];
+    let (st, h, body) = hreq(
+        rig.addr,
+        "GET",
+        "/v1/internal/segment-lanes/any-stream?key=00000000000000000000000000000000",
+        &auth,
+        b"",
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    assert_eq!(
+        (
+            st,
+            h.get("retry-after").map(String::as_str),
+            v["error"]["code"].as_str()
+        ),
+        (503, Some("1"), Some(crate::ownership::NO_VIEW)),
+        "segment-lanes while viewless: {v}"
+    );
+    engine_shutdown(&rig.state).await;
+}

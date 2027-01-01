@@ -778,3 +778,94 @@ async fn put_create_revalidates_cached_live_descriptor_after_remote_tombstone() 
     super::fixture_http::engine_shutdown(&a).await;
     super::fixture_http::engine_shutdown(&b).await;
 }
+
+/// Edge change #330: while a fleet node awaits its first published ring view,
+/// `product::ownership::admit` refuses every valid non-reserved stream route
+/// with `503 temporarily_unavailable` (`Retry-After: 1`) without admitting or
+/// tracking the project, while letting unrecognized paths, unresolved methods,
+/// and reserved streams pass through to their own `404`/`405`/`403` refusals.
+/// Once a view is known, `foreign_queue_tenant` also refuses non-owner queue
+/// requests in `Off` mode (without a principal).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn viewless_product_admit_guards_valid_routes_only_and_foreign_queue_routes_in_off_mode() {
+    use axum::http::Method;
+    let options = HttpRigOptions {
+        instance: Some("inst-a".into()),
+        fleet_store: Some(mem()),
+        ..Default::default()
+    };
+    let rig = http_rig_build(mem(), RigRuntime::first(), options).await;
+    assert!(rig.state.ownership.awaits_view());
+    let p = principal(0);
+
+    // Valid non-reserved stream route is refused 503 with Retry-After: 1,
+    // without admitting or tracking the project.
+    let Err(err) = crate::product::ownership::admit(&rig.state, Some(&p), &Method::GET, "s1").await
+    else {
+        panic!("viewless valid route must refuse 503");
+    };
+    assert_eq!(err.status().as_u16(), 503);
+    assert_eq!(
+        err.headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(rig.state.quotas.stats().0, 0, "project must not be tracked");
+
+    // Unrecognized path, unresolved method on valid route, and reserved stream
+    // must NOT be intercepted as 503 by the viewless guard.
+    for (method, path) in [
+        (Method::GET, ".."),
+        (Method::PATCH, "s1"),
+        (Method::GET, "_usage"),
+        (Method::POST, "_usage/records"),
+    ] {
+        let guard = crate::product::ownership::admit(&rig.state, Some(&p), &method, path)
+            .await
+            .expect("invalid/unresolved/reserved route must bypass viewless 503");
+        drop(guard);
+    }
+
+    // Publish a 2-shard ring view and verify `foreign_queue_tenant` refuses
+    // non-owner queues without requiring an enforce-mode principal.
+    let two = crate::config::validation::InitialShards::new(2)
+        .unwrap()
+        .topology(1 << 20);
+    let now = rig.state.runtime.clock.monotonic();
+    assert!(rig.state.shards.install(two.shards, None, now));
+    rig.state
+        .ownership
+        .set_ring_active(vec!["inst-a".into(), "inst-b".into()]);
+    rig.state.ownership.set_override("0", "inst-a");
+    rig.state.ownership.set_override("1", "inst-b");
+    assert!(!rig.state.ownership.awaits_view());
+
+    let tenant = rig.state.deployment.deployment_tenant();
+    let foreign_q = stream_for_shard_1(&rig.state, tenant, "off-q");
+    let refused = crate::product::ownership::foreign_queue_tenant(&rig.state, tenant, &foreign_q)
+        .expect("foreign queue on shard 1 must refuse 409");
+    assert_eq!(refused.status().as_u16(), 409);
+    assert_eq!(
+        refused
+            .headers()
+            .get("streams-replay-to")
+            .and_then(|v| v.to_str().ok()),
+        Some("inst-b")
+    );
+    let local_q = (0..128)
+        .map(|i| format!("local-q-{i}"))
+        .find(|n| {
+            let sref = tenant.stream_ref(n);
+            rig.state
+                .shards
+                .prefix_for(&crate::crypto::RouteHash::for_stream(&sref).0)
+                == "0"
+        })
+        .expect("queue hashing to shard 0");
+    assert!(
+        crate::product::ownership::foreign_queue_tenant(&rig.state, tenant, &local_q).is_none()
+    );
+
+    rig.shutdown().await;
+}

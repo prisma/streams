@@ -27,6 +27,16 @@ const TERMINAL_ROUND_MAX: Duration = Duration::from_secs(5);
 /// with no `_ops_metrics` point due takes a snapshot for them alone.
 const ALERT_EVALUATION_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Edge change #330: skip outbox/replaced-debt sweeps while a fleet node awaits
+/// its first ring view so cold-boot background sweeps never populate
+/// `DescriptorCache` or drop debts before ownership is known.
+pub(crate) async fn sweep_if_ready(st: &Arc<crate::http::AppState>) {
+    if st.ownership.awaits_view() {
+        return;
+    }
+    sweep_owned_outboxes(st).await;
+}
+
 /// The drainer task: every TELEMETRY_DRAIN_SECS (default 8), one drain
 /// round. Errors log and retry — the durable outbox holds the truth.
 pub(crate) fn spawn_telemetry(
@@ -53,7 +63,7 @@ pub(crate) fn spawn_telemetry(
                         if let Err(e) = open_read_spool(&st).await {
                             tracing::error!("read spool open failed: {e}");
                         }
-                        sweep_owned_outboxes(&st).await;
+                        sweep_if_ready(&st).await;
                     } => {}
                 }
                 let sweep_secs: u64 = st.config.billing.outbox_sweep_secs;
@@ -65,7 +75,7 @@ pub(crate) fn spawn_telemetry(
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return crate::tasks::TaskResult::Done,
-                        _ = sweep_owned_outboxes(&st) => {}
+                        _ = sweep_if_ready(&st) => {}
                     }
                 }
             },

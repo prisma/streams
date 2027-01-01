@@ -114,6 +114,9 @@ pub(super) async fn segment_lanes(
     {
         return super::super::internal_unauthorized();
     }
+    if state.ownership.awaits_view() {
+        return super::no_ring_view();
+    }
     let sref = match super::super::internal_sref(&headers, &name) {
         Ok(sref) => sref,
         Err(refused) => return refused,

@@ -518,6 +518,9 @@ fn creation_failure(e: super::creation::CreationError) -> QueueFailure {
     let (code, is_foreign) = match e.code {
         "config_mismatch" => ("queue_config_conflict", false),
         "not_ring_owner" => ("not_stream_owner", true),
+        other if e.kind == F::Opening && other != "catalog_unavailable" => {
+            ("temporarily_unavailable", false)
+        }
         code => (code, false),
     };
     let mut f = fail(class, code, e.message);
@@ -577,9 +580,9 @@ fn ownership(error: crate::shard_directory::ResolveError) -> QueueFailure {
             f.owner = Some(owner);
             f
         }
-        ResolveError::Opening { code, .. } => fail(
+        ResolveError::Opening { .. } => fail(
             FailureClass::Unavailable,
-            code,
+            "temporarily_unavailable",
             "shard not currently serving here; retry",
         ),
         ResolveError::OpenFailed { prefix, error } => fail(
