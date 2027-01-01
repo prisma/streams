@@ -514,3 +514,45 @@ async fn cut_resume_never_skips_a_durable_record() {
     }
     engine_shutdown(&state).await;
 }
+
+/// Edge change #331: appending on a cold instance with a stale cached descriptor
+/// re-verifies the descriptor after the lazy shard open expires the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn append_post_open_revalidation_rejects_remotely_deleted_stream() {
+    let store = mem();
+    let (sa, aa) = http_rig(store.clone()).await;
+    let (sb, ab) = http_rig(store).await;
+    let jh = [
+        ("content-type", "application/json"),
+        ("prisma-encryption-key", PRISMA_KEY),
+    ];
+    let key = [("prisma-encryption-key", PRISMA_KEY)];
+    assert_eq!(
+        preq(
+            aa,
+            "PUT",
+            "/v1/streams/pf-del",
+            &jh,
+            br#"{"format":{"kind":"json"}}"#
+        )
+        .await
+        .0,
+        201
+    );
+    // Warm B's descriptor cache while B's shard is cold.
+    assert_eq!(
+        preq(ab, "GET", "/v1/streams/pf-del", &key, b"").await.0,
+        200
+    );
+    assert_eq!(sb.shards.open_count(), 0);
+    // Delete remotely on A while B still holds the cached live descriptor.
+    assert_eq!(
+        preq(aa, "DELETE", "/v1/streams/pf-del", &key, b"").await.0,
+        204
+    );
+    // Append on B triggers lazy open -> cache expiry -> verify_post_open_target -> 404.
+    let (st, _, body) = preq(ab, "POST", "/v1/streams/pf-del/records", &jh, br#"{"x":1}"#).await;
+    assert_eq!(st, 404, "{}", String::from_utf8_lossy(&body));
+    engine_shutdown(&sa).await;
+    engine_shutdown(&sb).await;
+}

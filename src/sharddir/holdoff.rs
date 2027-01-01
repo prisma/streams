@@ -12,10 +12,51 @@
 //! request after a sweep close met 503 `shard_moving` with a Retry-After of
 //! up to a minute.
 
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
-use super::{HOLDOFF_BASE, SHORT_LIVED, holdoff_for};
+use super::{HOLDOFF_BASE, OpenGate, OpenOutcome, SHORT_LIVED, holdoff_for};
 use crate::shard_directory::RetirementReason;
+
+impl OpenGate {
+    /// Non-opening local shard-availability probe (edge change #331): returns
+    /// `Some((code, retry_after_secs))` when this instance is stopping, the
+    /// prefix is closing/reaping, in anti-flap holdoff, or its resident engine
+    /// is already closed; `None` when actively serving, in-flight opening, or
+    /// cold (never opens a cold shard).
+    pub(crate) fn unavailable_verdict(&self, prefix: &str) -> Option<(&'static str, u64)> {
+        if self.inner.stopping.load(Ordering::SeqCst) {
+            return Some(("shard_closing", 1));
+        }
+        if let Some(verdict) = self.gate_unavailable_verdict(prefix) {
+            return Some(verdict);
+        }
+        let Ok(shards) = self.inner.shards.read() else {
+            return Some(("shard_closing", 1));
+        };
+        shards
+            .get(prefix)
+            .is_some_and(|r| r.engine.is_closed())
+            .then_some(("shard_closing", 1))
+    }
+
+    fn gate_unavailable_verdict(&self, prefix: &str) -> Option<(&'static str, u64)> {
+        let Ok(st) = self.inner.st.lock() else {
+            return Some(("shard_closing", 1));
+        };
+        let g = st.get(prefix)?;
+        if g.reaping || g.closing.as_ref().is_some_and(|e| !e.terminated()) {
+            return Some(("shard_closing", 1));
+        }
+        match g.holdoff_verdict(Instant::now()) {
+            Some(OpenOutcome::Wait {
+                code,
+                retry_after_secs,
+            }) => Some((code, retry_after_secs)),
+            _ => None,
+        }
+    }
+}
 
 /// How a resident left the serving map.
 #[derive(Clone, Copy, Debug)]
@@ -280,5 +321,57 @@ mod tests {
             (u32::MAX, HOLDOFF_BASE)
         );
         assert_eq!(holdoff_for(5), Duration::from_secs(60), "the cap");
+    }
+
+    /// Edge change #331: `OpenGate::unavailable_verdict` returns `None` when
+    /// cold or healthy resident, `("shard_moving", secs)` during active holdoff,
+    /// and `("shard_closing", 1)` when stopping or closing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+    async fn unavailable_verdict_covers_cold_healthy_holdoff_closing_and_stopping() {
+        let dir = directory();
+        assert_eq!(
+            dir.unavailable_here(PREFIX),
+            None,
+            "cold prefix is available"
+        );
+        open(&dir).await;
+        assert_eq!(
+            dir.unavailable_here(PREFIX),
+            None,
+            "healthy resident is available"
+        );
+        retired(&dir, RetirementReason::OwnershipMoved);
+        // Wait for the close to finish so only the holdoff remains active.
+        let mut tries = 0;
+        while dir.unavailable_here(PREFIX) == Some(("shard_closing", 1)) && tries < 40 {
+            tries += 1;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let verdict = dir.unavailable_here(PREFIX);
+        assert!(
+            matches!(verdict, Some(("shard_moving", s)) if s >= 1),
+            "holdoff prefix must report shard_moving after close settles: {verdict:?}"
+        );
+        forget_holdoff(&dir);
+        assert_eq!(dir.unavailable_here(PREFIX), None);
+        // Reaping without an active closing engine still reports shard_closing.
+        {
+            let gate = dir.gate_for_tests();
+            let mut st = gate.inner.st.lock().unwrap();
+            st.entry(PREFIX.into()).or_default().reaping = true;
+        }
+        assert_eq!(dir.unavailable_here(PREFIX), Some(("shard_closing", 1)));
+        {
+            let gate = dir.gate_for_tests();
+            let mut st = gate.inner.st.lock().unwrap();
+            st.entry(PREFIX.into()).or_default().reaping = false;
+        }
+        assert_eq!(dir.unavailable_here(PREFIX), None);
+        dir.shutdown(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(
+            dir.unavailable_here(PREFIX),
+            Some(("shard_closing", 1)),
+            "stopping gate must report shard_closing"
+        );
     }
 }

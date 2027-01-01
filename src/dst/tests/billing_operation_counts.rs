@@ -78,12 +78,12 @@ async fn park_append<T: Send + 'static>(
     name: &str,
     request: impl std::future::Future<Output = T> + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
-    let before = crate::failpoints::parked(Fp::AppendBeforeEnqueue, name);
-    crate::failpoints::park_append_before_enqueue(name);
+    let before = crate::failpoints::parked(Fp::AppendAfterResolve, name);
+    crate::failpoints::park_append_after_resolve(name);
     let handle = tokio::spawn(request);
     let mut arrived = false;
     for _ in 0..300 {
-        if crate::failpoints::parked(Fp::AppendBeforeEnqueue, name) > before {
+        if crate::failpoints::parked(Fp::AppendAfterResolve, name) > before {
             arrived = true;
             break;
         }
@@ -105,7 +105,7 @@ async fn an_append_counts_when_its_descriptor_cannot_be_read_again() {
     let path = "/v1/streams/opcreread/records";
     let append = park_append("opcreread", product_post(addr, path, &[], br#"{"n":1}"#)).await;
     state.registry.fail_next_get("opcreread");
-    crate::failpoints::release_append_before_enqueue("opcreread");
+    crate::failpoints::release_append_after_resolve("opcreread");
     let (st, _, body) = append.await.unwrap();
     assert_eq!(st, 200, "{body}");
     assert_eq!(
@@ -136,7 +136,7 @@ async fn raw_append_counts_when_its_descriptor_cannot_be_read_again() {
     )
     .await;
     state.registry.fail_next_get("opcrawreread");
-    crate::failpoints::release_append_before_enqueue("opcrawreread");
+    crate::failpoints::release_append_after_resolve("opcrawreread");
     let (st, _, body) = append.await.unwrap();
     assert_eq!(st, 204, "{}", String::from_utf8_lossy(&body));
     assert_eq!(

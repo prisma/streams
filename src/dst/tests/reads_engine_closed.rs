@@ -413,3 +413,109 @@ fn a_wrong_encryption_key_is_refused_by_read_authorization() {
     ));
     assert!(ReadService::authorize_read(&cmd(Some(right))).is_ok());
 }
+
+/// Edge change #331: `ReadService::refreshed_read` and `serve_read_sse`'s
+/// `resolve_sse_segment` reject deleted and recreated incarnations while
+/// serving live same-epoch streams after descriptor expiry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn post_open_revalidation_covers_refreshed_read_and_sse_segment() {
+    use crate::application::read::{ReadCommand, ReadFailure, ReadMode, ReadStart};
+    use crate::http::{ReadParams, SseSurface, serve_read_sse};
+
+    let (state, addr) = http_rig(mem()).await;
+    let jh = [JSON, KEY];
+    for s in ["re-live", "re-del", "re-rec"] {
+        assert_eq!(
+            preq(
+                addr,
+                "PUT",
+                &format!("/v1/streams/{s}"),
+                &jh,
+                br#"{"format":{"kind":"json"}}"#
+            )
+            .await
+            .0,
+            201
+        );
+    }
+    let key = crate::crypto::StreamKey::from_b64(PRISMA_KEY).unwrap();
+    let get = |n: &str| {
+        let sref = state.deployment.raw_adapter_sref(n);
+        let reg = state.registry.clone();
+        async move { reg.get(&sref).await.unwrap().unwrap() }
+    };
+    let (d_live, d_del, d_rec) = (
+        get("re-live").await,
+        get("re-del").await,
+        get("re-rec").await,
+    );
+    let _ = state
+        .registry
+        .update(&d_del.sref(), |p| p.deleted = true)
+        .await
+        .unwrap();
+    let _ = state
+        .registry
+        .update(&d_rec.sref(), |p| {
+            p.stream_epoch = "00000000000000000000000000000088".into();
+        })
+        .await
+        .unwrap();
+    state.registry.expire_shard_prefix("");
+
+    let cmd = |descriptor| ReadCommand {
+        descriptor,
+        key: Some(key.clone()),
+        start: ReadStart::Beginning,
+        selector: None,
+        mode: ReadMode::Replay,
+        visibility: crate::shard::Deliver::Durable,
+        max_bytes: 1 << 16,
+        tail_max_bytes: 1 << 16,
+        allow_remote: false,
+        refresh: true,
+    };
+    assert!(
+        state
+            .read_service()
+            .refreshed_read(cmd(d_live.clone()))
+            .await
+            .is_ok()
+    );
+    assert!(matches!(
+        state
+            .read_service()
+            .refreshed_read(cmd(d_del.clone()))
+            .await,
+        Err(ReadFailure::Missing)
+    ));
+
+    state.registry.expire_shard_prefix("");
+    let r_live = serve_read_sse(
+        state.clone(),
+        cmd(d_live),
+        ReadParams::default(),
+        SseSurface::Product,
+    )
+    .await;
+    assert_eq!(r_live.status().as_u16(), 200);
+    drop(r_live);
+    let r_del = serve_read_sse(
+        state.clone(),
+        cmd(d_del),
+        ReadParams::default(),
+        SseSurface::Product,
+    )
+    .await;
+    assert_eq!(r_del.status().as_u16(), 404);
+    let r_rec = serve_read_sse(
+        state.clone(),
+        cmd(d_rec),
+        ReadParams::default(),
+        SseSurface::Product,
+    )
+    .await;
+    assert_eq!(r_rec.status().as_u16(), 409);
+
+    engine_shutdown(&state).await;
+}

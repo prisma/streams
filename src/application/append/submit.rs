@@ -27,6 +27,68 @@ async fn seed_for_submit(
     predecessor::seed_on_handle(state, &target, req).await
 }
 
+/// Re-verify a cached descriptor after a lazy shard open or cache invalidation
+/// so an append never writes into a deleted, recreated, sealed, or split
+/// incarnation (edge change #331).
+async fn verify_post_open_target(
+    registry: &crate::registry::Registry,
+    desc: &StreamDesc,
+    is_close: bool,
+) -> Result<(), AppendFailure> {
+    let fresh = registry
+        .get_revalidated_all(&desc.sref())
+        .await
+        .map_err(|e| {
+            AppendFailure::new(
+                FailureClass::Unavailable,
+                AppendCode::ShardOpen,
+                e.to_string(),
+            )
+            .retry(1)
+        })?
+        .ok_or_else(|| {
+            AppendFailure::new(
+                FailureClass::Missing,
+                AppendCode::NotFound,
+                "stream not found",
+            )
+        })?;
+    if !crate::application::creation::desc_alive(&fresh) {
+        return if fresh.soft_deleted {
+            fail(FailureClass::Gone, AppendCode::Gone, "stream is expired")
+        } else {
+            fail(
+                FailureClass::Missing,
+                AppendCode::NotFound,
+                "stream not found",
+            )
+        };
+    }
+    if fresh.epoch() != desc.epoch() {
+        return fail(
+            FailureClass::Conflict,
+            AppendCode::TargetIncarnationChanged,
+            "stream incarnation changed",
+        );
+    }
+    if !is_close && fresh.sealed {
+        return fail(
+            FailureClass::Conflict,
+            AppendCode::Sealed,
+            "collection is sealed",
+        );
+    }
+    if fresh.segments != desc.segments {
+        return fail(
+            FailureClass::Unavailable,
+            AppendCode::SegmentTransition,
+            "stream segment map changed; retry",
+        )
+        .map_err(|e| e.retry(1));
+    }
+    Ok(())
+}
+
 pub(super) async fn submit(
     state: &AppendService,
     desc: &StreamDesc,
@@ -47,6 +109,14 @@ pub(super) async fn submit(
         Ok(e) => e,
         Err(e) => return Err(AppendFailure::from_resolve(e)),
     };
+    if !state.registry.is_fresh_match(desc) {
+        verify_post_open_target(
+            &state.registry,
+            desc,
+            matches!(req.finish, crate::shard::AppendFinish::Close),
+        )
+        .await?;
+    }
     #[cfg(test)]
     crate::failpoints::pause_append_after_resolve(name).await;
     // Round-13: bind this SEGMENT's durable-write pressure attribution
@@ -235,5 +305,94 @@ mod tests {
                 "append queue full"
             )
         );
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn verify_post_open_target_checks_liveness_epoch_seal_and_segments() {
+        use super::verify_post_open_target;
+        use crate::registry::{Registry, SealIntent, SealState, StreamDesc};
+        use crate::segmap::SegmentMap;
+        use std::sync::Arc;
+
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let cell = crate::tenant::CellId::new("submit-cell").unwrap();
+        let reg = Registry::new(store, &cell);
+        let base_p = crate::sse::feed::tests::test_desc("vpot").to_persisted();
+        let base = StreamDesc::try_from(base_p.clone()).unwrap();
+        let sref = base.sref();
+        let _ = reg.create(base_p.clone()).await.unwrap();
+
+        // Unchanged live stream passes.
+        assert!(verify_post_open_target(&reg, &base, false).await.is_ok());
+
+        // Sealing still allows admitted predecessors (and owed-final close) to land.
+        let _ = reg
+            .update(&sref, |p| {
+                p.seal_gen_counter = 1;
+                p.sealing = Some(SealState {
+                    operation_id: "op".into(),
+                    intent: SealIntent::default(),
+                    claimed_ms: 1,
+                    claim_generation: 1,
+                });
+            })
+            .await
+            .unwrap();
+        assert!(verify_post_open_target(&reg, &base, false).await.is_ok());
+        assert!(verify_post_open_target(&reg, &base, true).await.is_ok());
+
+        // Sealed rejects ordinary appends but permits idempotent close.
+        let _ = reg
+            .update(&sref, |p| {
+                p.sealing = None;
+                p.sealed = true;
+            })
+            .await
+            .unwrap();
+        let e = verify_post_open_target(&reg, &base, false)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, AppendCode::Sealed);
+        assert!(verify_post_open_target(&reg, &base, true).await.is_ok());
+
+        // Segment map transition rejects with SegmentTransition.
+        let _ = reg
+            .update(&sref, |p| {
+                p.sealed = false;
+                p.segments = Some(SegmentMap::initial("", 1));
+            })
+            .await
+            .unwrap();
+        let e = verify_post_open_target(&reg, &base, false)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, AppendCode::SegmentTransition);
+
+        // Changed incarnation rejects with TargetIncarnationChanged.
+        let _ = reg
+            .update(&sref, |p| {
+                p.segments = None;
+                p.stream_epoch = "00000000000000000000000000000099".into();
+            })
+            .await
+            .unwrap();
+        let e = verify_post_open_target(&reg, &base, false)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, AppendCode::TargetIncarnationChanged);
+
+        // Deleted stream rejects with NotFound.
+        let orig_epoch = base_p.stream_epoch;
+        let _ = reg
+            .update(&sref, |p| {
+                p.stream_epoch = orig_epoch.clone();
+                p.deleted = true;
+            })
+            .await
+            .unwrap();
+        let e = verify_post_open_target(&reg, &base, false)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, AppendCode::NotFound);
     }
 }

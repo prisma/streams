@@ -237,15 +237,24 @@ impl ReadService {
 
     /// Refresh is bounded to one attempt and must retain the exact project and
     /// incarnation. A replacement at the same name is never an implicit retry.
-    async fn refreshed_read(&self, mut command: ReadCommand) -> Result<ReadOutcome, ReadFailure> {
+    pub(crate) async fn refreshed_read(
+        &self,
+        mut command: ReadCommand,
+    ) -> Result<ReadOutcome, ReadFailure> {
         let original = command.descriptor;
-        self.registry.invalidate(&original.sref());
         let fresh = self
             .registry
-            .get(&original.sref())
+            .get_revalidated_all(&original.sref())
             .await
             .map_err(|e| ReadFailure::Storage(e.into()))?
             .ok_or(ReadFailure::Missing)?;
+        if !crate::application::creation::desc_alive(&fresh) {
+            return Err(if fresh.soft_deleted {
+                ReadFailure::Gone
+            } else {
+                ReadFailure::Missing
+            });
+        }
         if fresh.epoch() != original.epoch() {
             return Err(ReadFailure::ChangedIncarnation);
         }

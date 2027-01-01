@@ -64,6 +64,54 @@ impl ShardDirectory {
         self.resolve(&crate::topology::ops::route_of(prefix), adoption)
             .await
     }
+
+    /// Bind the instance's descriptor registry once at router construction so
+    /// shard open, fence/death, and retirement expire per-prefix descriptor
+    /// cache slots without changing `ShardDirectory::new_at` callers (edge #331).
+    pub(crate) fn bind_registry(&self, registry: &Arc<crate::registry::Registry>) {
+        self.inner.registry.get_or_init(|| Arc::downgrade(registry));
+    }
+
+    /// Non-opening local shard-availability probe for descriptor-only and
+    /// lifecycle routes (edge change #331): returns `Some((code, retry_after))`
+    /// when `prefix` is held by a planned move or unavailable in the open gate
+    /// (anti-flap holdoff, closing, reaping, stopping, or closed resident).
+    pub(crate) fn unavailable_here(&self, prefix: &str) -> Option<(&'static str, u64)> {
+        if self.inner.handoffs.holds(prefix) {
+            return Some(("shard_moving", 1));
+        }
+        self.inner.gate.unavailable_verdict(prefix)
+    }
+}
+
+/// Expire cached descriptors for `prefix` if a registry has been bound.
+pub(super) fn expire_shard(dir: &super::DirInner, prefix: &str) {
+    if let Some(reg) = dir.registry.get().and_then(std::sync::Weak::upgrade) {
+        reg.expire_shard_prefix(prefix);
+    }
+}
+
+/// Wrap the fenced shard opener so every successful shard open expires cached
+/// descriptors for `prefix` strictly after SlateDB's manifest CAS fence and
+/// before `ServingMap` publication (edge change #331).
+pub(super) fn expiring_opener(
+    inner: crate::sharddir::OpenFn,
+    dir: std::sync::Weak<super::DirInner>,
+) -> crate::sharddir::OpenFn {
+    let inner = Arc::new(inner);
+    Box::new(
+        move |prefix: String, inc: crate::sharddir::EngineIncarnation| {
+            let inner = inner.clone();
+            let dir = dir.clone();
+            Box::pin(async move {
+                let engine = inner(prefix.clone(), inc).await?;
+                if let Some(dir) = dir.upgrade() {
+                    expire_shard(&dir, &prefix);
+                }
+                Ok(engine)
+            })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -199,5 +247,29 @@ mod tests {
             })
         );
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn unavailable_here_and_expire_shard_track_gate_and_bound_registry() {
+        let (dir, _ownership, _calls) =
+            super::super::directory_tests::directory("inst-a", || anyhow::bail!("unused"));
+        assert_eq!(dir.unavailable_here("00"), None);
+        let raw_store = std::sync::Arc::new(object_store::memory::InMemory::new());
+        let cell = crate::tenant::CellId::new("cell-test").unwrap();
+        let reg = std::sync::Arc::new(crate::registry::Registry::new(raw_store, &cell));
+        dir.bind_registry(&reg);
+        let proj = crate::tenant::ProjectId::new("proj-test").unwrap();
+        let s00 = (0..128)
+            .map(|i| proj.stream_ref(&format!("r00-{i}")))
+            .find(|s| dir.prefix_for(&crate::crypto::RouteHash::for_stream(s).0) == "00")
+            .unwrap();
+        assert!(reg.get(&s00).await.unwrap().is_none());
+        assert_eq!(reg.held_descriptor(&s00).map(|(_, f)| f), Some(true));
+        super::expire_shard(&dir.inner, "00");
+        assert_eq!(reg.held_descriptor(&s00).map(|(_, f)| f), Some(false));
+        dir.shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(dir.unavailable_here("00"), Some(("shard_closing", 1)));
     }
 }

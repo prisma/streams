@@ -53,10 +53,23 @@ impl DescriptorCache {
     /// and advance each slot's generation so any pre-transition fetch in flight
     /// cannot settle a stale descriptor as `Fresh` after the transition.
     pub(super) fn expire_entries(&self) {
+        self.expire_matching(|_, _| true);
+    }
+
+    /// Age every cached entry matching `predicate` past the TTL while keeping
+    /// its ETag, and bump each matched slot's generation + clear `in_flight`
+    /// so no pre-transition fetch can settle `Fresh`.
+    pub(super) fn expire_matching(
+        &self,
+        predicate: impl Fn(&crate::tenant::TenantStreamRef, Option<&SlotEntry>) -> bool,
+    ) {
         let mut slots = self.slots();
         let mut next_gen = slots.last_generation;
-        let mut old_gens = Vec::with_capacity(slots.by_ref.len());
-        for slot in slots.by_ref.values_mut() {
+        let mut old_gens = Vec::new();
+        for (sref, slot) in slots.by_ref.iter_mut() {
+            if !predicate(sref, slot.entry.as_ref()) {
+                continue;
+            }
             if let Some(entry) = slot.entry.as_mut() {
                 entry.at = None;
             }
@@ -120,6 +133,106 @@ impl Registry {
     pub(crate) fn expire_entries(&self) {
         self.cache.expire_entries();
     }
+
+    /// Age every cached descriptor slot whose root route or any explicit split
+    /// segment falls within shard `prefix` (edge change #331), leaving slots on
+    /// unrelated shards `Fresh`.
+    pub(crate) fn expire_shard_prefix(&self, prefix: &str) {
+        let Some(range) = crate::keyspace::range::Range::parse(prefix) else {
+            self.cache.expire_entries();
+            return;
+        };
+        self.cache
+            .expire_matching(|sref, entry| slot_touches_range(sref, entry, &range));
+    }
+
+    /// Non-mutating peek of any cached present descriptor for `sref` without
+    /// touching S3 or claiming a cache slot (edge change #331).
+    pub(crate) fn peek_cached_desc(
+        &self,
+        sref: &crate::tenant::TenantStreamRef,
+    ) -> Option<StreamDesc> {
+        let slots = self.cache.slots();
+        let entry = slots.by_ref.get(sref).and_then(|s| s.entry.as_ref())?;
+        entry.desc.as_deref().cloned()
+    }
+
+    /// Whether `view` has the same persisted segment map as `stored`, ignoring
+    /// trailing archived segments attached in-memory by `Registry::lineage_view`
+    /// (edge change #331).
+    pub(crate) fn same_persisted_segments(
+        stored: Option<&crate::segmap::SegmentMap>,
+        view: Option<&crate::segmap::SegmentMap>,
+    ) -> bool {
+        match (stored, view) {
+            (None, None) => true,
+            (Some(s), Some(v)) => {
+                (
+                    s.version,
+                    s.next_seg_id,
+                    &s.pending,
+                    &s.archive_pages,
+                    Some(s.segments.as_slice()),
+                ) == (
+                    v.version,
+                    v.next_seg_id,
+                    &v.pending,
+                    &v.archive_pages,
+                    v.segments.get(..s.segments.len()),
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// O(1) in-memory freshness check after `resolve_routed` (edge change #331):
+    /// returns `true` iff `desc`'s slot is still `Fresh` in `DescriptorCache`
+    /// and matches `desc` on all lifecycle/routing fields (ignoring trailing
+    /// `lineage_view`-attached archived segments).
+    pub(crate) fn is_fresh_match(&self, desc: &StreamDesc) -> bool {
+        let slots = self.cache.slots();
+        let Some(entry) = slots
+            .by_ref
+            .get(&desc.sref())
+            .and_then(|s| s.entry.as_ref())
+        else {
+            return false;
+        };
+        if !entry.fresh(Instant::now(), slots.ttl) {
+            return false;
+        }
+        entry.desc.as_deref().is_some_and(|cached| {
+            cached.stream_epoch == desc.stream_epoch
+                && cached.deleted == desc.deleted
+                && cached.soft_deleted == desc.soft_deleted
+                && cached.sealed == desc.sealed
+                && cached.sealing == desc.sealing
+                && Self::same_persisted_segments(cached.segments.as_ref(), desc.segments.as_ref())
+        })
+    }
+}
+
+fn slot_touches_range(
+    sref: &crate::tenant::TenantStreamRef,
+    entry: Option<&SlotEntry>,
+    range: &crate::keyspace::range::Range,
+) -> bool {
+    let root =
+        crate::keyspace::EntityHash::from_stored(crate::crypto::RouteHash::for_stream(sref).0);
+    if range.contains(root) {
+        return true;
+    }
+    let Some(desc) = entry.and_then(|e| e.desc.as_deref()) else {
+        return false;
+    };
+    let Some(map) = desc.segments.as_ref() else {
+        return false;
+    };
+    map.segments.iter().any(|seg| {
+        range.contains(crate::keyspace::EntityHash::from_stored(
+            desc.segment_route(seg),
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -353,6 +466,98 @@ mod tests {
         assert!(
             cache.peek(&sref).is_none_or(|(_, fresh)| !fresh),
             "in-flight fetch started before expire_entries must not settle as Fresh"
+        );
+    }
+
+    #[tokio::test(crate = "crate::test_rt")]
+    async fn expire_shard_prefix_and_is_fresh_match_scope_by_prefix_and_fields() {
+        let raw_store = Arc::new(object_store::memory::InMemory::new());
+        let cell = crate::tenant::CellId::new("cell-test").unwrap();
+        let reg = crate::registry::Registry::new(raw_store, &cell);
+        let proj = crate::tenant::ProjectId::new("proj-test").unwrap();
+        let r0 = crate::keyspace::range::Range::parse("0").unwrap();
+        let r1 = crate::keyspace::range::Range::parse("1").unwrap();
+        let s0 = (0..64)
+            .map(|i| proj.stream_ref(&format!("p0-{i}")))
+            .find(|s| {
+                r0.contains(crate::keyspace::EntityHash::from_stored(
+                    crate::crypto::RouteHash::for_stream(s).0,
+                ))
+            })
+            .unwrap();
+        let s1 = (0..64)
+            .map(|i| proj.stream_ref(&format!("p1-{i}")))
+            .find(|s| {
+                r1.contains(crate::keyspace::EntityHash::from_stored(
+                    crate::crypto::RouteHash::for_stream(s).0,
+                ))
+            })
+            .unwrap();
+        let _ = reg
+            .create(desc(s0.name().as_str(), EPOCH, false))
+            .await
+            .unwrap();
+        let _ = reg
+            .create(desc(s1.name().as_str(), EPOCH, false))
+            .await
+            .unwrap();
+        let d0 = reg.get(&s0).await.unwrap().unwrap();
+        let d1 = reg.get(&s1).await.unwrap().unwrap();
+        assert!(reg.is_fresh_match(&d0));
+        assert!(reg.is_fresh_match(&d1));
+        assert_eq!(
+            reg.peek_cached_desc(&s0).map(|d| d.stream_epoch.clone()),
+            Some(d0.stream_epoch.clone())
+        );
+
+        // Mutating any of the 6 lifecycle/routing fields must fail `is_fresh_match`.
+        let mut diff_epoch = d0.to_persisted();
+        diff_epoch.stream_epoch = "00000000000000000000000000000002".into();
+        assert!(!reg.is_fresh_match(&super::StreamDesc::try_from(diff_epoch).unwrap()));
+        let mut deleted = d0.to_persisted();
+        deleted.deleted = true;
+        assert!(!reg.is_fresh_match(&super::StreamDesc::try_from(deleted).unwrap()));
+        let mut soft_deleted = d0.to_persisted();
+        soft_deleted.soft_deleted = true;
+        assert!(!reg.is_fresh_match(&super::StreamDesc::try_from(soft_deleted).unwrap()));
+        let mut sealed = d0.to_persisted();
+        sealed.sealed = true;
+        assert!(!reg.is_fresh_match(&super::StreamDesc::try_from(sealed).unwrap()));
+        let mut sealing = d0.to_persisted();
+        sealing.seal_gen_counter = 1;
+        sealing.sealing = Some(crate::registry::SealState {
+            operation_id: "op-1".into(),
+            intent: crate::registry::SealIntent::default(),
+            claimed_ms: 1,
+            claim_generation: 1,
+        });
+        assert!(!reg.is_fresh_match(&super::StreamDesc::try_from(sealing).unwrap()));
+        let mut segments = d0.to_persisted();
+        let stored_map = crate::segmap::SegmentMap::initial("", 1);
+        segments.segments = Some(stored_map.clone());
+        assert!(!reg.is_fresh_match(&super::StreamDesc::try_from(segments).unwrap()));
+        // same_persisted_segments ignores trailing lineage_view-attached segments.
+        assert!(Registry::same_persisted_segments(None, None));
+        assert!(!Registry::same_persisted_segments(Some(&stored_map), None));
+        let mut attached = stored_map.clone();
+        attached.segments.push(stored_map.segments[0].clone());
+        assert!(Registry::same_persisted_segments(
+            Some(&stored_map),
+            Some(&attached)
+        ));
+        let mut bumped = stored_map.clone();
+        bumped.version += 1;
+        assert!(!Registry::same_persisted_segments(
+            Some(&stored_map),
+            Some(&bumped)
+        ));
+
+        // Expiring shard "0" expires s0 without touching s1.
+        reg.expire_shard_prefix("0");
+        assert!(!reg.is_fresh_match(&d0));
+        assert!(
+            reg.is_fresh_match(&d1),
+            "unrelated shard 1 must remain Fresh"
         );
     }
 }

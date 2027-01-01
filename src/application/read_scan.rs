@@ -10,6 +10,7 @@ use crate::shard_directory::{Adoption, ResolveError};
 /// Archived segments loaded on demand per scan window (one archive page max).
 const SCAN_ARCHIVE_WINDOW: u32 = 128;
 
+#[derive(Clone)]
 pub(crate) struct ScanCommand {
     pub descriptor: StreamDesc,
     pub key: StreamKey,

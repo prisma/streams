@@ -151,6 +151,9 @@ struct DirInner {
     handoffs: Arc<crate::sharddir::handoff::Handoffs>,
     /// The reasons of the callers waiting on each open (A120, `sharddir::open_reason`).
     waiters: Arc<OpenWaiters>,
+    /// Weak handle to the instance's descriptor registry so shard open, fence,
+    /// and retirement expire cached descriptors for that prefix (edge change #331).
+    pub(super) registry: std::sync::OnceLock<Weak<crate::registry::Registry>>,
 }
 
 /// The two open timings the directory's gate applies: the ceiling on
@@ -185,6 +188,7 @@ impl ShardCloseNotifier {
         handoff::judge_fence(&dir, prefix, incarnation);
         let evicted = dir.gate.notify_closed(prefix, incarnation);
         if evicted {
+            routed::expire_shard(&dir, prefix);
             dir.supersession.engine_died();
         }
         evicted
@@ -247,8 +251,10 @@ impl ShardDirectory {
                 Some(snapshot.clone())
             });
             let waiters = Arc::new(OpenWaiters::default());
-            let opener =
-                crate::topology::fence::fenced(opener(notifier).into(), snapshot, waiters.clone());
+            let opener = routed::expiring_opener(
+                crate::topology::fence::fenced(opener(notifier).into(), snapshot, waiters.clone()),
+                weak.clone(),
+            );
             let gate = OpenGate::new(shards.clone(), opener, timing.open_deadline);
             DirInner {
                 topology,
@@ -261,6 +267,7 @@ impl ShardDirectory {
                 topology_ops: crate::topology::ops::Handle::default(),
                 handoffs: Arc::default(),
                 waiters,
+                registry: std::sync::OnceLock::new(),
             }
         });
         Self { inner }
@@ -675,6 +682,7 @@ impl ShardDirectory {
         if matches!(reason, RetirementReason::OwnershipMoved) {
             self.inner.handoffs.note_yielded();
         }
+        routed::expire_shard(&self.inner, prefix);
         engine.begin_close();
         RetireOutcome::Retired(engine)
     }
@@ -950,24 +958,6 @@ mod directory_tests {
         assert_eq!(calls_pending.load(Ordering::Relaxed), 1);
     }
 
-    /// Retiring an empty slot reports Absent and the decision closure
-    /// is never consulted.
-    #[test]
-    fn retiring_an_absent_prefix_is_absent() {
-        let (dir, _o, _c) = directory("", || anyhow::bail!("unused"));
-        let consulted = std::cell::Cell::new(false);
-        match dir.retire("00", RetirementReason::SweepEviction, |_, _| {
-            consulted.set(true);
-            true
-        }) {
-            RetireOutcome::Absent => {}
-            _ => panic!("nothing was resident"),
-        }
-        assert!(!consulted.get());
-        assert_eq!(dir.open_count(), 0);
-        assert!(dir.held_prefixes().is_empty());
-    }
-
     /// Routing is the topology's bit-prefix hash, exposed once.
     #[test]
     fn prefix_for_is_the_topology_hash() {
@@ -980,18 +970,5 @@ mod directory_tests {
                 crate::registry::shard_for_hash(&dir.prefixes(), &h)
             );
         }
-    }
-
-    /// A ring is published once the fleet names one active member or more;
-    /// with no published ring (fleet off) there is none.
-    #[test]
-    fn the_ring_is_published_once_the_fleet_names_a_member() {
-        let (dir, ownership, _c) = directory("a", || anyhow::bail!("unused"));
-        let mut published = vec![dir.ring_published()];
-        for members in [&["a"][..], &["a", "b"], &["a", "b", "c"]] {
-            ownership.set_ring_active(members.iter().map(|m| (*m).to_owned()).collect());
-            published.push(dir.ring_published());
-        }
-        assert_eq!(published, [false, true, true, true]);
     }
 }

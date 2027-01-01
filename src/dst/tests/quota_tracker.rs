@@ -869,3 +869,128 @@ async fn viewless_product_admit_guards_valid_routes_only_and_foreign_queue_route
 
     rig.shutdown().await;
 }
+
+fn split_with_routes(
+    base: &crate::registry::PersistedDescriptor,
+    name: String,
+    left: [u8; 16],
+    right: [u8; 16],
+) -> crate::registry::StreamDesc {
+    let mut p = base.clone();
+    p.name = name;
+    let mut map = crate::segmap::SegmentMap::initial("", 1);
+    let _ = map
+        .split(0, crate::segmap::KEYSPACE_END / 2, 1, left, right, 2)
+        .unwrap();
+    p.segments = Some(map);
+    crate::registry::StreamDesc::try_from(p).unwrap()
+}
+
+async fn holdoff_rig() -> (
+    std::sync::Arc<crate::http::AppState>,
+    Vec<String>,
+    crate::registry::PersistedDescriptor,
+) {
+    use crate::config::validation::InitialShards;
+    use crate::crypto::RouteHash;
+    let mem = super::fixture_storage::mem;
+    let opts = HttpRigOptions {
+        instance: Some("inst-a".into()),
+        fleet_store: Some(mem()),
+        ..Default::default()
+    };
+    let s = http_rig_build(mem(), RigRuntime::first(), opts).await.state;
+    let two = InitialShards::new(2).unwrap().topology(1 << 20);
+    assert!(
+        s.shards
+            .install(two.shards, None, s.runtime.clock.monotonic())
+    );
+    s.ownership.set_ring_active(vec!["inst-a".into()]);
+    let t = s.deployment.deployment_tenant();
+    let on_0: Vec<String> = (0..128)
+        .map(|i| format!("own0-{i}"))
+        .filter(|n| {
+            s.shards
+                .prefix_for(&RouteHash::for_stream(&t.stream_ref(n)).0)
+                == "0"
+        })
+        .take(3)
+        .collect();
+    let mut base = crate::sse::feed::tests::test_desc(&on_0[0]).to_persisted();
+    base.project_id = t.clone();
+    let (mut qd, mut dd) = (base.clone(), base.clone());
+    qd.name = on_0[1].clone();
+    qd.content_type = crate::native_queue::QUEUE_CONTENT_TYPE.into();
+    (dd.name, dd.deleted) = (on_0[2].clone(), true);
+    for d in [base.clone(), qd, dd] {
+        let _ = s.registry.create(d).await.unwrap();
+    }
+    for n in &on_0 {
+        let _ = s.registry.get(&t.stream_ref(n)).await.unwrap();
+    }
+    let _ = s
+        .shards
+        .resolve_leaf("0", crate::shard_directory::Adoption::External)
+        .await
+        .unwrap();
+    (s, on_0, base)
+}
+
+/// Edge change #331: local holdoff/closing gates `:seal`, queue tenant routes,
+/// and live split-stream segments while `resolve_live_reval` checks S3 and
+/// Off/Shadow foreign `:seal` routes `409 not_stream_owner`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn holdoff_gates_local_seal_queue_and_split_segments_and_resolve_live_reval_checks_s3() {
+    use crate::product::ownership as own;
+    use axum::http::Method;
+    let (state, on_0, base) = holdoff_rig().await;
+    let t = state.deployment.deployment_tenant();
+    let (s0, q0, dead) = (&on_0[0], &on_0[1], &on_0[2]);
+    let s1 = stream_for_shard_1(&state, t, "par1");
+    let (sref, qref, dref) = (t.stream_ref(s0), t.stream_ref(q0), t.stream_ref(dead));
+    assert_eq!(own::seal_unavailable_here(&state, &sref), None);
+    assert!(own::foreign_queue_tenant(&state, t, q0).is_none());
+    assert!(own::resolve_live_reval(&state, &sref).await.is_ok());
+    let dead_err = own::resolve_live_reval(&state, &dref).await.unwrap_err();
+    assert_eq!(dead_err.status().as_u16(), 404);
+
+    let _ = state.shards.retire(
+        "0",
+        crate::shard_directory::RetirementReason::OwnershipMoved,
+        |_, _| true,
+    );
+    let mut tries = 0;
+    while state.shards.unavailable_here("0") == Some(("shard_closing", 1)) && tries < 40 {
+        tries += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(own::seal_unavailable_here(&state, &sref).is_some_and(|s| s >= 2));
+    assert_eq!(own::seal_unavailable_here(&state, &qref), None);
+    assert_eq!(own::seal_unavailable_here(&state, &dref), None);
+    assert_eq!(
+        own::foreign_queue_tenant(&state, t, q0).map(|r| r.status().as_u16()),
+        Some(503)
+    );
+    let (sp, rp) = (format!("{s0}:seal"), format!("{s0}/records"));
+    for (m, p, want) in [
+        (Method::POST, sp.as_str(), Some(503)),
+        (Method::POST, "_usage:seal", None),
+        (Method::GET, rp.as_str(), None),
+    ] {
+        let got = own::foreign_stream_op(&state, None, &m, p)
+            .await
+            .map(|r| r.status().as_u16());
+        assert_eq!(got, want);
+    }
+    let d_live0 = split_with_routes(&base, s1, [0x01; 16], [0x02; 16]);
+    let d_live1 = split_with_routes(&base, s0.clone(), [0x81; 16], [0x82; 16]);
+    assert!(own::local_segments_unavailable(&state, &d_live0).is_some_and(|s| s >= 2));
+    assert_eq!(own::local_segments_unavailable(&state, &d_live1), None);
+
+    state
+        .ownership
+        .set_view(vec!["remote-peer".into()], std::collections::HashMap::new());
+    let f = own::foreign_stream_op(&state, None, &Method::POST, &sp).await;
+    assert_eq!(f.map(|r| r.status().as_u16()), Some(409));
+    super::fixture_http::engine_shutdown(&state).await;
+}

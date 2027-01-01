@@ -10,7 +10,7 @@
 //! rows. A walk that filters by range then drops those rows' chunks, which breaks the second.
 
 use super::billing_closure_debts::{JSON, ROW, engine_of, raw_put, stored};
-use super::fixture_http::{HttpRigOptions, engine_shutdown, http_rig_build};
+use super::fixture_http::{HttpRig, HttpRigOptions, engine_shutdown, http_rig_build};
 use super::fixture_requests::{PRISMA_KEY, hreq, preq};
 use super::fixture_runtime::RigRuntime;
 use super::fixture_storage::mem;
@@ -594,6 +594,351 @@ async fn a_viewless_fleet_node_refuses_all_data_plane_routes_without_caching_or_
     let (st, _, raw) = preq(b.addr, "GET", "/v1/streams/inc3-s", &key, b"").await;
     let meta: Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!((st, meta["sealed"].as_bool()), (200, Some(true)));
+
+    engine_shutdown(&a.state).await;
+    engine_shutdown(&b.state).await;
+}
+
+async fn skewed_pair() -> (HttpRig, HttpRig) {
+    let (store, fleet) = (mem(), mem());
+    let a = http_rig_build(store.clone(), RigRuntime::first(), member(RING[0], &fleet)).await;
+    let b = http_rig_build(store, RigRuntime::incarnation(1), member(RING[1], &fleet)).await;
+    a.state
+        .ownership
+        .set_view(vec![RING[0].to_string()], std::collections::HashMap::new());
+    b.state
+        .ownership
+        .set_view(vec![RING[1].to_string()], std::collections::HashMap::new());
+    (a, b)
+}
+
+async fn assert_product_holdoff_503(
+    addr: Addr,
+    method: &str,
+    path: &str,
+    hdrs: &[(&str, &str)],
+    body: &[u8],
+) {
+    let (st, h, raw) = preq(addr, method, path, hdrs, body).await;
+    let retry: Option<u64> = h.get("retry-after").and_then(|v| v.parse().ok());
+    let v: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    assert_eq!(
+        (st, retry.is_some_and(|s| s >= 1)),
+        (503, true),
+        "holdoff {method} {path}: retry={retry:?} body={v}"
+    );
+    assert_eq!(v["error"]["code"].as_str(), Some("temporarily_unavailable"));
+    assert_eq!(v["error"]["retryable"].as_bool(), Some(true));
+}
+
+async fn assert_raw_holdoff_503(addr: Addr, method: &str, path: &str, hdrs: &[(&str, &str)]) {
+    let (st, h, raw) = hreq(addr, method, path, hdrs, b"").await;
+    let retry: Option<u64> = h.get("retry-after").and_then(|v| v.parse().ok());
+    let v: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    assert_eq!(
+        (st, retry.is_some_and(|s| s >= 1)),
+        (503, true),
+        "raw holdoff {method} {path}: retry={retry:?} body={v}"
+    );
+}
+
+async fn drive_b_into_holdoff(a: &HttpRig, b: &HttpRig, jh: &[(&str, &str)]) {
+    assert_eq!(
+        preq(
+            a.addr,
+            "POST",
+            "/v1/streams/pre-fenced/records",
+            jh,
+            br#"{"n":2}"#
+        )
+        .await
+        .0,
+        200
+    );
+    for _ in 0..20 {
+        let (st, _, _) = preq(
+            b.addr,
+            "POST",
+            "/v1/streams/pre-fenced/records",
+            jh,
+            br#"{"n":3}"#,
+        )
+        .await;
+        if st == 503 && b.state.shards.open_count() == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("B must observe fence and enter anti-flap holdoff");
+}
+
+async fn poll_meta_until_not_503(addr: Addr, path: &str, key: &[(&str, &str)]) -> (u16, Value) {
+    for _ in 0..80 {
+        let (st, _, raw) = preq(addr, "GET", path, key, b"").await;
+        if st != 503 {
+            return (st, serde_json::from_slice(&raw).unwrap_or(Value::Null));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("holdoff must eventually clear for {path}");
+}
+
+/// Edge change #331 (Jepsen Incident 4): when a fleet node is fenced on a shard
+/// and enters anti-flap holdoff while its ring view is still skewed, descriptor-only
+/// and lifecycle routes (`PUT`, `DELETE`, `GET` metadata, `:seal`, queues, raw
+/// `PUT`/`DELETE`) refuse `503` + `Retry-After` without touching S3 or caching,
+/// and cached descriptors for that shard expire on fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn fenced_shard_in_holdoff_refuses_descriptor_routes_and_expires_cached_metadata() {
+    let (a, b) = skewed_pair().await;
+    let key = [("prisma-encryption-key", PRISMA_KEY)];
+    let jh = [
+        ("content-type", "application/json"),
+        ("prisma-encryption-key", PRISMA_KEY),
+    ];
+    let create = br#"{"format":{"kind":"json"}}"#;
+
+    assert_eq!(
+        preq(b.addr, "PUT", "/v1/streams/pre-fenced", &jh, create)
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        preq(
+            b.addr,
+            "POST",
+            "/v1/streams/pre-fenced/records",
+            &jh,
+            br#"{"n":1}"#
+        )
+        .await
+        .0,
+        200
+    );
+    drive_b_into_holdoff(&a, &b, &jh).await;
+
+    let ct = [("content-type", "application/json")];
+    assert_product_holdoff_503(b.addr, "PUT", "/v1/streams/seal-inc4", &jh, create).await;
+    assert_product_holdoff_503(b.addr, "PUT", "/v1/queues/q-inc4", &jh, b"{}").await;
+    assert_product_holdoff_503(b.addr, "DELETE", "/v1/streams/pre-fenced", &key, b"").await;
+    assert_product_holdoff_503(b.addr, "POST", "/v1/streams/pre-fenced:seal", &jh, b"{}").await;
+    assert_product_holdoff_503(b.addr, "GET", "/v1/streams/pre-fenced", &key, b"").await;
+    assert_raw_holdoff_503(b.addr, "PUT", "/v1/stream/raw-inc4", &ct).await;
+    assert_raw_holdoff_503(b.addr, "DELETE", "/v1/stream/pre-fenced", &[]).await;
+
+    let new_sref = b.state.deployment.raw_adapter_sref("seal-inc4");
+    assert!(
+        a.state
+            .registry
+            .get_revalidated(&new_sref)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(b.state.registry.held_descriptor(&new_sref).is_none());
+    let pre_sref = b.state.deployment.raw_adapter_sref("pre-fenced");
+    let pre_live = a
+        .state
+        .registry
+        .get_revalidated(&pre_sref)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!pre_live.deleted && pre_live.sealing.is_none());
+
+    assert_eq!(
+        preq(a.addr, "POST", "/v1/streams/pre-fenced:seal", &jh, b"{}")
+            .await
+            .0,
+        200
+    );
+    let (st, meta) = poll_meta_until_not_503(b.addr, "/v1/streams/pre-fenced", &key).await;
+    assert_eq!(
+        (st, meta["sealed"].as_bool()),
+        (200, Some(true)),
+        "meta={meta}"
+    );
+
+    engine_shutdown(&a.state).await;
+    engine_shutdown(&b.state).await;
+}
+
+async fn seed_and_mutate_cold_streams(
+    a: &HttpRig,
+    b: &HttpRig,
+    key: &[(&str, &str)],
+    jh: &[(&str, &str)],
+) {
+    let create = br#"{"format":{"kind":"json"}}"#;
+    for s in ["s-seal", "s-del", "s-recreate", "s-lazy-del", "s-lazy-read"] {
+        assert_eq!(
+            preq(a.addr, "PUT", &format!("/v1/streams/{s}"), jh, create)
+                .await
+                .0,
+            201
+        );
+        assert_eq!(
+            preq(
+                a.addr,
+                "POST",
+                &format!("/v1/streams/{s}/records"),
+                jh,
+                br#"{"e":1}"#
+            )
+            .await
+            .0,
+            200
+        );
+        let (st, _, raw) = preq(b.addr, "GET", &format!("/v1/streams/{s}"), key, b"").await;
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!((st, v["sealed"].as_bool()), (200, Some(false)));
+    }
+    assert_eq!(
+        preq(b.addr, "GET", "/v1/streams/s-absent", key, b"")
+            .await
+            .0,
+        404
+    );
+    assert_eq!(b.state.shards.open_count(), 0, "B must stay cold");
+
+    assert_eq!(
+        preq(a.addr, "POST", "/v1/streams/s-seal:seal", jh, b"{}")
+            .await
+            .0,
+        200
+    );
+    for s in ["s-del", "s-recreate", "s-lazy-del", "s-lazy-read"] {
+        assert_eq!(
+            preq(a.addr, "DELETE", &format!("/v1/streams/{s}"), key, b"")
+                .await
+                .0,
+            204
+        );
+    }
+    assert_eq!(
+        preq(a.addr, "PUT", "/v1/streams/s-recreate", jh, create)
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        preq(
+            a.addr,
+            "POST",
+            "/v1/streams/s-recreate/records",
+            jh,
+            br#"{"e":2}"#
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        preq(a.addr, "PUT", "/v1/streams/s-absent", jh, create)
+            .await
+            .0,
+        201
+    );
+}
+
+/// Edge change #331: even when a skewed fleet node is cold (`open_count == 0`,
+/// never fenced, not in holdoff), `GET` metadata and `:seal` revalidate against
+/// S3 (`get_revalidated_all`), `:seal` maps deleted streams to `404 not_found`
+/// (never `200` or `500`), and lazy-open data-plane ops expire and re-check
+/// pre-fence cached descriptors so deleted incarnations answer `404 not_found`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn cold_split_brain_non_holder_revalidates_metadata_seal_and_lazy_open_data_plane() {
+    let (a, b) = skewed_pair().await;
+    let key = [("prisma-encryption-key", PRISMA_KEY)];
+    let jh = [
+        ("content-type", "application/json"),
+        ("prisma-encryption-key", PRISMA_KEY),
+    ];
+    seed_and_mutate_cold_streams(&a, &b, &key, &jh).await;
+
+    // 1. Metadata sees sealed: true without opening shard.
+    let (st, _, raw) = preq(b.addr, "GET", "/v1/streams/s-seal", &key, b"").await;
+    let v: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        (st, v["sealed"].as_bool()),
+        (200, Some(true)),
+        "s-seal meta: {v}"
+    );
+    assert_eq!(
+        b.state.shards.open_count(),
+        0,
+        "metadata must not open cold shard"
+    );
+
+    // 2. Deleted stream: metadata, plain :seal, and final-bearing :seal all answer 404 not_found.
+    for (method, path, body) in [
+        ("GET", "/v1/streams/s-del", &b""[..]),
+        ("POST", "/v1/streams/s-del:seal", &b"{}"[..]),
+        (
+            "POST",
+            "/v1/streams/s-del:seal",
+            &br#"{"final":{"x":1}}"#[..],
+        ),
+    ] {
+        let (st, _, raw) = preq(b.addr, method, path, &jh, body).await;
+        let v: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        assert_eq!(
+            (st, v["error"]["code"].as_str()),
+            (404, Some("not_found")),
+            "{v}"
+        );
+    }
+
+    // 3. Negatively cached absent stream sees newly created stream (200).
+    let (st, _, raw) = preq(b.addr, "GET", "/v1/streams/s-absent", &key, b"").await;
+    let v: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        (st, v["sealed"].as_bool()),
+        (200, Some(false)),
+        "s-absent meta: {v}"
+    );
+
+    // 4. Stale cached s-lazy-del triggers lazy open on append -> post-open recheck -> 404.
+    let (st_app, _, b_app) = preq(
+        b.addr,
+        "POST",
+        "/v1/streams/s-lazy-del/records",
+        &jh,
+        br#"{"z":1}"#,
+    )
+    .await;
+    assert_eq!(
+        st_app,
+        404,
+        "append to deleted s-lazy-del: {}",
+        String::from_utf8_lossy(&b_app)
+    );
+
+    // 5. Stale cached s-lazy-read (expired by step 4's lazy open) revalidates -> 404.
+    let (st_rd, _, b_rd) = preq(b.addr, "GET", "/v1/streams/s-lazy-read/records", &key, b"").await;
+    assert_eq!(
+        st_rd,
+        404,
+        "read of deleted s-lazy-read: {}",
+        String::from_utf8_lossy(&b_rd)
+    );
+
+    // 6. Recreated stream sees only the new incarnation's record (e:2), never e:1.
+    let (st_rec, _, b_rec) = preq(b.addr, "GET", "/v1/streams/s-recreate/records", &key, b"").await;
+    let rec_v: Value = serde_json::from_slice(&b_rec).unwrap();
+    assert_eq!(st_rec, 200, "recreated read: {rec_v}");
+    let vals: Vec<i64> = rec_v
+        .as_array()
+        .expect("JSON stream reads as an array")
+        .iter()
+        .filter_map(|r| r["e"].as_i64())
+        .collect();
+    assert_eq!(
+        vals,
+        vec![2],
+        "must see only recreated incarnation record: {rec_v}"
+    );
 
     engine_shutdown(&a.state).await;
     engine_shutdown(&b.state).await;

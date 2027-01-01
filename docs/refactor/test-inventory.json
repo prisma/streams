@@ -7008,10 +7008,10 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "a67362c9113485a4a0fb7600492f5d49f4537f7d1e4e628f038c581080b36b0f",
+    "function_sha256": "60857b1d0277ca539d54ae68a17d12c733146533eaf8463f7dd5fa09aa60b69a",
     "mechanisms": [],
     "configuration": [
-      "crate::failpoints::release_append_before_enqueue(\"opcreread\");"
+      "crate::failpoints::release_append_after_resolve(\"opcreread\");"
     ],
     "file": "src/dst/tests/billing_operation_counts.rs",
     "scenarios": []
@@ -7635,6 +7635,17 @@
     "scenarios": []
   },
   {
+    "name": "append_post_open_revalidation_rejects_remotely_deleted_stream",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "ef691411929f96159316050ffdcf5f680e16fd0c6c4444635269f0d696ef9997",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/persistence_faults.rs",
+    "scenarios": []
+  },
+  {
     "name": "applied_keyed_read_never_skips_rows_trimmed_by_a_non_durable_advance",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -7932,6 +7943,17 @@
     "scenarios": []
   },
   {
+    "name": "cold_split_brain_non_holder_revalidates_metadata_seal_and_lazy_open_data_plane",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "62fd7b377e732ec02f0c73bafc591df4c9ad24ea65b62ddc1acf1277580b847d",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/shard_ownership.rs",
+    "scenarios": []
+  },
+  {
     "name": "collection_seal_relays_segment_closes_to_the_foreign_owner",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -8058,6 +8080,17 @@
       "#[test]"
     ],
     "function_sha256": "8a488efa9456613df4890fdfb4d78249073286657aae4a4b86c84015173ac91b",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_product.rs",
+    "scenarios": []
+  },
+  {
+    "name": "consumer_post_open_revalidation_rejects_deleted_wrong_key_and_recreated",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "a686a71aea83eb462815399438ec2c8939c87d98983666fa2be5cf7b921f97f8",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/consumer_product.rs",
@@ -8889,6 +8922,17 @@
     "scenarios": []
   },
   {
+    "name": "fenced_shard_in_holdoff_refuses_descriptor_routes_and_expires_cached_metadata",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "6b23ca17c19f492eb5ec2cc57422d9129c9578aa180e524e3e9fc3443de791a1",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/shard_ownership.rs",
+    "scenarios": []
+  },
+  {
     "name": "first_request_waits_for_restoration_then_sees_the_restored_ledger",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
@@ -9147,6 +9191,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/read_history_lifecycle.rs",
+    "scenarios": []
+  },
+  {
+    "name": "holdoff_gates_local_seal_queue_and_split_segments_and_resolve_live_reval_checks_s3",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "5938a5c31f594c99f12b6bd76e0eb44bc511a87835c0084a17604c3cd1be4c5e",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/quota_tracker.rs",
     "scenarios": []
   },
   {
@@ -11055,6 +11110,28 @@
     "scenarios": []
   },
   {
+    "name": "post_open_revalidation_covers_read_and_scan_across_live_deleted_and_recreated",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "ae4af244dcb9af416bb905fbd16b81e3a347d933fc0b02c52baa8b55425faf5d",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/lineage_archive.rs",
+    "scenarios": []
+  },
+  {
+    "name": "post_open_revalidation_covers_refreshed_read_and_sse_segment",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "eff25350940f0bac9f19a5db1d332efd4b02df9e84cb824a095e24b200c82ccd",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/reads_engine_closed.rs",
+    "scenarios": []
+  },
+  {
     "name": "post_split_throughput_scales",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 8, crate = \"crate::test_rt\")]"
@@ -12128,10 +12205,10 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "22ed5e56c32978fc04afcff9a7e2c97765264b145b8750e31227ba20eaa1a92e",
+    "function_sha256": "beef80626ad4d6337b3bc577c24ac4dd9e3a1bb07aea7aeb0a057a369d96b30b",
     "mechanisms": [],
     "configuration": [
-      "crate::failpoints::release_append_before_enqueue(\"opcrawreread\");"
+      "crate::failpoints::release_append_after_resolve(\"opcrawreread\");"
     ],
     "file": "src/dst/tests/billing_operation_counts.rs",
     "scenarios": []
@@ -13102,7 +13179,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "da8d9134612e88c671a5cff1f8f66a38e21df8cbb8db0da94d7ccac364e81af2",
+    "function_sha256": "c289e68f514bdebfbb057e360da6f41d49efdb9c8a44e8296b9d1db70f9b4baa",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/lineage_archive.rs",

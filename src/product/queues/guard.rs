@@ -89,6 +89,9 @@ pub(crate) fn guard_raw(
     if let Some(root) = state.catalog_cursor_key {
         crate::native_queue::wakeup::install_root(root);
     }
+    // Bind registry once at router construction so shard open, fence/death, and
+    // retirement expire per-prefix cached descriptors (edge change #331).
+    state.shards.bind_registry(&state.registry);
     route.layer(axum::middleware::from_fn_with_state(
         state.clone(),
         raw_guard,
@@ -120,19 +123,21 @@ fn raw_authorized(state: &AppState, method: &Method, presented: Option<&str>) ->
     })
 }
 
-const RAW_NO_VIEW_BODY: &[u8] =
-    br#"{"error":{"code":"no_ring_view","message":"shard not currently serving here; retry"}}"#;
-
-fn raw_no_ring_view() -> Response {
+fn raw_unavailable(code: &'static str, retry_after_secs: u64) -> Response {
     use axum::http::HeaderValue;
-    let mut resp = Response::new(axum::body::Body::from(RAW_NO_VIEW_BODY));
+    let body = format!(
+        r#"{{"error":{{"code":"{code}","message":"shard not currently serving here; retry"}}}}"#
+    );
+    let mut resp = Response::new(axum::body::Body::from(body));
     *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
     let headers = resp.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    let retry = HeaderValue::from_str(&retry_after_secs.max(1).to_string())
+        .unwrap_or_else(|_| HeaderValue::from_static("1"));
+    headers.insert(header::RETRY_AFTER, retry);
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
@@ -151,17 +156,28 @@ async fn raw_guard(
     let authorized = raw_authorized(&state, req.method(), presented);
     let canonical = crate::tenant::CanonicalStreamName::new(&name).is_ok();
     if authorized && canonical && req.method() != Method::OPTIONS {
-        if !crate::billing::is_reserved_stream(&name)
+        let reserved = crate::billing::is_reserved_stream(&name);
+        if !reserved
             && matches!(
                 *req.method(),
                 Method::GET | Method::HEAD | Method::PUT | Method::POST | Method::DELETE
             )
             && state.ownership.awaits_view()
         {
-            return raw_no_ring_view();
+            return raw_unavailable(crate::ownership::NO_VIEW, 1);
         }
         // mt-lint: allow(raw-adapter-sref): the raw surface's own route layer, deriving the identity stream_entry_inner derives for the same path
         let sref = state.deployment.raw_adapter_sref(&name);
+        if !reserved && matches!(*req.method(), Method::PUT | Method::DELETE) {
+            let prefix = state
+                .shards
+                .prefix_for(&crate::crypto::RouteHash::for_stream(&sref).0);
+            if state.ownership.foreign_owner(&prefix).is_none()
+                && let Some((code, retry_after)) = state.shards.unavailable_here(&prefix)
+            {
+                return raw_unavailable(code, retry_after);
+            }
+        }
         // An unreadable registry decides nothing here: the raw handler
         // reads the descriptor again and answers.
         if names_a_queue(&state, &sref).await.unwrap_or(false) {

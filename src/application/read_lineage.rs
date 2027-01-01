@@ -71,17 +71,96 @@ impl ReadService {
 
     /// One read (`execute_read`) over the whole lineage, archived segments
     /// included. The incarnation is authenticated before the archive is
-    /// touched, so a refused request loads nothing.
+    /// touched, so a refused request loads nothing. When a shard lazily opened
+    /// or transitioned during `execute_read` (invalidating the descriptor cache
+    /// slot), revalidates once via `revalidate_read_outcome` (edge change #331).
     pub(crate) async fn read(&self, command: ReadCommand) -> Result<ReadOutcome, ReadFailure> {
         Self::authorize_read(&command)?;
+        let retry = command.refresh.then(|| command.clone());
         let command = self.with_lineage(command).await?;
-        self.execute_read(command).await
+        let started = tokio::time::Instant::now();
+        let outcome = self.execute_read(command).await?;
+        if let Some(retry) = retry
+            && !self.registry.is_fresh_match(&outcome.descriptor)
+        {
+            return self
+                .revalidate_read_outcome(outcome, retry, started.elapsed())
+                .await;
+        }
+        Ok(outcome)
+    }
+
+    async fn revalidate_read_outcome(
+        &self,
+        outcome: ReadOutcome,
+        mut retry: ReadCommand,
+        elapsed: std::time::Duration,
+    ) -> Result<ReadOutcome, ReadFailure> {
+        let fresh = self
+            .registry
+            .get_revalidated_all(&outcome.descriptor.sref())
+            .await
+            .map_err(|e| ReadFailure::Storage(e.into()))?
+            .ok_or(ReadFailure::Missing)?;
+        if !crate::application::creation::desc_alive(&fresh) {
+            return Err(if fresh.soft_deleted {
+                ReadFailure::Gone
+            } else {
+                ReadFailure::Missing
+            });
+        }
+        if fresh.epoch() != outcome.descriptor.epoch() {
+            return Err(ReadFailure::ChangedIncarnation);
+        }
+        if (fresh.sealed, &fresh.sealing)
+            == (outcome.descriptor.sealed, &outcome.descriptor.sealing)
+            && crate::registry::Registry::same_persisted_segments(
+                fresh.segments.as_ref(),
+                outcome.descriptor.segments.as_ref(),
+            )
+        {
+            return Ok(outcome);
+        }
+        if let super::read::ReadMode::LongPoll(wait) = &mut retry.mode {
+            *wait = (*wait)
+                .min(std::time::Duration::from_secs(25))
+                .saturating_sub(elapsed);
+        }
+        retry.descriptor = fresh;
+        retry.refresh = false;
+        let retry = self.with_lineage(retry).await?;
+        self.execute_read(retry).await
     }
 
     /// One scan page (`execute_scan`). Archived lineage is loaded on demand in
     /// bounded segment-id windows inside `execute_scan` rather than up front.
+    /// Revalidates once if a lazy shard open or transition expired the cached
+    /// descriptor during the scan (edge change #331).
     pub(crate) async fn scan(&self, command: ScanCommand) -> Result<ScanOutcome, ReadFailure> {
-        self.execute_scan(command).await
+        let original = command.descriptor.clone();
+        let mut retry = command.clone();
+        let outcome = self.execute_scan(command).await?;
+        if self.registry.is_fresh_match(&original) {
+            return Ok(outcome);
+        }
+        let fresh = self
+            .registry
+            .get_revalidated_all(&original.sref())
+            .await
+            .map_err(|e| ReadFailure::Storage(e.into()))?
+            .ok_or(ReadFailure::Missing)?;
+        if !crate::application::creation::desc_alive(&fresh) {
+            return Err(if fresh.soft_deleted {
+                ReadFailure::Gone
+            } else {
+                ReadFailure::Missing
+            });
+        }
+        if fresh.epoch() != original.epoch() {
+            return Err(ReadFailure::ChangedIncarnation);
+        }
+        retry.descriptor = fresh;
+        self.execute_scan(retry).await
     }
 }
 

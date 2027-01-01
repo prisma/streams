@@ -408,3 +408,94 @@ fn consumer_error_mappings_separate_transient_503_from_corrupt_500() {
         (FailureClass::Unavailable, "temporarily_unavailable", true)
     );
 }
+
+/// Edge change #331: consumer authorization revalidates after a lazy shard open
+/// expires the cached descriptor, rejecting deleted, wrong-key, and recreated
+/// incarnations while permitting unchanged live streams.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn consumer_post_open_revalidation_rejects_deleted_wrong_key_and_recreated() {
+    use crate::application::consumer::FailureClass;
+
+    let store = mem();
+    let (sa, aa) = http_rig(store.clone()).await;
+    let (sb, ab) = http_rig(store).await;
+    create_json_stream(aa, "c-cold-del").await;
+    assert_eq!(
+        preq(ab, "GET", "/v1/streams/c-cold-del", &KEY, b"").await.0,
+        200
+    );
+    assert_eq!(sb.shards.open_count(), 0);
+    assert_eq!(
+        preq(aa, "DELETE", "/v1/streams/c-cold-del", &KEY, b"")
+            .await
+            .0,
+        204
+    );
+    let (st, v) = consumer(ab, "GET", "c-cold-del/consumers/c1", b"").await;
+    assert_eq!((st, v["error"]["code"].as_str()), (404, Some("not_found")));
+
+    // Direct `revalidate_authorized` checks across live, deleted, wrong-key, and recreated.
+    // Run on `sb` (the active owner after `sb` fenced `sa` during the cold open above).
+    create_json_stream(ab, "c-reval").await;
+    let sref = sb.deployment.raw_adapter_sref("c-reval");
+    let orig = sb.registry.get(&sref).await.unwrap().unwrap();
+    let key = crate::crypto::StreamKey::from_b64(PRISMA_KEY).unwrap();
+    let wrong = crate::crypto::StreamKey([0x5a; 32]);
+    let svc = crate::application::consumer::ConsumerService {
+        registry: sb.registry.clone(),
+        shards: sb.shards.clone(),
+    };
+
+    let ok = svc.revalidate_authorized(&sref, &key, &orig).await.unwrap();
+    assert_eq!(ok.epoch(), orig.epoch());
+    let bad_key = svc
+        .revalidate_authorized(&sref, &wrong, &orig)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (bad_key.class, bad_key.code),
+        (FailureClass::Denied, "wrong_key")
+    );
+
+    let new_epoch = "00000000000000000000000000000066";
+    let mut rec_probe = orig.to_persisted();
+    rec_probe.stream_epoch = new_epoch.into();
+    let new_fp = key.fingerprint(
+        &crate::registry::StreamDesc::try_from(rec_probe)
+            .unwrap()
+            .epoch(),
+    );
+    let _ = sb
+        .registry
+        .update(&sref, |p| {
+            p.stream_epoch = new_epoch.into();
+            p.key_fingerprint = new_fp.clone();
+        })
+        .await
+        .unwrap();
+    let changed = svc
+        .revalidate_authorized(&sref, &key, &orig)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (changed.class, changed.code),
+        (FailureClass::Unavailable, "temporarily_unavailable")
+    );
+
+    let _ = sb
+        .registry
+        .update(&sref, |p| p.deleted = true)
+        .await
+        .unwrap();
+    let missing = svc
+        .revalidate_authorized(&sref, &key, &orig)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (missing.class, missing.code),
+        (FailureClass::Missing, "not_found")
+    );
+
+    engine_shutdown(&sa).await;
+    engine_shutdown(&sb).await;
+}

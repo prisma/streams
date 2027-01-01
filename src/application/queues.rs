@@ -254,11 +254,36 @@ impl QueueService {
             .resolve_routed(&seg.shard_route, crate::shard_directory::Adoption::External)
             .await
             .map_err(ownership)?;
-        Ok(QueueTarget {
-            hash: seg.identity,
-            desc,
-            engine,
-        })
+        let (desc, hash) = if self.registry.is_fresh_match(&desc) {
+            (desc, seg.identity)
+        } else {
+            let fresh = match self.registry.get_revalidated_all(sref).await {
+                Ok(Some(d))
+                    if super::creation::desc_alive(&d) && is_queue_kind(&d.content_type) =>
+                {
+                    d
+                }
+                Ok(_) => return Err(not_found()),
+                Err(e) => return Err(registry_failure(&e, "registry_unavailable")),
+            };
+            if fresh.init.is_some() {
+                return Err(fail(
+                    FailureClass::Unavailable,
+                    "creating",
+                    "queue is still being created; retry",
+                ));
+            }
+            let fresh_seg = fresh.resolve_segment("");
+            if fresh_seg.shard_route != seg.shard_route {
+                return Err(fail(
+                    FailureClass::Unavailable,
+                    "temporarily_unavailable",
+                    "queue route changed; retry",
+                ));
+            }
+            (Arc::new(fresh), fresh_seg.identity)
+        };
+        Ok(QueueTarget { hash, desc, engine })
     }
 
     /// Bind the queue stream's pressure attribution to its container and
@@ -528,7 +553,7 @@ fn creation_failure(e: super::creation::CreationError) -> QueueFailure {
         f.retryable = true;
     }
     f.owner = e.owner;
-    if e.kind == F::Unavailable {
+    if matches!(e.kind, F::Unavailable | F::Opening) {
         f.retry_after = e.retry_after;
     }
     f
@@ -580,11 +605,17 @@ fn ownership(error: crate::shard_directory::ResolveError) -> QueueFailure {
             f.owner = Some(owner);
             f
         }
-        ResolveError::Opening { .. } => fail(
-            FailureClass::Unavailable,
-            "temporarily_unavailable",
-            "shard not currently serving here; retry",
-        ),
+        ResolveError::Opening {
+            retry_after_secs, ..
+        } => {
+            let mut f = fail(
+                FailureClass::Unavailable,
+                "temporarily_unavailable",
+                "shard not currently serving here; retry",
+            );
+            f.retry_after = Some(retry_after_secs);
+            f
+        }
         ResolveError::OpenFailed { prefix, error } => fail(
             FailureClass::Unavailable,
             "temporarily_unavailable",

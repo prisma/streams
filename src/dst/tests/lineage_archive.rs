@@ -663,11 +663,179 @@ async fn skewed_split_merge_archives_the_root_and_its_consumer_keeps_its_checkpo
     assert!(!desc.archive_pages().is_empty());
     assert!(desc.segments.as_ref().unwrap().get(0).is_none());
 
+    // Edge change #331: an archived-lineage `ReadService::read` attaches
+    // archived segments in memory, and `is_fresh_match` must still match the
+    // cached persisted descriptor (no extra S3 revalidation or double read).
+    let read_out = state
+        .read_service()
+        .read(crate::application::read::ReadCommand {
+            descriptor: desc.clone(),
+            key: Some(crate::crypto::StreamKey::from_b64(PRISMA_KEY).unwrap()),
+            start: crate::application::read::ReadStart::Beginning,
+            selector: None,
+            mode: crate::application::read::ReadMode::Replay,
+            visibility: crate::shard::Deliver::Durable,
+            max_bytes: 1 << 16,
+            tail_max_bytes: 1 << 16,
+            allow_remote: false,
+            refresh: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(read_out.records.len(), 1);
+    assert!(
+        read_out
+            .descriptor
+            .segments
+            .as_ref()
+            .unwrap()
+            .segments
+            .len()
+            > desc.segments.as_ref().unwrap().segments.len(),
+        "with_lineage must attach archived segments"
+    );
+    assert!(
+        state.registry.is_fresh_match(&read_out.descriptor),
+        "attached archived segments must still match fresh cached persisted descriptor"
+    );
+
     let (st, _, row) = preq(addr, "GET", consumer, &key, b"").await;
     assert_eq!((st, row), (200, stored_row));
     for want in [204, 404] {
         let (st, _, _) = preq(addr, "DELETE", consumer, &key, b"").await;
         assert_eq!(st, want);
     }
+    engine_shutdown(&state).await;
+}
+
+async fn seed_reval_streams(
+    state: &State,
+    addr: Addr,
+) -> (
+    crate::registry::StreamDesc,
+    crate::registry::StreamDesc,
+    crate::registry::StreamDesc,
+    crate::registry::StreamDesc,
+) {
+    for s in ["rl-live", "rl-del", "rl-rec", "rl-lp"] {
+        create_json_stream(addr, s).await;
+        post_record(addr, s, None, br#"{"v":1}"#).await;
+    }
+    let d_live = stored(state, &state.deployment.raw_adapter_sref("rl-live")).await;
+    let d_del = stored(state, &state.deployment.raw_adapter_sref("rl-del")).await;
+    let d_rec = stored(state, &state.deployment.raw_adapter_sref("rl-rec")).await;
+    let d_lp = stored(state, &state.deployment.raw_adapter_sref("rl-lp")).await;
+    let _ = state
+        .registry
+        .update(&d_live.sref(), |p| p.sealed = true)
+        .await
+        .unwrap();
+    let _ = state
+        .registry
+        .update(&d_del.sref(), |p| p.deleted = true)
+        .await
+        .unwrap();
+    let _ = state
+        .registry
+        .update(&d_rec.sref(), |p| {
+            p.stream_epoch = "00000000000000000000000000000077".into();
+        })
+        .await
+        .unwrap();
+    state.registry.expire_shard_prefix("");
+    (d_live, d_del, d_rec, d_lp)
+}
+
+/// Edge change #331: `ReadService::read` (`revalidate_read_outcome`) and
+/// `ReadService::scan` revalidate when the descriptor cache slot expires
+/// mid-read, surfacing remote seal/delete/recreate updates while preserving
+/// woken `ReadStart::Now` long-poll records when the descriptor is unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn post_open_revalidation_covers_read_and_scan_across_live_deleted_and_recreated() {
+    use crate::application::read::{ReadCommand, ReadFailure, ReadMode, ReadStart};
+    use crate::application::read_scan::ScanCommand;
+
+    let (state, addr) = http_rig(mem()).await;
+    let key = crate::crypto::StreamKey::from_b64(PRISMA_KEY).unwrap();
+    let (d_live, d_del, d_rec, d_lp) = seed_reval_streams(&state, addr).await;
+
+    let rd = |descriptor, start, mode| ReadCommand {
+        descriptor,
+        key: Some(key.clone()),
+        start,
+        selector: None,
+        mode,
+        visibility: crate::shard::Deliver::Durable,
+        max_bytes: 1 << 16,
+        tail_max_bytes: 1 << 16,
+        allow_remote: false,
+        refresh: true,
+    };
+    let sc = |descriptor| ScanCommand {
+        descriptor,
+        key: key.clone(),
+        cursor: None,
+        max_bytes: 1 << 16,
+        now_ms: crate::shard::now_ms(),
+        lifetime_ms: 60_000,
+    };
+    let out_live = state
+        .read_service()
+        .read(rd(d_live.clone(), ReadStart::Beginning, ReadMode::Replay))
+        .await
+        .unwrap();
+    assert!(out_live.descriptor.sealed);
+    assert!(matches!(
+        state
+            .read_service()
+            .read(rd(d_del.clone(), ReadStart::Beginning, ReadMode::Replay))
+            .await,
+        Err(ReadFailure::Missing)
+    ));
+    assert!(matches!(
+        state
+            .read_service()
+            .read(rd(d_rec.clone(), ReadStart::Beginning, ReadMode::Replay))
+            .await,
+        Err(ReadFailure::ChangedIncarnation)
+    ));
+
+    // Long-poll from Now woken after descriptor expiry must preserve the woken record.
+    let lp_cmd = rd(
+        d_lp,
+        ReadStart::Now,
+        ReadMode::LongPoll(Duration::from_secs(2)),
+    );
+    let (lp_res, ()) = futures_util::future::join(state.read_service().read(lp_cmd), async {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        state.registry.expire_shard_prefix("");
+        post_record(addr, "rl-lp", None, br#"{"v":2}"#).await;
+    })
+    .await;
+    let lp_out = lp_res.unwrap();
+    assert_eq!(
+        lp_out.records.len(),
+        1,
+        "must keep woken ReadStart::Now record"
+    );
+
+    assert_eq!(
+        state
+            .read_service()
+            .scan(sc(d_live))
+            .await
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+    assert!(matches!(
+        state.read_service().scan(sc(d_del)).await,
+        Err(ReadFailure::Missing)
+    ));
+    assert!(matches!(
+        state.read_service().scan(sc(d_rec)).await,
+        Err(ReadFailure::ChangedIncarnation)
+    ));
     engine_shutdown(&state).await;
 }

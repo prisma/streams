@@ -1086,7 +1086,11 @@ async fn product_metadata(
     tenant: &crate::tenant::ProjectId,
     name: String,
 ) -> Response {
-    match state.registry.get(&tenant.stream_ref(&name)).await {
+    match state
+        .registry
+        .get_revalidated_all(&tenant.stream_ref(&name))
+        .await
+    {
         // A half-built collection is not a collection yet: reporting its
         // metadata would describe content that is not durable.
         Ok(Some(d)) if crate::http::desc_alive(&d) && crate::http::initializing(&d) => perr(
@@ -1133,7 +1137,7 @@ async fn product_seal(
     // the name by then: a delete+recreate under the same key
     // between validation and claim had the request seal a
     // replacement nobody asked it to touch.
-    let validated = match resolve_live_desc(&state, &tenant.stream_ref(&name)).await {
+    let validated = match ownership::resolve_live_reval(&state, &tenant.stream_ref(&name)).await {
         Ok(d) => d,
         Err(r) => return *r,
     };
@@ -1363,15 +1367,7 @@ pub(crate) fn seal_error_response(
     stream: &str,
     error: &crate::application::lifecycle::SealError,
 ) -> Response {
-    use crate::application::lifecycle::SealError;
-    let (status, code, retryable) = match error {
-        SealError::Conflict(_) => (StatusCode::CONFLICT, "sealing", true),
-        SealError::Resumable(_) => (StatusCode::SERVICE_UNAVAILABLE, "seal_incomplete", true),
-        SealError::AlreadySealed | SealError::OtherOperation => {
-            (StatusCode::CONFLICT, "sealed", false)
-        }
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal", true),
-    };
+    let (status, code, retryable) = ownership::seal_failure_status(error);
     tracing::error!(stream = %stream, status = %status, code, "seal failed: {error}");
     perr(status, code, &error.to_string(), None, retryable)
 }

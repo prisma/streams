@@ -87,3 +87,34 @@ async fn fleet_off_an_empty_view_opens_as_before() {
         "each path called the opener once"
     );
 }
+
+/// Retiring an empty slot reports Absent and the decision closure
+/// is never consulted.
+#[test]
+fn retiring_an_absent_prefix_is_absent() {
+    let (dir, _o, _c) = directory("", || anyhow::bail!("unused"));
+    let consulted = std::cell::Cell::new(false);
+    match dir.retire("00", super::RetirementReason::SweepEviction, |_, _| {
+        consulted.set(true);
+        true
+    }) {
+        super::RetireOutcome::Absent => {}
+        _ => panic!("nothing was resident"),
+    }
+    assert!(!consulted.get());
+    assert_eq!(dir.open_count(), 0);
+    assert!(dir.held_prefixes().is_empty());
+}
+
+/// A ring is published once the fleet names one active member or more;
+/// with no published ring (fleet off) there is none.
+#[test]
+fn the_ring_is_published_once_the_fleet_names_a_member() {
+    let (dir, ownership, _c) = directory("a", || anyhow::bail!("unused"));
+    let mut published = vec![dir.ring_published()];
+    for members in [&["a"][..], &["a", "b"], &["a", "b", "c"]] {
+        ownership.set_ring_active(members.iter().map(|m| (*m).to_owned()).collect());
+        published.push(dir.ring_published());
+    }
+    assert_eq!(published, [false, true, true, true]);
+}

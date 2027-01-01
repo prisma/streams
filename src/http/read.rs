@@ -594,6 +594,61 @@ fn render_raw_read(
     response.body(Body::from(payload)).unwrap()
 }
 
+/// Resolve a single-segment SSE target and verify post-open descriptor
+/// freshness so a pre-fence cached descriptor cannot attach to a deleted,
+/// recreated, or split stream (edge change #331).
+async fn resolve_sse_segment(
+    state: &AppState,
+    desc: crate::registry::StreamDesc,
+    selector: Option<&str>,
+) -> Result<
+    (
+        crate::registry::StreamDesc,
+        crate::registry::SegRoute,
+        Arc<crate::shard::ShardEngine>,
+    ),
+    ReadFailure,
+> {
+    let route = desc.resolve_segment(selector.unwrap_or(""));
+    let engine = state
+        .shards
+        .resolve_routed(
+            &route.shard_route,
+            crate::shard_directory::Adoption::External,
+        )
+        .await
+        .map_err(ReadFailure::Resolve)?;
+    if state.registry.is_fresh_match(&desc) {
+        return Ok((desc, route, engine));
+    }
+    let fresh = state
+        .registry
+        .get_revalidated_all(&desc.sref())
+        .await
+        .map_err(|e| ReadFailure::Storage(e.into()))?
+        .ok_or(ReadFailure::Missing)?;
+    if !crate::application::creation::desc_alive(&fresh) {
+        return Err(if fresh.soft_deleted {
+            ReadFailure::Gone
+        } else {
+            ReadFailure::Missing
+        });
+    }
+    if fresh.epoch() != desc.epoch() {
+        return Err(ReadFailure::ChangedIncarnation);
+    }
+    if segmented(&fresh) {
+        return Err(ReadFailure::Resolve(
+            crate::shard_directory::ResolveError::Opening {
+                prefix: String::new(),
+                code: "segment_transition",
+                retry_after_secs: 1,
+            },
+        ));
+    }
+    Ok((fresh, route, engine))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "serve_read_sse; the SSE read opens, drains and streams in the order the wire contract promises; splitting it would hide which step each event comes from"
@@ -625,18 +680,11 @@ pub(crate) async fn serve_read_sse(
     };
     let epoch = desc.epoch();
     if !segmented(&desc) {
-        let route = desc.resolve_segment(command.selector.as_deref().unwrap_or(""));
-        let engine = match state
-            .shards
-            .resolve_routed(
-                &route.shard_route,
-                crate::shard_directory::Adoption::External,
-            )
-            .await
-        {
-            Ok(engine) => engine,
-            Err(error) => return failure(ReadFailure::Resolve(error)),
-        };
+        let (desc, route, engine) =
+            match resolve_sse_segment(&state, desc, command.selector.as_deref()).await {
+                Ok(resolved) => resolved,
+                Err(error) => return failure(error),
+            };
         let handle = match engine.stream_handle(route.identity).await {
             Ok(handle) => handle,
             Err(error) => return failure(ReadFailure::Storage(error.into())),

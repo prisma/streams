@@ -149,14 +149,24 @@ impl CreationService {
         let prefix = self
             .shards
             .prefix_for(&crate::crypto::RouteHash::for_stream(sref).0);
-        let owner = self.ownership.foreign_owner(&prefix)?;
-        self.registry.invalidate(sref);
+        if let Some(owner) = self.ownership.foreign_owner(&prefix) {
+            self.registry.invalidate(sref);
+            return Some(CreationError {
+                owner: Some(owner.clone()),
+                ..CreationError::new(
+                    CreationFailure::Conflict,
+                    "not_ring_owner",
+                    &format!("shard {prefix} belongs to {owner}"),
+                )
+            });
+        }
+        let (code, retry_after) = self.shards.unavailable_here(&prefix)?;
         Some(CreationError {
-            owner: Some(owner.clone()),
+            retry_after: Some(retry_after),
             ..CreationError::new(
-                CreationFailure::Conflict,
-                "not_ring_owner",
-                &format!("shard {prefix} belongs to {owner}"),
+                CreationFailure::Opening,
+                code,
+                "shard not currently serving here; retry",
             )
         })
     }

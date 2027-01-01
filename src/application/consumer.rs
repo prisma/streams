@@ -9,7 +9,7 @@ use crate::crypto::StreamKey;
 use crate::product_cursor::KeyCursor;
 use crate::registry::StreamDesc;
 use crate::shard::AppendErr;
-use crate::tenant::Scope;
+use crate::tenant::{Scope, TenantStreamRef};
 use std::sync::Arc;
 
 /// The longest routing key, as an append and a read take.
@@ -392,11 +392,57 @@ impl ConsumerService {
             .shards
             .resolve_routed(&desc.route_hash().0, external)
             .await?;
+        let desc = if self.registry.is_fresh_match(&desc) {
+            desc
+        } else {
+            self.revalidate_authorized(&stream, &key, &desc).await?
+        };
         Ok(Authorized {
             engine,
             desc,
             key,
             consumer,
         })
+    }
+
+    pub(crate) async fn revalidate_authorized(
+        &self,
+        stream: &TenantStreamRef,
+        key: &StreamKey,
+        original: &StreamDesc,
+    ) -> Result<StreamDesc, ConsumerFailure> {
+        let fresh = match self.registry.get_revalidated_all(stream).await {
+            Ok(Some(desc)) if desc_alive(&desc) => desc,
+            Ok(_) => {
+                return Err(refused(
+                    FailureClass::Missing,
+                    "not_found",
+                    "stream not found",
+                ));
+            }
+            Err(e) => return Err(registry_read_error(&e)),
+        };
+        if fresh.init.is_some() {
+            return Err(unavailable(
+                FailureClass::Unavailable,
+                "creating",
+                "stream is still being created; retry",
+            ));
+        }
+        if key.fingerprint(&fresh.epoch()) != fresh.key_fingerprint {
+            return Err(refused(
+                FailureClass::Denied,
+                "wrong_key",
+                "encryption key mismatch",
+            ));
+        }
+        if fresh.epoch() != original.epoch() {
+            return Err(unavailable(
+                FailureClass::Unavailable,
+                "temporarily_unavailable",
+                "stream incarnation changed; retry",
+            ));
+        }
+        Ok(fresh)
     }
 }

@@ -839,8 +839,8 @@ async fn assert_isolated_503(
             "/v1/streams/iso-s1:seal",
             json,
             b"{}",
-            None,
-            "seal_incomplete",
+            Some("1"),
+            "temporarily_unavailable",
             true.into(),
         ),
     ];

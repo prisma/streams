@@ -23,23 +23,34 @@ use crate::application::creation::CreationError;
 use crate::auth::RequestPrincipal;
 use crate::quota::{QuotaGuard, QuotaRefusal};
 
-/// Product `503 temporarily_unavailable` (`Retry-After: 1`) while a fleet node
-/// awaits its first published ring view (edge change #330).
-pub(super) fn unavailable_no_view(principal: Option<&RequestPrincipal>) -> Response {
-    let mut response = super::answers::retry_unavailable(
+/// Product `503 temporarily_unavailable` with `Retry-After: <secs>` (edge #330, #331).
+pub(super) fn unavailable_retry(
+    retry_after_secs: u64,
+    principal: Option<&RequestPrincipal>,
+) -> Response {
+    let mut response = perr(
+        StatusCode::SERVICE_UNAVAILABLE,
         "temporarily_unavailable",
-        perr(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "shard not currently serving here; retry",
-            None,
-            true,
-        ),
+        "shard not currently serving here; retry",
+        None,
+        true,
     );
+    if let Ok(value) = retry_after_secs.max(1).to_string().parse() {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, value);
+    }
+    response = super::answers::retry_unavailable("temporarily_unavailable", response);
     if let Some(p) = principal {
         response = crate::audit::tag_project(response, &p.project_id);
     }
     response
+}
+
+/// Product `503 temporarily_unavailable` (`Retry-After: 1`) while a fleet node
+/// awaits its first published ring view (edge change #330).
+pub(super) fn unavailable_no_view(principal: Option<&RequestPrincipal>) -> Response {
+    unavailable_retry(1, principal)
 }
 
 /// Project admission for a product request on `path`, after a create or a
@@ -67,9 +78,11 @@ pub(crate) async fn admit(
     project_admission(state, principal).map_err(Box::new)
 }
 
-/// The `409 not_stream_owner` for a non-create queue request whose shard the
-/// ring gives another instance, answered before project admission (edge #285, #330).
-/// Queues never split, so the ring alone decides ownership with no store read.
+/// The `409 not_stream_owner` or `503 temporarily_unavailable` for a non-create
+/// queue request whose shard the ring gives another instance or is locally
+/// unavailable (holdoff/closing/handoff), answered before project admission
+/// (edge #285, #330, #331). Queues never split, so the ring and local gate
+/// decide ownership with no store read.
 // mt-lint: allow(name-param-shared-core): queue ingress name, qualified with the caller's tenant immediately below
 pub(crate) fn foreign_queue_tenant(
     state: &AppState,
@@ -78,8 +91,14 @@ pub(crate) fn foreign_queue_tenant(
 ) -> Option<Response> {
     // mt-lint: allow(stream-ref-construction): ingress — the queue's name qualified with the resolved tenant, as product::queues does
     let sref = tenant.stream_ref(name);
-    let owner = foreign_shard(state, &sref)?;
-    Some(not_stream_owner(&owner))
+    let prefix = state
+        .shards
+        .prefix_for(&crate::crypto::RouteHash::for_stream(&sref).0);
+    if let Some(owner) = state.ownership.foreign_owner(&prefix) {
+        return Some(not_stream_owner(&owner));
+    }
+    let (_, retry_after) = state.shards.unavailable_here(&prefix)?;
+    Some(unavailable_retry(retry_after, None))
 }
 
 /// The owning instance when `sref`'s default shard belongs to another member
@@ -146,21 +165,82 @@ fn not_stream_owner(owner: &str) -> Response {
     super::answers::retry_unavailable("not_stream_owner", response)
 }
 
+/// If every locally-assigned segment of a split stream is unavailable here
+/// (holdoff/closing/handoff), return the largest `Retry-After` seconds; `None`
+/// if at least one local segment is available or none are local.
+pub(crate) fn local_segments_unavailable(
+    state: &AppState,
+    desc: &crate::registry::StreamDesc,
+) -> Option<u64> {
+    let map = desc.segments.as_ref()?;
+    let mut max_retry: Option<u64> = None;
+    for seg in map.segments.iter().filter(|s| s.is_live()) {
+        let prefix = state.shards.prefix_for(&desc.segment_route(seg));
+        if state.ownership.foreign_owner(&prefix).is_some() {
+            continue;
+        }
+        let (_, secs) = state.shards.unavailable_here(&prefix)?;
+        max_retry = Some(max_retry.map_or(secs, |m| m.max(secs)));
+    }
+    max_retry
+}
+
+/// Whether a locally-assigned `:seal` should refuse `503` upfront because all
+/// locally-owned live segments (or root prefix when uncached/unsplit) are in
+/// local holdoff/closing/handoff, while preserving `None` for cached dead or
+/// queue descriptors (edge change #331).
+pub(crate) fn seal_unavailable_here(
+    state: &AppState,
+    sref: &crate::tenant::TenantStreamRef,
+) -> Option<u64> {
+    if let Some(desc) = state.registry.peek_cached_desc(sref) {
+        if !crate::application::creation::desc_alive(&desc)
+            || crate::native_queue::is_queue_kind(&desc.content_type)
+        {
+            return None;
+        }
+        if desc.segments.is_some() {
+            return local_segments_unavailable(state, &desc);
+        }
+    }
+    let prefix = state
+        .shards
+        .prefix_for(&crate::crypto::RouteHash::for_stream(sref).0);
+    state.shards.unavailable_here(&prefix).map(|(_, secs)| secs)
+}
+
 /// The refusal of a non-create shard-bound product operation whose stream lives
-/// entirely on another instance, answered before project admission (edge #285).
-async fn foreign_stream_op(
+/// entirely on another instance, or a `:seal` whose local shards are in
+/// holdoff/closing/handoff, answered before project admission (edge #285, #331).
+pub(crate) async fn foreign_stream_op(
     state: &AppState,
     principal: Option<&RequestPrincipal>,
     method: &Method,
     path: &str,
 ) -> Option<Response> {
-    let p = principal?;
     let route = classify_route(path).ok()?;
     let op = ProductOperation::resolve(&route, strip_verb(path).1, method)?;
     let name = shard_bound_stream(&route, op)?;
-    // mt-lint: allow(stream-ref-construction): ingress — the stream's name qualified with the verified principal's project, as the product entry resolves its path
-    let sref = p.project_id.stream_ref(name);
-    let owner = foreign_shard(state, &sref)?;
+    let is_seal = op == ProductOperation::Seal;
+    let tenant = if is_seal {
+        principal
+            .map(|p| &p.project_id)
+            // mt-lint: allow(state-tenant-read): Off/Shadow single-tenant posture (Stage 5d) — enforce-mode requests always carry a principal
+            .unwrap_or_else(|| state.deployment.deployment_tenant())
+    } else {
+        &principal?.project_id
+    };
+    // mt-lint: allow(stream-ref-construction): ingress — the stream's name qualified with the request's tenant, as the product entry resolves its path
+    let sref = tenant.stream_ref(name);
+    let Some(owner) = foreign_shard(state, &sref) else {
+        if is_seal
+            && !crate::billing::is_reserved_stream(name)
+            && let Some(retry_after) = seal_unavailable_here(state, &sref)
+        {
+            return Some(unavailable_retry(retry_after, principal));
+        }
+        return None;
+    };
     if state.peer.has_peer(&owner)
         && state.registry.cached_unsplit_stream(&sref)
         && crate::peer::record_forward_skip(&sref)
@@ -179,8 +259,13 @@ async fn foreign_stream_op(
     );
     if !crate::application::creation::desc_alive(&desc)
         || crate::native_queue::is_queue_kind(&desc.content_type)
-        || (!root_only && owns_any_segment(state, &desc))
     {
+        return None;
+    }
+    if !root_only && owns_any_segment(state, &desc) {
+        if is_seal && let Some(retry_after) = local_segments_unavailable(state, &desc) {
+            return Some(unavailable_retry(retry_after, principal));
+        }
         return None;
     }
     Some(not_stream_owner(&owner))
@@ -278,11 +363,70 @@ pub(super) fn creation_error(
     if let Some(owner) = error.owner.and_then(|v| v.parse().ok()) {
         response.headers_mut().insert("streams-replay-to", owner);
     }
+    if let Some(secs) = error.retry_after
+        && let Ok(value) = secs.max(1).to_string().parse()
+    {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, value);
+    }
     response = super::answers::retry_unavailable(code, response);
     if let Some(p) = principal {
         response = crate::audit::tag_project(response, &p.project_id);
     }
     response
+}
+
+/// Revalidated live descriptor lookup for `POST /v1/streams/{name}:seal`
+/// (edge change #331), checking object storage conditionally (`If-None-Match`)
+/// so a cold or skewed node never seals a remotely deleted stream.
+pub(crate) async fn resolve_live_reval(
+    state: &AppState,
+    sref: &crate::tenant::TenantStreamRef,
+) -> Result<crate::registry::StreamDesc, Box<Response>> {
+    use super::internal::DescriptorReadAnswer;
+    match state.registry.get_revalidated_all(sref).await {
+        Ok(Some(d)) if crate::application::creation::desc_alive(&d) => {
+            if d.init.is_some() {
+                return Err(Box::new(perr(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "creating",
+                    "stream is still being created; retry",
+                    None,
+                    true,
+                )));
+            }
+            Ok(d)
+        }
+        Ok(_) => Err(Box::new(perr(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "stream not found",
+            None,
+            false,
+        ))),
+        Err(e) => Err(Box::new(e.descriptor_read_answer())),
+    }
+}
+
+/// Map `SealError` to `(status, code, retryable)` (edge change #331): maps
+/// concurrent `Missing` to `404 not_found` and `ChangedIncarnation` to
+/// retryable `503 seal_incomplete` instead of `500 internal`.
+pub(super) fn seal_failure_status(
+    error: &crate::application::lifecycle::SealError,
+) -> (StatusCode, &'static str, bool) {
+    use crate::application::lifecycle::SealError;
+    match error {
+        SealError::Conflict(_) => (StatusCode::CONFLICT, "sealing", true),
+        SealError::Resumable(_) | SealError::ChangedIncarnation => {
+            (StatusCode::SERVICE_UNAVAILABLE, "seal_incomplete", true)
+        }
+        SealError::AlreadySealed | SealError::OtherOperation => {
+            (StatusCode::CONFLICT, "sealed", false)
+        }
+        SealError::Missing => (StatusCode::NOT_FOUND, "not_found", false),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal", true),
+    }
 }
 
 #[cfg(test)]
@@ -513,5 +657,57 @@ mod tests {
             assert_eq!(v["error"]["code"].as_str(), Some(want_code));
             assert_eq!(v["error"]["retryable"].as_bool(), Some(true));
         }
+    }
+
+    #[test]
+    fn creation_error_preserves_retry_after_and_seal_failure_status_maps_missing_and_changed() {
+        use crate::application::lifecycle::SealError;
+        let r = creation_error(
+            CreationError {
+                kind: CreationFailure::Opening,
+                code: "shard_moving",
+                message: "retry".into(),
+                owner: None,
+                retry_after: Some(4),
+            },
+            None,
+        );
+        assert_eq!(r.status().as_u16(), 503);
+        assert_eq!(
+            r.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+            Some("4")
+        );
+        assert_eq!(
+            super::seal_failure_status(&SealError::Missing),
+            (axum::http::StatusCode::NOT_FOUND, "not_found", false)
+        );
+        assert_eq!(
+            super::seal_failure_status(&SealError::ChangedIncarnation),
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "seal_incomplete",
+                true
+            )
+        );
+        assert_eq!(
+            super::seal_failure_status(&SealError::Conflict("x".into())),
+            (axum::http::StatusCode::CONFLICT, "sealing", true)
+        );
+        assert_eq!(
+            super::seal_failure_status(&SealError::AlreadySealed),
+            (axum::http::StatusCode::CONFLICT, "sealed", false)
+        );
+        assert_eq!(
+            super::seal_failure_status(&SealError::Storage("io".into())),
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                true
+            )
+        );
+        assert_eq!(
+            super::super::seal_error_response("s", &SealError::Missing).status(),
+            axum::http::StatusCode::NOT_FOUND
+        );
     }
 }
