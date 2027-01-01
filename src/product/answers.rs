@@ -43,15 +43,18 @@ pub(super) fn json_ok_no_store(value: &serde_json::Value) -> Response {
         .into_response()
 }
 
-/// A product 503 `temporarily_unavailable` asks for a retry after one second
-/// unless its answer already states a delay (edge changes #64 and #178): the
-/// SDK rides through a restart only on a 503 that carries `Retry-After`
+/// A product 503 `temporarily_unavailable`, `catalog_unavailable` or
+/// `registry_unavailable` asks for a retry after one second unless its answer
+/// already states a delay (edge changes #64, #178 and #329): the SDK rides
+/// through a restart or store blip only on a 503 that carries `Retry-After`
 /// (#177). So does a product 409 `not_stream_owner` (edge change #264): it is
 /// decided before any write, and the SDK sends it again within its attempts.
 /// Any other answer passes unchanged.
 pub(super) fn retry_unavailable(code: &str, mut response: Response) -> Response {
     let asks = match code {
-        "temporarily_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable" | "catalog_unavailable" | "registry_unavailable" => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         "not_stream_owner" => StatusCode::CONFLICT,
         _ => return response,
     };
@@ -107,9 +110,29 @@ mod tests {
                 StatusCode::SERVICE_UNAVAILABLE,
                 Some("1"),
             ),
+            (
+                "catalog_unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1"),
+            ),
+            (
+                "registry_unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1"),
+            ),
             ("outcome_unknown", StatusCode::SERVICE_UNAVAILABLE, None),
             (
                 "temporarily_unavailable",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+            ),
+            (
+                "catalog_unavailable",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+            ),
+            (
+                "registry_unavailable",
                 StatusCode::INTERNAL_SERVER_ERROR,
                 None,
             ),

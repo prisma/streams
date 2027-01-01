@@ -14,23 +14,17 @@ impl CreationService {
             .registry
             .get_revalidated_all(&sref)
             .await
-            .map_err(|e| {
-                CreationError::new(CreationFailure::Storage, "internal", &e.to_string())
-            })?;
+            .map_err(|e| CreationError::registry_read(&e))?;
         let Some(desc) = existing else {
             return Err(CreationError::gone(None));
         };
         if !desc_alive(&desc) {
             if desc.deleted {
-                delete_lifecycle(self, &sref, None)
-                    .await
-                    .map_err(|e| CreationError::new(CreationFailure::Storage, "internal", &e))?;
+                delete_lifecycle(self, &sref, None).await?;
             }
             return Err(CreationError::gone(Some(&desc)));
         }
-        delete_lifecycle(self, &sref, None)
-            .await
-            .map_err(|e| CreationError::new(CreationFailure::Storage, "internal", &e))?;
+        delete_lifecycle(self, &sref, None).await?;
         Ok(())
     }
 
@@ -41,9 +35,7 @@ impl CreationService {
         sref: crate::tenant::TenantStreamRef,
         expect_epoch: &str,
     ) -> Result<(), CreationError> {
-        delete_lifecycle(self, &sref, Some(expect_epoch))
-            .await
-            .map_err(|e| CreationError::new(CreationFailure::Storage, "internal", &e))
+        delete_lifecycle(self, &sref, Some(expect_epoch)).await
     }
     #[cfg(test)]
     pub(crate) async fn release_fork_ref(
@@ -262,6 +254,30 @@ pub(super) fn release_fork_ref(
     })
 }
 
+/// Edge change #329: a transient registry failure during deletion answers
+/// `503 registry_unavailable` with `Retry-After: 1` (matching `#242`).
+fn registry_unavailable(message: &str) -> CreationError {
+    CreationError {
+        retry_after: Some(1),
+        ..CreationError::new(
+            CreationFailure::Unavailable,
+            "registry_unavailable",
+            message,
+        )
+    }
+}
+
+/// Edge change #329: corrupt descriptor data fails closed (`500 internal`);
+/// transient mutation failures answer `503 registry_unavailable` + `Retry-After: 1`.
+fn delete_mutation_error(error: &crate::registry::MutationError) -> CreationError {
+    match error {
+        crate::registry::MutationError::InvalidData(e) => {
+            CreationError::new(CreationFailure::Storage, "internal", &e.to_string())
+        }
+        other => registry_unavailable(&other.to_string()),
+    }
+}
+
 /// The pinned fork delete lifecycle: a stream with live forks
 /// SOFT-deletes (data retained, direct access 410, name blocked); a
 /// fork's deletion releases its source reference, and a soft-deleted
@@ -271,7 +287,7 @@ fn delete_lifecycle(
     state: &Arc<CreationService>,
     sref: &crate::tenant::TenantStreamRef,
     expect_epoch: Option<&str>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CreationError>> + Send>> {
     // Søren review blocker 1: this shared-core lifecycle routine is
     // keyed by the caller's PROJECT-QUALIFIED ref, never a bare name.
     // Reconstructing state.sref(name) here bound every reload and CAS
@@ -281,7 +297,12 @@ fn delete_lifecycle(
     let sref = sref.clone();
     let expect_epoch = expect_epoch.map(str::to_owned);
     Box::pin(async move {
-        let d = match state.registry.get(&sref).await.map_err(|e| e.to_string())? {
+        let d = match state
+            .registry
+            .get(&sref)
+            .await
+            .map_err(|e| CreationError::registry_read(&e))?
+        {
             Some(d) => d,
             None => return Ok(()),
         };
@@ -299,7 +320,9 @@ fn delete_lifecycle(
         // generation that was tombstoned but never released its own
         // parent is reachable by deleting it again.
         if let crate::registry::Lifecycle::Deleted { parent_ref_pending } = d.lifecycle() {
-            return repair_tombstone(&state, &d, parent_ref_pending).await;
+            return repair_tombstone(&state, &d, parent_ref_pending)
+                .await
+                .map_err(|e| registry_unavailable(&e));
         }
         // Soft-versus-hard is decided INSIDE the CAS, against the
         // children the descriptor has at that instant. Deciding it from
@@ -320,7 +343,7 @@ fn delete_lifecycle(
             .registry
             .record_fork_debt(&d)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| CreationError::registry_read(&error))?;
         #[cfg(test)]
         crate::failpoints::pause_delete_before_decision(sref.name().as_str()).await;
         let epoch = d.stream_epoch.clone();
@@ -335,7 +358,7 @@ fn delete_lifecycle(
                 delete_transition(current, close_stamp)
             })
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| delete_mutation_error(&error))?;
         let hard_deleted = matches!(
             outcome,
             MutationResult::Applied(DeleteTransition::Tombstoned)
@@ -373,8 +396,13 @@ fn delete_lifecycle(
             // absent-on-live-source release keeps the debt: the
             // child's creator may still install the reference, so the
             // marker stays for the reconciler (or a repeated DELETE).
-            if release_fork_ref(&state, d.ref_in_project(&src), &fid, &sep).await? {
-                clear_parent_debt(&state, &d.sref(), &epoch, Some((&src, &fid))).await?;
+            if release_fork_ref(&state, d.ref_in_project(&src), &fid, &sep)
+                .await
+                .map_err(|e| registry_unavailable(&e))?
+            {
+                clear_parent_debt(&state, &d.sref(), &epoch, Some((&src, &fid)))
+                    .await
+                    .map_err(|e| registry_unavailable(&e))?;
                 settle_marker(&state, &d).await;
             }
         }

@@ -239,13 +239,7 @@ impl QueueService {
         let desc = match self.registry.get_arc(sref).await {
             Ok(Some(d)) if super::creation::desc_alive(&d) && is_queue_kind(&d.content_type) => d,
             Ok(_) => return Err(not_found()),
-            Err(e) => {
-                return Err(fail(
-                    FailureClass::Unavailable,
-                    "registry_unavailable",
-                    e.to_string(),
-                ));
-            }
+            Err(e) => return Err(registry_failure(&e, "registry_unavailable")),
         };
         if desc.init.is_some() {
             return Err(fail(
@@ -481,13 +475,7 @@ impl QueueService {
                 .registry
                 .list_page(project, after.as_deref(), 512)
                 .await
-                .map_err(|e| {
-                    fail(
-                        FailureClass::Unavailable,
-                        "catalog_unavailable",
-                        e.to_string(),
-                    )
-                })?;
+                .map_err(|e| registry_failure(&e, "catalog_unavailable"))?;
             names.extend(
                 page.streams
                     .iter()
@@ -543,6 +531,39 @@ fn creation_failure(e: super::creation::CreationError) -> QueueFailure {
     f
 }
 
+/// Edge change #329: a corrupt, oversized or non-canonical descriptor fails
+/// closed (`500 internal`, `retryable: false`); any transient store or deadline
+/// failure answers `503` under `code` (`catalog_unavailable` or
+/// `registry_unavailable`).
+fn registry_failure(error: &object_store::Error, code: &'static str) -> QueueFailure {
+    if crate::registry::cache::is_corrupt_descriptor(error) {
+        let mut f = fail(FailureClass::Internal, "internal", error.to_string());
+        f.retryable = false;
+        f
+    } else {
+        fail(FailureClass::Unavailable, code, error.to_string())
+    }
+}
+
+/// Edge change #329: a corrupt stored descriptor during queue mutation
+/// (`MutationError::InvalidData`) fails closed (`500 internal`,
+/// `retryable: false`); transient mutation failures answer `503
+/// registry_unavailable` (with `Retry-After: 1` via `retry_unavailable`).
+pub(super) fn mutation_failure(error: &crate::registry::MutationError) -> QueueFailure {
+    match error {
+        crate::registry::MutationError::InvalidData(e) => {
+            let mut f = fail(FailureClass::Internal, "internal", e.to_string());
+            f.retryable = false;
+            f
+        }
+        other => fail(
+            FailureClass::Unavailable,
+            "registry_unavailable",
+            other.to_string(),
+        ),
+    }
+}
+
 fn ownership(error: crate::shard_directory::ResolveError) -> QueueFailure {
     use crate::shard_directory::ResolveError;
     match error {
@@ -562,8 +583,8 @@ fn ownership(error: crate::shard_directory::ResolveError) -> QueueFailure {
             "shard not currently serving here; retry",
         ),
         ResolveError::OpenFailed { prefix, error } => fail(
-            FailureClass::Internal,
-            "shard_open",
+            FailureClass::Unavailable,
+            "temporarily_unavailable",
             format!("open shard {prefix}: {error}"),
         ),
     }
@@ -572,7 +593,7 @@ fn ownership(error: crate::shard_directory::ResolveError) -> QueueFailure {
 #[cfg(test)]
 mod tests {
     use super::super::creation::{CreationError, CreationFailure};
-    use super::{FailureClass, creation_failure};
+    use super::{FailureClass, creation_failure, mutation_failure, ownership, registry_failure};
 
     /// Edge change #293: `PUT /v1/queues/{name}` for a foreign shard translates
     /// `not_ring_owner` into retryable `409 not_stream_owner` preserving the owner,
@@ -601,5 +622,58 @@ mod tests {
         assert_eq!(mismatch.class, FailureClass::Conflict);
         assert_eq!(mismatch.code, "queue_config_conflict");
         assert!(!mismatch.retryable);
+    }
+
+    /// Edge change #329: queue registry/catalog failures separate transient
+    /// `503` from fail-closed corrupt `500` (`retryable: false`), and
+    /// `OpenFailed` maps to retryable `503 temporarily_unavailable`.
+    #[test]
+    fn registry_and_open_failures_distinguish_transient_from_corrupt() {
+        let transient = object_store::Error::Generic {
+            store: "registry",
+            source: "s3 timeout".into(),
+        };
+        let f = registry_failure(&transient, "catalog_unavailable");
+        assert_eq!(
+            (f.class, f.code, f.retryable),
+            (FailureClass::Unavailable, "catalog_unavailable", true)
+        );
+        let corrupt = object_store::Error::Generic {
+            store: "registry",
+            source: Box::new(crate::registry::cache::CorruptDescriptor("bad".into())),
+        };
+        let f = registry_failure(&corrupt, "catalog_unavailable");
+        assert_eq!(
+            (f.class, f.code, f.retryable),
+            (FailureClass::Internal, "internal", false)
+        );
+        let open = ownership(crate::shard_directory::ResolveError::OpenFailed {
+            prefix: "0".into(),
+            error: "store down".into(),
+        });
+        assert_eq!(
+            (open.class, open.code, open.retryable),
+            (FailureClass::Unavailable, "temporarily_unavailable", true)
+        );
+        let invalid = mutation_failure(&crate::registry::MutationError::InvalidData(
+            object_store::Error::Generic {
+                store: "registry",
+                source: "bad json".into(),
+            },
+        ));
+        assert_eq!(
+            (invalid.class, invalid.code, invalid.retryable),
+            (FailureClass::Internal, "internal", false)
+        );
+        let unavail = mutation_failure(&crate::registry::MutationError::ReadUnavailable(
+            object_store::Error::Generic {
+                store: "registry",
+                source: "s3 down".into(),
+            },
+        ));
+        assert_eq!(
+            (unavail.class, unavail.code, unavail.retryable),
+            (FailureClass::Unavailable, "registry_unavailable", true)
+        );
     }
 }

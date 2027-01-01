@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// The longest routing key, as an append and a read take.
 const MAX_ROUTING_KEY: usize = 1024;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailureClass {
     Invalid,
     Denied,
@@ -96,8 +96,8 @@ impl From<crate::shard_directory::ResolveError> for ConsumerFailure {
                 "shard not currently serving here; retry",
             ),
             ResolveError::OpenFailed { prefix, error } => unavailable(
-                FailureClass::Internal,
-                "shard_open",
+                FailureClass::Unavailable,
+                "temporarily_unavailable",
                 &format!("open shard {prefix}: {error}"),
             ),
         }
@@ -106,7 +106,7 @@ impl From<crate::shard_directory::ResolveError> for ConsumerFailure {
 
 /// A group that a move or a split refused wrote nothing, and a checkpoint or
 /// a deletion sent twice leaves what one leaves, so every refusal is
-/// retryable.
+/// retryable — except corrupt stored consumer row data, which fails closed.
 impl From<AppendErr> for ConsumerFailure {
     fn from(error: AppendErr) -> Self {
         match error {
@@ -115,8 +115,48 @@ impl From<AppendErr> for ConsumerFailure {
                 "temporarily_unavailable",
                 "the stream's root shard is moving; retry",
             ),
+            AppendErr::Internal(message) if is_corrupt_cursor_message(&message) => {
+                refused(FailureClass::Internal, "internal", &message)
+            }
+            AppendErr::Internal(message) => unavailable(
+                FailureClass::Unavailable,
+                "temporarily_unavailable",
+                &message,
+            ),
             other => internal(&format!("{other:?}")),
         }
+    }
+}
+
+/// Maximum wait for a single consumer cursor committer write or remote read
+/// (matching `APPEND_TIMEOUT` and `QUEUE_OP_TIMEOUT`; edge change #329).
+const CURSOR_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn is_corrupt_cursor_message(message: &str) -> bool {
+    message.starts_with("corrupt consumer row") || message.starts_with("Data error:")
+}
+
+pub(crate) fn cursor_read_error(error: &slatedb::Error) -> ConsumerFailure {
+    if error.kind() == slatedb::ErrorKind::Data {
+        refused(FailureClass::Internal, "internal", &error.to_string())
+    } else {
+        unavailable(
+            FailureClass::Unavailable,
+            "temporarily_unavailable",
+            &error.to_string(),
+        )
+    }
+}
+
+pub(crate) fn registry_read_error(error: &object_store::Error) -> ConsumerFailure {
+    if crate::registry::cache::is_corrupt_descriptor(error) {
+        refused(FailureClass::Internal, "internal", &error.to_string())
+    } else {
+        unavailable(
+            FailureClass::Unavailable,
+            "temporarily_unavailable",
+            &error.to_string(),
+        )
     }
 }
 
@@ -194,8 +234,19 @@ struct Authorized {
 impl Authorized {
     async fn submit(self, op: CursorOp) -> Result<CursorOut, ConsumerFailure> {
         let hash = self.desc.storage_hash();
-        let out = self.engine.submit_cursor(hash, self.consumer, op).await;
-        out.map_err(ConsumerFailure::from)
+        match tokio::time::timeout(
+            CURSOR_OP_TIMEOUT,
+            self.engine.submit_cursor(hash, self.consumer, op),
+        )
+        .await
+        {
+            Ok(out) => out.map_err(ConsumerFailure::from),
+            Err(_) => Err(unavailable(
+                FailureClass::Unavailable,
+                "temporarily_unavailable",
+                "consumer operation timed out; retry",
+            )),
+        }
     }
 
     /// Whether `cursor` is one this stream's reads minted, for
@@ -266,11 +317,22 @@ impl ConsumerService {
     ) -> Result<ConsumerCursor, ConsumerFailure> {
         let scopes = [Scope::MetadataRead, Scope::ConsumersPull];
         let at = self.authorize(request, &scopes).await?;
-        let row = at
-            .engine
-            .durable_cursor(&at.desc.storage_hash(), &at.consumer)
-            .await
-            .map_err(|e| internal(&e.to_string()))?;
+        let row = match tokio::time::timeout(
+            CURSOR_OP_TIMEOUT,
+            at.engine
+                .durable_cursor(&at.desc.storage_hash(), &at.consumer),
+        )
+        .await
+        {
+            Ok(res) => res.map_err(|e| cursor_read_error(&e))?,
+            Err(_) => {
+                return Err(unavailable(
+                    FailureClass::Unavailable,
+                    "temporarily_unavailable",
+                    "consumer read timed out; retry",
+                ));
+            }
+        };
         row.filter(|row| row.epoch == at.desc.epoch())
             .ok_or_else(missing)
     }
@@ -309,7 +371,7 @@ impl ConsumerService {
                 let message = "stream not found";
                 return Err(refused(FailureClass::Missing, "not_found", message));
             }
-            Err(e) => return Err(internal(&e.to_string())),
+            Err(e) => return Err(registry_read_error(&e)),
         };
         if desc.init.is_some() {
             return Err(unavailable(

@@ -82,6 +82,15 @@ fn sref_of_key(cell: &str, key: &ObjPath) -> Option<crate::tenant::TenantStreamR
     (desc_path(cell, &sref) == *key).then_some(sref)
 }
 
+/// A descriptor object that fails key binding, byte budget or decoding:
+/// corruption, never a transient store failure (edge change #329).
+fn corrupt_entry(message: &str) -> object_store::Error {
+    object_store::Error::Generic {
+        store: "registry",
+        source: Box::new(super::cache::CorruptDescriptor(message.to_string())),
+    }
+}
+
 impl Registry {
     /// The most bytes a project page of `limit` streams holds at once, its
     /// descriptors decoded: its page, at most 4 MiB, and the descriptors
@@ -225,9 +234,9 @@ impl Registry {
                 .map(|meta| async move {
                     let meta = meta?;
                     let sref = sref_of_key(&self.cell, &meta.location)
-                        .ok_or_else(|| catalog_error("non-canonical catalog key"))?;
+                        .ok_or_else(|| corrupt_entry("non-canonical catalog key"))?;
                     if meta.size > MAX_DESCRIPTOR_BYTES as u64 {
-                        return Err(catalog_error("descriptor exceeds catalog byte budget"));
+                        return Err(corrupt_entry("descriptor exceeds catalog byte budget"));
                     }
                     let raw = match self.store.get(&meta.location).await {
                         Ok(result) => {
@@ -235,7 +244,7 @@ impl Registry {
                             let mut raw = Vec::new();
                             while let Some(chunk) = chunks.try_next().await? {
                                 if raw.len().saturating_add(chunk.len()) > MAX_DESCRIPTOR_BYTES {
-                                    return Err(catalog_error(
+                                    return Err(corrupt_entry(
                                         "descriptor exceeds catalog byte budget",
                                     ));
                                 }
@@ -249,7 +258,7 @@ impl Registry {
                         Err(error) => return Err(error),
                     };
                     let desc = decode_desc(&raw, Some(&sref)).map_err(|error| {
-                        catalog_error(&format!(
+                        corrupt_entry(&format!(
                             "catalog: undecodable descriptor at {}: {error}",
                             meta.location
                         ))

@@ -405,13 +405,7 @@ impl QueueService {
                 Mutation::Write(next, true)
             })
             .await
-            .map_err(|e| {
-                fail(
-                    FailureClass::Unavailable,
-                    "registry_unavailable",
-                    e.to_string(),
-                )
-            })?;
+            .map_err(|e| super::mutation_failure(&e))?;
         match mutated {
             MutationResult::Applied(true) | MutationResult::Declined(true) => {}
             MutationResult::Missing

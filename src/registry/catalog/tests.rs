@@ -354,3 +354,112 @@ async fn a_projects_key_count_is_its_own_keys_tombstones_included() {
     store.put(&stray, b"{}".to_vec().into()).await.unwrap();
     assert!(reg.project_key_count(&a).await.is_err(), "a stray key");
 }
+
+#[derive(Debug)]
+struct UnderstatedSizeStore(Arc<dyn ObjectStore>);
+
+impl std::fmt::Display for UnderstatedSizeStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UnderstatedSizeStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for UnderstatedSizeStore {
+    async fn put_opts(
+        &self,
+        location: &ObjPath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.0.put_opts(location, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjPath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.0.put_multipart_opts(location, opts).await
+    }
+    async fn get_opts(
+        &self,
+        location: &ObjPath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.0.get_opts(location, options).await
+    }
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+        self.0.delete_stream(locations)
+    }
+    fn list(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        use futures_util::StreamExt;
+        Box::pin(self.0.list(prefix).map(|item| {
+            item.map(|mut meta| {
+                meta.size = 16;
+                meta
+            })
+        }))
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &ObjPath,
+        to: &ObjPath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
+/// Edge change #329: every catalog corruption guard (non-canonical key,
+/// oversized metadata, oversized streamed body, and undecodable JSON) tags its
+/// error with `CorruptDescriptor`, while caller/transient errors do not.
+#[tokio::test(crate = "crate::test_rt")]
+async fn corrupt_catalog_entries_are_tagged_as_corrupt_descriptors() {
+    use crate::registry::cache::is_corrupt_descriptor;
+    let a = crate::tenant::ProjectId::new("proj-a").unwrap();
+
+    // 1. Non-canonical key under prefix.
+    let (store, reg) = registry();
+    let stray = ObjPath::from(format!("{CONTAINERS_ROOT}zz/streams/00.json"));
+    store.put(&stray, "{}".into()).await.unwrap();
+    let err = reg.reconciliation_page(None, 10).await.err().expect("err");
+    assert!(is_corrupt_descriptor(&err), "non-canonical key: {err}");
+
+    // 2. Oversized metadata (>128 KiB).
+    let (store, reg) = registry();
+    stored_at(&store, &reg, "over", 128 * 1024 + 1).await;
+    let err = reg.list_page(&a, None, 10).await.err().expect("err");
+    assert!(is_corrupt_descriptor(&err), "oversized meta: {err}");
+
+    // 3. Oversized streamed body when listing metadata understated size.
+    let wrapped: Arc<dyn ObjectStore> = Arc::new(UnderstatedSizeStore(store));
+    let cell = crate::tenant::CellId::new("test-cell").unwrap();
+    let reg_stream = Registry::new(wrapped, &cell);
+    let err = reg_stream.list_page(&a, None, 10).await.err().expect("err");
+    assert!(is_corrupt_descriptor(&err), "oversized stream: {err}");
+
+    // 4. Undecodable JSON body.
+    let (store, reg) = registry();
+    let d = filed("proj-a", "badjson", false);
+    let path = desc_path("test-cell", &d.sref());
+    store.put(&path, "{not-json".into()).await.unwrap();
+    let err = reg.list_page(&a, None, 10).await.err().expect("err");
+    assert!(is_corrupt_descriptor(&err), "undecodable json: {err}");
+
+    // 5. Non-corruption catalog error (limit == 0) is NOT tagged corrupt.
+    let err = reg.reconciliation_page(None, 0).await.err().expect("err");
+    assert!(!is_corrupt_descriptor(&err), "limit 0: {err}");
+}

@@ -8042,6 +8042,17 @@
     "scenarios": []
   },
   {
+    "name": "consumer_error_mappings_separate_transient_503_from_corrupt_500",
+    "attributes": [
+      "#[test]"
+    ],
+    "function_sha256": "15a5ef92566be4df0b4ed4fc70342b136b4d6b02c91158eb5b23e32801caf867",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/consumer_product.rs",
+    "scenarios": []
+  },
+  {
     "name": "consumer_service_enforces_access_and_preserves_auth_error",
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
@@ -8063,6 +8074,17 @@
       "seed(&cell).await;"
     ],
     "file": "src/dst/tests/shared_cell_scale.rs",
+    "scenarios": []
+  },
+  {
+    "name": "corrupt_catalog_descriptor_fails_closed_500_non_retryable",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "9ac1cd0f791c6844791ce148dc0c618261f4ec03f616eb21e17249f216ba0407",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/lifecycle_creation.rs",
     "scenarios": []
   },
   {
@@ -12580,6 +12602,17 @@
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/security_workload.rs",
+    "scenarios": []
+  },
+  {
+    "name": "s3_isolation_answers_retryable_503_across_catalog_and_warm_cache_routes",
+    "attributes": [
+      "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
+    ],
+    "function_sha256": "24a2712512ac1b7084590d1f2491b0d973ce1e6e1caaa829fa69f565c3dbb0be",
+    "mechanisms": [],
+    "configuration": [],
+    "file": "src/dst/tests/lifecycle_creation.rs",
     "scenarios": []
   },
   {

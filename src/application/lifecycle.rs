@@ -55,6 +55,27 @@ impl std::fmt::Display for SealError {
 }
 impl std::error::Error for SealError {}
 
+/// Edge change #329: a corrupt descriptor fails closed (`Storage` -> `500`);
+/// transient mutation failures stay `Resumable` (`503 seal_incomplete`).
+impl From<crate::registry::MutationError> for SealError {
+    fn from(error: crate::registry::MutationError) -> Self {
+        match error {
+            crate::registry::MutationError::InvalidData(e) => Self::Storage(e.to_string()),
+            other => Self::Resumable(other.to_string()),
+        }
+    }
+}
+
+/// Edge change #329: a corrupt descriptor read fails closed (`Storage` -> `500`);
+/// transient registry read errors stay `Resumable` (`503 seal_incomplete`).
+fn seal_get_error(error: &object_store::Error) -> SealError {
+    if crate::registry::cache::is_corrupt_descriptor(error) {
+        SealError::Storage(error.to_string())
+    } else {
+        SealError::Resumable(error.to_string())
+    }
+}
+
 pub(crate) struct FinalSealRequest<'a> {
     pub(crate) stream: &'a crate::tenant::TenantStreamRef,
     pub(crate) epoch: &'a str,
@@ -180,8 +201,7 @@ pub(crate) async fn enter_sealing_cas(
             }
             decide_claim(current, op_id, intent, state.clock.now().ms())
         })
-        .await
-        .map_err(|error| SealError::Storage(error.to_string()))?;
+        .await?;
     Ok(match outcome {
         MutationResult::Applied(outcome) | MutationResult::Declined(outcome) => outcome,
         MutationResult::Missing | MutationResult::IncarnationChanged => EnterSeal::Missing,
@@ -282,8 +302,7 @@ async fn take_over_abandoned(
             let reserved = next.seal_gen_counter;
             Mutation::Write(next, Some(reserved))
         })
-        .await
-        .map_err(|error| SealError::Storage(error.to_string()))?;
+        .await?;
     let MutationResult::Applied(Some(reserved)) = reservation else {
         return Ok(None);
     };
@@ -375,8 +394,7 @@ pub(crate) async fn install_reserved_claim(
             });
             Mutation::Write(next, ())
         })
-        .await
-        .map_err(|error| SealError::Storage(error.to_string()))?;
+        .await?;
     Ok(matches!(outcome, MutationResult::Applied(())))
 }
 
@@ -471,8 +489,7 @@ pub(crate) async fn renew_owed_claim(
             claim.claimed_ms = state.clock.now().ms();
             Mutation::Write(next, Some(generation))
         })
-        .await
-        .map_err(|error| SealError::Storage(error.to_string()))?;
+        .await?;
     Ok(match outcome {
         MutationResult::Applied(generation) => generation,
         MutationResult::Declined(_)
@@ -512,8 +529,7 @@ pub(crate) async fn abandon_seal_intent(
             next.sealing = None;
             Mutation::Write(next, ())
         })
-        .await
-        .map_err(|error| SealError::Storage(error.to_string()))?;
+        .await?;
     Ok(())
 }
 
@@ -555,8 +571,7 @@ pub(crate) async fn mark_final_committed(
             }
             Mutation::Write(next, true)
         })
-        .await
-        .map_err(|error| SealError::Storage(error.to_string()))?;
+        .await?;
     match outcome {
         MutationResult::Applied(true)
         | MutationResult::Declined(true)
@@ -601,7 +616,7 @@ async fn prepare_execution(
     let desc = match state.registry.get(sref).await {
         Ok(Some(d)) if state.alive(&d) => d,
         Ok(_) => return Ok(None),
-        Err(e) => return Err(SealError::Storage(e.to_string())),
+        Err(e) => return Err(seal_get_error(&e)),
     };
     // The transition this call drives belongs to ONE incarnation. A
     // name-scoped run_seal re-fetched whatever descriptor owned the
@@ -715,7 +730,7 @@ async fn close_claimed_segments(
     let d = match state.registry.get(sref).await {
         Ok(Some(d)) => d,
         Ok(None) => return Ok(()),
-        Err(e) => return Err(SealError::Storage(e.to_string())),
+        Err(e) => return Err(seal_get_error(&e)),
     };
     if d.stream_epoch != expect_epoch {
         return Err(SealError::ChangedIncarnation);
@@ -805,8 +820,7 @@ async fn publish_sealed(
             next.sealing = None;
             Mutation::Write(next, ())
         })
-        .await
-        .map_err(|error| SealError::Storage(error.to_string()))?;
+        .await?;
     state.registry.invalidate(sref);
     // Success is PROVEN, never assumed. The CAS above declines when a
     // transition reappeared or another writer moved the state, and
@@ -815,7 +829,7 @@ async fn publish_sealed(
     let final_state = match state.registry.get(sref).await {
         Ok(Some(d)) => d,
         Ok(None) => return Ok(()), // gone: nothing left to seal
-        Err(e) => return Err(SealError::Storage(e.to_string())),
+        Err(e) => return Err(seal_get_error(&e)),
     };
     if !state.alive(&final_state) {
         return Ok(());
@@ -865,7 +879,7 @@ pub(crate) async fn fence_segment_for_key(
     let desc = match state.registry.get(sref).await {
         Ok(Some(d)) if d.stream_epoch == expect_epoch => d,
         Ok(_) => return Err(SealError::ChangedIncarnation),
-        Err(e) => return Err(SealError::Storage(e.to_string())),
+        Err(e) => return Err(seal_get_error(&e)),
     };
     let seg = desc.resolve_segment(routing_key);
     let identity = desc.dynamic_segment_identity(seg.seg_id);

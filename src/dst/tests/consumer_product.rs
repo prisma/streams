@@ -329,3 +329,73 @@ async fn consumer_service_enforces_access_and_preserves_auth_error() {
 
     engine_shutdown(&state).await;
 }
+
+/// Edge change #329: consumer routes map transient store/shard/committer
+/// failures to retryable `503 temporarily_unavailable`, while corrupt
+/// descriptors and corrupt consumer rows fail closed (`500 internal`,
+/// `retryable: false`).
+#[test]
+fn consumer_error_mappings_separate_transient_503_from_corrupt_500() {
+    use crate::application::consumer::{
+        ConsumerFailure, FailureClass, cursor_read_error, registry_read_error,
+    };
+    use crate::shard::AppendErr;
+    use crate::shard_directory::ResolveError;
+
+    let open = ConsumerFailure::from(ResolveError::OpenFailed {
+        prefix: "0".into(),
+        error: "s3 down".into(),
+    });
+    assert_eq!(
+        (open.class, open.code, open.retryable),
+        (FailureClass::Unavailable, "temporarily_unavailable", true)
+    );
+    let commit = ConsumerFailure::from(AppendErr::Internal("wal flush failed".into()));
+    assert_eq!(
+        (commit.class, commit.code, commit.retryable),
+        (FailureClass::Unavailable, "temporarily_unavailable", true)
+    );
+    let corrupt_row = ConsumerFailure::from(AppendErr::Internal("corrupt consumer row".into()));
+    assert_eq!(
+        (corrupt_row.class, corrupt_row.code, corrupt_row.retryable),
+        (FailureClass::Internal, "internal", false)
+    );
+    let data_err = ConsumerFailure::from(AppendErr::Internal(
+        slatedb::Error::data("bad checksum".into()).to_string(),
+    ));
+    assert_eq!(
+        (data_err.class, data_err.code, data_err.retryable),
+        (FailureClass::Internal, "internal", false)
+    );
+    let other = ConsumerFailure::from(AppendErr::CtMismatch);
+    assert_eq!(
+        (other.class, other.code, other.retryable),
+        (FailureClass::Internal, "internal", true)
+    );
+    let data = cursor_read_error(&slatedb::Error::data("corrupt consumer row".into()));
+    assert_eq!(
+        (data.class, data.code, data.retryable),
+        (FailureClass::Internal, "internal", false)
+    );
+    let unavail = cursor_read_error(&slatedb::Error::unavailable("s3 timeout".into()));
+    assert_eq!(
+        (unavail.class, unavail.code, unavail.retryable),
+        (FailureClass::Unavailable, "temporarily_unavailable", true)
+    );
+    let corrupt = registry_read_error(&object_store::Error::Generic {
+        store: "registry",
+        source: Box::new(crate::registry::cache::CorruptDescriptor("bad".into())),
+    });
+    assert_eq!(
+        (corrupt.class, corrupt.code, corrupt.retryable),
+        (FailureClass::Internal, "internal", false)
+    );
+    let transient = registry_read_error(&object_store::Error::Generic {
+        store: "registry",
+        source: "s3 down".into(),
+    });
+    assert_eq!(
+        (transient.class, transient.code, transient.retryable),
+        (FailureClass::Unavailable, "temporarily_unavailable", true)
+    );
+}

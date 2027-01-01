@@ -146,8 +146,10 @@ impl AppState {
     /// the project's read bytes and the instance's read memory, as a page
     /// read reserves; the hold is the request's until it answers. `Err` is
     /// the refusal to answer: 429 `container_memory_pressure` or 503
-    /// `read_memory_busy` after the reservation's wait, or 500 `internal`
-    /// when the page fails.
+    /// `read_memory_busy` after the reservation's wait, 503
+    /// `catalog_unavailable` (`Retry-After: 1`) on transient store or deadline
+    /// failures, or 500 `internal` (`retryable: false`) on a corrupt entry
+    /// (edge change #329).
     pub(crate) async fn catalog_page_reserved(
         &self,
         project: &ProjectId,
@@ -162,16 +164,33 @@ impl AppState {
         self.registry
             .list_page(project, after, limit)
             .await
-            .map_err(|e| {
-                Box::new(perr(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal",
-                    &e.to_string(),
-                    None,
-                    true,
-                ))
-            })
+            .map_err(|e| Box::new(catalog_error_response(&e)))
     }
+}
+
+/// Edge change #329: a corrupt, oversized or non-canonical catalog entry fails
+/// closed (`500 internal`, `retryable: false`); any transient store or deadline
+/// failure answers `503 catalog_unavailable` with `Retry-After: 1`.
+fn catalog_error_response(error: &object_store::Error) -> Response {
+    if crate::registry::cache::is_corrupt_descriptor(error) {
+        return perr(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            &error.to_string(),
+            None,
+            false,
+        );
+    }
+    super::answers::retry_unavailable(
+        "catalog_unavailable",
+        perr(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "catalog_unavailable",
+            &error.to_string(),
+            None,
+            true,
+        ),
+    )
 }
 
 impl AppState {

@@ -974,7 +974,7 @@ mod tests;
 /// retry reads the same bytes), so callers fail closed; any other registry
 /// read failure is the store's, and may pass on retry.
 #[derive(Debug)]
-pub(crate) struct CorruptDescriptor(String);
+pub(crate) struct CorruptDescriptor(pub(crate) String);
 
 impl std::fmt::Display for CorruptDescriptor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

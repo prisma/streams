@@ -176,9 +176,7 @@ impl CreationService {
             )
             .0
         };
-        let internal = |e: object_store::Error| {
-            CreationError::new(CreationFailure::Storage, "internal", &e.to_string())
-        };
+        let registry_err = |e: object_store::Error| CreationError::registry_read(&e);
         // A lost create-only PUT hands back the winner, judged as a read
         // would be: a stale cached absence can meet a tombstone (edge #253).
         let (made, found) = match existing {
@@ -187,7 +185,7 @@ impl CreationService {
                 .registry
                 .create(build_fresh())
                 .await
-                .map_err(internal)?,
+                .map_err(registry_err)?,
         };
         let (created, desc) = match found {
             d if made => (true, d),
@@ -199,7 +197,7 @@ impl CreationService {
                     .registry
                     .recreate(&sref, build_fresh(), |d| recreatable(d, now))
                     .await
-                    .map_err(internal)?;
+                    .map_err(registry_err)?;
                 if created {
                     (true, winner)
                 } else if retained_for_forks(&winner, now) {

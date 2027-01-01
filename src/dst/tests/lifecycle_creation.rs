@@ -647,3 +647,334 @@ async fn a_create_whose_registry_read_fails_is_503() {
     );
     engine_shutdown(&state).await;
 }
+
+#[derive(Debug)]
+struct IsolatableStore {
+    inner: std::sync::Arc<dyn object_store::ObjectStore>,
+    isolated: std::sync::atomic::AtomicBool,
+}
+
+impl IsolatableStore {
+    fn over(inner: std::sync::Arc<dyn object_store::ObjectStore>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            inner,
+            isolated: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn set_isolated(&self, isolated: bool) {
+        self.isolated
+            .store(isolated, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn err(&self) -> Option<object_store::Error> {
+        self.isolated
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| object_store::Error::Generic {
+                store: "IsolatableStore",
+                source: "s3 isolated".into(),
+            })
+    }
+}
+
+impl std::fmt::Display for IsolatableStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IsolatableStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for IsolatableStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if let Some(e) = self.err() {
+            return Err(e);
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        if let Some(e) = self.err() {
+            return Err(e);
+        }
+        self.inner.put_multipart_opts(location, opts).await
+    }
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if let Some(e) = self.err() {
+            return Err(e);
+        }
+        self.inner.get_opts(location, options).await
+    }
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(locations)
+    }
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        if let Some(e) = self.err() {
+            return Box::pin(futures_util::stream::once(async move { Err(e) }));
+        }
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        if let Some(e) = self.err() {
+            return Err(e);
+        }
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        if let Some(e) = self.err() {
+            return Err(e);
+        }
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+fn wire_error(
+    st: u16,
+    headers: &std::collections::HashMap<String, String>,
+    body: &[u8],
+) -> (u16, Option<String>, serde_json::Value, serde_json::Value) {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    (
+        st,
+        headers.get("retry-after").cloned(),
+        v["error"]["code"].clone(),
+        v["error"]["retryable"].clone(),
+    )
+}
+
+async fn assert_isolated_503(
+    addr: std::net::SocketAddr,
+    state: &crate::http::AppState,
+    key: &[(&str, &str)],
+    json: &[(&str, &str)],
+) {
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        &'a [u8],
+        Option<&'a str>,
+        &'a str,
+        serde_json::Value,
+    );
+    let create = br#"{"format":{"kind":"json"}}"#;
+    let cases: [Case<'_>; 6] = [
+        (
+            "GET",
+            "/v1/streams?limit=5",
+            &[],
+            b"",
+            Some("1"),
+            "catalog_unavailable",
+            true.into(),
+        ),
+        (
+            "GET",
+            "/v1/queues",
+            &[],
+            b"",
+            Some("1"),
+            "catalog_unavailable",
+            true.into(),
+        ),
+        (
+            "PUT",
+            "/v1/streams/iso-s2",
+            json,
+            create,
+            Some("1"),
+            "temporarily_unavailable",
+            true.into(),
+        ),
+        (
+            "PUT",
+            "/v1/queues/iso-q2",
+            json,
+            b"{}",
+            Some("1"),
+            "registry_unavailable",
+            true.into(),
+        ),
+        (
+            "DELETE",
+            "/v1/streams/iso-s1",
+            key,
+            b"",
+            Some("1"),
+            "registry_unavailable",
+            serde_json::Value::Null,
+        ),
+        (
+            "POST",
+            "/v1/streams/iso-s1:seal",
+            json,
+            b"{}",
+            None,
+            "seal_incomplete",
+            true.into(),
+        ),
+    ];
+    for (method, path, hdrs, body, retry, code, retryable) in cases {
+        let r = preq(addr, method, path, hdrs, body).await;
+        assert_eq!(
+            wire_error(r.0, &r.1, &r.2),
+            (503, retry.map(str::to_owned), code.into(), retryable),
+            "{method} {path} during S3 isolation"
+        );
+    }
+    let sref = state.deployment.raw_adapter_sref("iso-s1");
+    state.registry.invalidate(&sref);
+    let r = preq(addr, "GET", "/v1/streams/iso-s1/consumers/c1", key, b"").await;
+    assert_eq!(
+        wire_error(r.0, &r.1, &r.2),
+        (
+            503,
+            Some("1".into()),
+            "temporarily_unavailable".into(),
+            true.into()
+        ),
+        "GET consumer during S3 isolation"
+    );
+}
+
+/// Edge change #329: during S3 isolation, catalog listings (`GET /v1/streams`,
+/// `GET /v1/queues`) and warm-cache sibling routes (`PUT` create, `DELETE`,
+/// `:seal`, and consumer routes) answer retryable `503` (with `Retry-After: 1`
+/// where retry-after applies) instead of leaking `500 internal`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn s3_isolation_answers_retryable_503_across_catalog_and_warm_cache_routes() {
+    let store = IsolatableStore::over(mem());
+    let (state, addr) = http_rig(store.clone()).await;
+    let key = [("prisma-encryption-key", PRISMA_KEY)];
+    let json = [
+        ("content-type", "application/json"),
+        ("prisma-encryption-key", PRISMA_KEY),
+    ];
+    let create = br#"{"format":{"kind":"json"}}"#;
+    assert_eq!(
+        preq(addr, "PUT", "/v1/streams/iso-s1", &json, create)
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        preq(addr, "PUT", "/v1/queues/iso-q1", &json, b"{}").await.0,
+        201
+    );
+    assert_eq!(
+        preq(addr, "PUT", "/v1/streams/iso-s1/consumers/c1", &json, b"{}")
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        preq(addr, "GET", "/v1/streams/iso-s1", &key, b"").await.0,
+        200
+    );
+    assert_eq!(
+        preq(addr, "GET", "/v1/streams/iso-s2", &key, b"").await.0,
+        404
+    );
+    assert_eq!(
+        preq(addr, "GET", "/v1/queues/iso-q2", &key, b"").await.0,
+        404
+    );
+
+    store.set_isolated(true);
+    assert_isolated_503(addr, &state, &key, &json).await;
+
+    store.set_isolated(false);
+    assert_eq!(
+        preq(addr, "GET", "/v1/streams?limit=5", &[], b"").await.0,
+        200
+    );
+    assert_eq!(preq(addr, "GET", "/v1/queues", &[], b"").await.0, 200);
+    assert_eq!(
+        preq(addr, "DELETE", "/v1/streams/iso-s1", &key, b"")
+            .await
+            .0,
+        204
+    );
+    engine_shutdown(&state).await;
+}
+
+/// Edge change #329: a corrupt stored descriptor fails closed with `500 internal`
+/// (`retryable: false`, no `Retry-After`) across `GET /v1/streams`, `GET /v1/queues`,
+/// and consumer lookups rather than asking clients to retry forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4, crate = "crate::test_rt")]
+async fn corrupt_catalog_descriptor_fails_closed_500_non_retryable() {
+    use object_store::ObjectStoreExt;
+    let store = mem();
+    let (state, addr) = http_rig(store.clone()).await;
+    let key = [("prisma-encryption-key", PRISMA_KEY)];
+    let json = [
+        ("content-type", "application/json"),
+        ("prisma-encryption-key", PRISMA_KEY),
+    ];
+    let create = br#"{"format":{"kind":"json"}}"#;
+    assert_eq!(
+        preq(addr, "PUT", "/v1/streams/bad-s1", &json, create)
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        preq(addr, "PUT", "/v1/queues/good-q1", &json, b"{}")
+            .await
+            .0,
+        201
+    );
+    let sref = state.deployment.raw_adapter_sref("bad-s1");
+    let suffix = descriptor_suffix("bad-s1");
+    let path = {
+        use futures_util::TryStreamExt;
+        use object_store::ObjectStore;
+        let items: Vec<_> = store.list(None).try_collect().await.unwrap();
+        items
+            .into_iter()
+            .find(|m| m.location.as_ref().ends_with(&suffix))
+            .expect("descriptor object")
+            .location
+    };
+    store.put(&path, "{not-json".into()).await.unwrap();
+    state.registry.invalidate(&sref);
+
+    let fail_closed = (500, None, "internal".into(), false.into());
+    let r = preq(addr, "GET", "/v1/streams?limit=5", &[], b"").await;
+    assert_eq!(wire_error(r.0, &r.1, &r.2), fail_closed, "GET /v1/streams");
+    let r = preq(addr, "GET", "/v1/queues", &[], b"").await;
+    assert_eq!(wire_error(r.0, &r.1, &r.2), fail_closed, "GET /v1/queues");
+    let r = preq(addr, "GET", "/v1/streams/bad-s1/consumers/c1", &key, b"").await;
+    assert_eq!(wire_error(r.0, &r.1, &r.2), fail_closed, "GET consumer");
+    engine_shutdown(&state).await;
+}

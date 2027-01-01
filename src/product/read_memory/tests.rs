@@ -113,3 +113,41 @@ async fn a_refused_first_chunk_answers_as_admission_does() {
         assert_eq!(body["error"]["code"], code, "{refusal:?}");
     }
 }
+
+/// Edge change #329: a transient catalog store failure maps to retryable
+/// `503 catalog_unavailable` with `Retry-After: 1`, whereas a corrupt
+/// descriptor fails closed with non-retryable `500 internal` and no
+/// `Retry-After`.
+#[tokio::test(crate = "crate::test_rt")]
+async fn catalog_error_response_separates_transient_503_from_corrupt_500() {
+    let transient = object_store::Error::Generic {
+        store: "registry",
+        source: "catalog page deadline exceeded".into(),
+    };
+    let corrupt = object_store::Error::Generic {
+        store: "registry",
+        source: Box::new(crate::registry::cache::CorruptDescriptor(
+            "bad descriptor".into(),
+        )),
+    };
+    for (err, status, retry, code, retryable) in [
+        (&transient, 503u16, Some("1"), "catalog_unavailable", true),
+        (&corrupt, 500u16, None, "internal", false),
+    ] {
+        let response = super::catalog_error_response(err);
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(
+            response
+                .headers()
+                .get("retry-after")
+                .map(|v| v.to_str().unwrap()),
+            retry
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(body["error"]["retryable"], retryable);
+    }
+}
