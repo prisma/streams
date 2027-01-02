@@ -44,11 +44,10 @@ This snapshot reflects the live `slate` tree at `576501409` (`LAYOUT_VERSION = 1
 - **Scale & memory fixes (Rounds 5–8):** `Slot80` registry arena + unlinked disk Tier 3 (`src/registry/cache/retained/`), autonomous fleet stream splitting (`#308`), cross-server stream-merge heat decisions (`#307`), autonomous shard topology policy (`#261`, landed 2026-11-10), and `retire_before_open` block-cache & retained-descriptor release (`2a0274d8c`).
 - **Specular protocol audit:** 16 verified protocol mismatches fixed across Astra Run 1 (`b0e676b99`), Carbon Run 2 (`77dba7a82`), and Fable Run 3 (`61d1a500d`), with all affected TLA+ receipts re-recorded.
 - **Live 2-node Jepsen chaos campaign:** found and fixed 4 real multi-node/chaos server bugs (`#328` `64478b4b3`, `#329` `8c09b8718`, `#330` `56182263e`, `#331` `aa2149888` + mutant killers `576501409`).
-- **Public-beta operator tooling already in the tree & CI:** `deploy/composer-issuer` (B6; CI checks bindings and boots bundled `issuer/entry.ts` against fake S3), `deploy/cell-watch` (`ci.yml`), `bench/k2cost` Layer B harness + `tenants.e2e.test.ts` (`ci.yml`), `deploy/cell-admin` (`keys add`/`keys retire`, `offboard`, `revoke`, `reprofile`, `check-sizing`), `deploy/composer/deploy-release.ts` (single-server release + rollback), `scripts/rc-certify.sh --shape single-cell`, and `jsonwebtoken 11.1.0` (`SECURITY.md`).
+- **Public-beta operator tooling already in the tree & CI:** `deploy/composer-issuer` (B6; CI checks bindings and boots bundled `issuer/entry.ts` against fake S3), `deploy/issuer/e2e.test.ts` (B7 / X1(a); CI boots release `streams-slate` + `s3lite` with direct `FEEDS_S3_KEY` polling), `deploy/cell-watch` (`ci.yml`), `bench/k2cost` Layer B harness + `tenants.e2e.test.ts` (`ci.yml`), `deploy/cell-admin` (`keys add`/`keys retire`, `offboard`, `revoke`, `reprofile`, `check-sizing`), `deploy/composer/deploy-release.ts` (single-server release + rollback), `scripts/rc-certify.sh --shape single-cell`, and `jsonwebtoken 11.1.0` (`SECURITY.md`).
 
 ### Still open (prioritized)
 1. **Concrete engineering items (owner decisions noted where required):**
-   - **Issuer B7 / X1(a):** opt-in end-to-end test of `deploy/issuer` against the real `streams-slate` + `s3lite` release binaries, wired into `.github/workflows/ci.yml`'s `sdk-package` job (owner-approved under X1(a) on 2026-10-12).
    - **Issuer 13-month audit retention** via bucket lifecycle rule, falling back to a sweep, before 2027-11 (`deploy/issuer/audit.ts`).
    - **Layer B `H11t` certification probe (`bench/k2cost/hostile.ts:521`):** still calls the retired anonymous watch route (`#303`), requiring owner disposition for `rc-certify.sh`.
    - **Rust hardening & formal backlog:** `KANI-041` (checked `seal_gen_counter`), `KANI-029` (`SegmentMap::split`), `ShardSet::next_home` overflow refusal (§10), item 40 step 3 (scoped withdrawal on repeated shard open failure — changes `/readyz` semantics, requires owner edge decision), item 50 pin retirement (optional), and per-stream max-age retention (client-visible edge change).
@@ -208,10 +207,13 @@ alongside and finish before admission opens.
      `.github/workflows/ci.yml`'s `sdk-package` job (`ISSUER_COMPOSER_E2E=1`)
      checks the Composer app/service bindings and bundles and boots
      `issuer/entry.ts` against fake S3 (not a live Composer deployment);
-   - B7's opt-in end-to-end test against the real `streams-slate` + `s3lite`
-     release binaries, and with it X1 (a)'s issuer e2e CI step beside
-     `cell-admin`'s (still open; `./deploy/composer`, `./deploy/cell-watch`
-     and `./deploy/issuer` unit tests are in CI's Bun step);
+   - B7 / X1 (a), **Done**: `deploy/issuer/e2e.test.ts` (opt-in via
+     `ISSUER_E2E_BIN_DIR`) boots the real `streams-slate` + `s3lite`
+     binaries on the shared-cell profile (`FEEDS_S3_KEY` direct poll),
+     exercises self-serve project creation, credential exchange, cross-project
+     isolation, live signing-key rotation, revocation, and unattended
+     offboarding, and runs in `.github/workflows/ci.yml`'s `sdk-package`
+     job (held by `scripts/quality/test_issuer_e2e_ci.py`);
    - B8, done 2026-10-18 (the lane's report:
      `~/.streams-k2/analysis/public-beta/week-2026-10-17/issuer-b8-report.md`):
      the internal adversarial pass over the issuer, cell-admin and the

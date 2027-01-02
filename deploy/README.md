@@ -38,7 +38,10 @@ Six more directories:
   nothing else. It runs as one bundled file with `@prisma/compute` pinned
   by `package.json` and `bun.lock` (`bun install --frozen-lockfile`),
   started with `bun --no-install` (`main.ts`'s header).
-  Tests: `bun test ./deploy/issuer`.
+  Tests: `bun test ./deploy/issuer`; the real-binary end-to-end test
+  (`deploy/issuer/e2e.test.ts`) is opt-in: `ISSUER_E2E_BIN_DIR=target/release
+  bun test ./deploy/issuer/e2e.test.ts` (CI's `sdk-package` job runs it on
+  the release binaries).
 - `composer-issuer/` is the issuer's Composer app (`app.ts`, module
   `streams-issuer`, so a Compute project of its own; the `issuer` service
   in `issuer/service.ts`, no Composer port). It binds each of the

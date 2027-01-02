@@ -72,8 +72,9 @@ customer/fleet/operator/watch trust boundaries. Shared-cell operator and
 public-beta tooling is implemented in the tree (`deploy/cell-admin` including
 `keys add`/`keys retire`, `deploy/issuer` + `deploy/composer-issuer`,
 `deploy/composer/deploy-release.ts`, `deploy/cell-watch`, `bench/k2cost`
-Layer B harness, and `scripts/rc-certify.sh --shape single-cell`); open
-public-beta items (`deploy/issuer` real-binary e2e B7, 13-month audit
+Layer B harness, `deploy/issuer/e2e.test.ts` on the release binaries in CI,
+and `scripts/rc-certify.sh --shape single-cell`); open
+public-beta items (13-month audit
 retention via bucket lifecycle rule or fallback sweep before 2027-11, real
 OAuth client C1, edge client-IP header K4, and live Q0/Q5 field
 certification) are tracked in
