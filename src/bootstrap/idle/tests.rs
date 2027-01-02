@@ -319,23 +319,35 @@ fn quota_sweep_runs_every_sixty_seconds() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
 async fn collect_allocator_pages_advances_round_on_service_and_storage_workers() {
+    // Boot the shared SlateDB runtime and let its workers finish parking before
+    // `before` is sampled; otherwise, if `collect_allocator_pages` omitted the
+    // SlateDB pass, lazy `OnceLock` init inside `storage_worker_rounds_for_tests`
+    // would fire `on_thread_park(collect_if_requested)` at the new epoch and
+    // pass vacuously.
+    assert!(!super::storage_worker_rounds_for_tests().await.is_empty());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
     let before = super::collect_round_for_tests();
     super::collect_allocator_pages().await;
     let after = super::collect_round_for_tests();
+    // Other bootstrap tests running concurrently in the same binary may bump the
+    // process-global collect epoch after our service-worker pass completes; assert
+    // every worker observed at least the round our call opened (`before + 1`).
+    let min_round = before + 1;
     assert!(
-        after > before,
-        "collect_allocator_pages must advance the collect round: {after} <= {before}"
+        after >= min_round,
+        "collect_allocator_pages must advance the collect round: {after} < {min_round}"
     );
     let service_rounds =
         super::super::allocator::rounds_seen_on_every_worker(&tokio::runtime::Handle::current())
             .await;
     assert!(
-        !service_rounds.is_empty() && service_rounds.iter().all(|(_, r)| *r >= after),
-        "every service worker must observe round {after}: {service_rounds:?}"
+        !service_rounds.is_empty() && service_rounds.iter().all(|(_, r)| *r >= min_round),
+        "every service worker must observe at least round {min_round}: {service_rounds:?}"
     );
     let storage_rounds = super::storage_worker_rounds_for_tests().await;
     assert!(
-        !storage_rounds.is_empty() && storage_rounds.iter().all(|&r| r >= after),
-        "every slatedb worker must observe round {after}: {storage_rounds:?}"
+        !storage_rounds.is_empty() && storage_rounds.iter().all(|&r| r >= min_round),
+        "every slatedb worker must observe at least round {min_round}: {storage_rounds:?}"
     );
 }
