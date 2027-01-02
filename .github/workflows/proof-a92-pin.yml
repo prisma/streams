@@ -1,0 +1,42 @@
+name: proof-a92-pin
+
+# Temporary (ci-proof/a92-pin only; the PR is a draft, never merged). Addendum 107: A92's 480
+# rounds of the memory test again on the SlateDB pin streams-20261130-acf0105, which changes the
+# store library under the seal path. The logs carry only the summary lines below; nothing is
+# uploaded.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  a92-rounds:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the release test binary
+        run: cargo test --locked --release --lib --no-run 2>&1 | tail -3
+      - name: Sixty rounds of the memory test
+        run: |
+          T=shard::seal::memory_tests::many_engines_hold_unsealed_pages_near_the_trigger_and_bounded_directory_entries
+          bad=0
+          for i in $(seq 1 60); do
+            if ! cargo test --locked --release --lib -- --exact "$T" > round.log 2>&1; then
+              bad=$((bad+1))
+              echo "round $i FAILED: $(grep -m1 -E 'A87_LEDGER|panicked at' round.log | cut -c1-300)"
+            elif ! grep -q '^test result: ok. 1 passed' round.log; then
+              bad=$((bad+1))
+              echo "round $i ran no test: $(grep -m1 '^test result' round.log)"
+            fi
+          done
+          echo "A92_ROUNDS leg=${{ matrix.leg }} failed=$bad/60"
+          test "$bad" -eq 0
