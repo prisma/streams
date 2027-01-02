@@ -1,17 +1,19 @@
 # Next work after the second external review (handoff)
 
-State: living handoff started at `slate` `a079315c` (2026-09-25) and updated
-through §36 (2026-12-04). Read `README.md` in this directory first: its
+State: living handoff started at `slate` `a079315c` (2026-09-25), updated
+through §36 (2026-12-09), and refreshed 2027-01-02 (`576501409`,
+`LAYOUT_VERSION = 12`). Read `README.md` in this directory first: its
 decisions table is the owner's record of the second external review of
-`9813d1cb` and subsequent decisions, and `edge-changes.md` holds every
-client-visible change (#1-#279). This file lists what is **not done** (and
+`9813d1cb` and subsequent decisions, and `edge-changes.md` holds client-visible
+edge-change records through #331. This file lists what is **not done** (and
 records landed milestones where noted), in the owner's priority order, with
 enough context to start without the previous session.
 
 Contents:
 
-- [Open defect: the seal directory row decodes a max_ts no chunk can carry](#open-defect-the-seal-directory-row-decodes-a-max_ts-no-chunk-can-carry)
-- [Next: a deep read charges its request state](#next-a-deep-read-charges-its-request-state)
+- [Current status snapshot (2027-01-02, 576501409)](#current-status-snapshot-2027-01-02-576501409)
+- [Fixed defect (2026-12-07): the seal directory row decodes a max_ts no chunk can carry](#fixed-defect-2026-12-07-the-seal-directory-row-decodes-a-max_ts-no-chunk-can-carry)
+- [Implemented (2026-12-07): a deep read charges its request state](#implemented-2026-12-07-a-deep-read-charges-its-request-state)
 - [Public beta (decided 2026-10-11)](#public-beta-decided-2026-10-11)
 - [0. How work is done in this repository](#0-how-work-is-done-in-this-repository)
 - [1. Composed test: a refused chain's overlapping pages read exactly](#1-composed-test-a-refused-chains-overlapping-pages-read-exactly)
@@ -29,15 +31,38 @@ Contents:
 - [13. Configuration: fewer settings, and defaults that are what production runs](#13-configuration-fewer-settings-and-defaults-that-are-what-production-runs)
 - [14. K2 parity: storage layout 5, fewer uploads, shared cells](#14-k2-parity-storage-layout-5-fewer-uploads-shared-cells)
 - [15. Follow-ups from edge change #248's 2d (2026-11-05)](#15-follow-ups-from-edge-change-248s-2d-2026-11-05)
-- [16–36. Scaling, topology, and L5–L14 follow-ups (2026-11-09 through 2026-12-04)](#16-follow-ups-from-edge-change-259-2026-11-09)
+- [16–36. Scaling, topology, and L5–L14 follow-ups (2026-11-09 through 2026-12-09)](#16-follow-ups-from-edge-change-259-2026-11-09)
 
 ---
 
-## Open defect: the seal directory row decodes a max_ts no chunk can carry
+## Current status snapshot (2027-01-02, `576501409`)
+
+This snapshot reflects the live `slate` tree at `576501409` (`LAYOUT_VERSION = 12`, `Cargo.toml` / `sdk/package.json` `0.3.0-beta.1`, `FORMAL_CHECK_OK` on 37/37 obligations: 23 Kani + 14 TLA+, `CI_GREEN`). Historical decisions are retained. Dated status updates supersede earlier implementation status only. Owner decisions and release holds remain authoritative.
+
+### Implemented at this snapshot
+- **Storage & Queues 10x (`LAYOUT_VERSION = 12`):** durable consumer cursor separation (`#314`, layout 10), container-level shard usage accounting (`#315`), stream-owned small folded run locators (`#316`), 32 MiB process-wide sealed-chunk cache (`spill::cache::chunk_cache`, `CHUNK_CACHE_BYTES`, `#317`), native Queues 10x Wave Q1 (`#318`–`#325`: next-due stats, bounded operator verbs, failed-view cursoring, settle-on-claim, committer-bypass operator reads, due-time parked-claim wakes, zero-write WAL exemption, queue-ops billing), Wave Q2 (`#326` dedup-ring accounting, `#327` lease-token location and inline small scheduled queue messages, layout 11), and Wave Q3 prefix-only queue trim (`642266bb6`, layout 12, no wire edge change).
+- **Scale & memory fixes (Rounds 5–8):** `Slot80` registry arena + unlinked disk Tier 3 (`src/registry/cache/retained/`), autonomous fleet stream splitting (`#308`), cross-server stream-merge heat decisions (`#307`), autonomous shard topology policy (`#261`, landed 2026-11-10), and `retire_before_open` block-cache & retained-descriptor release (`2a0274d8c`).
+- **Specular protocol audit:** 16 verified protocol mismatches fixed across Astra Run 1 (`b0e676b99`), Carbon Run 2 (`77dba7a82`), and Fable Run 3 (`61d1a500d`), with all affected TLA+ receipts re-recorded.
+- **Live 2-node Jepsen chaos campaign:** found and fixed 4 real multi-node/chaos server bugs (`#328` `64478b4b3`, `#329` `8c09b8718`, `#330` `56182263e`, `#331` `aa2149888` + mutant killers `576501409`).
+- **Public-beta operator tooling already in the tree & CI:** `deploy/composer-issuer` (B6; CI checks bindings and boots bundled `issuer/entry.ts` against fake S3), `deploy/cell-watch` (`ci.yml`), `bench/k2cost` Layer B harness + `tenants.e2e.test.ts` (`ci.yml`), `deploy/cell-admin` (`keys add`/`keys retire`, `offboard`, `revoke`, `reprofile`, `check-sizing`), `deploy/composer/deploy-release.ts` (single-server release + rollback), `scripts/rc-certify.sh --shape single-cell`, and `jsonwebtoken 11.1.0` (`SECURITY.md`).
+
+### Still open (prioritized)
+1. **Concrete engineering items (owner decisions noted where required):**
+   - **Issuer B7 / X1(a):** opt-in end-to-end test of `deploy/issuer` against the real `streams-slate` + `s3lite` release binaries, wired into `.github/workflows/ci.yml`'s `sdk-package` job (owner-approved under X1(a) on 2026-10-12).
+   - **Issuer 13-month audit retention** via bucket lifecycle rule, falling back to a sweep, before 2027-11 (`deploy/issuer/audit.ts`).
+   - **Layer B `H11t` certification probe (`bench/k2cost/hostile.ts:521`):** still calls the retired anonymous watch route (`#303`), requiring owner disposition for `rc-certify.sh`.
+   - **Rust hardening & formal backlog:** `KANI-041` (checked `seal_gen_counter`), `KANI-029` (`SegmentMap::split`), `ShardSet::next_home` overflow refusal (§10), item 40 step 3 (scoped withdrawal on repeated shard open failure — changes `/readyz` semantics, requires owner edge decision), item 50 pin retirement (optional), and per-stream max-age retention (client-visible edge change).
+2. **Field certification, external integrations & deployment gates (owner-gated):**
+   - External WAN scale validation on `576501409` (run externally by the owner).
+   - Production provisioning: MVP region/platform was decided on 2026-12-07 (`eu-central-1` / `fra`, Composer, normal Prisma Bucket; `README.md:298`); production workspace, actual buckets, credentials, real Prisma Auth OAuth client (C1), and edge trusted client-IP header (K4) remain open.
+   - Q0/Q5 field certification runs on the exact x86_64-musl layout-12 RC binary (Layer B, 1-shard envelope arm, `SC0-1s` 72 h, `SC1` ~30 h, stream-count arm, single-server shared-cell battery), Tigris provider-contract run, Compute lifecycle validation, redacted Compute project env export (with a current comparison method; `scripts/effective-config/` was removed in `132eda5dd`), live scratch-cell key-rotation drill (historical rollback rehearsal completed 2026-10-18/19; any repeat on the exact RC is separate), scoped RC mutation campaign, RC tag (`v0.3.0-beta.1-rc.<n>`), and npm publish of `@prisma/streams` (requires consolidating `## Unreleased` in `sdk/CHANGELOG.md` and replacing the four `sdk/README.md` placeholders).
+   - Open owner decisions: cryptographic acceptance on `LAYOUT_VERSION = 12`, "also seed" (`429`→`503` on closed-engine create in `ShardEngine::initial_ack`, §14.7), `USAGE_STREAM_KEY` rotation path (`docs/SECRETS-CUSTODY.md`), whether per-stream max-age retention gates beta, `H11` completeness contract (`TLA-018-F2`), `H14` quiet-partition GC (`TLA-019-F2`), and legal/terms/support channel.
+
+## Fixed defect (2026-12-07): the seal directory row decodes a max_ts no chunk can carry
 
 **Fixed 2026-12-07** (owner approved both `crate::row` exception-growth rows in `docs/quality/exception-growth.json`, `syntax_facts` 519 → 526): `decode_row` (`src/spill/directory/row.rs`) now rejects any `max_ts_ms` past `i64::MAX`, pinned by `spill::directory_tests::a_row_whose_max_ts_no_chunk_can_carry_is_refused`.
 
-## Next: a deep read charges its request state
+## Implemented (2026-12-07): a deep read charges its request state
 
 **Implemented 2026-12-07 (edge change #280, owner-approved):** `ReadHold::claim_until` (`src/admission/read_memory.rs`) now charges `READ_REQUEST_STATE_BYTES` (512 KiB) into the project's read ledger beside the page on the first sealed-chunk claim of a page read (`budget <= READ_INITIAL_RESERVE`) and releases it (waking waiting reads) on `settle`, `unreserve`, or `drop`. Pinned by `admission::read_memory::tests::a_deep_read_charges_request_state_beside_its_page`, `deep_read_state_skips_pre_budgeted_holds_and_wakes_waiters_on_release`, and `dst::dst_tests::read_reserve::a_deep_read_charges_request_state_so_a_projects_line_bounds_its_replays`.
 
@@ -142,23 +167,28 @@ alongside and finish before admission opens.
    72 h with the cell awake (the lead's reading); if the climb reproduces,
    it is fixed before the beta or the owner accepts a scheduled restart,
    itself an outage of the whole cell.
-2. **Layout 6, design B — Built (now at `LAYOUT_VERSION = 8`)** (14.2,
+2. **Layout 6, design B — Built (now at `LAYOUT_VERSION = 12`)** (14.2,
    item 3; README "Storage plan"). *Historical estimate at 2026-10-11:* the
    seal spike first (6-9 days), then the build (70-105 engineer-days;
    `~/.streams-k2/analysis/upload-once/DESIGN.md`): 76-114 engineer-days in
-   all, the beta's critical path. *Current status:* built and evolved to
-   `LAYOUT_VERSION = 8` (`src/registry.rs`, `src/shard/open_index.rs`,
-   `src/keyspace.rs`) — the sealer, segment objects, package 5's fold
-   (meeting S13: each shard's in-memory directory holds at most one fold
-   period's chunks, HIS-027, `shard::seal::memory_tests`, bounded under the
-   shed line by `src/spill/budget.rs`), package 6's physical reclamation and
-   expiry purge (edge changes #230/#231, `src/shard/seal/gc.rs`), the
-   container rename (#253), and layout 8's entity-tagged keyspaces are all
-   in the tree. One `LAYOUT_VERSION` and no legacy decoders: a layout-8
-   binary reads no earlier namespace (#126). **Still open:** the owner's
-   cryptographic acceptance on the current layout (layout 8), per-stream
-   max-age retention (not yet built), and open follow-ups such as the
-   `seal_directory` decoder-bound exception row above.
+   all, the beta's critical path. *Current status (2027-01-02):* built and
+   evolved to `LAYOUT_VERSION = 12` (`src/registry.rs`,
+   `src/shard/open_index.rs`, `src/keyspace.rs`) — the sealer, segment
+   objects, package 5's fold (meeting S13: each shard's in-memory directory
+   holds at most one fold period's chunks, HIS-027,
+   `shard::seal::memory_tests`, bounded under the shed line by
+   `src/spill/budget.rs`), package 6's physical reclamation and expiry purge
+   (edge changes #230/#231/#315, `src/shard/seal/gc.rs`), the container
+   rename (#253), layout 8's entity-tagged keyspaces, layout 10's
+   durable consumer cursor separation (#314), layout 11's Wave Q2 dedup-ring
+   accounting (#326), lease-token location and inline small scheduled queue
+   messages (#327), and layout 12's Wave Q3 prefix-only queue trim
+   (`642266bb6`, no wire edge change) are all in the tree. One `LAYOUT_VERSION`
+   and no legacy decoders: a layout-12 binary reads no earlier namespace
+   (#126). **Still open:** the owner's cryptographic acceptance on the
+   current layout (`LAYOUT_VERSION = 12`) and per-stream max-age retention
+   (not yet built; the `seal_directory` `max_ts` defect was fixed
+   2026-12-07).
 3. **The interim token issuer and an unattended admit-to-bundle path**
    (README "Shared cells Q9" left self-serve to the platform's Stage 1
    issuer; the owner chose an interim one). Built in the landing stack,
@@ -172,13 +202,16 @@ alongside and finish before admission opens.
    under contract r7 (I2 of 2026-10-12 moved it into an encrypted project
    env var). `cell-admin` gained suspend and resume (e6a7f408) and
    per-project quota (1a1ea18a), so an abusive tenant can be suspended,
-   not only offboarded. Still to do before the allow-list opens:
-   - B6, the issuer's Composer service (answer (9)'s "deployable with
-     Prisma Composer together with Streams");
-   - B7's opt-in end-to-end test against the real binary, and with it
-     X1 (a)'s issuer e2e CI step beside `cell-admin`'s (X1 (a)'s
-     `./deploy/composer` and `./deploy/cell-watch` are in CI's Bun step
-     since 7fcf1b43 and 1186883a);
+   not only offboarded. Still to do before the allow-list opens (refreshed 2027-01-02):
+   - B6, **Done**: `deploy/composer-issuer` (`app.ts`, `issuer/service.ts`,
+     `issuer/entry.ts`) and `deploy/issuer/composer.test.ts` are built;
+     `.github/workflows/ci.yml`'s `sdk-package` job (`ISSUER_COMPOSER_E2E=1`)
+     checks the Composer app/service bindings and bundles and boots
+     `issuer/entry.ts` against fake S3 (not a live Composer deployment);
+   - B7's opt-in end-to-end test against the real `streams-slate` + `s3lite`
+     release binaries, and with it X1 (a)'s issuer e2e CI step beside
+     `cell-admin`'s (still open; `./deploy/composer`, `./deploy/cell-watch`
+     and `./deploy/issuer` unit tests are in CI's Bun step);
    - B8, done 2026-10-18 (the lane's report:
      `~/.streams-k2/analysis/public-beta/week-2026-10-17/issuer-b8-report.md`):
      the internal adversarial pass over the issuer, cell-admin and the
@@ -235,12 +268,17 @@ alongside and finish before admission opens.
    Who: engineering; key custody stays the owner's cryptographic
    acceptance (I2 of 2026-10-12).
 4. **The Q5 harness and a shared-cell deploy path** (README "Shared cells
-   Q5"). Neither exists: `bench/` has no shared-cell tenants, runner or
-   plans, and `bench/k2cost/field/deploy.py` builds fleet-mode cells only,
-   so nothing stands up `compute-1g.env`, `shared-cell.env` and the
-   per-cell values on Compute. 7-11 engineer-days (Layer B 5-8, field
-   tooling 2-3). Who: engineering. Layer A (isolation at 1,000 projects)
-   already runs in CI on every push (`mt-cert-1000`).
+   Q5"). *Status 2027-01-02 — Built in the tree:* `bench/k2cost/` holds the
+   Layer B harness (`tenants.ts`, `hostile.ts`, `shared_verdict.py`,
+   `run-shared.sh`, `tenants.e2e.test.ts` running in `.github/workflows/ci.yml`),
+   and `deploy/composer/deploy-release.ts` + `deploy/composer/release.ts`
+   implement the shared-cell Composer release/rollback path; live field
+   execution in the production region remains under item 9. **Open
+   certification issue:** `bench/k2cost/hostile.ts:521`'s `H11t` probe
+   still calls the retired anonymous watch route (edge `#303`), requiring
+   owner disposition for `scripts/rc-certify.sh`. Layer A
+   (isolation at 1,000 projects) already runs in CI on every push
+   (`mt-cert-1000`).
 5. **Keep the cell awake.** Done in bdf93160: `KEEP_AWAKE=1` in
    `deploy/profiles/shared-cell.env` (unset until then, so the cell slept
    about 3 s after its last request), and `cell-admin`
@@ -277,34 +315,38 @@ alongside and finish before admission opens.
    again, edge change #175; the phaseb2 lane). Step 13 is covered by the
    issuer's per-workspace cap, step 12 is moot on one shard, and Q1(D) was
    dropped as a self-serve blocker on 2026-10-13 (call 4: D′ instead).
-   After the beta: steps 16-18; 14(d) (per-project shares of the denial
-   queue); C7 (b), a leased-prefix skip in `src/queue.rs` that makes empty
-   walks cheap and lets a group with more than 4 MiB in flight see newer
-   records (a by-path growth row and TLA checking, 3-5 days); and the
-   proposed mutation owners for `src/application/watch.rs` and
-   `src/audit.rs` (the owner's: what a gate selects).
-7. **A per-project stored-bytes cap.** Done. The policy feed carries
-   `max_stored_bytes` and a 0 or absent value takes
-   `PROJECT_STORED_BYTES_DEFAULT`, 10 GiB on the shared-cell profile
-   (19c525fc, #156); the rollup keeps each project's stored bytes and
-   publishes them into admission (b454d923, #157); an append of a
-   project at its quota is refused `429 stored_bytes_limit`, not
+   After the beta: steps 16-18 and 14(d) (per-project shares of the denial
+   queue). *Retired as of 2027-01-02:* C7(b) (`src/queue.rs` leased-prefix
+   skip, retired with `#314`), `src/application/watch.rs` (retired with
+   `#303`), and the proposed `src/audit.rs` mutation owner (already
+   registered at `scripts/quality/mutation_owners.py:712`).
+7. **A per-project stored-bytes cap.** Done (mechanism built; default changed
+   under `#244`). The policy feed carries `max_stored_bytes`; the shipped
+   profile default is `CONTAINER_STORED_BYTES_DEFAULT=0` (unlimited unless
+   explicitly capped, `deploy/profiles/shared-cell.env:76-81`, superseding
+   the earlier 10 GiB default from `#156`); the rollup keeps each project's
+   stored bytes and publishes them into admission (b454d923, #157); an append
+   of a project at its quota is refused `429 stored_bytes_limit`, not
    retryable (49e3a78d, #158); RUNBOOK documents it and the watch alerts
    on stored growth, daily spend and a stale figure (157cc30e). All
    three records were ratified at landing under X2 (owner answers S1-S3
-   of 2026-10-12). Open: the drain-round blind spot ("Decided
-   2026-10-14, to be built", stored-cap #1).
-8. **The production target** (the owner: "I will provide this later."):
-   the Compute workspace on a paid plan, the region, the Tigris data
-   bucket, the `FEEDS_S3_KEY` bundle bucket, the artifact bucket and the
-   operator machine that holds the cell's signing key. A bucket takes its
+   of 2026-10-12). The drain-round blind spot is handled by the recorded
+   residual (`#158` / `RUNBOOK` row 23) and the implemented cell-watch row
+   29 (`r29_bytes_put_growth`) mitigation ("Decided 2026-10-14, built",
+   stored-cap #1 below).
+8. **The production target** (*Status 2027-01-02:* MVP region/platform
+   decided 2026-12-07 as Frankfurt `eu-central-1` / `fra`, Composer, and
+   normal Prisma Bucket, `README.md:298`; actual provisioning remains
+   open): the Compute workspace on a paid plan, the data bucket, the
+   `FEEDS_S3_KEY` bundle bucket, the artifact bucket and the operator
+   machine that holds the cell's signing key. A bucket takes its
    project's region when it is created and a project cannot be re-homed,
-   so this precedes the envelope arm and the first deploy. Who: the owner,
-   with the Compute workspace admin; then a few lines in RUNBOOK's
-   shared-cells section.
+   so provisioning precedes the envelope arm and the first deploy. Who:
+   the owner, with the Compute workspace admin; then a few lines in
+   RUNBOOK's shared-cells section.
 9. **The Q5 certification runs and the deployment gates they carry**, on
-   the layout-6 binary in the production region: Layer B locally (about
-   4 h a run: 0 leaks over at least 2,000 probe pairs, usage equal to the
+   the exact layout-12 RC binary in the production region: Layer B locally
+   (about 4 h a run: 0 leaks over at least 2,000 probe pairs, usage equal to the
    ledger for 1,000 projects, Q0's bar); a stream-count arm at the claimed
    scale (the largest measured shape is Layer A's 1,000 projects x 3
    streams; for example 1,000 x 30 with churn past the ~665 s residence
@@ -317,8 +359,9 @@ alongside and finish before admission opens.
    `COMPOSER_INPUT` carrying `cellStage` and `deployNonce`; the lead's
    decision deploy-q5 #6 (3) of 2026-10-13), so OPS-RELEASE §7's rule
    (Layer B first, from the RC commit, rehearsed before the cut) can be
-   followed; the re-staged rig has not yet booted a cell in its container,
-   and its first run is that rule's pre-cut rehearsal. The runs carry the deployment gates on the
+   followed; the 2026-10-19 rehearsal ran and failed
+   (`LEAD-DECISIONS-2026-10.md:218`), and exact-RC certification remains
+   open. The runs carry the deployment gates on the
    existing Compute generation (section 11; README "Deployment gates"):
    Compute lifecycle validation (startup, readiness, restart, the stop
    signal and its kill wait, OOM under 1 GiB, rollback, the wrapper's feed
@@ -334,26 +377,23 @@ alongside and finish before admission opens.
     `billing_read_tests` is fixed: it read the process-global
     `BILLING_OPS_REFUSED` counter, which the walk's and the debt pass's
     refusal DSTs also bump (4 of 70 parallel runs failed), and now reads
-    the refusals on its own segment (0 of 100). Bump the versions (`Cargo.toml` and `sdk/package.json` still
-    say 0.2.0-rc.4); re-record the formal receipts once after the last
-    receipt-input commit; tag; build x86_64-musl; run
-    `scripts/release-gate.sh` on an idle host and the provider-contract
-    suite against Tigris with its log retained (the keyed `DELETE` of #96
-    has had no real-provider run); and give `rc-certify.sh` the
-    single-cell manifest set (today it requires fleet-shaped capacity,
-    handoff, LiveFeed-fleet and canary manifests; a gate-selection change,
-    decided by the lead under the owner's "you decide"). Who: engineering;
+    the refusals on its own segment (0 of 100).
+    *Status 2027-01-02 (on `slate` at `576501409`):* `Cargo.toml` and
+    `sdk/package.json` are bumped to `0.3.0-beta.1` (the v0.1.0..v0.15.0
+    tags are SlateDB's upstream releases; this product's line is
+    v0.2.0-preview/rc, so its RC tag is `v0.3.0-beta.1-rc.<n>`, and a
+    plain v0.3.0 GA tag would collide with SlateDB's); `jsonwebtoken` is
+    `11.1.0` (`SECURITY.md`'s GHSA row fixed); `scripts/rc-certify.sh
+    --shape single-cell` carries the single-cell manifest set and profile
+    fence (the fleet LiveFeed canary is explicitly waived for the
+    single-cell shape per `OPS-RELEASE.md:290-295, 354-361`; the remaining
+    missing pieces are the field-arm manifest adapters and the reshaped
+    shared-cell battery, so only Layer B currently writes its manifest);
+    all 37 formal receipts (23 Kani, 14 TLA+) are fresh at `576501409`.
+    Left: the tag, the x86_64-musl build, `scripts/release-gate.sh` on an
+    idle host, the Tigris provider-contract run (the keyed `DELETE` of #96
+    has had no real-provider run), and the field arms. Who: engineering;
     the owner supplies the Tigris credentials and starts the field legs.
-    Status 2026-10-18 (rc lane, not yet pushed): the versions are
-    0.3.0-beta.1 (the v0.1.0..v0.15.0 tags are SlateDB's upstream releases;
-    this product's line is v0.2.0-preview/rc, so its RC tag is
-    v0.3.0-beta.1-rc.<n>, and a plain v0.3.0 GA tag would collide with
-    SlateDB's); jsonwebtoken is 11.1.0 (SECURITY.md's GHSA row fixed);
-    rc-certify's single-cell shape has the profile fence (the B9 half;
-    the solo LiveFeed canary and the field arms' adapters, B8, are still
-    unbuilt, so only Layer B can write its manifest); every receipt was
-    re-recorded at the lane's tip. Left: the tag, the x86_64-musl build,
-    the Tigris provider-contract run and the field arms.
 11. **The shared-cell battery, reshaped for one server**, on the exact RC
     binary (the lead's call on question 7; MULTITENANCY Stage 8): hostile
     and cost-hostile tenants, 1,000 parked consumers (SC0b), the CH probe,
@@ -380,9 +420,9 @@ alongside and finish before admission opens.
     section 10 (N4); and the named survivors on authorization and
     isolation guards (the seal-claim conjunction in
     `src/application/append/close.rs`, the shed guards in
-    `src/application/append/submit.rs`, the consumer-generation fence in
-    `src/shard/transaction/queue/load.rs`, the per-project reservation arm
-    in `src/sse/feed.rs`, and `src/shard/transaction/queue/mod.rs`).
+    `src/application/append/submit.rs`, and the per-project reservation arm
+    in `src/sse/feed.rs`; the older `src/shard/transaction/queue/{load,mod}.rs`
+    files were removed with the consumer redesign in `c8938fb7c`).
     Per-mutant `outcomes.json` stays local: raw-evidence upload stays the
     owner's hold. How the pump's accepted mutants count here, the lead's
     reading, recorded for the owner to correct: their acceptance is a
@@ -391,24 +431,19 @@ alongside and finish before admission opens.
     leaving them out of the count instead would change what a gate counts
     (AGENTS.md section 1, (3)) and be the allowlist section 5 rules out,
     so only the owner could choose it. Who: engineering.
-13. **Publish the SDK** (`@prisma/streams` is not on npm and its version
-    is frozen at 0.2.0-rc.4): a version bump, a changelog from the edge
-    records, a publish step, and the plain-append duplicate-on-retry fix
-    folded in (the SDK retries a retryable `503` up to three times and
-    `appendRaw` sends no producer identity, so an append whose outcome is
-    unknown can be stored twice: do not auto-retry a plain append's `503`,
-    or compare `Stream-Next-Offset`; an edge record). Small. Who: the
-    owner (npm organisation access, the channel) and engineering. With W1
-    settled and the wake 404 retired, its retry semantics are final.
-    Status 2026-10-18 (rc lane, not yet pushed): the duplicate-on-retry
-    fix landed earlier (edges #147, #153-#155: a plain append's unknown
-    outcome is `AppendOutcomeUnknownError`, never replayed); the version
-    is 0.3.0-beta.1, and sdk/CHANGELOG.md's release heading is final, with
-    the edge records listed. `npm pack --dry-run`: @prisma/streams
-    0.3.0-beta.1, 9 files, 93,688 bytes packed. publish-sdk.sh would still
-    refuse the README's four placeholders (the issuer URL, the limits page,
-    the terms and support channel, and the "re-verify against storage
-    layout 6" note), which need the production target.
+13. **Publish the SDK** (`@prisma/streams` is not yet published to npm).
+    *Status 2027-01-02 (on `slate`):* `sdk/package.json` is bumped to
+    `0.3.0-beta.1`, the plain-append duplicate-on-retry fix is landed
+    (edges #147, #153-#155: a plain append's unknown outcome is
+    `AppendOutcomeUnknownError`, never replayed), and W1 / wake-404 retry
+    semantics are settled. Still required before `scripts/publish-sdk.sh`:
+    consolidating `## Unreleased` entries at the top of `sdk/CHANGELOG.md`
+    under the release heading (`publish-sdk.sh:92-98` rejects an
+    `Unreleased` leading heading) and replacing the four `sdk/README.md`
+    production placeholders (issuer URL, limits page, terms/support
+    channel, and storage layout reference) once the production target is
+    set. Who: the owner (npm organisation access, the channel) and
+    engineering.
 14. **A customer reference page and SPEC §6** (about half a day): the
     per-project ceilings a shared-cell tenant meets at k = 8 (today's
     profile values, pending item 9's envelope arm: 176 requests/s,
@@ -440,16 +475,18 @@ alongside and finish before admission opens.
     serves (at most 15 min after the last request, `src/history.rs`) and
     JSON reads return plaintext. OPERATIONS.md §2 says its backup design
     is not built, and §2.4 states deletion as built above the design
-    target. Still open: the region (item 8), the backup posture (item
-    18) and the legal review.
+    target. Still open: production provisioning in the decided Frankfurt
+    region (item 8), the backup posture (item 18) and the legal review.
 16. **Support, notices and escalation:** a support route, an outage and
     maintenance notice channel, and a named Compute escalation contact.
     Who: the owner and Prisma; a line in RUNBOOK §7.5.
 17. **Minimum alerting:** one poller outside the cell that pages a named
     human on the signals RUNBOOK lists; days. A kept-awake cell removes
     the objection to scraping (a scrape no longer wakes a sleeping cell or
-    defeats its idle floor; the lead's reading). Who: the owner (scrape or
-    push, and who is paged), then engineering.
+    defeats its idle floor; the lead's reading). *Status 2027-01-02:*
+    `deploy/cell-watch` (poller, rules, sinks, paging stand-in, and CI
+    tests) is built in the tree; configuring the production sink URL and
+    on-call target awaits the owner.
 18. **Durability posture:** decide it, enable the cheap protection (bucket
     versioning or soft-delete, if the production buckets offer it) and
     record it; hours if versioning exists, more if a nightly prefix copy
@@ -463,10 +500,19 @@ alongside and finish before admission opens.
   held by `scripts/quality/test_workflow_runners.py`. Moving to Ubuntu 26
   is a later deliberate commit: validate one full nightly there first, and
   bump actionlint with it (1.7.12 does not know `ubuntu-26.04`).
-- `cell-admin rotate` and a rehearsed key-rotation drill on a scratch
-  cell (a day or less; RUNBOOK says it is not built yet).
-- A release procedure for a live single-server cell, with one rehearsed
-  rollback (RUNBOOK §7.4 is fleet-shaped).
+- Signing-key rotation tooling (`deploy/cell-admin/keys.ts`: `keys add
+  [--retire-others]` and `keys retire`, tested by
+  `deploy/issuer/drills.test.ts` and documented in
+  `deploy/cell-admin/README.md` / `docs/SECRETS-CUSTODY.md`) is built;
+  rehearsing the rotation drill on a live scratch cell remains open.
+- Single-server live release and rollback tooling
+  (`deploy/composer/deploy-release.sh` / `deploy-release.ts`, with
+  rollback by redeploying the previous release directory, documented in
+  `docs/BETA-SCRATCH-DEPLOY.md`) is built and was historically rehearsed
+  on a live scratch cell (2026-10-18 rollback/forward deploy and
+  2026-10-19 zero-failure field run; `BETA-SCRATCH-DEPLOY.md:352-364`,
+  `LEAD-DECISIONS-2026-10.md:211-214`). Any repeat rehearsal on the exact
+  layout-12 RC is separate (`RUNBOOK §7.4` stays fleet-shaped).
 - A written availability and latency expectation for one kept-awake
   server, published only after the envelope arm and the owner's
   acceptance.
@@ -490,10 +536,10 @@ alongside and finish before admission opens.
   error in the platform log (627ae830, #172).
 - Security-scanning hygiene. Done: every workflow grants its
   GITHUB_TOKEN `contents: read` only, held by
-  `scripts/quality/test_workflow_permissions.py`, and the jsonwebtoken
-  advisory is recorded as triaged not exploitable in SECURITY.md
-  (9b544c2f). Open: dismissing the Dependabot alert and CodeQL's false
-  positives on GitHub, an owner action.
+  `scripts/quality/test_workflow_permissions.py`, and the `jsonwebtoken`
+  advisory (GHSA-h395-gr6q-cpjc / Dependabot alert 1) is fixed by the
+  upgrade to `jsonwebtoken 11.1.0` (`SECURITY.md:64`). Open: dismissing
+  any remaining CodeQL false positives on GitHub, an owner action.
 - A spend alert in the Tigris and Compute consoles, and a daily human
   check for the first two weeks.
 - Pricing validation (the 2 h local 100 ms point, the K2 cost re-run in
@@ -1802,10 +1848,11 @@ These block deployment sign-off, not merging (README, "Deployment gates"):
   against a local fake store, is validated in the Q5 certification run in
   fra (landing call C9, 2026-10-08), with no extra deployment.
 - The Compute deployment owner enumerates every target project and exports
-  its redacted configuration; `scripts/effective-config/` then re-runs the
-  comparison and boot validation on the final candidate with the actual
-  persisted namespace constraints (the archived comparison's "HEAD" is an
-  earlier revision). The binary no longer reads `ABSORB_PASS_BYTES`,
+  its redacted configuration; a current comparison and boot-validation
+  method then verifies the final candidate with the actual persisted
+  namespace constraints (the archived September 2026 comparison's "HEAD"
+  is an earlier revision, and `scripts/effective-config/` was removed in
+  `132eda5dd`). The binary no longer reads `ABSORB_PASS_BYTES`,
   `ABSORB_CONCURRENCY` or `ABSORB_SMALL_BYTES` (edge record #74): unset
   them in the projects the export shows still hold them. The export must
   also show no project that passes `--absorb-pass-bytes`,
@@ -2711,13 +2758,14 @@ segment) are separate layers, as Pravega's containers and segments are.
   an append whose engine closed between its resolve and its enqueue as the
   moved shard it met (raw `503 shard_moving`, product `503
   temporarily_unavailable`, `Retry-After: 1`). Its sibling in creation,
-  `seed` (`src/application/creation/initialization.rs:144`), still maps
-  every enqueue refusal to `CreationFailure::Overloaded` (raw and product
-  `429 overloaded`, no `Retry-After`), a closed engine included. `seed`
-  carries three `#[expect]` scopes (`too_many_arguments`, `too_many_lines`,
-  `unwrap_used`), so the same match there changes accepted exception scopes:
-  the owner's call (say "also seed" to take it with an approved growth row).
-  A full queue keeps its `429` either way (SPEC §3.4).
+  `ShardEngine::initial_ack` (`src/application/creation/initialization.rs:147-164`),
+  still maps every enqueue refusal to `CreationFailure::Overloaded` (raw
+  and product `429 overloaded`, no `Retry-After`), a closed engine
+  included. *Status 2027-01-02:* enqueue failure handling moved out of
+  `seed` into the unexcepted `ShardEngine::initial_ack`, so no
+  exception-growth row is needed, while changing the `429`→`503` wire
+  behavior remains an owner edge decision ("also seed"). A full queue
+  keeps its `429` either way (SPEC §3.4).
 - The pilot router hashes the bare stream name, which no longer matches the
   layout-4 route hash: about 63-65% of first hops in a 4-server cell get `409`
   and are replayed. The SDK never follows `Streams-Replay-To`.

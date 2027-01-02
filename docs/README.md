@@ -1,7 +1,7 @@
 # Documentation map
 
-Use this page to find the right document quickly. The repository tracks about
-250 Markdown files, and most of `docs/` is dated campaign or review evidence.
+Use this page to find the right document quickly. The repository tracks 105
+Markdown files, and most of `docs/` is dated campaign or review evidence.
 This page sorts them into live references, gate inputs and historical records.
 When sources disagree, trust them in this order: the code, then
 [AGENTS.md](../AGENTS.md), then the live references below, then history. A
@@ -30,12 +30,12 @@ Do not read these whole. Find the heading first, then read only that range
 
 | Document | Size | Find a section with |
 |---|---|---|
-| [Formal-verification roadmap](PRISMA-STREAMS-FORMAL-VERIFICATION-ROADMAP.md) | ~316 KB, 3,283 lines | `rg -n '^### KANI-047' docs/PRISMA-STREAMS-FORMAL-VERIFICATION-ROADMAP.md`. §0 is the implementation record and §2 the mandatory agent behaviour. Its paths are relative to the repository root. |
-| [edge-changes.md](reviews/2026-09-hardening/edge-changes.md) | ~1.8 MB, 6,313 lines | `rg -n '^### #57 ' docs/reviews/2026-09-hardening/edge-changes.md`. The index table comes first; newer records (`#61`–`#279`) are prepended chronologically above the older risk-grouped `#1`–`#60` section. |
+| [Formal-verification roadmap](PRISMA-STREAMS-FORMAL-VERIFICATION-ROADMAP.md) | ~316 KB, 3,281 lines | `rg -n '^### KANI-047' docs/PRISMA-STREAMS-FORMAL-VERIFICATION-ROADMAP.md`. §0 is the implementation record and §2 the mandatory agent behaviour. Its paths are relative to the repository root. |
+| [edge-changes.md](reviews/2026-09-hardening/edge-changes.md) | ~2.0 MB, 7,248 lines | `rg -n '^### #57 ' docs/reviews/2026-09-hardening/edge-changes.md`. The index table comes first; records through `#331` follow (neither strictly contiguous nor strictly chronological: e.g. `#297` is followed by `#300`, and `#61` appears after `#331`; `#1`–`#60` are distributed through the ledger). |
 | [verification/manifest.json](../verification/manifest.json) | ~291 KB | `rg -n '"id": "KANI-047"' verification/manifest.json` |
 | [TLA+ group READMEs](../verification/tla/history/README.md) | 150 / 81 / 69 KB (history / durability / seal) | `rg -n '^### TLA-016' verification/tla/history/README.md` |
 | [exception-audit-2026-09.md](quality/exception-audit-2026-09.md) | 95 KB | `rg -n '^## ' docs/quality/exception-audit-2026-09.md` (the owner decisions D1-D9 are under "Decisions for the owner") |
-| [WIRE-MATRIX.md](refactor/WIRE-MATRIX.md) | ~198 KB in 373 lines | `rg -n '^### 2\.7 ' docs/refactor/WIRE-MATRIX.md`, or search for the route |
+| [WIRE-MATRIX.md](refactor/WIRE-MATRIX.md) | ~198 KB in 358 lines | `rg -n '^### 2\.7 ' docs/refactor/WIRE-MATRIX.md`, or search for the route |
 | [RUNBOOK.md](../RUNBOOK.md) | ~138 KB | `rg -n '^## ' RUNBOOK.md` |
 | [verification/assumptions.md](../verification/assumptions.md) | ~60 KB, 51 entries | `rg -n '^### ASM-' verification/assumptions.md` |
 
@@ -43,14 +43,14 @@ Do not read these whole. Find the heading first, then read only that range
 
 **Architecture and contracts**
 - [SPEC.md](../SPEC.md): engine, storage, guarantees. [COMPUTE-SPEC.md](../COMPUTE-SPEC.md): the fleet, routing and storage tiers on Prisma Compute (cited by `src/fleet.rs`).
-- [ROUTING-V3.md](ROUTING-V3.md) (routing keys, segments, keyed reads), [SCALING.md](SCALING.md) (segment split/merge, host rebalancing), [LIVE-FEED.md](LIVE-FEED.md) (SSE subscription contract), [MAINTENANCE-BACKPRESSURE.md](MAINTENANCE-BACKPRESSURE.md) (the unsealed-backlog latch). Current storage is **`LAYOUT_VERSION = 8`**: layout 6's sealer, segment objects, seal directory and physical GC (`SPEC.md` §3.3-§3.6, `src/shard/seal.rs`, `src/shard/seal/gc.rs`, `src/spill/`), the container rename (edge #253), and layout 8's entity-tagged keyspaces (`src/keyspace.rs`) and shard identity row (`src/shard/open_index.rs`).
-- Application-owner contracts, cited from `src/` and the formal models: [append-transitions.md](append-transitions.md), [creation-transitions.md](creation-transitions.md), [seal-transitions.md](seal-transitions.md), [runtime-resources.md](runtime-resources.md), [crypto-frame-v4.md](crypto-frame-v4.md) (frame v4/v5 encryption, the wire format since layout 5), [crypto-page-v6.md](crypto-page-v6.md) (stored pages since layout 5, retained in layout 8: format, keys, checks and cryptographic acceptance).
+- [ROUTING-V3.md](ROUTING-V3.md) (routing keys, segments, keyed reads), [SCALING.md](SCALING.md) (segment split/merge, host rebalancing), [LIVE-FEED.md](LIVE-FEED.md) (SSE subscription contract), [MAINTENANCE-BACKPRESSURE.md](MAINTENANCE-BACKPRESSURE.md) (the unsealed-backlog latch). Current storage is **`LAYOUT_VERSION = 12`** (`src/registry.rs`, `src/shard/open_index.rs`, `src/keyspace.rs`): layout 6's sealer, segment objects, seal directory and physical GC (`SPEC.md` §3.3-§3.6, `src/shard/seal.rs`, `src/shard/seal/gc.rs`, `src/spill/`), the container rename (edge #253), layout 8's entity-tagged keyspaces and shard identity row, layout 10's durable consumer cursor separation (edge #314), layout 11's Wave Q2 dedup-ring accounting (edge #326), lease-token location and inline small scheduled queue messages (edge #327), and layout 12's Wave Q3 prefix-only queue trim (`642266bb6`, no wire edge change).
+- Application-owner contracts, cited from `src/` and the formal models: [append-transitions.md](append-transitions.md), [creation-transitions.md](creation-transitions.md), [seal-transitions.md](seal-transitions.md), [runtime-resources.md](runtime-resources.md), [crypto-frame-v4.md](crypto-frame-v4.md) (frame v4/v5 encryption, the wire format since layout 5), [crypto-page-v6.md](crypto-page-v6.md) (stored pages since layout 5, retained in layout 12: format, keys, checks and cryptographic acceptance).
 - [PROVIDER-CONTRACT.md](PROVIDER-CONTRACT.md): the object-store provider suite behind ASM-OBJSTORE-CAS.
 - [OBSERVABILITY-BILLING.md](OBSERVABILITY-BILLING.md): the normative billing, usage and telemetry design.
 - [read-experiments/final-disposition.md](read-experiments/final-disposition.md): reads have one permanent production path, with no runtime switches.
 - [CONFORMANCE.md](../CONFORMANCE.md): the pinned Durable Streams suite. [sdk/README.md](../sdk/README.md): the TypeScript SDK; [sdk/CHANGELOG.md](../sdk/CHANGELOG.md): its release notes, packed with it.
 - [AUTHENTICATING.md](AUTHENTICATING.md): the public beta's customer reference for authentication: the credential, its exchange at the interim issuer (`POST /v1/token/streams`), token lifetime and refresh, the `Streams-Encryption-Key` header, the exchange's and the server's auth refusals with their retry rule, revocation and rotation. BETA-REFERENCE links it.
-- [QUEUES-DESIGN.md](QUEUES-DESIGN.md): **revision 8 (2026-10-23); architecture and Q0-first sequence approved**: native queues over streams of kind `queue` (queue storage mode in the shard database with guarded absorption consumers, a four-stage reclamation lifecycle with deletion debt, a coverage rule over named SlateDB primitives, a trigger floor and a quiet-shard GC completion rule, accounting by state lifetime, capacity reservations, a queue-wide availability index under a durable queue clock, the `default` group with fenced leases and per-cycle deadlines, durable failed deliveries with budgeted redrive and republish, a keyless maintenance sweep with timers served through the billing sweep's rotation, a `deleting` fence, `/v1/queues` routes, the SDK runner and wake-up notifications; named and ordered groups later) and owner decisions D1-D22.
+- [QUEUES-DESIGN.md](QUEUES-DESIGN.md): **revision 9 (with layout 11/12 amendments)**; native queues over streams of kind `queue` (queue storage mode in the shard database with scheduler-driven row reclamation and prefix-only chunk trim, accounting by state lifetime, capacity reservations, a queue-wide availability index under a durable queue clock, the `default` group with fenced leases and per-cycle deadlines, durable failed deliveries with budgeted redrive and republish, a keyless maintenance sweep with timers served through the billing sweep's rotation, a `deleting` fence, `/v1/queues` routes, the SDK runner and wake-up notifications; named and ordered groups later) and owner decisions D1-D22.
 - [QUEUES-PLAN.md](QUEUES-PLAN.md): the queues build and verification plan: packages Q0-Q6 (85-118 days for the first release), Q0's storage-feasibility experiment with its build order, cases and go/no-go gates, and the Q5 verification.
 - [QUEUES-DESIGN-REVIEWS.md](QUEUES-DESIGN-REVIEWS.md): the review record for the queues design: each review's points of revisions 1-6 and where the design answers or declines them.
 - [STREAMS-COST-LEVERS-2026-10.md](STREAMS-COST-LEVERS-2026-10.md): Streams at Cloudflare K2's price: the four-profile benchmark and modelled cost (Fable 5.1's report, kept outside the tree), the screening of the first cost levers on the launch posture (live-window scan cache, tail ring, `_ops_metrics` at 60 s landed; history fan-in deferred) and the levers that decide the goal next.
@@ -63,11 +63,11 @@ Do not read these whole. Find the heading first, then read only that range
 
 **Wire contract, edge changes and decisions**
 - [refactor/WIRE-MATRIX.md](refactor/WIRE-MATRIX.md): the per-route wire contract, first characterized at 685ea035. Update it with every client-visible change. Its `file:line` references are from 685ea035 and have drifted, so find code by symbol.
-- [edge-changes.md](reviews/2026-09-hardening/edge-changes.md): before/after records #1-#279. Each new edge change adds a record in the same format.
+- [edge-changes.md](reviews/2026-09-hardening/edge-changes.md): before/after records through #331. Each new edge change adds a record in the same format.
 - [reviews/2026-09-hardening/README.md](reviews/2026-09-hardening/README.md): the hardening acceptance record, the owner's decisions from the second external review (2026-09-25), the split-500 release hold and the deployment gates.
 - [LEAD-DECISIONS-2026-10.md](reviews/2026-09-hardening/LEAD-DECISIONS-2026-10.md): the lead's decisions under the owner's delegation of 2026-10-17 (the week to 2026-10-24), each with its reason and open to the owner's reversal; the hardening README's "Owner decisions" table names it.
-- [effective-config-diff.md](reviews/2026-09-hardening/effective-config-diff.md): rc.4 vs HEAD effective configuration for each deployment family. This is a deploy prerequisite.
-- [config-simplification.md](reviews/2026-09-hardening/config-simplification.md): the audit of every setting the binary reads (2026-09-29) and the five packages of simplifications proposed to the owner. Its per-setting detail is `reviews/2026-09-hardening/evidence/config-audit-2026-09-29/detail.md` (170 KB, hidden from `rg`; read one item by its `#### ` heading).
+- [effective-config-diff.md](reviews/2026-09-hardening/effective-config-diff.md): historical September 2026 snapshot comparing `v0.2.0-rc.4` vs then-HEAD effective configuration per deployment family (`scripts/effective-config/` was later removed in `132eda5dd`; a current platform-export check remains a deploy prerequisite).
+- [config-simplification.md](reviews/2026-09-hardening/config-simplification.md): the audit of every setting the binary reads (2026-09-29) and the five packages of simplifications proposed to the owner (its raw `evidence/config-audit-2026-09-29/` directory was removed in `149ca1edc` and remains in Git history).
 
 **Operations and release**
 - [RUNBOOK.md](../RUNBOOK.md): build, configure, deploy, monitor, debug. It is compiled into the binary (`include_str!` in `src/operator.rs`), so an edit changes the build.
@@ -76,7 +76,7 @@ Do not read these whole. Find the heading first, then read only that range
 - [STAGING.md](STAGING.md) (staging plan, not yet executed), [GUIDE-COMPOSER.md](GUIDE-COMPOSER.md) (standalone deploy with Prisma Composer; older than the release tools), [BETA-SCRATCH-DEPLOY.md](BETA-SCRATCH-DEPLOY.md) (the public-beta scratch deployment of the cell, issuer, watch and paging stand-in, command by command), [deploy/README.md](../deploy/README.md) (Compute wrapper apps), [deploy/cell-admin/README.md](../deploy/cell-admin/README.md) (the operator guide of a single-server shared cell: profile, admission, tokens, offboarding).
 
 **Multitenancy**
-- [MULTITENANCY.md](MULTITENANCY.md): the frozen shared-cell contract (revision 5). [CONTROL-PLANE-INTEGRATION.md](CONTROL-PLANE-INTEGRATION.md) is the proposed platform contract, and [platform-demo/README.md](../platform-demo/README.md) is its executable emulator (used by `scripts/platform-e2e.mjs`).
+- [MULTITENANCY.md](MULTITENANCY.md): the frozen shared-cell contract (revision 11). [CONTROL-PLANE-INTEGRATION.md](CONTROL-PLANE-INTEGRATION.md) is the proposed platform contract, and [platform-demo/README.md](../platform-demo/README.md) is its executable emulator (used by `scripts/platform-e2e.mjs`).
 - The conversion is enforced by `scripts/multitenancy-audit.sh` against `scripts/mt-audit-baseline.txt`. The old map is historical (below).
 
 **Formal verification (Kani and TLA+)**

@@ -1,7 +1,9 @@
 # Readiness matrix (authoritative)
 
 Updated 2026-08-14 (R30); the tenancy verdict 2026-10-08; the public-beta
-row and the security review's amendment 2026-10-11. Older campaign
+row and the security review's amendment 2026-10-11; engine, tenancy tooling,
+and verification snapshot refreshed 2027-01-02 (`slate` `576501409`,
+`LAYOUT_VERSION = 12`; launch verdicts unchanged). Older campaign
 documents are historical evidence; where a status here disagrees with an
 older doc, THIS table wins.
 
@@ -19,7 +21,8 @@ older doc, THIS table wins.
 
 ## Engine (application) — DONE
 - Durable maintenance backpressure, exact frame-byte ledger, typed shed:
-  PASSED at 100.6% of cap (CAPACITY-R27.md).
+  PASSED at 100.6% of cap (historical `CAPACITY-R27.md`, available in Git
+  prior to `149ca1edc`).
 - Fleet handoff at peak backlog with exact gauge restoration + exactly-
   once reconcile: PASSED (handoff-fh185257).
 - Cold-shard scheduler: custody model, budget before opening, walk
@@ -30,21 +33,55 @@ older doc, THIS table wins.
 - Build identity end to end: git commit + build time + binary sha +
   boot id on /readyz and /v1/debug/load; campaign verifier compares all.
 - Cost of the survival profile: +4.7% cost units (accepted).
+- Storage layout **`LAYOUT_VERSION = 12`** (`src/registry.rs`,
+  `src/shard/open_index.rs`, `src/keyspace.rs`): sealer, segment objects,
+  fold (`src/spill/`), physical reclamation & expiry purge (`#230`, `#231`,
+  `#315`), durable consumer cursor separation (`#314`, layout 10), native
+  Queues 10x Wave Q1 (`#318`–`#325`), Wave Q2 dedup-ring accounting and
+  lease-token / inline small scheduled queue messages (`#326`–`#327`,
+  layout 11), and Wave Q3 prefix-only queue trim (`642266bb6`, layout 12,
+  no wire edge change).
+- Scale & memory hardening (Rounds 5–8): `Slot80` registry arena + unlinked
+  disk Tier 3 (`src/registry/cache/retained/`), 32 MiB process-wide
+  sealed-chunk cache (`spill::cache::chunk_cache`, `CHUNK_CACHE_BYTES`,
+  `#317`), autonomous fleet stream splitting (`#308`), cross-server
+  stream-merge heat decisions (`#307`), autonomous shard topology policy
+  (`#261`), `retire_before_open` cache release (`2a0274d8c`), and local
+  100k stepped ramp 8/8 PASS (`NEXT-WORK.md` §36).
+- Formal & chaos verification (as of `576501409`): 37 / 37 implemented formal
+  obligations fresh (`23` Kani, `14` TLA+; `FORMAL_CHECK_OK`), Specular
+  16-finding protocol audit closed (`b0e676b99`, `77dba7a82`, `61d1a500d`),
+  and live 2-node Jepsen chaos campaign closing 4 multi-node bugs
+  (`#328` `64478b4b3`, `#329` `8c09b8718`, `#330` `56182263e`, `#331`
+  `aa2149888` + mutant killers `576501409`).
 
 ## Tenancy — CORE IMPLEMENTED; STAGE 8 CERTIFICATION & EXTERNAL REVIEW OPEN
 **Many projects per cell is the chosen architecture** (decided
 2026-08-14; implementation plan delivered and frozen 2026-08-15 as
-`docs/MULTITENANCY.md` — that document is the contract; the
-stage-by-stage conversion inventory is `docs/MULTITENANCY-MAP.md`).
+`docs/MULTITENANCY.md` — that document is the contract; the historical
+stage-by-stage conversion inventory `MULTITENANCY-MAP.md` was retired in
+`149ca1edc` and remains in Git history).
 Core multitenancy engineering tracked there (§20) is implemented:
 container-qualified identity everywhere (`LAYOUT_VERSION = 12`,
-succeeding layout 4; edge change #253), per-request verified principals
+succeeding layout 11; edge change #253), per-request verified principals
 with exact ownership/grant version checks (`src/auth/`),
 container quotas (`src/quota/`; workspace container caps live in
 `deploy/issuer` and `deploy/cell-admin` after edge change #253 removed
 workspace identity from the server), and separate
-customer/fleet/operator/watch trust boundaries. Shared-cell GA blockers
-that remain open before Stage 8 exits: transfer without data rewrite,
+customer/fleet/operator/watch trust boundaries. Shared-cell operator and
+public-beta tooling is implemented in the tree (`deploy/cell-admin` including
+`keys add`/`keys retire`, `deploy/issuer` + `deploy/composer-issuer`,
+`deploy/composer/deploy-release.ts`, `deploy/cell-watch`, `bench/k2cost`
+Layer B harness, and `scripts/rc-certify.sh --shape single-cell`); open
+public-beta items (`deploy/issuer` real-binary e2e B7, 13-month audit
+retention via bucket lifecycle rule or fallback sweep before 2027-11, real
+OAuth client C1, edge client-IP header K4, and live Q0/Q5 field
+certification) are tracked in
+`docs/reviews/2026-09-hardening/NEXT-WORK.md`. Shared-cell GA blockers
+that remain open before Stage 8 exits: transfer without data rewrite
+(historical hold retained here pending owner reconciliation with the
+2026-11-08 decision in `docs/MULTITENANCY.md` that containers do not move
+between workspaces),
 the shared-cell field battery, and the external security review. Until
 Stage 8 exits, deployments remain one-project-per-cell dedicated, except
 the one single-server shared cell for design partners the owner chose on
@@ -70,7 +107,9 @@ here are unchanged.
    blocked).
 
 ## Billing — usage dashboards provisional; invoicing DISABLED
-Remaining before paid GA (OBSERVABILITY-BILLING-STATUS.md): ledger <->
+Remaining before paid GA (live spec `docs/OBSERVABILITY-BILLING.md`;
+historical `OBSERVABILITY-BILLING-STATUS.md` available in Git prior to
+`149ca1edc`): ledger <->
 rollup <-> artifact reconciliation + drift alerts, invoice export with
 acknowledged delivery, retention jobs, three-node fleet billing
 acceptance, ops-history/SLO work, documented terminal-closure residual.
@@ -106,8 +145,9 @@ until its acceptance criteria are met. None of them is a model result.
   (`purge_lifecycle::an_expired_stream_is_not_purged_within_its_tombstone_delay_and_a_recreation_purges_it`),
   a live fork child
   (`purge_lifecycle::a_source_its_fork_reads_is_never_purged_until_the_fork_is_deleted`),
-  an unsettled usage close
-  (`shard::seal::gc_tests::a_purge_waits_for_the_ledger_and_for_its_own_group`).
+  and waiting for its own commit group
+  (`shard::seal::gc_tests::a_purge_waits_for_its_own_group`; edge #315
+  removed the usage-ledger dependency).
   (4) Reclaims and deletes run in batches of at most 2,048
   (`a_reclaim_runs_in_bounded_batches_and_resumes_after_a_failed_one`).
   (5) `/operator/data.json` `local.gc_unreclaimed_incarnations` and
