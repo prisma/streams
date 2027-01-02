@@ -48,12 +48,11 @@ This snapshot reflects the live `slate` tree at `576501409` (`LAYOUT_VERSION = 1
 
 ### Still open (prioritized)
 1. **Concrete engineering items (owner decisions noted where required):**
-   - **Issuer 13-month audit retention** via bucket lifecycle rule, falling back to a sweep, before 2027-11 (`deploy/issuer/audit.ts`).
    - **Layer B `H11t` certification probe (`bench/k2cost/hostile.ts:521`):** still calls the retired anonymous watch route (`#303`), requiring owner disposition for `rc-certify.sh`.
    - **Rust hardening & formal backlog:** `KANI-041` (checked `seal_gen_counter`), `KANI-029` (`SegmentMap::split`), `ShardSet::next_home` overflow refusal (§10), item 40 step 3 (scoped withdrawal on repeated shard open failure — changes `/readyz` semantics, requires owner edge decision), item 50 pin retirement (optional), and per-stream max-age retention (client-visible edge change).
 2. **Field certification, external integrations & deployment gates (owner-gated):**
    - External WAN scale validation on `576501409` (run externally by the owner).
-   - Production provisioning: MVP region/platform was decided on 2026-12-07 (`eu-central-1` / `fra`, Composer, normal Prisma Bucket; `README.md:298`); production workspace, actual buckets, credentials, real Prisma Auth OAuth client (C1), and edge trusted client-IP header (K4) remain open.
+   - Production provisioning: MVP region/platform was decided on 2026-12-07 (`eu-central-1` / `fra`, Composer, normal Prisma Bucket; `README.md:298`); production workspace, actual buckets (including an optional 13-month `audit/` lifecycle rule beside the built issuer retention fallback sweep), credentials, real Prisma Auth OAuth client (C1), and edge trusted client-IP header (K4) remain open.
    - Q0/Q5 field certification runs on the exact x86_64-musl layout-12 RC binary (Layer B, 1-shard envelope arm, `SC0-1s` 72 h, `SC1` ~30 h, stream-count arm, single-server shared-cell battery), Tigris provider-contract run, Compute lifecycle validation, redacted Compute project env export (with a current comparison method; `scripts/effective-config/` was removed in `132eda5dd`), live scratch-cell key-rotation drill (historical rollback rehearsal completed 2026-10-18/19; any repeat on the exact RC is separate), scoped RC mutation campaign, RC tag (`v0.3.0-beta.1-rc.<n>`), and npm publish of `@prisma/streams` (requires consolidating `## Unreleased` in `sdk/CHANGELOG.md` and replacing the four `sdk/README.md` placeholders).
    - Open owner decisions: cryptographic acceptance on `LAYOUT_VERSION = 12`, "also seed" (`429`→`503` on closed-engine create in `ShardEngine::initial_ack`, §14.7), `USAGE_STREAM_KEY` rotation path (`docs/SECRETS-CUSTODY.md`), whether per-stream max-age retention gates beta, `H11` completeness contract (`TLA-018-F2`), `H14` quiet-partition GC (`TLA-019-F2`), and legal/terms/support channel.
 
@@ -249,8 +248,13 @@ alongside and finish before admission opens.
      until then one anonymous client can spend the instance's 30 sign-in
      starts a minute, and the exchange's unauthenticated work is bounded
      only by the platform's request rate;
-   - the audit's 13-month retention: a lifecycle rule on `audit/`, else
-     a sweep, before 2027-11 (`deploy/issuer/audit.ts`); not built;
+   - the audit's 13-month retention: a lifecycle rule on `audit/` if
+     Prisma Buckets offers one, with the bounded periodic fallback sweep
+     **Done** (`Audit.pruneExpired` / `Audit.startPrune` in
+     `deploy/issuer/audit.ts`, wired in `deploy/issuer/run.ts` every 6 h,
+     backed by `StateStore.listAudit` / `deleteAudit` in
+     `deploy/cell-admin/{store,s3store}.ts` and verified against `s3lite`
+     in `deploy/issuer/e2e.test.ts`);
    - owner calls issuer #1 (offboarding a suspended project) and issuer
      #2 (a workspace taken off the allow-list), decided on 2026-10-13 as
      calls 15 ((iv), a canary witness) and 16 ((b), a reduced mode); both

@@ -9,9 +9,9 @@
 // (hygiene, not a control). It refuses to start (exit 1, a message that
 // quotes ids only) on any input or boot refusal (boot.ts). Then it serves
 // server.ts's routes on PORT, revalidates the cell's state every 5 s,
-// ticks the audit every 10 s, writes noted re-hashes 10 minutes after the
-// first (rehash.ts) and drains deleted projects (offboarding.ts, looking
-// every 15 s); SIGTERM or SIGINT stops the timers, writes the noted
+// ticks the audit every 10 s, sweeps expired (>13 mo) audit objects every
+// 6 h, writes noted re-hashes 10 minutes after the first (rehash.ts) and
+// drains deleted projects (offboarding.ts, looking every 15 s); SIGTERM or SIGINT stops the timers, writes the noted
 // re-hashes (at most STOP_SWEEP_MS) and the open audit period, and exits 0
 // (a drain cut short resumes at the next boot).
 import { AdminError } from "../cell-admin/errors";
@@ -66,7 +66,13 @@ export async function runIssuer(env: Env, hold: HoldKeepAwake): Promise<void> {
   await keepAwake(cfg, hold);
   const cache = new StateCache(booted.store, booted);
   const issuer = new Issuer(cfg, { store: booted.store, cache });
-  const stops = [cache.start(), issuer.audit.start(), issuer.rehasher.start(), issuer.offboarding.start()];
+  const stops = [
+    cache.start(),
+    issuer.audit.start(),
+    issuer.audit.startPrune(),
+    issuer.rehasher.start(),
+    issuer.offboarding.start(),
+  ];
   const server = Bun.serve({
     port: cfg.port,
     hostname: "0.0.0.0",

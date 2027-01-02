@@ -28,6 +28,7 @@ import { BUNDLE_FILE, type CellState, denylistLines, parseDenylist, parseState, 
 import {
   type Allowlist,
   allowlistText,
+  assertAuditKey,
   Conflict,
   type PublishedBundle,
   parseAllowlist,
@@ -99,6 +100,43 @@ async function codeOf(res: Response): Promise<string> {
 async function failure(res: Response, what: string): Promise<AdminError> {
   const message = `${what} answered ${res.status} ${await codeOf(res)}`.trimEnd();
   return res.status >= 500 ? new StoreUnavailable(message) : new AdminError(message);
+}
+
+/// Permanent 4xx S3 error codes from `ListObjectsV2` that are configuration or
+/// permission refusals (`AdminError`), not transient outages (`StoreUnavailable`).
+const PERMANENT_S3_LIST_CODES = new Set([
+  "AccessDenied",
+  "AccountProblem",
+  "AllAccessDisabled",
+  "CredentialsNotSupported",
+  "ExpiredToken",
+  "InvalidAccessKeyId",
+  "InvalidArgument",
+  "InvalidBucketName",
+  "InvalidPayer",
+  "InvalidSecurity",
+  "InvalidToken",
+  "InvalidURI",
+  "MethodNotAllowed",
+  "MissingSecurityHeader",
+  "NoSuchBucket",
+  "NotSignedUp",
+  "RequestTimeTooSkewed",
+  "SignatureDoesNotMatch",
+]);
+
+/// Classify a Bun `S3Client.list` error without dumping raw multi-line HTML/XML
+/// proxy error bodies into single-line stdout logs.
+function listFailure(where: string, err: unknown): AdminError {
+  if (err instanceof AdminError) return err;
+  const rawCode = (err as { code?: unknown } | null)?.code;
+  const code = typeof rawCode === "string" ? rawCode.replace(/[\r\n]+/g, " ").trim() : "";
+  const rawMsg = err instanceof Error ? err.message : "";
+  const singleLine = rawMsg.replace(/[\r\n\t]+/g, " ").trim();
+  const safeDetail =
+    code === "" && singleLine !== "" && !singleLine.startsWith("<") ? `: ${singleLine.slice(0, 160)}` : "";
+  const message = `${where} failed${code ? ` (${code})` : ""}${safeDetail}`;
+  return PERMANENT_S3_LIST_CODES.has(code) ? new AdminError(message) : new StoreUnavailable(message);
 }
 
 /// One object, read and written through presigned URLs.
@@ -332,7 +370,39 @@ export class S3Store implements StateStore {
 
   /// In the control bucket, created with If-None-Match: *.
   async putAudit(key: string, json: unknown): Promise<void> {
+    assertAuditKey(key);
     await new S3Object(this.control, this.targets.control, key).put(`${JSON.stringify(json)}\n`, null);
+  }
+
+  async listAudit(opts: { startAfter?: string; maxKeys?: number } = {}): Promise<{ keys: string[]; truncated: boolean }> {
+    const maxKeys = Math.max(1, Math.floor(opts.maxKeys ?? 1000));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const res = await Promise.race([
+        this.control.list({
+          prefix: "audit/",
+          maxKeys,
+          ...(opts.startAfter !== undefined ? { startAfter: opts.startAfter } : {}),
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new StoreUnavailable(`LIST s3://${this.targets.control.bucket}/audit/: the store timed out`)),
+            REQUEST_TIMEOUT_MS,
+          );
+        }),
+      ]);
+      const keys = (res.contents ?? []).map((o) => o.key).filter((k): k is string => typeof k === "string");
+      return { keys, truncated: res.isTruncated === true };
+    } catch (e) {
+      throw listFailure(`LIST s3://${this.targets.control.bucket}/audit/`, e);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  async deleteAudit(key: string): Promise<void> {
+    assertAuditKey(key);
+    await new S3Object(this.control, this.targets.control, key).delete();
   }
 
   async appendDenylist(ids: readonly string[], etag: string | null): Promise<string> {

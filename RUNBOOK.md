@@ -1603,9 +1603,12 @@ to stdout as `{"kind":"exchanges",...}` lines, an hour's in one audit
 object with the `jti` of every token minted (up to 10,000 per credential
 an hour), the lookup for a leaked token. The audit is a record, not
 tamper evidence: anything holding the control bucket's writer key (the
-issuer included) can write or delete under the prefix. Nothing ages it
-out yet (13 months is the intended retention; no lifecycle rule or sweep
-exists). No source address is recorded until Compute names its trusted
+issuer included) can write or delete under the prefix. Retention is 13
+UTC calendar months: the issuer runs a bounded periodic fallback sweep
+every 6 hours (`Audit.pruneExpired` / `Audit.startPrune` in
+`deploy/issuer/audit.ts`, deleting objects strictly older than the 13-month
+cutoff day and idempotent alongside an optional control-bucket lifecycle
+rule). No source address is recorded until Compute names its trusted
 client-IP header (K4).
 
 **Incident: the signing key or the issuer's environment leaked.** Follow

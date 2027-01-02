@@ -74,9 +74,9 @@ public-beta tooling is implemented in the tree (`deploy/cell-admin` including
 `deploy/composer/deploy-release.ts`, `deploy/cell-watch`, `bench/k2cost`
 Layer B harness, `deploy/issuer/e2e.test.ts` on the release binaries in CI,
 and `scripts/rc-certify.sh --shape single-cell`); open
-public-beta items (13-month audit
-retention via bucket lifecycle rule or fallback sweep before 2027-11, real
-OAuth client C1, edge client-IP header K4, and live Q0/Q5 field
+public-beta items (real
+OAuth client C1, edge client-IP header K4, bucket lifecycle rule beside
+the built 13-month audit retention fallback sweep, and live Q0/Q5 field
 certification) are tracked in
 `docs/reviews/2026-09-hardening/NEXT-WORK.md`. Shared-cell GA blockers
 that remain open before Stage 8 exits: transfer without data rewrite

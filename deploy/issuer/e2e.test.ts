@@ -468,6 +468,16 @@ maybe("interim issuer provisions, exchanges, rotates keys, revokes and offboards
     credential_ids: projACreds.map(([cid]) => cid).sort(),
   });
 
+  // Verify the 13-month audit retention fallback sweep against real s3lite:
+  // an expired audit object is deleted while today's audit objects remain.
+  const expiredKey = "audit/2020/01/01/1-expired.json";
+  await ctlS3.file(expiredKey).write(JSON.stringify({ kind: "management", action: "old" }));
+  const pruneRes = await live2.issuer.audit.pruneExpired({ maxDeletes: 10 });
+  expect(pruneRes).toMatchObject({ deleted: 1, more: false });
+  const afterPruneKeys = ((await ctlS3.list({ prefix: "audit/" })).contents ?? []).map((o) => o.key);
+  expect(afterPruneKeys).not.toContain(expiredKey);
+  expect(afterPruneKeys.length).toBe((auditList.contents ?? []).length);
+
   // Once streams-slate polls the omitted project bundle, tokenA2 answers 421.
   await until(
     "omitted project to answer 421",

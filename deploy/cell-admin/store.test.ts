@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { AdminError, StoreUnavailable } from "./errors";
 import { BundlePublisher, burnIds, mutate, unversionedChanges } from "./publish";
 import { stateText } from "./state";
 import { readS3Credentials, S3Store } from "./s3store";
@@ -311,5 +312,73 @@ describe("the S3 store", () => {
     writeStateText(c.state, JSON.stringify({ ...readState(c.state), cell: { ...readState(c.state).cell, cell_id: "x" } }));
     const r = await run("list", "--state", c.state);
     expect(r.err).toBe(`cell-admin list: ${c.state}/cell-state.json holds cell x, not cell_sc1`);
+  });
+});
+
+describe("audit listing and deletion", () => {
+  for (const kind of STORES) {
+    test(`lists audit keys lexicographically with pagination, deletes idempotently, and refuses non-audit keys (${kind})`, async () => {
+      useStore(kind);
+      const c = await initCell();
+      const store: StateStore =
+        kind === "dir" ? new DirStore(c.state) : await S3Store.open(c.state, readS3Credentials(credentialsOf(c.state)!));
+      expect(await store.listAudit()).toEqual({ keys: [], truncated: false });
+
+      const keys = [
+        "audit/2025/01/02/2-b.json",
+        "audit/2025/01/01/1-a.json",
+        "audit/2026/05/03/3-c.json",
+      ];
+      for (const k of keys) await store.putAudit(k, { key: k });
+
+      const page1 = await store.listAudit({ maxKeys: 2 });
+      expect(page1).toEqual({
+        keys: ["audit/2025/01/01/1-a.json", "audit/2025/01/02/2-b.json"],
+        truncated: true,
+      });
+      const page2 = await store.listAudit({ startAfter: page1.keys[1], maxKeys: 2 });
+      expect(page2).toEqual({ keys: ["audit/2026/05/03/3-c.json"], truncated: false });
+
+      await store.deleteAudit("audit/2025/01/01/1-a.json");
+      // Idempotent delete of already-absent key.
+      await store.deleteAudit("audit/2025/01/01/1-a.json");
+      expect((await store.listAudit()).keys).toEqual([
+        "audit/2025/01/02/2-b.json",
+        "audit/2026/05/03/3-c.json",
+      ]);
+
+      // Refuses non-audit and traversal keys on both putAudit and deleteAudit.
+      for (const bad of ["cell-state.json", "audit/", "audit/../cell-state.json", "audit/2025//1.json"]) {
+        await expect(store.deleteAudit(bad)).rejects.toThrow("audit key");
+        await expect(store.putAudit(bad, {})).rejects.toThrow("audit key");
+      }
+    });
+  }
+
+  test("S3Store.listAudit classifies 4xx refusals as AdminError, 5xx as StoreUnavailable, and omits raw HTML bodies", async () => {
+    useStore("s3");
+    const c = await initCell();
+    const store = await S3Store.open(c.state, readS3Credentials(credentialsOf(c.state)!));
+
+    // 500 InternalError -> StoreUnavailable with code preserved.
+    fakeS3().listError = { status: 500, code: "InternalError" };
+    const err500 = await store.listAudit().catch((e) => e);
+    expect(err500).toBeInstanceOf(StoreUnavailable);
+    expect(err500.message).toContain("InternalError");
+
+    // 403 AccessDenied -> plain AdminError (NOT StoreUnavailable) with code preserved.
+    fakeS3().listError = { status: 403, code: "AccessDenied" };
+    const err403 = await store.listAudit().catch((e) => e);
+    expect(err403).toBeInstanceOf(AdminError);
+    expect(err403).not.toBeInstanceOf(StoreUnavailable);
+    expect(err403.message).toContain("AccessDenied");
+
+    // 502 raw multi-line HTML -> StoreUnavailable with single-line message and no raw HTML leak.
+    fakeS3().listError = { status: 502, rawBody: "<html>\n<body>502 Bad Gateway</body>\n</html>\n" };
+    const err502 = await store.listAudit().catch((e) => e);
+    expect(err502).toBeInstanceOf(StoreUnavailable);
+    expect(err502.message).not.toContain("\n");
+    expect(err502.message).not.toContain("<html");
+    fakeS3().listError = undefined;
   });
 });

@@ -13,8 +13,10 @@
 // is writable by anything that holds the control bucket's writer key, the
 // issuer included (skeptic S2): it is a record, not tamper evidence.
 // Retention (13 months) is a lifecycle rule on the prefix if Prisma
-// Buckets offer one, else a sweep (not built: nothing ages out before
-// 2027-11).
+// Buckets offer one, with a bounded periodic fallback sweep built here
+// (`pruneExpired` / `startPrune`) that removes `audit/YYYY/MM/DD/*.json`
+// objects strictly older than 13 UTC calendar months while tolerating
+// objects already deleted by a bucket lifecycle rule.
 import { auditKey, type StateStore } from "../cell-admin/store";
 
 /// A signed-in user acting through the management API, or a process:
@@ -59,8 +61,62 @@ export const UNKNOWN_CREDENTIAL = "(unknown)";
 /// A credential's successful mints an hour keeps the jti of.
 export const JTIS_PER_HOUR = 10_000;
 
+/// Retention window for audit objects under `audit/YYYY/MM/DD/`.
+export const AUDIT_RETENTION_MONTHS = 13;
+/// How often the retention fallback sweep runs (6 h).
+export const AUDIT_PRUNE_TICK_MS = 6 * 3_600_000;
+/// Maximum audit objects deleted in one sweep pass.
+export const AUDIT_PRUNE_BATCH = 500;
+/// Maximum `listAudit` pages scanned in one sweep pass.
+export const AUDIT_PRUNE_MAX_PAGES = 20;
+
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
+
+/// UTC cutoff day `YYYY/MM/DD` that is `retentionMonths` calendar months before
+/// `nowMs`, clamped to the target month's last valid day (no month-end rollover).
+/// Objects whose parsed day is strictly `<` this string are expired.
+export function auditCutoffDay(nowMs: number, retentionMonths = AUDIT_RETENTION_MONTHS): string {
+  if (!Number.isSafeInteger(retentionMonths) || retentionMonths < 1) {
+    throw new RangeError(`retentionMonths must be a positive integer, got ${retentionMonths}`);
+  }
+  const d = new Date(nowMs);
+  const totalMonths = d.getUTCFullYear() * 12 + d.getUTCMonth() - retentionMonths;
+  const year = Math.floor(totalMonths / 12);
+  const month = totalMonths - year * 12;
+  const daysInMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  const day = Math.min(d.getUTCDate(), daysInMonth);
+  return `${String(year).padStart(4, "0")}/${String(month + 1).padStart(2, "0")}/${String(day).padStart(2, "0")}`;
+}
+
+/// Extract the validated UTC day `YYYY/MM/DD` from an `audit/YYYY/MM/DD/<name>.json`
+/// key, or null for any malformed or non-audit key (never deleted by the sweep).
+export function auditKeyDay(key: string): string | null {
+  const m = /^audit\/(\d{4})\/(\d{2})\/(\d{2})\/[^/]+\.json$/.exec(key);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    return null;
+  }
+  return `${m[1]}/${m[2]}/${m[3]}`;
+}
+
+export interface PruneOptions {
+  maxDeletes?: number;
+  retentionMonths?: number;
+  pageSize?: number;
+  maxPages?: number;
+}
+
+export interface PruneResult {
+  deleted: number;
+  scanned: number;
+  more: boolean;
+}
 
 interface Counts {
   project_id?: string;
@@ -97,6 +153,7 @@ export class Audit {
   private hourCounts = new Map<string, HourCounts>();
   /// Hourly objects being written, so a stop can wait for them.
   private writing = new Set<Promise<void>>();
+  private pruning = false;
 
   constructor(
     private readonly store: StateStore,
@@ -173,9 +230,78 @@ export class Audit {
     await Promise.all([...this.writing]);
   }
 
+  /// Delete up to `maxDeletes` audit objects strictly older than
+  /// `retentionMonths` UTC calendar months. Stops as soon as the sorted
+  /// `audit/YYYY/MM/DD/` listing reaches the cutoff day, ignoring malformed
+  /// keys. Idempotent alongside a bucket lifecycle rule.
+  async pruneExpired(opts: PruneOptions = {}): Promise<PruneResult> {
+    const maxDeletes = Math.max(1, Math.floor(opts.maxDeletes ?? AUDIT_PRUNE_BATCH));
+    const pageSize = Math.max(1, Math.floor(opts.pageSize ?? 1000));
+    const maxPages = Math.max(1, Math.floor(opts.maxPages ?? AUDIT_PRUNE_MAX_PAGES));
+    const cutoff = auditCutoffDay(this.now(), opts.retentionMonths ?? AUDIT_RETENTION_MONTHS);
+    let deleted = 0;
+    let scanned = 0;
+    let more = false;
+    let startAfter: string | undefined;
+
+    for (let pageNo = 1; pageNo <= maxPages; pageNo++) {
+      const page = await this.store.listAudit({
+        ...(startAfter !== undefined ? { startAfter } : {}),
+        maxKeys: pageSize,
+      });
+      if (page.keys.length === 0) break;
+
+      let stopped = false;
+      for (const key of page.keys) {
+        scanned += 1;
+        const day = auditKeyDay(key);
+        if (day === null) continue;
+        if (day >= cutoff) {
+          stopped = true;
+          break;
+        }
+        if (deleted >= maxDeletes) {
+          more = true;
+          stopped = true;
+          break;
+        }
+        await this.store.deleteAudit(key);
+        deleted += 1;
+      }
+      if (stopped || !page.truncated) break;
+      const last = page.keys[page.keys.length - 1];
+      if (startAfter !== undefined && last <= startAfter) break;
+      startAfter = last;
+      if (deleted >= maxDeletes || pageNo === maxPages) {
+        more = true;
+        break;
+      }
+    }
+
+    if (deleted > 0) {
+      this.log(`pruned ${deleted} expired audit object(s) older than ${cutoff}${more ? " (more remain)" : ""}`);
+    }
+    return { deleted, scanned, more };
+  }
+
   /// Tick every `everyMs` (10 s), so a quiet minute is still closed on time.
   start(everyMs = 10_000): () => void {
     const timer = setInterval(() => this.tick(), everyMs);
+    return () => clearInterval(timer);
+  }
+
+  /// Run the 13-month retention fallback sweep every `everyMs` (6 h), one
+  /// sweep at a time, logging errors without crashing the process.
+  startPrune(everyMs = AUDIT_PRUNE_TICK_MS, opts: PruneOptions = {}): () => void {
+    const timer = setInterval(() => {
+      if (this.pruning) return;
+      this.pruning = true;
+      this.pruneExpired(opts)
+        .catch((e) => this.log(`pruning expired audit objects failed: ${(e as Error).message}`))
+        .finally(() => {
+          this.pruning = false;
+        });
+    }, everyMs);
     return () => clearInterval(timer);
   }
 }

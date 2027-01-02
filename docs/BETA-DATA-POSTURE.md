@@ -80,8 +80,10 @@ Limits, error answers and retry rules are in
   (`docs/refactor/WIRE-MATRIX.md` §3).
 - The issuer keeps an audit of management actions with the Prisma user
   id and e-mail address of the person who acted
-  (`deploy/issuer/audit.ts`). It is meant to be kept 13 months; the rule
-  that deletes older entries is not set yet (NEXT-WORK item 3). *To be reviewed by Prisma legal:* the
+  (`deploy/issuer/audit.ts`). Entries are kept for 13 UTC calendar months:
+  the issuer runs a bounded 6-hour retention fallback sweep that deletes
+  entries strictly older than 13 months (idempotent alongside a control-bucket
+  lifecycle rule if configured). *To be reviewed by Prisma legal:* the
   privacy notice for these.
 
 ## Retention

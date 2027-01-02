@@ -5,7 +5,21 @@
 // change. A local directory (DirStore) also holds its `.lock` for the
 // whole command, as cell-admin always did.
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
   decodePartitionedBundle,
@@ -105,6 +119,23 @@ export interface StateStore {
   writeAllowlist(doc: Allowlist, etag: string | null): Promise<string>;
   /// Write a new audit object at `key` (auditKey()); never replaces one.
   putAudit(key: string, json: unknown): Promise<void>;
+  /// List audit object keys under `audit/` in lexicographical order, starting
+  /// strictly after `startAfter` when given, at most `maxKeys` keys.
+  listAudit(opts?: { startAfter?: string; maxKeys?: number }): Promise<{ keys: string[]; truncated: boolean }>;
+  /// Delete one audit object under `audit/` (idempotent when already absent).
+  /// Refuses any key outside `audit/`.
+  deleteAudit(key: string): Promise<void>;
+}
+
+/// Refuse any audit key outside `audit/` or containing traversal segments.
+export function assertAuditKey(key: string): void {
+  if (!key.startsWith("audit/") || key.length <= "audit/".length || key.includes("\\") || key.includes("\0")) {
+    throw new AdminError(`audit key ${key} is not under audit/`);
+  }
+  const parts = key.split("/");
+  if (parts.some((p) => p === "" || p === "." || p === "..")) {
+    throw new AdminError(`audit key ${key} has an invalid path segment`);
+  }
 }
 
 /// `audit/YYYY/MM/DD/<epoch-ms>-<rand>.json`: one object per record, so
@@ -260,6 +291,7 @@ export class DirStore implements StateStore {
 
   /// Under the state directory, created exclusively and fsync'd.
   async putAudit(key: string, json: unknown): Promise<void> {
+    assertAuditKey(key);
     const path = join(this.dir, key);
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     const fd = openSync(path, "wx", 0o600);
@@ -268,6 +300,43 @@ export class DirStore implements StateStore {
       fsyncSync(fd);
     } finally {
       closeSync(fd);
+    }
+  }
+
+  async listAudit(opts: { startAfter?: string; maxKeys?: number } = {}): Promise<{ keys: string[]; truncated: boolean }> {
+    const auditRoot = join(this.dir, "audit");
+    if (!existsSync(auditRoot)) return { keys: [], truncated: false };
+    const limit = Math.max(1, Math.floor(opts.maxKeys ?? 1000));
+    const collected: string[] = [];
+    const walk = (dir: string, relPrefix: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const rel = `${relPrefix}/${entry.name}`;
+        if (entry.isDirectory()) walk(join(dir, entry.name), rel);
+        else if (entry.isFile()) collected.push(rel);
+      }
+    };
+    walk(auditRoot, "audit");
+    collected.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const filtered = opts.startAfter === undefined ? collected : collected.filter((k) => k > opts.startAfter!);
+    return { keys: filtered.slice(0, limit), truncated: filtered.length > limit };
+  }
+
+  async deleteAudit(key: string): Promise<void> {
+    assertAuditKey(key);
+    const auditRoot = resolve(join(this.dir, "audit"));
+    const target = resolve(join(this.dir, key));
+    if (!target.startsWith(`${auditRoot}/`)) {
+      throw new AdminError(`audit key ${key} escapes audit/`);
+    }
+    rmSync(target, { force: true });
+    let parent = dirname(target);
+    while (parent.startsWith(`${auditRoot}/`) && parent !== auditRoot) {
+      try {
+        rmdirSync(parent);
+      } catch {
+        break;
+      }
+      parent = dirname(parent);
     }
   }
 }
