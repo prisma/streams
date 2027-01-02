@@ -16,7 +16,7 @@ fn four() -> Topology {
 
 #[test]
 fn a_merge_replaces_two_halves_by_their_parent_at_a_fresh_home() {
-    let (reserved, home) = four().reserve_home();
+    let (reserved, home) = four().reserve_home().unwrap();
     assert_eq!(home, 4);
     assert_eq!(reserved.shards.next_home, 5);
     assert_eq!(reserved.version, 1, "a reservation routes nothing");
@@ -46,14 +46,14 @@ fn a_merge_replaces_two_halves_by_their_parent_at_a_fresh_home() {
 
 #[test]
 fn a_merge_of_non_leaves_or_onto_a_used_home_is_refused() {
-    let (reserved, home) = four().reserve_home();
+    let (reserved, home) = four().reserve_home().unwrap();
     assert!(reserved.merged("1", 0, "op").is_err(), "home 0 is in use");
     assert!(
         reserved.merged("1", 9, "op").is_err(),
         "home 9 was never reserved"
     );
     let merged = reserved.merged("0", home, "op").unwrap();
-    let (again, next) = merged.reserve_home();
+    let (again, next) = merged.reserve_home().unwrap();
     assert!(
         again.merged("0", next, "op").is_err(),
         "00 and 01 are no leaves now"
@@ -481,4 +481,30 @@ async fn refuse_and_prepare_respect_maintenance_gate_moving() {
     );
     right.gc_state().gate.release_move();
     drop(dir.shutdown(std::time::Duration::from_secs(5)).await);
+}
+
+#[tokio::test(crate = "crate::test_rt")]
+async fn merge_begin_refuses_when_home_space_is_exhausted() {
+    use object_store::{ObjectStore, ObjectStoreExt};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut topology = four();
+    topology.shards.next_home = u32::MAX;
+    let raw = serde_json::to_vec(&topology).unwrap();
+    store
+        .put(&"topology.json".into(), raw.into())
+        .await
+        .unwrap();
+    let res = super::begin(&*store, "0", [0, 1], "op-exhausted", "inst-a").await;
+    assert!(
+        matches!(res, Err(super::Refused::RolledBack(ref msg)) if msg == "shard home space exhausted"),
+        "expected RolledBack(shard home space exhausted), got {res:?}"
+    );
+    let (stored, _) = crate::topology::store::read(&*store).await.unwrap();
+    assert_eq!(stored, topology);
+    assert!(
+        crate::topology::intent::read(&*store)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

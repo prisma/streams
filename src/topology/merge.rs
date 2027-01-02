@@ -473,7 +473,7 @@ async fn begin(
 ) -> Result<(u64, u32, intent::Held), Refused> {
     let failed = |e: store::WriteError| Refused::RolledBack(format!("{e:?}"));
     let (topology, etag) = store::read(store).await.map_err(failed)?;
-    let (reserved, home) = topology.reserve_home();
+    let (reserved, home) = topology.reserve_home().map_err(Refused::RolledBack)?;
     store::replace(store, &etag, &reserved)
         .await
         .map_err(failed)?;

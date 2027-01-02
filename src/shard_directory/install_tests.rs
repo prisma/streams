@@ -69,7 +69,7 @@ async fn install_takes_no_older_version_keeps_its_instant_and_retires_unparked_g
     let t0 = clock.monotonic();
     assert!(dir.install(v1.shards.clone(), None, t0), "the same version");
     assert_eq!(dir.prefixes().installed_at, Some(t0));
-    let (reserved, home) = v1.reserve_home();
+    let (reserved, home) = v1.reserve_home().unwrap();
     let v2 = reserved.merged("0", home, "op-m").unwrap();
     right.gc_state().gate.set_parked(true);
     clock.advance_monotonic(Duration::from_secs(1));

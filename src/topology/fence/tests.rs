@@ -141,7 +141,7 @@ async fn a_fenced_open_refuses_an_engine_built_outside_its_placement() {
     let topology = crate::config::validation::InitialShards::new(4)
         .unwrap()
         .topology(1 << 20);
-    let (reserved, homes) = topology.reserve_homes();
+    let (reserved, homes) = topology.reserve_homes().unwrap();
     let shards = reserved.split("10", homes, "op").unwrap().shards;
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let db = crate::keyspace::db_builder("shards/101-5", store.clone())

@@ -15,7 +15,7 @@ fn after_split() -> Topology {
     let cell = crate::config::validation::InitialShards::new(4)
         .unwrap()
         .topology(1 << 20);
-    let (reserved, homes) = cell.reserve_homes();
+    let (reserved, homes) = cell.reserve_homes().unwrap();
     reserved.split("00", homes, "op").unwrap()
 }
 
@@ -81,7 +81,7 @@ fn a_split_publish_is_two_homes_of_one_parent_born_at_its_version() {
     assert!(!split_published(&first.shards), "a cell's first version");
     let split = after_split();
     assert!(split_published(&split.shards), "a split's publish");
-    let (reserved, home) = split.reserve_home();
+    let (reserved, home) = split.reserve_home().unwrap();
     let merged = reserved.merged("00", home, "op").unwrap();
     assert!(!split_published(&merged.shards), "a merge's publish");
 }
@@ -118,7 +118,7 @@ fn overrides_of(count: usize) -> Overrides {
 #[test]
 fn no_rise_is_own_after_a_merge() {
     let (split, _, _) = landed();
-    let (reserved, home) = split.reserve_home();
+    let (reserved, home) = split.reserve_home().unwrap();
     let merged = reserved.merged("00", home, "op").unwrap();
     assert!(!exempt(&merged, 1, &desired(4), &overrides_of(4)));
 }

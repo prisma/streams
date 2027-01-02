@@ -29,12 +29,16 @@ use crate::shard::ShardEngine;
 const PUBLISH_TRIES: usize = 3;
 
 impl Topology {
-    /// One fresh home for a merged leaf: `next_home`, with `next_home` past it.
-    pub(crate) fn reserve_home(&self) -> (Self, u32) {
-        let mut next = self.clone();
+    /// One fresh home for a merged leaf: `next_home`, with `next_home` past it. Refused if
+    /// `u32` home numbers would overflow (leaving no valid `next_home` strictly past it).
+    pub(crate) fn reserve_home(&self) -> Result<(Self, u32), String> {
         let home = self.shards.next_home;
-        next.shards.next_home = home.saturating_add(1);
-        (next, home)
+        let after = home
+            .checked_add(1)
+            .ok_or_else(|| "shard home space exhausted".to_string())?;
+        let mut next = self.clone();
+        next.shards.next_home = after;
+        Ok((next, home))
     }
 
     /// The topology once `op_id` merged the sibling leaves under `prefix` into `home` (S6 §7.2

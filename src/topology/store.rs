@@ -97,7 +97,7 @@ mod tests {
         .unwrap();
         let (stored, etag) = read(&*store).await.unwrap();
         assert_eq!(stored, initial);
-        let (reserved, _) = stored.reserve_homes();
+        let (reserved, _) = stored.reserve_homes().unwrap();
         let moved_to = replace(&*store, &etag, &reserved).await.unwrap();
         assert_ne!(moved_to, etag);
         let stale = replace(&*store, &etag, &stored).await;

@@ -249,7 +249,7 @@ async fn a_leaf_is_splitting_exactly_while_a_live_intent_names_its_prefix_and_ho
 async fn an_intent_is_published_only_past_its_version_and_as_the_last_operation() {
     use crate::topology::intent::State;
     let topology = two_shards();
-    let (reserved, homes) = topology.reserve_homes();
+    let (reserved, homes) = topology.reserve_homes().unwrap();
     let split = reserved.split("1", homes, "op-s").unwrap();
     let cases = [
         ("its own, past what it saw", "op-s", 1, "Published"),
@@ -288,7 +288,7 @@ async fn a_child_published_during_never_leaf_list_is_not_deleted() {
 
     let inner = Arc::new(object_store::memory::InMemory::new());
     let topology = two_shards();
-    let (reserved, homes) = topology.reserve_homes();
+    let (reserved, homes) = topology.reserve_homes().unwrap();
     let raw = serde_json::to_vec(&reserved).unwrap();
     inner
         .put(&"topology.json".into(), raw.into())

@@ -43,7 +43,7 @@ async fn only_entries_that_name_no_stored_leaf_are_dropped() {
     let initial = crate::config::validation::InitialShards::new(2)
         .unwrap()
         .topology(1 << 20);
-    let (reserved, homes) = initial.reserve_homes();
+    let (reserved, homes) = initial.reserve_homes().unwrap();
     let split = reserved.split("0", homes, "op-x").unwrap();
     let raw = serde_json::to_vec(&split).unwrap();
     store
@@ -127,7 +127,7 @@ async fn split_store(doc: &Overrides) -> Arc<dyn ObjectStore> {
     let initial = crate::config::validation::InitialShards::new(2)
         .unwrap()
         .topology(1 << 20);
-    let (reserved, homes) = initial.reserve_homes();
+    let (reserved, homes) = initial.reserve_homes().unwrap();
     let split = reserved.split("0", homes, "op-x").unwrap();
     let raw = serde_json::to_vec(&split).unwrap();
     store

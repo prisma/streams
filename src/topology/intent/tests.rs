@@ -251,7 +251,7 @@ async fn create_verified_rolls_back_when_topology_or_sources_moved() {
 
     // Unrelated op advances version to 2 while "0" stays a leaf; stale version_seen=1 rolls back.
     let (topo, etag) = store::read(&*store).await.unwrap();
-    let (reserved, homes) = topo.reserve_homes();
+    let (reserved, homes) = topo.reserve_homes().unwrap();
     let next = reserved.split("1", homes, "op-other").unwrap();
     store::replace(&*store, &etag, &next).await.unwrap();
     let stale_ver = Intent {

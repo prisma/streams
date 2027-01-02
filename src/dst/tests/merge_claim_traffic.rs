@@ -72,7 +72,7 @@ async fn a_claimants_roll_forward_completes_under_traffic_on_the_other_source() 
     let merged_path = crate::topology::model::born_home_path("00", merged_home);
     // The merge's home CAS, as its start made it: `M`'s home reserved in the stored topology.
     let (stored, etag) = crate::topology::store::read(&**store).await.unwrap();
-    let (reserved, home) = stored.reserve_home();
+    let (reserved, home) = stored.reserve_home().unwrap();
     assert_eq!(home, merged_home);
     crate::topology::store::replace(&**store, &etag, &reserved)
         .await
@@ -178,7 +178,7 @@ async fn a_merges_claimant_claims_before_it_fences_the_other_source() {
     let merged_home = snapshot.shards.next_home;
     let merged_path = crate::topology::model::born_home_path("00", merged_home);
     let (stored, etag) = crate::topology::store::read(&**store).await.unwrap();
-    let (reserved, home) = stored.reserve_home();
+    let (reserved, home) = stored.reserve_home().unwrap();
     assert_eq!(home, merged_home);
     crate::topology::store::replace(&**store, &etag, &reserved)
         .await

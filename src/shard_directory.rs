@@ -774,7 +774,7 @@ mod directory_tests {
         let topology = crate::config::validation::InitialShards::new(2)
             .unwrap()
             .topology(1 << 20);
-        let (reserved, homes) = topology.reserve_homes();
+        let (reserved, homes) = topology.reserve_homes().unwrap();
         let split = reserved.split("1", homes, "op").unwrap();
         let handed = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = handed.clone();

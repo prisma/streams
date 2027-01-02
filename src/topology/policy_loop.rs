@@ -743,7 +743,7 @@ mod tests {
     }
 
     fn split(topology: &Topology, prefix: &str) -> Topology {
-        let (reserved, homes) = topology.reserve_homes();
+        let (reserved, homes) = topology.reserve_homes().unwrap();
         reserved.split(prefix, homes, "op").unwrap()
     }
 

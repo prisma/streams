@@ -43,7 +43,7 @@ async fn the_roll_forward_publishes_once_and_again_changes_nothing() {
         .await
         .unwrap();
     let (stored, etag) = store::read(&*store).await.unwrap();
-    let (reserved, homes) = stored.reserve_homes();
+    let (reserved, homes) = stored.reserve_homes().unwrap();
     store::replace(&*store, &etag, &reserved).await.unwrap();
     let retired = Retired {
         version: 2,
@@ -79,8 +79,8 @@ async fn publish_refuses_when_unrelated_op_advanced_version_while_prefix_still_l
         .await
         .unwrap();
     let (stored, etag) = store::read(&*store).await.unwrap();
-    let (reserved_a, homes_a) = stored.reserve_homes();
-    let (reserved_b, homes_b) = reserved_a.reserve_homes();
+    let (reserved_a, homes_a) = stored.reserve_homes().unwrap();
+    let (reserved_b, homes_b) = reserved_a.reserve_homes().unwrap();
     // Unrelated op B splits "1" and advances topology to version 2 while "0" remains a leaf.
     let published_b = reserved_b.split("1", homes_b, "op-b").unwrap();
     store::replace(&*store, &etag, &published_b).await.unwrap();
@@ -101,9 +101,9 @@ async fn publish_refuses_when_unrelated_op_advanced_version_while_prefix_still_l
     // Conversely, if a split published and its children later merged back into "0" at version 3,
     // [low, high] remain in append-only `shards.homes` so `publish` still returns Ok(()).
     let (v2, etag) = store::read(&*store).await.unwrap();
-    let (r_split, split_homes) = v2.reserve_homes();
+    let (r_split, split_homes) = v2.reserve_homes().unwrap();
     let v3 = r_split.split("0", split_homes, "op-split-0").unwrap();
-    let (r_merge, merged_home) = v3.reserve_home();
+    let (r_merge, merged_home) = v3.reserve_home().unwrap();
     let v4 = r_merge.merged("0", merged_home, "op-merge-0").unwrap();
     store::replace(&*store, &etag, &v4).await.unwrap();
     assert!(v4.shards.leaves.contains_key("0"));

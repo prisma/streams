@@ -418,7 +418,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "6d7f61e9418ee2a088b5d9e4d5687766ad2d4972e9d09d6a7ebb290bdd744bae",
+    "function_sha256": "6a4eca2bceab7a572dfbea0521209642c5765c15af3c181df2de3dfb662b6c4f",
     "mechanisms": [],
     "configuration": [
       "..FaultPlan::CLEAN"
@@ -546,7 +546,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "840b7a7cecdfd6dcd9e7648b4f02b54ee298e6436337f16c042f879c8a5c094a",
+    "function_sha256": "b9d421a23875a6c7a616b8753cfbc06963805da415faa2c422fcdb415699841b",
     "mechanisms": [],
     "configuration": [
       "let faults = FaultStore::uniform(super::fixture_storage::mem(), 7, FaultPlan::CLEAN);"
@@ -3051,7 +3051,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 4, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "eb65719097f562a9cb95015e14ef3a1e418e045ccc326fd99e17d8dbf485e414",
+    "function_sha256": "023ea2f7b28d2378bab024bfd121e15767456011f20f5517b5963bef18cf18c0",
     "mechanisms": [],
     "configuration": [
       "let faults = FaultStore::uniform(super::fixture_storage::mem(), 7, FaultPlan::CLEAN);"
@@ -7354,7 +7354,7 @@
     "attributes": [
       "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2, crate = \"crate::test_rt\")]"
     ],
-    "function_sha256": "34ec943f293bac544d33c615666324c96b09fefb072fae488ee1cac9c93a6f39",
+    "function_sha256": "051f95a8ec572f1427c09646c39f8eb2ae90e9b7aab4c2b681bcf3e30cc305bb",
     "mechanisms": [],
     "configuration": [],
     "file": "src/dst/tests/never_leaf_k.rs",

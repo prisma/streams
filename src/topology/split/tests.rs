@@ -259,3 +259,48 @@ async fn a_retired_parent_waits_for_its_queued_operations_within_the_drain() {
     assert!(waited >= Duration::from_millis(300), "{waited:?}");
     assert!(waited < Duration::from_secs(5), "{waited:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2, crate = "crate::test_rt")]
+async fn split_begin_refuses_when_home_space_is_exhausted() {
+    use object_store::{ObjectStore, ObjectStoreExt};
+    let store: std::sync::Arc<dyn ObjectStore> =
+        std::sync::Arc::new(object_store::memory::InMemory::new());
+    let mut topology = crate::config::validation::InitialShards::new(2)
+        .unwrap()
+        .topology(1 << 20);
+    topology.shards.next_home = u32::MAX - 1;
+    let raw = serde_json::to_vec(&topology).unwrap();
+    store
+        .put(&"topology.json".into(), raw.into())
+        .await
+        .unwrap();
+    let db =
+        crate::keyspace::db_builder(crate::sharddir::shard_db_path("0").as_str(), store.clone())
+            .build()
+            .await
+            .unwrap();
+    let parent = crate::shard::ShardEngine::start(
+        "0".to_string(),
+        std::sync::Arc::new(db),
+        store.clone(),
+        crate::shard::ShardConfig::default(),
+        None,
+        Default::default(),
+    );
+    let err = super::begin(&*store, &parent, 0, "op-exhausted", "inst-a")
+        .await
+        .err();
+    assert!(
+        matches!(err, Some(super::Refused::RolledBack(ref msg)) if msg == "shard home space exhausted"),
+        "expected RolledBack(shard home space exhausted), got {err:?}"
+    );
+    let (stored, _) = crate::topology::store::read(&*store).await.unwrap();
+    assert_eq!(stored, topology);
+    assert!(
+        crate::topology::intent::read(&*store)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    parent.begin_close();
+}

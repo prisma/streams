@@ -232,12 +232,19 @@ pub(crate) fn born_home_path(prefix: &str, home: u32) -> String {
 /// The home reservation of a split.
 impl Topology {
     /// Two fresh homes for a split's children: `next_home` and the one after, with `next_home`
-    /// past them. The version is unchanged (a reservation routes nothing).
-    pub(crate) fn reserve_homes(&self) -> (Self, [u32; 2]) {
-        let mut next = self.clone();
+    /// past them. The version is unchanged (a reservation routes nothing). Refused if `u32`
+    /// home numbers would overflow (leaving no valid `next_home` strictly past both children).
+    pub(crate) fn reserve_homes(&self) -> Result<(Self, [u32; 2]), String> {
         let first = self.shards.next_home;
-        next.shards.next_home = first.saturating_add(2);
-        (next, [first, first.saturating_add(1)])
+        let second = first
+            .checked_add(1)
+            .ok_or_else(|| "shard home space exhausted".to_string())?;
+        let after = second
+            .checked_add(1)
+            .ok_or_else(|| "shard home space exhausted".to_string())?;
+        let mut next = self.clone();
+        next.shards.next_home = after;
+        Ok((next, [first, second]))
     }
 }
 
@@ -331,15 +338,32 @@ mod tests {
     /// `next_home`, reserved by no one, is refused even beside one that was reserved.
     #[test]
     fn a_split_onto_a_home_at_next_home_is_refused() {
-        let (reserved, home) = initial(2).reserve_home();
+        let (reserved, home) = initial(2).reserve_home().unwrap();
         let unreserved = reserved.shards.next_home;
         assert_eq!(unreserved, home + 1);
         assert!(
             reserved.split("1", [home, unreserved], "op").is_err(),
             "{unreserved} was never reserved"
         );
-        let (twice, homes) = initial(2).reserve_homes();
+        let (twice, homes) = initial(2).reserve_homes().unwrap();
         assert!(twice.split("1", homes, "op").is_ok());
+    }
+
+    #[test]
+    fn reserve_homes_refuses_when_home_space_is_exhausted() {
+        let mut at_max_usable = initial(2);
+        at_max_usable.shards.next_home = u32::MAX - 2;
+        let (reserved, homes) = at_max_usable.reserve_homes().unwrap();
+        assert_eq!(homes, [u32::MAX - 2, u32::MAX - 1]);
+        assert_eq!(reserved.shards.next_home, u32::MAX);
+        assert!(reserved.split("1", homes, "op").is_ok());
+
+        for exhausted in [u32::MAX - 1, u32::MAX] {
+            let mut t = initial(2);
+            t.shards.next_home = exhausted;
+            let err = t.reserve_homes().unwrap_err();
+            assert_eq!(err, "shard home space exhausted");
+        }
     }
 
     /// A new cell's homes are its prefixes read as numbers at `shards/<prefix>`, each prefix
@@ -468,7 +492,7 @@ mod tests {
     #[test]
     fn a_split_reserves_two_homes_then_publishes_its_halves() {
         let t = initial(2);
-        let (reserved, homes) = t.reserve_homes();
+        let (reserved, homes) = t.reserve_homes().unwrap();
         assert_eq!(
             (homes, reserved.version, reserved.shards.next_home),
             ([2, 3], 1, 4)
@@ -509,7 +533,7 @@ mod tests {
     /// **A split of what is no splittable leaf, or into homes not reserved, is refused.**
     #[test]
     fn a_split_of_no_leaf_or_into_unreserved_homes_is_refused() {
-        let (t, homes) = initial(2).reserve_homes();
+        let (t, homes) = initial(2).reserve_homes().unwrap();
         assert!(t.split("10", homes, "op").is_err(), "no leaf");
         assert!(t.split("1", [1, 3], "op").is_err(), "a live home");
         assert!(t.split("1", [2, 2], "op").is_err(), "one home twice");

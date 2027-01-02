@@ -25,7 +25,8 @@ fn reserved() -> Topology {
     let (reserved, home) = crate::config::validation::InitialShards::new(4)
         .unwrap()
         .topology(1 << 20)
-        .reserve_home();
+        .reserve_home()
+        .unwrap();
     assert_eq!(home, 4);
     reserved
 }
@@ -246,4 +247,25 @@ async fn a_publish_lands_once_and_finds_itself_done_again() {
     publish(&*store, &the_merge()).await.expect("done already");
     let (again, _) = crate::topology::store::read(&*store).await.unwrap();
     assert_eq!(again, once);
+}
+
+#[test]
+fn reserve_home_refuses_when_home_space_is_exhausted() {
+    let mut at_max_usable = crate::config::validation::InitialShards::new(4)
+        .unwrap()
+        .topology(1 << 20);
+    at_max_usable.shards.next_home = u32::MAX - 1;
+    let (reserved, home) = at_max_usable.reserve_home().unwrap();
+    assert_eq!(home, u32::MAX - 1);
+    assert_eq!(reserved.shards.next_home, u32::MAX);
+    assert!(reserved.merged("0", home, "op-m").is_ok());
+
+    let mut exhausted = crate::config::validation::InitialShards::new(4)
+        .unwrap()
+        .topology(1 << 20);
+    exhausted.shards.next_home = u32::MAX;
+    assert_eq!(
+        exhausted.reserve_home().unwrap_err(),
+        "shard home space exhausted"
+    );
 }

@@ -17,7 +17,7 @@ fn initial() -> Topology {
 
 /// `initial` with its leaf `0` split by `op_id` (version 2).
 fn split_by(op_id: &str) -> Topology {
-    let (reserved, homes) = initial().reserve_homes();
+    let (reserved, homes) = initial().reserve_homes().unwrap();
     reserved.split("0", homes, op_id).unwrap()
 }
 

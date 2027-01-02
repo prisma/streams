@@ -905,7 +905,7 @@ async fn a_placed_engine_keeps_its_log_path_and_its_topologys_home_roots() {
     let topology = crate::config::validation::InitialShards::new(2)
         .unwrap()
         .topology(1 << 20);
-    let (reserved, homes) = topology.reserve_homes();
+    let (reserved, homes) = topology.reserve_homes().unwrap();
     let split = reserved.split("1", homes, "op").unwrap();
     let snapshot = Arc::new(crate::topology::model::Snapshot {
         shards: split.shards,

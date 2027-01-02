@@ -21,7 +21,7 @@ async fn a_child_finds_its_own_and_its_parents_objects_through_the_topology() {
     let topology = crate::config::validation::InitialShards::new(2)
         .unwrap()
         .topology(1 << 20);
-    let (reserved, homes) = topology.reserve_homes();
+    let (reserved, homes) = topology.reserve_homes().unwrap();
     let split = reserved.split("1", homes, "op").unwrap();
     let snapshot = Arc::new(Snapshot {
         shards: split.shards,
@@ -54,7 +54,7 @@ async fn a_born_home_numbered_as_its_prefix_reads_is_built_at_its_born_path() {
     let topology = crate::config::validation::InitialShards::new(4)
         .unwrap()
         .topology(1 << 20);
-    let (reserved, homes) = topology.reserve_homes();
+    let (reserved, homes) = topology.reserve_homes().unwrap();
     let shards = reserved.split("10", homes, "op").unwrap().shards;
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let seen = Arc::new(Mutex::new(None));
